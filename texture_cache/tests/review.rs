@@ -1646,15 +1646,15 @@ fn assert_content_out_of_view_costs_nothing_at_rest(renderer: fn() -> Renderer) 
         }
         let at_rest = GENERATED.with(std::cell::Cell::get);
         force_tiles(false);
-        eprintln!(
-            "CULLING {name}: first frame {first} canvases generated, three frames at rest {at_rest}"
-        );
         // At rest, nothing is generated again. Open: the frame a layer is
         // first drawn, the passes that find its members (a capture, a reach)
         // traverse all of its content, out of view too — measured 81 and
         // 80 generations of the 40 canvases, the same with or without the
         // shared membership viewport.
-        assert_eq!(at_rest, 0, "{name}: generated again at rest");
+        assert_eq!(
+            at_rest, 0,
+            "{name}: generated again at rest ({first} on the first frame)"
+        );
     }
 }
 

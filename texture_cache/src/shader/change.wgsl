@@ -1,4 +1,4 @@
-// D12: whether two textures differ anywhere. Each invocation compares one
+// Whether two textures differ anywhere. Each invocation compares one
 // texel's stored values bit for bit (the loads of an 8-bit texture are exact,
 // and an sRGB-typed one decodes each byte to its own value) and sets the
 // flag; the flag alone is read back.

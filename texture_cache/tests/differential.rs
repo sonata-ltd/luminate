@@ -372,8 +372,8 @@ fn fill(kind: usize, paint: usize) -> El<'static> {
             .hint(LineOffset::fraction(0.3))
             .stop(b),
         2 => Gradient::radial(RadialShape::circle(CircleSize::Extent(Extent::ClosestSide)))
-            .stop_at(a, LineOffset::amount(0.0))
-            .stop_at(b, LineOffset::amount(3.0 + paint as f32))
+            .stop_at(a, LineOffset::px(0.0))
+            .stop_at(b, LineOffset::px(3.0 + paint as f32))
             .with_repeating(true),
         _ => Gradient::conic(Degrees(10.0 * paint as f32), Position::center())
             .stop(a)
@@ -1100,10 +1100,22 @@ fn assert_primed_b_native(
             expected.extend_from_slice(&pixel);
         }
     }
+    // The authored colours sit on 8-bit ties: 0.9 and 0.1 (f32) are 229.49999
+    // and 25.500000 steps, so a GPU's unorm store may round either way
+    // (llvmpipe stores 229 where Intel stores 230; every B pixel the same).
+    // Tolerance (D-F2, GPU against an exact reference): <= 2 levels.
+    let differing: Vec<_> = native
+        .chunks(4)
+        .zip(expected.chunks(4))
+        .enumerate()
+        .filter(|(_, (got, want))| got.iter().zip(*want).any(|(g, w)| g.abs_diff(*w) > 2))
+        .map(|(at, (got, want))| ((at % 28, at / 28), got.to_vec(), want.to_vec()))
+        .collect();
     assert!(
-        native == expected,
-        "complete immutable B differs from its authored raw own/member picture; first byte {:?}",
-        native.iter().zip(&expected).position(|(a, b)| a != b)
+        differing.is_empty(),
+        "complete immutable B differs from its authored raw own/member picture at {} px: {:?}",
+        differing.len(),
+        &differing[..differing.len().min(8)]
     );
 }
 
@@ -1153,6 +1165,65 @@ fn assert_named_source_starts_missing(renderer: fn() -> Renderer, state: State) 
     );
 }
 
+/// Where `a` and `b` differ: the bounding box and the worst pixel with
+/// both values, for failure messages.
+fn where_worst(a: &[u8], b: &[u8]) -> String {
+    let width = SIZE.width as usize;
+    let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+    let mut most = (0, 0);
+    for (index, (pa, pb)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+        let diff = pa
+            .iter()
+            .zip(pb)
+            .map(|(p, q)| p.abs_diff(*q))
+            .max()
+            .unwrap_or(0);
+        if diff > 0 {
+            let (x, y) = (index % width, index / width);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        if diff > most.0 {
+            most = (diff, index);
+        }
+    }
+    let at = most.1;
+    format!(
+        "in x {x0}..={x1}, y {y0}..={y1}; worst at ({}, {}): {:?} vs {:?}",
+        at % width,
+        at / width,
+        &a[at * 4..at * 4 + 4],
+        &b[at * 4..at * 4 + 4]
+    )
+}
+
+/// How many pixels of `got` lie further than `levels` from `want` and also
+/// outside, by more than `levels`, the range each channel takes in `want`'s
+/// 3×3 neighbourhood: what a drift of at most 1 px of an edge cannot
+/// explain. In a flat region the range is the pixel itself, so this is a
+/// plain `levels` tolerance there.
+fn beyond_edge_drift(got: &[u8], want: &[u8], levels: u8) -> usize {
+    let (width, height) = (SIZE.width as usize, SIZE.height as usize);
+    (0..width * height)
+        .filter(|&index| {
+            let (x, y) = (index % width, index / width);
+            (0..4).any(|channel| {
+                let value = got[index * 4 + channel];
+                if value.abs_diff(want[index * 4 + channel]) <= levels {
+                    return false;
+                }
+                let mut range = (u8::MAX, u8::MIN);
+                for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                    for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                        let near = want[(ny * width + nx) * 4 + channel];
+                        range = (range.0.min(near), range.1.max(near));
+                    }
+                }
+                value < range.0.saturating_sub(levels) || value > range.1.saturating_add(levels)
+            })
+        })
+        .count()
+}
+
 fn worst(a: &[u8], b: &[u8]) -> (u8, usize) {
     let worst = a
         .iter()
@@ -1177,9 +1248,6 @@ fn run(renderer: fn() -> Renderer, seed: u64, frames: usize) -> Result<(), Strin
     for frame in 0..frames {
         if frame > 0 {
             history.push(mutate(&mut state, &caches, &mut random));
-        }
-        if std::env::var("DIFFERENTIAL_TRACE").is_ok() {
-            eprintln!("TRACE {frame}: {:?} -> {state:?}", history.last());
         }
         let before = iced_texture_cache::testing::discovery_counts();
         let retained = window.frame(scene(state, &caches));
@@ -1223,27 +1291,29 @@ fn run(renderer: fn() -> Renderer, seed: u64, frames: usize) -> Result<(), Strin
     }
     drop(previous_sources);
     drop(reference_window);
-    // At rest, nothing is recorded or blurred again: glass over a static
-    // source (in a context or not) is cached. Two frames settle first: an
-    // invalidation is taken in the frame's update and re-recorded as it is
-    // drawn, and glass over the layer catches up the frame after.
+    // At rest, nothing is recorded again, and every resting frame costs
+    // the same backdrop filter runs: a named backdrop over a static source
+    // (in a context or not) is cached, and a root backdrop is filtered again
+    // on each drawn frame (GLASS-2: root backdrops are not cached). Two
+    // frames settle first: an invalidation is taken in the frame's update
+    // and re-recorded as it is drawn, and glass over the layer catches up
+    // the frame after.
     for _ in 0..2 {
         let _ = window.frame(scene(state, &caches));
     }
-    let blurs = named_reference_filter_runs();
     let records = (caches.a.record_count(), caches.root.record_count());
-    for _ in 0..3 {
-        let _ = window.frame(scene(state, &caches));
-    }
-    let at_rest = (
-        named_reference_filter_runs() - blurs,
-        (caches.a.record_count(), caches.root.record_count()),
-    );
-    if at_rest != (0, records) {
+    let runs: Vec<u64> = (0..3)
+        .map(|_| {
+            let before = named_reference_filter_runs();
+            let _ = window.frame(scene(state, &caches));
+            named_reference_filter_runs() - before
+        })
+        .collect();
+    let at_rest = (caches.a.record_count(), caches.root.record_count());
+    if at_rest != records || runs.iter().any(|frame| *frame != runs[0]) {
         return Err(format!(
-            "seed {seed}: at rest, (backdrop filter runs, A's and the root's records) went \
-             {:?} from {records:?}; state {state:?}; after {:?}",
-            at_rest,
+            "seed {seed}: at rest, (A's and the root's records) went {at_rest:?} from \
+             {records:?}, backdrop filter runs per frame {runs:?}; state {state:?}; after {:?}",
             &history[history.len().saturating_sub(4)..]
         ));
     }
@@ -1397,19 +1467,9 @@ fn assert_retained_equals_fresh(renderer: fn() -> Renderer, most: usize) {
         .into_iter()
         .filter_map(|(_, (result, _))| result.err())
         .collect();
-    // How much of the retained windows' drawing was culled (the references
-    // never are), and how often a culled pass was found unsound: in frames
-    // without `D`, and in frames with it.
-    let [without, with] = totals;
-    for (name, [culled, full, fallbacks, unknown, records, whole]) in
-        [("without D", without), ("with D", with)]
-    {
-        eprintln!(
-            "DIFFERENTIAL retained frames {name}: culled passes {culled}, full passes {full}, \
-             fallbacks {fallbacks}, unknown {unknown}, texture records {records}, full passes \
-             wholly in view {whole}"
-        );
-    }
+    // How much of the retained windows' drawing was culled with `D` (the
+    // references never are).
+    let [_, with] = totals;
     assert!(
         seeds.len() < 8 || with[0] > 0,
         "no layer ever drew culled: {with:?}"
@@ -1721,7 +1781,8 @@ fn replay(renderer: fn() -> Renderer, states: &[State], settle: usize) -> Result
         let (difference, pixels) = worst(&retained, &reference);
         if difference != 0 {
             result = Err(format!(
-                "frame {frame}: {pixels} px differ by up to {difference}; state {state:?}"
+                "frame {frame}: {pixels} px differ by up to {difference} ({}); state {state:?}",
+                where_worst(&retained, &reference)
             ));
             break;
         }
@@ -1868,14 +1929,18 @@ fn reference_pane(
         .into()
 }
 
-/// D5/D6: the mirrored filter sees the same picture from the Root's
-/// paint-order prefix and from a published named snapshot. Root replaces
-/// the reader's share of its prefix. Named composites its filtered picture
-/// over the actual destination, keeping it through translucent F.
-/// On a clear matching the block colour those operations agree everywhere:
-/// where F is translucent the painted block over the clear is still the
-/// clear colour. On white their different retention is visible.
+/// D5/D6: the mirrored filter sees the same picture from a Root and from
+/// a published named snapshot. The root scene's layer is a passive
+/// backdrop root (an identity filter that is not `none`), so its pane reads
+/// the source over transparent, as the snapshot holds it. Root replaces
+/// the reader's share of its root's picture, which is then composited
+/// over the clear; named composites its filtered picture over the actual
+/// destination, keeping it through translucent F. On a clear matching the
+/// block colour those operations agree everywhere: where F is translucent
+/// the painted block over the clear is still the clear colour. On white
+/// their different retention is visible.
 fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
+    use iced_animate::filter::{Filter, FilterList};
     use iced_texture_cache::effect::{Backdrop, BackdropEdge};
     let colour = Color::from_rgb(0.85, 0.75, 0.2);
     let place = Vector::new(10.25, 8.5);
@@ -1884,15 +1949,21 @@ fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
     for tiles in [false, true] {
         force_tiles(tiles);
         for group in [false, true] {
-            let root_scene = || {
-                cached(
-                    TextureCache::new(),
-                    stack(vec![
-                        source_content(colour),
-                        reference_pane(Some(Backdrop::root().into()), group, inner),
-                    ]),
+            let root_scene = || -> El<'static> {
+                layer(
+                    cached(
+                        TextureCache::new(),
+                        stack(vec![
+                            source_content(colour),
+                            reference_pane(Some(Backdrop::root().into()), group, inner),
+                        ]),
+                    )
+                    // A passive backdrop root (an identity filter, not `none`:
+                    // Filter Effects 2 §3): the pane reads only this layer's
+                    // picture, as the named snapshot holds it.
+                    .filter(FilterList::new([Filter::Invert(0.0)]))
+                    .translate(place),
                 )
-                .translate(place)
                 .into()
             };
             let published = Window::new(renderer()).frame_over(root_scene(), colour);
@@ -1933,14 +2004,29 @@ fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
                 for (frame, want) in [&unread, &published].into_iter().enumerate() {
                     let got = window.frame_over(named_scene(read()), colour);
                     let (difference, pixels) = worst(&got, want);
+                    let drifted = beyond_edge_drift(&got, want, 2);
                     println!(
                         "named mirror: tiles {tiles}, group {group}, same scene {same_scene}, \
-                         frame {frame}: {pixels} px differ by up to {difference}"
+                         frame {frame}: {pixels} px differ by up to {difference}, \
+                         {drifted} past a 1 px edge drift"
                     );
-                    if difference > 1 {
+                    // Frame 0 is one pipeline (the unpublished read draws the
+                    // pane alone): exact but for one level of rounding.
+                    // Frame 1 compares two pipelines. The Root reader lies in
+                    // a layer at a fractional translation, so its pane (and
+                    // member) are rasterised in the layer's lattice and the
+                    // layer is then resampled; the named reader's pane is
+                    // rasterised in the window's lattice. Measured: every
+                    // difference above 2 levels lies within 1.5 px of the
+                    // pane's or the member's edge (up to 28 levels there, the
+                    // anti-aliased edge resampled once more), and the
+                    // interior is within 2. Tolerance (D-F2): <= 2 levels,
+                    // and <= 1 px of geometric drift on edges.
+                    if (frame == 0 && difference > 1) || (frame == 1 && drifted > 0) {
                         failures.push(format!(
                             "tiles {tiles}, group {group}, same scene {same_scene}, \
-                             frame {frame}: {pixels} px by {difference}"
+                             frame {frame}: {pixels} px by {difference}; {}",
+                            where_worst(&got, want)
                         ));
                     }
                 }
@@ -2412,9 +2498,24 @@ mod gpu {
         // backdrop F=[92,102,158] and destination D=[217,191,51]. The
         // premultiplied picture is stored as P=[168,35,15,128]. Decoding
         // RGB to linear light, 0.6*(P + (1-128/255)*F) + 0.4*D encodes
-        // to the same bytes for Root and Named.
-        assert_eq!(&published[pixel..pixel + 4], &[195, 139, 97, 255]);
-        assert_eq!(&root[pixel..pixel + 4], &[195, 139, 97, 255]);
+        // to [195, 139, 97, 255] for Root and Named. Tolerance (D-F2, GPU
+        // against an f64 reference): <= 2 levels per channel; each path
+        // stores F, P and the result in 8 bits on its own route.
+        let near = |got: &[u8]| {
+            got.iter()
+                .zip([195_u8, 139, 97, 255])
+                .all(|(got, want)| got.abs_diff(want) <= 2)
+        };
+        assert!(
+            near(&published[pixel..pixel + 4]),
+            "{:?}",
+            &published[pixel..pixel + 4]
+        );
+        assert!(
+            near(&root[pixel..pixel + 4]),
+            "{:?}",
+            &root[pixel..pixel + 4]
+        );
     }
 
     #[test]

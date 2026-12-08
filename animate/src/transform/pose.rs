@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(shared.load().to, target);
     }
 
-    /// Review finding 4: a pose saved (or cloned) before another handle
+    /// A pose saved (or cloned) before another handle
     /// resolved the shared snapshot must read that snapshot, not one of its
     /// own against its own box.
     #[test]
@@ -308,7 +308,7 @@ mod tests {
         (next, from, to)
     }
 
-    /// Review 2, finding 3: a saved pose keeps the snapshot it was resolved
+    /// A saved pose keeps the snapshot it was resolved
     /// with even after the transition has been retargeted again.
     #[test]
     fn a_saved_pose_keeps_its_snapshot_past_a_retarget() {
@@ -328,7 +328,7 @@ mod tests {
         assert_eq!(saved.resolve(Size::new(400.0, 10.0)), first);
     }
 
-    /// Review 2, finding 4: an interruption with an explicit box resolves a
+    /// An interruption with an explicit box resolves a
     /// pending start against that box, not against whatever box resolves
     /// first afterwards.
     #[test]
@@ -432,27 +432,30 @@ mod tests {
     #[test]
     fn anim_target_resolve_with_zero_size_does_not_poison_pending_start() {
         use super::super::Offset;
-        use crate::{Curve, Easing, Motion, key};
+        use crate::{Curve, Motion, TimingFunction, key};
         use std::time::{Duration, Instant};
 
         let motion = Motion::new();
         let k = key!();
-        let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+        let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(200));
 
         let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
         let mid_target = TransformList::new().rotate(Degrees(90.0));
         let final_target = TransformList::new().scale(2.0, 2.0);
 
+        // Declared at `t0`, then two 50 ms steps: halfway through the
+        // 200 ms linear run (`t = 0.5`).
+        let t0 = Instant::now();
+        motion.declare_at(Some(t0));
         let _ = motion.to(k, &curve, from.clone());
         let _ = motion.to(k, &curve, mid_target.clone());
-        // First tick starts the clock; two 50 ms steps (below MAX_DT) advance
-        // halfway through the 200 ms linear run (`t = 0.5`).
-        let t0 = Instant::now();
         let _ = motion.tick(t0);
         let _ = motion.tick(t0 + Duration::from_millis(50));
         let _ = motion.tick(t0 + Duration::from_millis(100));
 
-        // Retarget mid-flight without a reference box: Run 2 starts Pending.
+        // Retarget mid-flight, at the last frame, without a reference box:
+        // Run 2 starts Pending.
+        motion.declare_at(Some(t0 + Duration::from_millis(100)));
         let anim = motion.to(k, &curve, final_target.clone());
 
         // Inspecting `anim.target()` at `Size::ZERO` before the first draw.
@@ -470,12 +473,12 @@ mod tests {
     #[test]
     fn anim_retarget_after_settling_while_pending_starts_from_settled_target() {
         use super::super::Offset;
-        use crate::{Curve, Easing, Motion, key};
+        use crate::{Curve, Motion, TimingFunction, key};
         use std::time::{Duration, Instant};
 
         let motion = Motion::new();
         let k = key!();
-        let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+        let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
 
         let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
         let run1_to = TransformList::new().rotate(Degrees(90.0));

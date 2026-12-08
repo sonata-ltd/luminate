@@ -8,9 +8,10 @@
 // Test images are a few hundred texels across.
 #![allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
 
-use iced_animate::filter::{DropShadow, Filter, FilterList, Image, Plan, TexelRect};
+use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::values::Length;
 use iced_core::{Color, Size, Vector};
+use iced_texture_cache::effect::{Image, Plan, TexelRect};
 use iced_texture_cache::testing::{self, GpuFilters};
 
 /// A deterministic generator (64-bit LCG), uniform in `[0, 1)`.
@@ -48,7 +49,7 @@ fn blur(px: f32) -> Filter {
 }
 
 fn plan(filters: Vec<Filter>) -> Plan {
-    FilterList::new(filters).plan(1.0)
+    Plan::new(&FilterList::new(filters), 1.0)
 }
 
 /// Texels of `a` and `b` over `rect` differing by more than 1 LSB (`1/255`).
@@ -93,11 +94,6 @@ fn the_intermediate_pool_stays_within_its_budget_and_ages_out() {
             testing::FILTER_POOL_BUDGET
         );
     }
-    eprintln!(
-        "{}: the pool held at most {most} bytes (budget {})",
-        filters.adapter(),
-        testing::FILTER_POOL_BUDGET
-    );
     for _ in 0..=testing::FILTER_POOL_IDLE_FRAMES {
         filters.frame_boundary();
     }
@@ -164,7 +160,6 @@ fn intermediates_never_pass_a_simulated_limit() {
         let cpu = p.run_mirrored(&input, b);
         let largest = filters.largest_intermediate();
         let n = differing(&gpu, &cpu, b);
-        eprintln!("{name}: largest intermediate {largest}, {n} texels differ");
         if largest > LIMIT || n > 0 {
             wrong.push(format!("{name}: largest {largest}, {n} differ"));
         }
@@ -187,7 +182,6 @@ fn intermediates_never_pass_a_simulated_limit() {
     let cpu = p.run(&input, output);
     let largest = filters.largest_intermediate();
     let n = differing(&gpu, &cpu, output);
-    eprintln!("unmirrored f32: largest intermediate {largest}, {n} texels differ");
     if largest > LIMIT || n > 0 {
         wrong.push(format!("unmirrored f32: largest {largest}, {n} differ"));
     }
@@ -210,7 +204,6 @@ fn intermediates_never_pass_a_simulated_limit() {
         .zip(&got)
         .filter(|&(a, b)| (i32::from(*a) - i32::from(*b)).abs() > 2)
         .count();
-    eprintln!("unmirrored store: largest intermediate {largest}, {n} bytes > 2 LSB");
     if largest > LIMIT || n > 0 || want.len() != got.len() {
         wrong.push(format!("unmirrored store: largest {largest}, {n} differ"));
     }
@@ -338,7 +331,7 @@ fn whole_extent(p: &Plan, source: TexelRect) -> TexelRect {
         .expect("an extent")
 }
 
-/// D95's prerequisite: a filter run over a sub-region of its output is
+/// A filter run over a sub-region of its output is
 /// exactly the crop of a run over the whole (no tolerance, bit for bit in
 /// `f32`), on `run`: the CPU executor or the wgpu shader.
 fn assert_a_sub_region_run_is_the_crop_of_a_whole_run(
@@ -349,12 +342,10 @@ fn assert_a_sub_region_run_is_the_crop_of_a_whole_run(
     let mut wrong = Vec::new();
     for (name, p) in &plans {
         let whole_rect = whole_extent(p, source);
-        println!("{name}: the whole run over {whole_rect:?}");
         let whole = run(p, &input, whole_rect);
         for sub in &subs {
             let part = run(p, &input, *sub);
             let count = differing(&part, &whole, *sub);
-            println!("{name}, {sub:?}: {count} texels differ from the whole run's crop");
             if count != 0 {
                 wrong.push(format!("{name}, {sub:?}: {count} texels"));
             }
@@ -372,7 +363,6 @@ fn a_sub_region_run_is_the_crop_of_a_whole_run_on_the_cpu() {
 #[ignore = "needs a GPU adapter"]
 fn gpu_a_sub_region_run_is_the_crop_of_a_whole_run() {
     let filters = GpuFilters::new().expect("a GPU adapter");
-    eprintln!("{}", filters.adapter());
     assert_a_sub_region_run_is_the_crop_of_a_whole_run(&|p, input, output| {
         filters.run_f32(p, input, output, None)
     });

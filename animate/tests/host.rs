@@ -16,6 +16,8 @@ fn redraw(at: Instant) -> Event {
 #[test]
 fn a_host_advances_the_engine_once_per_redraw_event() {
     let motion = Motion::new();
+    let start = Instant::now();
+    iced_animate::testing::declare_at(&motion, Some(start));
     let key = key!();
     let _ = motion.to(key, QUICK, 40.0_f32);
     let width = motion.to(key, QUICK, 200.0_f32);
@@ -24,9 +26,13 @@ fn a_host_advances_the_engine_once_per_redraw_event() {
     let mut ui: Simulator<'_, ()> =
         Simulator::with_size(Settings::default(), Size::new(400.0, 200.0), root);
 
-    let start = Instant::now();
     let _ = ui.simulate([redraw(start)]);
-    assert_eq!(width.get(), 40.0, "the first frame starts the clock");
+    // Exact: no time has passed since the declaration.
+    assert_eq!(
+        width.get(),
+        40.0,
+        "a frame at the declaration spends nothing"
+    );
 
     let _ = ui.simulate([redraw(start + Duration::from_millis(16))]);
     let after_one = width.get();

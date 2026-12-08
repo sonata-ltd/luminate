@@ -1,11 +1,11 @@
 //! A rectangle whose paint is resolved every frame.
 //!
-//! [`Sized`] covers the layout tier and a compositor-tier widget (such as
+//! [`Sizer`] covers the layout tier and a compositor-tier widget (such as
 //! `Cached` in `iced_texture_cache`) covers the compositor tier; this is the
 //! tier in between. Stock iced widgets take their colours
 //! from a style closure that runs while the view is being built, so a colour
 //! written there is a snapshot and freezes until the next rebuild, the same
-//! trap [`Sized`] exists to avoid for sizes.
+//! trap [`Sizer`] exists to avoid for sizes.
 //!
 //! [`Shape`] reads its [`Anim`] values inside `draw`:
 //!
@@ -25,9 +25,9 @@
 //! ```
 //!
 //! It is deliberately just a rectangle. Anything richer is a component, and a
-//! component can compose this with [`Sized`] and a compositor-tier widget.
+//! component can compose this with [`Sizer`] and a compositor-tier widget.
 //!
-//! [`Sized`]: crate::widget::Sized
+//! [`Sizer`]: crate::widget::Sizer
 
 use std::cell::Cell;
 
@@ -195,7 +195,7 @@ impl Shape {
 /// What the previous frame drew.
 ///
 /// A shape whose own values are constants can still be moving: an ancestor
-/// may be animating the space it is laid out in, as [`Sized`](crate::widget::Sized)
+/// may be animating the space it is laid out in, as [`Sizer`](crate::widget::Sizer)
 /// does. Comparing bounds between frames is how it finds out.
 #[derive(Debug, Default)]
 struct State {
@@ -259,10 +259,11 @@ impl Shape {
     }
 
     /// Why the frame that draws the shape at `bounds` needs a settling
-    /// frame after it (D32), if it does: the shape snaps at rest, and the
-    /// draw is soft-edged as moved ([`snaps`](Self::snaps)) — its box is not
-    /// where its last draw put it, or there was no last draw. Asked before
-    /// the draw, which is what records `bounds`.
+    /// frame after it, if it does: the shape snaps at rest, and this draw is
+    /// soft-edged as moved ([`snaps`](Self::snaps)), its box not where its
+    /// last draw put it, or there was no last draw. The next frame draws it
+    /// at rest and does not ask again. Asked before the draw, which records
+    /// `bounds`.
     fn settles(&self, state: &State, bounds: Rectangle) -> Option<settle::Reason> {
         let rests_snapped = settle::quads_snap()
             && self.pixel_snap == PixelSnap::Auto
@@ -300,17 +301,17 @@ where
         _cursor: mouse::Cursor,
         _renderer: &Renderer,
         _clipboard: &mut dyn Clipboard,
-        _shell: &mut Shell<'_, Message>,
+        shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
         // The frame drawing the shape soft-edged as moved asks for the one
-        // after, which draws it at rest (D32): of the window's root
-        // (`settle`), in every update pass until it draws.
+        // after, which draws it at rest: through `settle`, so a layer around
+        // it tells a settling ask apart from a change of its content.
         let state = tree.state.downcast_ref::<State>();
         if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
             && let Some(reason) = self.settles(state, layout.bounds())
         {
-            let _ = settle::ask(reason);
+            settle::ask(shell, reason);
         }
     }
 
@@ -423,7 +424,7 @@ mod tests {
             "standing still: snapped, so a resting edge stays crisp"
         );
         // The shape's own values are all constants here — this is exactly the
-        // `size (layout)` case, where a `Sized` ancestor grows the bounds.
+        // `size (layout)` case, where a `Sizer` ancestor grows the bounds.
         assert!(
             !widget.snaps(&state, at(2.0, 41.3)),
             "grown by an ancestor: not snapped, or the growth steps by whole pixels"
@@ -641,6 +642,10 @@ mod simulator_tests {
         use iced::Color;
 
         let m = Motion::new();
+        // Declared at `start`: the simulator's build below is not charged
+        // to the first frame.
+        let start = Instant::now();
+        m.declare_at(Some(start));
 
         let fill_key = key!();
         let size_key = key!();
@@ -676,7 +681,6 @@ mod simulator_tests {
             "a width is read in `layout`, so it costs a relayout too"
         );
 
-        let start = Instant::now();
         let _ = m.tick(start);
         let status = m.tick(start + Duration::from_millis(16));
 

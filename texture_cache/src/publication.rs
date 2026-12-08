@@ -1,4 +1,4 @@
-//! Application-owned cross-renderer publication domains (D15/D21).
+//! Application-owned cross-renderer publication domains.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{
@@ -78,7 +78,7 @@ fn convert_storage(bytes: &[u8], source: TransferEncoding, target: TransferEncod
     if source == target {
         return bytes.to_vec();
     }
-    let cap = iced_animate::premultiplied::srgb_cap();
+    let cap = iced_animate::__internal::premultiplied::srgb_cap();
     let mut converted = bytes.to_vec();
     for texel in converted.as_chunks_mut::<4>().0 {
         let alpha = texel[3];
@@ -108,7 +108,7 @@ fn convert_storage(bytes: &[u8], source: TransferEncoding, target: TransferEncod
                     let p = (*channel).min(alpha);
                     let straight = (f64::from(p) / f64::from(alpha)).min(1.0);
                     let byte = round_byte(255.0 * srgb_encode_f64(srgb_decode_f64(straight) * a));
-                    iced_animate::premultiplied::srgb_store(byte, alpha)
+                    iced_animate::__internal::premultiplied::srgb_store(byte, alpha)
                 }
                 _ => unreachable!("equal encodings returned above"),
             };
@@ -2093,7 +2093,8 @@ pub(crate) fn resolve(
             [] => Some(Arc::clone(default)),
             [domain] => Some(Arc::clone(domain)),
             many => {
-                log::warn!(
+                crate::diagnostics::log_once!(
+                    warn,
                     "renderer store {store} is bound to {} publication domains; an unscoped publisher is unavailable",
                     many.len()
                 );
@@ -2691,14 +2692,14 @@ mod tests {
         let cap = (0..=255_u8)
             .rev()
             .find(|&byte| {
-                // Classify the D85 boundary by its sign, without moving it
+                // Classify the reference boundary by its sign, without moving it
                 // by a tolerance. The assertion separately proves that the
                 // independent f64 reference is not near an ambiguous sign.
                 let margin =
                     decode(f64::from(byte) / 255.0) - f64::from(alpha) / 255.0;
                 assert!(
                     margin.abs() > 1e-9 || (byte == alpha && (alpha == 0 || alpha == 255)),
-                    "D85 reference boundary is not separated: alpha={alpha}, byte={byte}, margin={margin}"
+                    "reference boundary is not separated: alpha={alpha}, byte={byte}, margin={margin}"
                 );
                 margin <= 0.0
             })
@@ -3679,7 +3680,7 @@ mod tests {
                     "encoded-premultiplied {working} at alpha {alpha}"
                 );
             }
-            let cap = iced_animate::premultiplied::srgb_cap()[usize::from(alpha)];
+            let cap = iced_animate::__internal::premultiplied::srgb_cap()[usize::from(alpha)];
             for cache in 0..=cap {
                 let input = image(
                     TransferEncoding::LinearPremultipliedEncodedSrgbRgba8,

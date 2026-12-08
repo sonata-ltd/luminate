@@ -23,7 +23,7 @@ use iced::time::Instant;
 use iced_luminate::animate::path::{DrawRange, Fit, MotionPath, PathData};
 use iced_luminate::animate::widget::path;
 use iced_luminate::animate::{
-    Curve, Easing, Motion, MotionKey, Repeat, SpringParams, curves::SMOOTH, key,
+    Curve, Motion, MotionKey, Repeat, SpringParams, TimingFunction, curves::SMOOTH, key,
 };
 use iced_luminate::iced::{Alignment, Length, Point, Rectangle, Size};
 use iced_luminate::router::{Action, Page, Registry};
@@ -50,7 +50,8 @@ static ORBIT: LazyLock<MotionPath> =
 static ARROW: LazyLock<Arc<PathData>> = LazyLock::new(|| parsed("M-6 -4 L6 0 L-6 4 Z"));
 
 /// One lap in four seconds, for ever.
-const LAP: Curve = Curve::ease(Easing::Linear, Duration::from_secs(4)).repeat(Repeat::forever());
+const LAP: Curve =
+    Curve::ease(TimingFunction::Linear, Duration::from_secs(4)).repeat(Repeat::forever());
 
 /// Code above the stage on this page.
 const STYLE: CellStyle = CellStyle {

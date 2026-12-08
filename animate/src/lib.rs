@@ -2,30 +2,35 @@
 
 pub mod color;
 pub mod curves;
-pub mod dither;
 pub mod filter;
-pub mod geometry;
 pub mod gradient;
 pub mod path;
-pub mod premultiplied;
 pub mod structured;
 pub mod transform;
 pub mod values;
 pub mod widget;
 
-#[doc(hidden)]
+/// Test harness helpers (a deterministic frame clock, declaration instants,
+/// scoped scale factors), for tests of widgets built on this crate. Behind
+/// the `testing` feature: never in a production build.
+#[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
 mod decay;
+mod dither;
 mod engine;
+mod geometry;
 mod host;
+mod interpolate;
 mod key;
+mod keyframes;
 mod length;
 #[cfg(feature = "geometry")]
 mod path_render;
 #[cfg(feature = "geometry")]
 mod path_widget;
 mod pixel;
+mod premultiplied;
 mod repeat;
 mod set;
 pub mod settle;
@@ -38,18 +43,43 @@ mod track;
 mod value;
 
 pub use decay::Decay;
-pub use engine::{Motion, Presence, Target, TickStatus};
+pub use engine::{
+    EventKind, Motion, MotionEvent, PlayState, Playable, Presence, Target, TickStatus,
+};
+pub use geometry::Corners;
+pub use interpolate::{Interpolate, InterpolateContext};
 pub use key::MotionKey;
+pub use keyframes::{Keyframe, Keyframes};
 pub use length::AnimLength;
 pub use pixel::{DeviceGrid, scale_factor, set_scale_factor, snap_between, snap_toward};
 pub use repeat::{Repeat, RepeatDirection};
 pub use set::MotionSet;
 pub use spring::{Spring, SpringParams};
-pub use structured::{ColorAnimation, Discrete};
-pub use timing::{StepPosition, TimingFunction};
-pub use track::{Curve, CurveKind, Easing, Tier};
-pub use transform::Interpolate;
-pub use value::{Anim, Animatable, INLINE_COMPONENTS};
+pub use structured::ColorAnimation;
+pub use timing::{LinearStops, StepPosition, TimingFunction};
+pub use track::{Curve, CurveKind, Delay, Fill, Tier};
+pub use value::{Anim, Animatable, INLINE_COMPONENTS, Progress};
+
+/// Render arithmetic `iced_texture_cache` shares (dithering, premultiplied
+/// storage, rounded-rectangle coverage).
+///
+/// Not part of the public API: anything here may change without notice;
+/// the workspace pins the two crates to the same version (`=`).
+#[doc(hidden)]
+pub mod __internal {
+    /// Blue-noise dithering and quantisation.
+    pub mod dither {
+        pub use crate::dither::*;
+    }
+    /// Device-pixel rounded-rectangle geometry and coverage.
+    pub mod geometry {
+        pub use crate::geometry::*;
+    }
+    /// sRGB premultiplied validity caps.
+    pub mod premultiplied {
+        pub use crate::premultiplied::*;
+    }
+}
 
 /// Support items the `key!` and `motion_set!` macros expand to.
 ///

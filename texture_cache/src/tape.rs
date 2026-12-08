@@ -43,14 +43,11 @@ use iced_core::{
 };
 use iced_graphics::mesh;
 
-use crate::glass_graph::{AuthoredRunScope, ScopeOccurrence, StockScope};
 use crate::renderer::FrameEnd;
 
 thread_local! {
-    /// `testing::stock_software_frames`; on by default when the
-    /// `LUMINATE_STOCK_SOFTWARE` environment variable is set.
-    static STOCK: std::cell::Cell<bool> =
-        std::cell::Cell::new(std::env::var_os("LUMINATE_STOCK_SOFTWARE").is_some());
+    /// `testing::stock_software_frames`: off unless a test turns it on.
+    static STOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether frames drawn on this thread reach `iced_tiny_skia` as stock iced
@@ -289,40 +286,6 @@ enum Op {
     DeferredSegment(u64),
 }
 
-fn clone_stock(op: &Op) -> Option<Op> {
-    let replay = match op {
-        Op::Paragraph(paragraph, position, color, clip) => {
-            Op::Paragraph(paragraph.clone(), *position, *color, *clip)
-        }
-        Op::Editor(editor) => Op::Editor(editor.clone()),
-        Op::Text(text, position, color, clip) => Op::Text(text.clone(), *position, *color, *clip),
-        Op::Raw(raw) => Op::Raw(raw.clone()),
-        Op::Mesh(mesh) => Op::Mesh(mesh.clone()),
-        Op::MeshCache(cache) => Op::MeshCache(cache.clone()),
-        #[cfg(feature = "svg")]
-        Op::Svg(svg, bounds, clip) => Op::Svg(svg.clone(), *bounds, *clip),
-        Op::Image(image, bounds, clip) => Op::Image(image.clone(), *bounds, *clip),
-        Op::Geometry(iced_tiny_skia::Geometry::Live {
-            text,
-            images,
-            primitives,
-            clip_bounds,
-        }) => Op::Geometry(iced_tiny_skia::Geometry::Live {
-            text: text.clone(),
-            images: images.clone(),
-            primitives: primitives.clone(),
-            clip_bounds: *clip_bounds,
-        }),
-        Op::Geometry(iced_tiny_skia::Geometry::Cache(cache)) => {
-            Op::Geometry(iced_tiny_skia::Geometry::Cache(cache.clone()))
-        }
-        // Exact semantic barriers stay in the frame tape. They are never a
-        // copyable ordinary command or an opportunity to add another store.
-        Op::DeferredSegment(_) => return None,
-    };
-    Some(replay)
-}
-
 /// One resolved image inserted at a deferred segment's exact position in
 /// iced's layer order.
 pub(crate) struct SegmentImage {
@@ -331,28 +294,7 @@ pub(crate) struct SegmentImage {
     pub(crate) clip: Rectangle,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ScopeItinerary {
-    first: u64,
-    last: u64,
-}
-
-pub(crate) enum ResolveHistory {
-    Actual,
-    Opening,
-    Continued {
-        scope: std::sync::Arc<[u8]>,
-        outside: std::sync::Arc<[u8]>,
-    },
-}
-
-#[derive(Default)]
-pub(crate) struct ResolvedImages {
-    pub(crate) actual: Vec<SegmentImage>,
-    pub(crate) seed: Option<Vec<SegmentImage>>,
-}
-
-type HeldQuad = (Quad, Background, usize, StockScope);
+type HeldQuad = (Quad, Background, usize);
 
 /// One layer as opened: its clip as `iced_graphics` computes it, its quads
 /// and its other drawing, in order, each with the transformations it was
@@ -360,7 +302,7 @@ type HeldQuad = (Quad, Background, usize, StockScope);
 struct Held {
     bounds: Rectangle,
     quads: Vec<HeldQuad>,
-    rest: Vec<(Op, usize, StockScope)>,
+    rest: Vec<(Op, usize)>,
 }
 
 /// A frame's drawing, held.
@@ -382,7 +324,6 @@ struct Tape {
     fresh: bool,
     /// Whether anything was drawn, opened or reset since the last hand-over.
     dirty: bool,
-    stock_scope: StockScope,
 }
 
 impl Tape {
@@ -505,65 +446,13 @@ impl TapeRenderer {
     fn rest(&mut self, op: Op) {
         let state = self.tape.state();
         self.tape.dirty = true;
-        let owner = self.tape.stock_scope;
-        self.tape.current().rest.push((op, state, owner));
-    }
-
-    pub(crate) fn note_stock_scope(&mut self, owner: Option<ScopeOccurrence>, replayable: bool) {
-        self.tape.stock_scope = StockScope::default();
-        self.tape.stock_scope.note(owner, replayable);
+        self.tape.current().rest.push((op, state));
     }
 
     /// Inserts a run marker into the held frame. The owner retains the run
     /// payload under `token`; this tape owns only its exact ordering point.
     pub(crate) fn defer_segment(&mut self, token: u64) {
         self.rest(Op::DeferredSegment(token));
-    }
-
-    /// Each candidate records only the existing order from its first run through each
-    /// intervening native paint. The eligible pair must own every one of those paints.
-    pub(crate) fn history_itinerary(
-        &self,
-        scope: impl Fn(u64) -> Option<(AuthoredRunScope, (i32, i32))>,
-    ) -> Vec<ScopeItinerary> {
-        type Opening = (u64, AuthoredRunScope, (i32, i32), bool);
-        let mut candidates = Vec::new();
-        if self.tape.root.is_none() {
-            return candidates;
-        }
-        let mut opening = None::<Opening>;
-        let note = |opening: &mut Option<Opening>, owner| {
-            if let Some((_, scope, _, seen)) = opening {
-                if owner == StockScope::Scope(scope.owner) {
-                    *seen = true;
-                } else {
-                    *opening = None;
-                }
-            }
-        };
-        for layer in &self.tape.layers {
-            for (_, _, _, owner) in &layer.quads {
-                note(&mut opening, *owner);
-            }
-            for (op, _, owner) in &layer.rest {
-                if let Op::DeferredSegment(token) = op {
-                    let next = scope(*token);
-                    if let Some((first, begin, grid, true)) = opening.take()
-                        && next
-                            .is_some_and(|(end, end_grid)| end_grid == grid && end.continues(begin))
-                    {
-                        candidates.push(ScopeItinerary {
-                            first,
-                            last: *token,
-                        });
-                    }
-                    opening = next.map(|(scope, grid)| (*token, scope, grid, false));
-                } else {
-                    note(&mut opening, *owner);
-                }
-            }
-        }
-        candidates
     }
 
     /// Hands every held layer over, in order: see the module documentation.
@@ -573,19 +462,11 @@ impl TapeRenderer {
         scale_factor: f32,
         physical: Option<Size<u32>>,
         background: Color,
-        replay: Option<NativeReplay<'_>>,
-        resolve: &mut impl FnMut(u64, &[u8], ResolveHistory) -> ResolvedImages,
+        resolve: &mut impl FnMut(u64, &[u8]) -> Vec<SegmentImage>,
     ) {
         let start = std::time::Instant::now();
-        let trace_root_history = {
-            static TRACE_AUTHORED_HISTORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *TRACE_AUTHORED_HISTORY
-                .get_or_init(|| std::env::var_os("LUMINATE_TRACE_AUTHORED_STOCK_HISTORY").is_some())
-        };
         let held = self.tape.layers.len();
-        if trace_root_history {
-            eprintln!("authored-root tape target={physical:?} scale={scale_factor} layers={held}");
-        }
+        log::trace!("software tape target={physical:?} scale={scale_factor} layers={held}");
         let tape = std::mem::replace(&mut self.tape, Tape::new());
         std::mem::swap(&mut self.shadows, &mut self.shadows_now);
         self.shadows_now.clear();
@@ -598,15 +479,6 @@ impl TapeRenderer {
             pushed: Vec::new(),
             states: &tape.states,
         };
-        let mut replay = replay.map(|replay| ActiveReplay {
-            itinerary: replay.itinerary.iter(),
-            current: None,
-            renderer: replay.renderer,
-            handed: Handed {
-                pushed: Vec::new(),
-                states: &tape.states,
-            },
-        });
         let stock = stock();
         for (index, layer) in tape.layers.into_iter().enumerate() {
             let Held {
@@ -617,13 +489,13 @@ impl TapeRenderer {
             // The runs of quads between shadows, each shadow before its
             // quad: (shadow, quads).
             let mut runs: Vec<Run> = vec![(None, Vec::new())];
-            for (quad, background, state, owner) in quads {
+            for (quad, background, state) in quads {
                 let shadowed = quad.shadow.color.a > 0.0;
                 if !shadowed || stock {
                     runs.last_mut()
                         .expect("a run")
                         .1
-                        .push((quad, background, state, owner));
+                        .push((quad, background, state));
                     continue;
                 }
                 let logical = quad.bounds * Tape::composed(&tape.states[state]);
@@ -633,19 +505,19 @@ impl TapeRenderer {
                 };
                 match self.shadow(&quad, logical, scale_factor) {
                     Shadowed::Image(placed) => {
-                        runs.push((Some(placed), vec![(bare, background, state, owner)]));
+                        runs.push((Some(placed), vec![(bare, background, state)]));
                     }
                     Shadowed::Nothing => {
                         runs.last_mut()
                             .expect("a run")
                             .1
-                            .push((bare, background, state, owner));
+                            .push((bare, background, state));
                     }
                     Shadowed::Iced => {
                         runs.last_mut()
                             .expect("a run")
                             .1
-                            .push((quad, background, state, owner));
+                            .push((quad, background, state));
                     }
                 }
             }
@@ -661,16 +533,6 @@ impl TapeRenderer {
                         opacity: 1.0,
                         snap: false,
                     };
-                    if let Some(replay) = replay.as_mut().filter(|track| track.current.is_some()) {
-                        replay.handed.open(replay.renderer, bounds);
-                        image::Renderer::draw_image(
-                            replay.renderer,
-                            image.clone(),
-                            image_bounds,
-                            image_bounds,
-                        );
-                        replay.handed.close(replay.renderer);
-                    }
                     handed.open(self.real(), bounds);
                     image::Renderer::draw_image(self.real(), image, image_bounds, image_bounds);
                     handed.close(self.real());
@@ -684,27 +546,11 @@ impl TapeRenderer {
                 if own {
                     handed.open(self.real(), bounds);
                 }
-                let mut replay_layer =
-                    own && replay.as_ref().is_some_and(|track| track.current.is_some());
-                if replay_layer && let Some(replay) = &mut replay {
-                    replay.handed.open(replay.renderer, bounds);
-                }
-                for (quad, background, state, _) in quads {
-                    if let Some(replay) = replay.as_mut().filter(|track| track.current.is_some()) {
-                        replay.handed.under(replay.renderer, state);
-                        renderer::Renderer::fill_quad(replay.renderer, quad, background);
-                    }
+                for (quad, background, state) in quads {
                     handed.under(self.real(), state);
-                    if trace_root_history {
-                        eprintln!(
-                            "authored-root tape native layer={index} quad={:?} background={background:?} transform={:?}",
-                            quad.bounds,
-                            Tape::composed(&tape.states[state]),
-                        );
-                    }
                     renderer::Renderer::fill_quad(self.real(), quad, background);
                 }
-                for (op, state, _) in ops.into_iter().flatten() {
+                for (op, state) in ops.into_iter().flatten() {
                     if let Op::DeferredSegment(token) = op {
                         let Some(physical) = physical else {
                             log::error!(
@@ -715,43 +561,11 @@ impl TapeRenderer {
                         };
                         let prefix =
                             screenshot_canonical(self.real(), physical, scale_factor, background);
-                        if trace_root_history && physical.width >= 88 && physical.height > 30 {
-                            let at = |x: usize| {
-                                let start = (30 * physical.width as usize + x) * 4;
-                                &prefix[start..start + 4]
-                            };
-                            eprintln!(
-                                "authored-root tape run={token} prefix pixels x52={:?} x67={:?} x87={:?}",
-                                at(52),
-                                at(67),
-                                at(87),
-                            );
-                        }
-                        let history = replay.as_mut().map_or(ResolveHistory::Actual, |replay| {
-                            replay.at_token(token, &prefix, physical, scale_factor)
-                        });
-                        let at_opening = matches!(history, ResolveHistory::Opening);
-                        if trace_root_history && !matches!(history, ResolveHistory::Actual) {
-                            eprintln!(
-                                "authored-root tape history boundary run={token} opening={at_opening}"
-                            );
-                        }
-                        let resolved = resolve(token, &prefix, history);
-                        if at_opening && let (Some(replay), Some(root)) = (&mut replay, root) {
-                            if let Some(images) = resolved.seed {
-                                seed(replay.renderer, &mut replay.handed, root, images);
-                                if own {
-                                    replay.handed.open(replay.renderer, bounds);
-                                    replay_layer = true;
-                                }
-                            } else {
-                                replay.current = None;
-                            }
-                        }
+                        let resolved = resolve(token, &prefix);
                         // No emitted replacement means this segment did not
                         // draw. Keep the actual target prefix: resetting here
                         // would erase earlier segments and unrelated content.
-                        if resolved.actual.is_empty() {
+                        if resolved.is_empty() {
                             continue;
                         }
                         let Some(root) = root else {
@@ -764,24 +578,16 @@ impl TapeRenderer {
                         // layer before later iced operations. The handle's
                         // straight bytes are chosen to premultiply back to
                         // the exact target bytes.
-                        seed(self.real(), &mut handed, root, resolved.actual);
+                        seed(self.real(), &mut handed, root, resolved);
                         if own {
                             handed.open(self.real(), bounds);
                         }
                         continue;
                     }
-                    if let Some(replay) = replay.as_mut().filter(|track| track.current.is_some()) {
-                        let copy =
-                            clone_stock(&op).expect("an admitted native operation is replayable");
-                        replay.handed.draw(replay.renderer, state, copy);
-                    }
                     handed.draw(self.real(), state, op);
                 }
                 if own {
                     handed.close(self.real());
-                }
-                if replay_layer && let Some(replay) = &mut replay {
-                    replay.handed.close(replay.renderer);
                 }
             }
         }
@@ -852,52 +658,6 @@ impl TapeRenderer {
         });
         let _ = self.shadows_now.insert(key, shadowed.clone());
         shadowed
-    }
-}
-
-/// The transformations handed over so far, as pushed.
-pub(crate) struct NativeReplay<'a> {
-    pub(crate) itinerary: &'a [ScopeItinerary],
-    pub(crate) renderer: &'a mut iced_tiny_skia::Renderer,
-}
-
-struct ActiveReplay<'a, 'states> {
-    itinerary: std::slice::Iter<'a, ScopeItinerary>,
-    current: Option<(u64, std::sync::Arc<[u8]>)>,
-    renderer: &'a mut iced_tiny_skia::Renderer,
-    handed: Handed<'states>,
-}
-
-impl ActiveReplay<'_, '_> {
-    fn at_token(
-        &mut self,
-        token: u64,
-        prefix: &[u8],
-        physical: Size<u32>,
-        scale: f32,
-    ) -> ResolveHistory {
-        if let Some((expected, outside)) = self.current.take() {
-            assert_eq!(
-                expected, token,
-                "the checked native tape has exactly two barriers"
-            );
-            return ResolveHistory::Continued {
-                scope: screenshot_canonical(self.renderer, physical, scale, Color::TRANSPARENT)
-                    .into(),
-                outside,
-            };
-        }
-        if self
-            .itinerary
-            .as_slice()
-            .first()
-            .is_some_and(|next| next.first == token)
-        {
-            let next = self.itinerary.next().expect("checked itinerary item");
-            self.current = Some((next.last, prefix.into()));
-            return ResolveHistory::Opening;
-        }
-        ResolveHistory::Actual
     }
 }
 
@@ -996,13 +756,9 @@ impl FrameEnd for TapeRenderer {
 
     fn end_frame(&mut self, scale_factor: f32) {
         if std::mem::take(&mut self.tape.dirty) {
-            self.hand_over(
-                scale_factor,
-                None,
-                Color::TRANSPARENT,
-                None,
-                &mut |_, _, _| ResolvedImages::default(),
-            );
+            self.hand_over(scale_factor, None, Color::TRANSPARENT, &mut |_, _| {
+                Vec::new()
+            });
         }
     }
 
@@ -1017,7 +773,6 @@ impl TapeRenderer {
     /// Ends a frame while resolving deferred composition segments against
     /// the actual target prefix. `background` is the destination iced
     /// Source-clears before drawing the first layer.
-    #[cfg(test)]
     pub(crate) fn end_frame_resolving(
         &mut self,
         physical: Size<u32>,
@@ -1025,34 +780,8 @@ impl TapeRenderer {
         background: Color,
         mut resolve: impl FnMut(u64, &[u8]) -> Vec<SegmentImage>,
     ) {
-        self.end_frame_resolving_with_history(
-            physical,
-            scale_factor,
-            background,
-            None,
-            |token, prefix, _| ResolvedImages {
-                actual: resolve(token, prefix),
-                seed: None,
-            },
-        );
-    }
-
-    pub(crate) fn end_frame_resolving_with_history(
-        &mut self,
-        physical: Size<u32>,
-        scale_factor: f32,
-        background: Color,
-        replay: Option<NativeReplay<'_>>,
-        mut resolve: impl FnMut(u64, &[u8], ResolveHistory) -> ResolvedImages,
-    ) {
         if std::mem::take(&mut self.tape.dirty) {
-            self.hand_over(
-                scale_factor,
-                Some(physical),
-                background,
-                replay,
-                &mut resolve,
-            );
+            self.hand_over(scale_factor, Some(physical), background, &mut resolve);
         }
     }
 }
@@ -1085,11 +814,10 @@ impl renderer::Renderer for TapeRenderer {
     fn fill_quad(&mut self, quad: Quad, background: impl Into<Background>) {
         let state = self.tape.state();
         self.tape.dirty = true;
-        let owner = self.tape.stock_scope;
         self.tape
             .current()
             .quads
-            .push((quad, background.into(), state, owner));
+            .push((quad, background.into(), state));
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {

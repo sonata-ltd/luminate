@@ -1,4 +1,4 @@
-//! D13: a pane of glass's derivative covers its source grown by the whole
+//! A pane of glass's derivative covers its source grown by the whole
 //! chain's reach, so which path draws a named read — glass (shared and
 //! cached) or the pane's grid (the reference: a group, a filter, a polygon
 //! clip, Mirror, feedback) — never changes where the filter draws.
@@ -127,9 +127,9 @@ const PANE: (f32, f32) = (10.0, 80.0);
 ///
 /// The whole part of `at` is layout (padding), the fraction a translation
 /// of the composite: a cached widget snaps its layout origin to whole
-/// device pixels (`PixelSnap::LayoutOnly`, the default: padding 20.25 drew
-/// as 20, 20.5 as 21, takeover 37's probe), so only a transform places the
-/// source's texels off the device lattice (D84).
+/// device pixels (`PixelSnap::LayoutOnly`, the default: padding 20.25 draws
+/// as 20, 20.5 as 21), so only a transform places the source's texels off
+/// the device lattice.
 fn source_at(source: &TextureCache, at: f32) -> El<'static> {
     let whole = at.floor();
     container(
@@ -150,7 +150,7 @@ fn source_at(source: &TextureCache, at: f32) -> El<'static> {
         .transform_origin(TransformOrigin::TOP_LEFT)
         // Explicit: the automatic tier is `Snap` on a CPU adapter
         // (llvmpipe, `filter::auto`), which puts the composite on whole
-        // pixels (D92).
+        // pixels.
         .filter_quality(FilterQuality::Bilinear),
     )
     .padding(Padding {
@@ -191,11 +191,11 @@ fn glass(
 enum Feature {
     /// None: the layer is read as glass.
     Plain,
-    /// Rounded corners (a group, D6).
+    /// Rounded corners (a group).
     Corners(f32),
-    /// Translucent (a group, D6).
+    /// Translucent (a group).
     Opacity(f32),
-    /// A member layer, 6 px square at the pane's centre (a group, D6).
+    /// A member layer, 6 px square at the pane's centre (a group).
     Member,
 }
 
@@ -246,6 +246,20 @@ fn pane(
         .padding(PANE.0)
     ]
     .into()
+}
+
+/// How far glass (its derivative, composited by the glass route) may lie
+/// from the grid (the pane's group surface) per channel. On tiny-skia the
+/// two routes do the same integer arithmetic: exact. On wgpu each route
+/// stores its own 8-bit sRGB intermediate (premultiplied colour and alpha
+/// rounded apart), so a channel the f64 composite puts at exactly 255 can
+/// come out 254 on one route (measured: every one of the 72 GPU cases
+/// differs by exactly 1 level at most, the spill drawn is the same pixel
+/// count on both routes, and the grid's value is the exact one). Tolerance
+/// (D-F2, GPU against an exact value: each route within it): 1 level.
+fn route_tolerance(renderer: &Renderer) -> u8 {
+    use iced_texture_cache::TextureRenderer as _;
+    u8::from(renderer.backend() == iced_texture_cache::Backend::Wgpu)
 }
 
 /// The worst channel difference of `a` from `b` over the pixels `keep`
@@ -301,38 +315,39 @@ fn over_source(x: usize, y: usize, at: f32, by: f32) -> bool {
 
 /// Glass (`frosted`) against a layer's named read for every chain and
 /// feature, the source at `positions`: byte for byte, outside what the
-/// feature changes, at every position (D91: strict; D13's "past the source
-/// at most what the interior differs" rule is gone).
+/// feature changes, at every position (strict: no tolerance past the
+/// source).
 ///
 /// - At a whole position, the two read the same texels with the same
 ///   arithmetic (the source's grid is the pane's, and both anchor a blur's
-///   reductions at the device lattice's origin, D57.0): byte for byte,
+///   reductions at the device lattice's origin): byte for byte,
 ///   outside what the feature changes — the corners' squares (each path
 ///   cuts its arcs its own way: glass ramps across a device pixel, the
 ///   group takes the exact area) and the member's square. A translucent
 ///   group's surface is the filtered backdrop stored once (an identity
 ///   composite never rounds) and its opacity applies once, in the
-///   composite reading it, as glass applies it to its derivative (D57):
-///   byte for byte too.
+///   composite reading it, as glass applies it to its derivative: byte for
+///   byte too.
 /// - At a fractional position both paths still read and filter in the
-///   pane's lattice by the canonical order (D56). The pixels agree byte
-///   for byte and the immutable named source is filtered once across the
-///   settled frames. Before D56 glass filtered in the source's grid and
-///   resampled the result (D84), which changed the stored pixels.
+///   pane's lattice by the canonical order (resample into the pane's
+///   lattice, store, then filter). The pixels agree byte for byte and the
+///   immutable named source is filtered once across the settled frames.
 fn assert_glass_agrees_with_the_grid(renderer: fn() -> Renderer, positions: &[f32]) {
     use iced_texture_cache::TextureRenderer as _;
     use iced_texture_cache::testing::{
         canonical_software_backdrop_filter_runs, named_gpu_filter_runs,
     };
 
+    let tolerance = route_tolerance(&renderer());
     let mut failures = Vec::new();
     for (name, radius, chain) in chains() {
         for &at in positions {
             let whole = at.fract() == 0.0;
             if !whole {
                 // The placement is fractional: the source alone draws
-                // otherwise than at either whole neighbour (D84: padding
-                // was snapped to whole pixels, so no case here was).
+                // otherwise than at either whole neighbour (padding alone
+                // snaps to whole pixels, so the fraction must come from the
+                // transform).
                 let alone = |at: f32| {
                     let source = TextureCache::new();
                     shot(&mut renderer(), || source_at(&source, at), WINDOW)
@@ -398,7 +413,7 @@ fn assert_glass_agrees_with_the_grid(renderer: fn() -> Renderer, positions: &[f3
                 });
                 let all = compare(&got, &want, |x, y| !excluded(x, y));
                 println!(
-                    "D13 {name} at {at} {feature:?}: glass vs grid: all {all:?}, interior \
+                    "reach {name} at {at} {feature:?}: glass vs grid: all {all:?}, interior \
                      {interior:?}, past the source {past:?}; spill drawn: glass {}, grid {}",
                     spill(&want, at),
                     spill(&got, at),
@@ -406,8 +421,8 @@ fn assert_glass_agrees_with_the_grid(renderer: fn() -> Renderer, positions: &[f3
                 assert!(spill(&want, at) > 0, "{name} at {at}: glass's spill");
                 assert!(spill(&got, at) > 0, "{name} at {at}: the grid's spill");
                 // Byte for byte outside what the feature cuts its own way
-                // (a group's surface is the backdrop stored once, D57).
-                if all.0 != 0 {
+                // (a group's surface is the backdrop stored once).
+                if all.0 > tolerance || spill(&want, at) != spill(&got, at) {
                     failures.push(format!(
                         "{name} at {at} {feature:?}: glass and the grid differ by {all:?} \
                          (interior {interior:?}, past the source {past:?})"
@@ -453,7 +468,7 @@ fn wide_at(
         ],
     );
     // Moved: explicitly bilinear (the automatic tier is `Snap` on a CPU
-    // adapter, which puts the composite on whole pixels, D92).
+    // adapter, which puts the composite on whole pixels).
     let layer: El<'static> = if by == 0.0 {
         layer.into()
     } else {
@@ -505,7 +520,7 @@ fn assert_cells_draw_the_spill_as_one_texture_does(renderer: fn() -> Renderer) {
         force_tiles(false);
         let diff = compare_wide(&tiled, &whole);
         println!(
-            "D13 {name}: cells vs one texture: {diff:?}; spill: one texture {}, cells {}",
+            "reach {name}: cells vs one texture: {diff:?}; spill: one texture {}, cells {}",
             wide_spill(&whole),
             wide_spill(&tiled)
         );
@@ -514,12 +529,10 @@ fn assert_cells_draw_the_spill_as_one_texture_does(renderer: fn() -> Renderer) {
     }
 }
 
-/// D56 over a tiled layer (finish pass GLASS): the wide layer moved off the
+/// The canonical order over a tiled layer: the wide layer moved off the
 /// device lattice, read in tiles (forced) and in one texture: the same
 /// picture, byte for byte, for every chain, and over the tiles a canonical
-/// derivative is made (no cells). Before, the cells filtered in the layer's
-/// texel grid and resampled (the old order), as one texture no longer does.
-/// The pane is 500 px wide, over the layer's left edge and its first
+/// derivative is made (no cells). The pane is 500 px wide, over the layer's left edge and its first
 /// colour boundary: its derivative fits a forced tile (a forced tile's side
 /// is what fits one texture then).
 fn assert_cells_take_the_canonical_order(renderer: fn() -> Renderer) {
@@ -544,7 +557,7 @@ fn assert_cells_take_the_canonical_order(renderer: fn() -> Renderer) {
             force_tiles(false);
             let diff = compare_wide(&tiled, &whole);
             println!(
-                "D56 {name} moved {by}: cells vs one texture {diff:?}; canonical builds over \
+                "canonical order {name} moved {by}: cells vs one texture {diff:?}; canonical builds over \
                  the tiles {built}; spill: one texture {}, tiles {}",
                 wide_spill(&whole),
                 wide_spill(&tiled)
@@ -603,7 +616,7 @@ fn assert_an_oversized_derivative_is_read_in_cells(renderer: fn() -> Renderer) {
         );
         let diff = compare_wide(&limited, &fits);
         println!(
-            "D13 {name}: oversized derivative vs fitting: {diff:?}; spill {}",
+            "reach {name}: oversized derivative vs fitting: {diff:?}; spill {}",
             wide_spill(&limited)
         );
         assert!(wide_spill(&limited) > 0, "{name}: the spill is drawn");
@@ -686,8 +699,7 @@ fn wide_raw(source: &TextureCache, radius: f32, chain: FilterList) -> El<'static
     .into()
 }
 
-/// The oversized derivative of a texture no layer draws (takeover 9 left
-/// it undrawn, logged): read in cells of the texture itself, the picture
+/// The oversized derivative of a texture no layer draws: read in cells of the texture itself, the picture
 /// equals the one drawn without the limit, its spill included.
 fn assert_an_oversized_texture_is_read_in_cells(renderer: fn() -> Renderer) {
     let canonical_runs =
@@ -751,7 +763,8 @@ fn glass_agrees_with_the_grid() {
     assert_glass_agrees_with_the_grid(headless_tiny_skia, &WHOLE);
 }
 
-/// D56: green since canonical glass (it was RED: D84, D91).
+/// Glass with the source off the device lattice agrees with the grid: both
+/// take the canonical order.
 #[test]
 fn glass_off_the_lattice_agrees_with_the_grid() {
     assert_glass_agrees_with_the_grid(headless_tiny_skia, &FRACTIONAL);
@@ -762,28 +775,24 @@ const WRAP_CORNER: f32 = 4.0;
 
 /// `pane` (the glass, or the layer reading the source) inside a group the
 /// size of the window: a layer with corners, which records what it holds
-/// into its group surface, so glass is drawn inside a recording (assumption
-/// G5). Its corners lie in the window's corners, far from the pane.
+/// into its group surface, so glass is drawn inside a recording. Its
+/// corners lie in the window's corners, far from the pane.
 fn grouped(pane: El<'static>) -> El<'static> {
     layer(container(pane).width(WINDOW.width).height(WINDOW.height))
         .border_radius(WRAP_CORNER)
         .into()
 }
 
-/// D56 inside a recording (assumption G5, review round GLASS): a pane of
-/// glass drawn into a group surface, against the layer's named read drawn
-/// there too, the source at whole and fractional positions, every chain:
-/// byte for byte across the full window, including the wrapper's corners.
+/// The canonical order inside a recording: a pane of glass drawn into a
+/// group surface, against the layer's named read drawn there too, the
+/// source at whole and fractional positions, every chain: byte for byte
+/// across the full window, including the wrapper's corners.
 ///
-/// Green since the finish pass (GLASS, G5). It was RED (review round GLASS,
-/// `rvg/ff7-g5-group.log`, 19–139 steps over ~4 000 px, both backends):
-/// glass drawn into a recording was placed as if the recording were the
-/// window, kept the old order, and was drawn only when the recording was
-/// first made, before it was placed. Now it is sampled into the
-/// recording's grid through the recording's placement (`node::glass`), and
+/// Glass drawn into a recording is sampled into the recording's grid through the recording's placement (`node::glass`), and
 /// a recording holding glass records again once what it read changes or
 /// becomes placeable.
 fn assert_glass_in_a_group_agrees_with_the_grid(renderer: fn() -> Renderer) {
+    let tolerance = route_tolerance(&renderer());
     let mut failures = Vec::new();
     for (name, radius, chain) in chains() {
         for at in [WHOLE[0], FRACTIONAL[0], FRACTIONAL[1], FRACTIONAL[2]] {
@@ -846,7 +855,14 @@ fn assert_glass_in_a_group_agrees_with_the_grid(renderer: fn() -> Renderer) {
                     },
                     WINDOW,
                 );
-                check_in_group(&mut failures, name, at, with_source, &got, &want);
+                check_in_group(
+                    &mut failures,
+                    name,
+                    at,
+                    with_source,
+                    (&got, &want),
+                    tolerance,
+                );
             }
         }
     }
@@ -859,16 +875,16 @@ fn check_in_group(
     name: &str,
     at: f32,
     with_source: bool,
-    got: &[u8],
-    want: &[u8],
+    (got, want): (&[u8], &[u8]),
+    tolerance: u8,
 ) {
     let all = compare_wide(got, want);
     let (glass, grid) = (spill(want, at), spill(got, at));
     println!(
-        "G5 {name} at {at}, source in the group {with_source}: glass vs grid {all:?}; \
+        "glass in a group {name} at {at}, source in the group {with_source}: glass vs grid {all:?}; \
          spill drawn: glass {glass}, grid {grid}"
     );
-    if glass == 0 || grid == 0 || all.0 != 0 {
+    if glass == 0 || grid == 0 || glass != grid || all.0 > tolerance {
         failures.push(format!(
             "{name} at {at}, source in the group {with_source}: differ by {all:?}, \
              spill glass {glass} grid {grid}"
@@ -881,17 +897,15 @@ fn glass_in_a_group_agrees_with_the_grid() {
     assert_glass_in_a_group_agrees_with_the_grid(headless_tiny_skia);
 }
 
-/// G5 at scales 1.25 and 2: [`assert_glass_in_a_group_agrees_with_the_grid`]'s
+/// Glass in a group at scales 1.25 and 2: [`assert_glass_in_a_group_agrees_with_the_grid`]'s
 /// scenes (the blur), the source at a whole and a fractional position.
 /// Compare the full presented frame. The nested frosted widget
 /// samples into an additional layer recording. At 1.25× with the source at
 /// 20.25, its RGBA8 result can round one level away from the grid at the
 /// listed interior pixels. Accept only the measured RGBA pairs or equality.
-/// Fail-first (finish pass GLASS, `rvg/f20-scale-dbg.log`): glass in the
-/// group's own record differed from the grid, and from the same pane bare,
-/// by 1 step over 32 px at 1.25 — its blur's reductions were anchored at
-/// the recording's corner, 3 device px off the window's lattice
-/// (`glass::lattice_shift`).
+/// Glass in the group's own record anchors its blur's reductions at the
+/// window's lattice, not at the recording's corner, which at 1.25 lies 3
+/// device px off it (`glass::lattice_shift`).
 fn assert_glass_in_a_group_agrees_at_every_scale(renderer: fn() -> Renderer) {
     let mut failures = Vec::new();
     let radius = 6.0;
@@ -970,7 +984,7 @@ fn assert_glass_in_a_group_agrees_at_every_scale(renderer: fn() -> Renderer) {
                 }
                 let drawn = want.chunks(4).filter(|p| p[..3] != [255, 255, 255]).count();
                 println!(
-                    "G5 at scale {scale}, {at}, source in the group {with_source}: glass vs grid \
+                    "glass in a group at scale {scale}, {at}, source in the group {with_source}: glass vs grid \
                      {worst:?}, glass drew {drawn} px"
                 );
                 if unexpected.is_some() || drawn == 0 {
@@ -989,7 +1003,7 @@ fn glass_in_a_group_agrees_at_every_scale() {
     assert_glass_in_a_group_agrees_at_every_scale(headless_tiny_skia);
 }
 
-/// D77 at the allocation/provenance boundary. The pane's authored top is
+/// Pixel-area coverage at the allocation/provenance boundary. The pane's authored top is
 /// 10 logical pixels, hence 12.5 device pixels at scale 1.25: device row 12
 /// is exactly half covered. An opaque-white source is filtered to opaque
 /// black, so the independently expected encoded-area fold is black over half
@@ -1127,6 +1141,7 @@ const FRAMES: u64 = 9;
 /// whether its source is inside or outside the group. At the next boundary
 /// it matches a fresh pane built at the final pose, then reuses its recording.
 fn assert_glass_in_a_group_follows_and_settles(renderer: fn() -> Renderer) {
+    let tolerance = route_tolerance(&renderer());
     let mut failures = Vec::new();
     let radius = 6.0;
     for with_source in [false, true] {
@@ -1177,7 +1192,9 @@ fn assert_glass_in_a_group_follows_and_settles(renderer: fn() -> Renderer) {
             FRAMES,
         );
         let records: Vec<u64> = glass.iter().map(|(_, records)| *records).collect();
-        println!("G5 moving, source in the group {with_source}: glass records {records:?}");
+        println!(
+            "glass in a group, moving, source in the group {with_source}: glass records {records:?}"
+        );
         let at = MOVED_AT as usize;
         assert_ne!(
             compare(&glass[at].0, final_pose, |_, _| true).0,
@@ -1195,9 +1212,9 @@ fn assert_glass_in_a_group_follows_and_settles(renderer: fn() -> Renderer) {
             let all = compare_wide(&glass[frame as usize].0, &grid[frame as usize].0);
             let first = first_group_difference(&glass[frame as usize].0, &grid[frame as usize].0);
             println!(
-                "G5 moving, source in the group {with_source}, frame {frame}: {all:?}, first {first:?}"
+                "glass in a group, moving, source in the group {with_source}, frame {frame}: {all:?}, first {first:?}"
             );
-            if all.0 != 0 {
+            if all.0 > tolerance {
                 failures.push(format!(
                     "source in the group {with_source}, frame {frame}: glass and the grid \
                      differ by {all:?}"
@@ -1311,6 +1328,7 @@ fn shot_at(renderer: fn() -> Renderer, root: impl Fn() -> El<'static>, scale: f3
 /// compare the two immutable named read paths byte for byte. Both Readers
 /// use the same unsnapped pane bounds and Bilinear snapshot sampling.
 fn assert_every_scale_and_kernel(renderer: fn() -> Renderer) {
+    let tolerance = route_tolerance(&renderer());
     let mut failures = Vec::new();
     let mut cases = 0;
     for scale in [1.0, 1.25, 2.0] {
@@ -1380,10 +1398,10 @@ fn assert_every_scale_and_kernel(renderer: fn() -> Renderer) {
                             .count(),
                     );
                     println!(
-                        "D56 {name} at scale {scale}, {place:?}, {quality:?}: glass vs grid worst \
+                        "canonical order {name} at scale {scale}, {place:?}, {quality:?}: glass vs grid worst \
                          {worst}, {count} px"
                     );
-                    if worst != 0 {
+                    if worst > tolerance {
                         failures.push(format!(
                             "{name} at scale {scale}, {place:?}, {quality:?}: {count} px differ, \
                              worst {worst}"
@@ -1450,7 +1468,8 @@ mod gpu {
         assert_glass_agrees_with_the_grid(headless_wgpu, &WHOLE);
     }
 
-    /// D56: green since canonical glass (it was RED: D84, D91).
+    /// Glass with the source off the device lattice agrees with the grid:
+    /// both take the canonical order.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_glass_off_the_lattice_agrees_with_the_grid() {

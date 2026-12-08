@@ -98,7 +98,8 @@ fn raster(terms: &[(f32, PaintTerm)], device: &Device, rect: [i32; 4]) -> image:
         u64::from(w) * u64::from(h),
     );
     let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
-    for [r, g, b, a] in device.shade_rect(terms, rect) {
+    // Stock `iced_tiny_skia` stores sRGB-encoded bytes.
+    for [r, g, b, a] in device.shade_rect(terms, rect, iced_animate::gradient::Encoding::Srgb) {
         rgba.extend_from_slice(&[
             unpremultiply(r, a),
             unpremultiply(g, a),

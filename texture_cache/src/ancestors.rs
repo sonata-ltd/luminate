@@ -1,19 +1,23 @@
 //! The ancestor protocol: how an inner texture's invalidation reaches the
 //! outer textures it is baked into.
 //!
-//! A widget that records a texture wraps its content's `update` in
-//! [`with_ancestor`]. Any texture-recording widget *inside* that content
-//! then calls [`propagate`] after its own `update`: if its cache was
-//! invalidated since the last time it propagated, every ancestor on the
-//! stack is invalidated too, so the outer texture re-records in the same
-//! frame. Propagation is keyed on [`TextureCache::generation`], not on the
-//! invalidated *flag*: a cache that is invalidated but never drawn (hidden,
-//! off-screen, fully transparent) keeps its flag set, and would otherwise
-//! re-invalidate its ancestors on every event for as long as it is hidden.
+//! A [`Layer`](crate::Layer) wraps its content's `update` in [`with_layer`].
+//! A layer *inside* that content then calls [`propagate_from_layer`] after
+//! its own `update`: if its cache was invalidated since the last time it
+//! propagated, every layer on the stack learns of it in the same frame (its
+//! surface, or its own texture for a leaf baked into it). Propagation is
+//! keyed on [`TextureCache::generation`], not on the invalidated *flag*: a
+//! cache that is invalidated but never drawn (hidden, off-screen, fully
+//! transparent) keeps its flag set, and would otherwise re-invalidate its
+//! ancestors on every event for as long as it is hidden.
+//!
+//! The protocol is internal: only this crate's layers take part. A widget
+//! outside the crate that records a texture of its own (a fade, say) is a
+//! leaf to the layers around it: its paint is baked into their textures,
+//! and it reaches them through the shell's redraw like any other widget.
 //!
 //! The stack is thread-local because iced's widget tree is updated on one
-//! thread, re-entrantly; a third widget that records textures must follow
-//! the same two calls.
+//! thread, re-entrantly.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -48,16 +52,14 @@ impl Source {
     }
 }
 
-/// A texture-recording widget whose content `update` is on the stack.
+/// A layer whose content `update` is on the stack.
 #[derive(Debug, Clone)]
 struct Ancestor {
-    /// The texture its content is recorded into.
+    /// The texture its own plane is recorded into.
     cache: TextureCache,
-    /// For a [`Layer`](crate::Layer), the surface it composites its own
-    /// plane and its member layers into when it must draw them as one
-    /// (see [`with_layer`]). `None` for any other widget, whose texture
-    /// bakes in every layer inside it.
-    surface: Option<TextureCache>,
+    /// The surface it composites its own plane and its member layers into
+    /// when it must draw them as one (see [`with_layer`]).
+    surface: TextureCache,
     /// The perspective its members are seen through, in its layout space:
     /// part of the map from a member's layout space to its own.
     perspective: Option<Matrix3d>,
@@ -73,13 +75,8 @@ struct Ancestor {
     /// Whether this layer composites its members into its own surface before
     /// placing them in its parent.
     grouped: bool,
-    /// Its node, for a layer: where a member's change is accounted.
-    node: Option<Rc<Node>>,
-    /// How far a change of its picture reaches when the layer around reads
-    /// it: its own sampling reach ([`Node::reach`]) if it resamples what it
-    /// holds (a group's surface), else nothing — its members are drawn
-    /// straight into the next surface out.
-    reach: f32,
+    /// Its node: where a member's change is accounted.
+    node: Rc<Node>,
     /// Its own plane's sampling reach ([`Node::reach`]), used when its own
     /// texture (rather than a member passing through it ungrouped) changed.
     own_reach: f32,
@@ -112,10 +109,8 @@ pub(crate) fn enclosing_layer() -> Option<Rc<Node>> {
     ANCESTORS.with(|stack| {
         stack
             .borrow()
-            .iter()
-            .rev()
-            .find(|ancestor| ancestor.surface.is_some())
-            .and_then(|ancestor| ancestor.node.clone())
+            .last()
+            .map(|ancestor| Rc::clone(&ancestor.node))
     })
 }
 
@@ -137,27 +132,6 @@ impl Drop for Pop {
     }
 }
 
-/// Runs `f` with `cache` registered as an ancestor of everything `f`
-/// updates: a texture that bakes in all its content, layers included.
-#[cfg(test)]
-pub(crate) fn with_ancestor<R>(cache: &TextureCache, f: impl FnOnce() -> R) -> R {
-    ANCESTORS.with(|stack| {
-        stack.borrow_mut().push(Ancestor {
-            cache: cache.clone(),
-            surface: None,
-            perspective: None,
-            place: None,
-            children_place: None,
-            grouped: false,
-            node: None,
-            reach: 0.0,
-            own_reach: 0.0,
-        });
-    });
-    let _guard = Pop;
-    f()
-}
-
 /// Runs `f` with a [`Layer`](crate::Layer) registered as an ancestor: its
 /// texture `own` holds its own plane only, and the layers directly inside
 /// it are members composited separately — into `surface` when it draws them
@@ -167,23 +141,22 @@ pub(crate) fn with_ancestor<R>(cache: &TextureCache, f: impl FnOnce() -> R) -> R
 pub(crate) fn with_layer<R>(
     own: &TextureCache,
     surface: &TextureCache,
-    node: Option<&Rc<Node>>,
+    node: &Rc<Node>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let picture = node.and_then(|node| node.picture.get());
+    let picture = node.picture.get();
     let grouped = picture.as_ref().is_some_and(|picture| picture.grouped);
-    let own_reach = node.map_or(0.0, |node| node.reach());
+    let own_reach = node.reach();
     ANCESTORS.with(|stack| {
         stack.borrow_mut().push(Ancestor {
             cache: own.clone(),
-            surface: Some(surface.clone()),
+            surface: surface.clone(),
             perspective: picture.as_ref().and_then(|picture| picture.perspective),
-            place: node.and_then(|node| node.place()),
-            children_place: node.and_then(|node| node.children_place()),
+            place: node.place(),
+            children_place: node.children_place(),
             grouped,
-            reach: if grouped { own_reach } else { 0.0 },
             own_reach,
-            node: node.cloned(),
+            node: Rc::clone(node),
         });
     });
     let _guard = Pop;
@@ -335,53 +308,40 @@ fn invalidate_regions_from(
                 .zip(map)
                 .and_then(|(regions, map)| map_regions(&regions, grow, perspective, map));
             if crate::diagnostics::settings().log_received_regions {
-                let reach = ancestor.node.as_ref().map_or(0.0, |node| node.reach());
+                let reach = ancestor.node.reach();
                 RECEIVED.with(|received| {
                     received
                         .borrow_mut()
                         .push((ancestor.cache.id(), here.clone(), reach));
                 });
             }
-            match (&ancestor.surface, &here) {
-                (Some(surface), _) if member => {
-                    if let (Some(node), Some(child)) = (&ancestor.node, &child) {
-                        node.tell(child, here.clone());
-                    }
-                    surface.invalidate();
+            if member {
+                // A member is composited into the surface, not baked into
+                // the own texture: the group accounts for it on its own.
+                if let Some(child) = &child {
+                    ancestor.node.tell(child, here.clone());
                 }
-                (_, Some(here)) => {
-                    for region in here {
-                        ancestor.cache.invalidate_region(*region);
-                    }
+                ancestor.surface.invalidate();
+            } else if let Some(here) = &here {
+                for region in here {
+                    ancestor.cache.invalidate_region(*region);
                 }
-                _ => ancestor.cache.invalidate(),
+            } else {
+                ancestor.cache.invalidate();
             }
             regions = here;
-            if member && ancestor.surface.is_some() && !ancestor.grouped {
+            if member && !ancestor.grouped {
                 map = ancestor.children_place;
                 grow = 0.0;
             } else {
                 map = ancestor.place;
-                grow = if ancestor.surface.is_some() {
-                    ancestor.own_reach
-                } else {
-                    ancestor.reach
-                };
+                grow = ancestor.own_reach;
             }
-            child.clone_from(&ancestor.node);
-            // A layer is a member of a layer around it; anything else is
-            // baked into it.
-            member = ancestor.surface.is_some();
+            child = Some(Rc::clone(&ancestor.node));
+            // Every layer is a member of the layer around it.
+            member = true;
         }
     });
-}
-
-/// For a widget whose picture changes without any cache being invalidated
-/// (a `Pager` mid-slide composites its page textures at a moving offset):
-/// everything it is drawn into is stale.
-#[cfg(test)]
-pub(crate) fn invalidate_ancestors() {
-    invalidate_outwards(false, None);
 }
 
 /// Invalidates what a widget is drawn into, for a widget whose paint changed within
@@ -410,24 +370,13 @@ pub(crate) fn invalidate_from_layer(node: Option<&Rc<Node>>) {
     invalidate_outwards(true, node);
 }
 
-/// Invalidates what holds the picture of `cache` if `cache` was invalidated
-/// since the generation stored in `propagated`, and records the new
-/// generation. Returns whether it propagated. Call it *after* the content's
-/// `update` (outside the widget's own [`with_ancestor`] scope).
-#[cfg(test)]
-pub(crate) fn propagate(cache: &TextureCache, propagated: &mut u64) -> bool {
-    let generation = cache.generation();
-    if generation == *propagated {
-        return false;
-    }
-    *propagated = generation;
-    invalidate_outwards(false, None);
-    true
-}
-
-/// [`propagate`] for the texture of a [`Layer`](crate::Layer); see
-/// [`invalidate_from_layer`]. A region invalidation of `cache` reaches every
-/// ancestor as regions, from `source`; see [`invalidate_regions_outwards`].
+/// Tells the layers around what holds the picture of `cache` (the texture
+/// of a [`Layer`](crate::Layer)) if `cache` was invalidated since the
+/// generation stored in `propagated`, and records the new generation;
+/// returns whether it told them. Call it *after* the content's `update`
+/// (outside the layer's own [`with_layer`] scope). A region invalidation of
+/// `cache` reaches every ancestor as regions, from `source`; see
+/// [`invalidate_regions_outwards`] and [`invalidate_from_layer`].
 pub(crate) fn propagate_from_layer(
     cache: &TextureCache,
     propagated: &mut u64,
@@ -443,204 +392,187 @@ pub(crate) fn propagate_from_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced_core::{Point, Size, Vector};
+
+    fn layer() -> (TextureCache, TextureCache, Rc<Node>) {
+        let own = TextureCache::new();
+        let surface = TextureCache::new();
+        let node = Node::new(own.clone());
+        let _ = (own.take_invalidated(), surface.take_invalidated());
+        (own, surface, node)
+    }
+
+    fn rect() -> Rectangle {
+        Rectangle::new(Point::new(10.0, 20.0), Size::new(5.0, 5.0))
+    }
 
     #[test]
     fn propagation_happens_once_per_invalidation() {
-        let outer = TextureCache::new();
+        let (outer, surface, node) = layer();
         let inner = TextureCache::new();
-        let _ = outer.take_invalidated();
         let mut slot = 0;
+        let source = Source {
+            node: None,
+            place: None,
+            reach: 0.0,
+        };
 
         // A fresh cache counts as invalidated once.
-        with_ancestor(&outer, || assert!(propagate(&inner, &mut slot)));
-        assert!(outer.take_invalidated());
+        with_layer(&outer, &surface, &node, || {
+            assert!(propagate_from_layer(&inner, &mut slot, &source));
+        });
+        assert!(surface.take_invalidated());
 
         // Nothing changed: the still-set flag of `inner` is not propagated again.
         assert!(inner.is_invalidated());
-        with_ancestor(&outer, || assert!(!propagate(&inner, &mut slot)));
-        assert!(!outer.is_invalidated());
+        with_layer(&outer, &surface, &node, || {
+            assert!(!propagate_from_layer(&inner, &mut slot, &source));
+        });
+        assert!(!surface.is_invalidated());
 
-        // An explicit invalidation reaches the outer exactly once more.
+        // An explicit invalidation reaches the layer around exactly once more.
         inner.invalidate();
-        with_ancestor(&outer, || assert!(propagate(&inner, &mut slot)));
-        assert!(outer.take_invalidated());
-        with_ancestor(&outer, || assert!(!propagate(&inner, &mut slot)));
-        assert!(!outer.is_invalidated());
-    }
-
-    #[test]
-    fn a_region_reaches_a_baking_ancestor_as_a_region_moved_by_the_offset() {
-        use iced_core::{Point, Rectangle, Size, Vector};
-        let outer = TextureCache::new();
-        let inner = TextureCache::new();
-        let _ = (outer.take_invalidated(), inner.take_invalidated());
-        let mut slot = inner.generation();
-        let rect = Rectangle::new(Point::new(10.0, 20.0), Size::new(5.0, 5.0));
-        inner.invalidate_region(rect);
-        with_ancestor(&outer, || {
-            assert!(propagate_from_layer(
-                &inner,
-                &mut slot,
-                &Source {
-                    node: None,
-                    place: Some(Matrix3d::with_translation(100.0, 0.0, 0.0)),
-                    reach: 2.0,
-                }
-            ));
+        with_layer(&outer, &surface, &node, || {
+            assert!(propagate_from_layer(&inner, &mut slot, &source));
         });
-        assert_eq!(
-            outer.damage_regions(),
-            Some(vec![rect.expand(2.0) + Vector::new(100.0, 0.0)]),
-            "the region, grown by the filter's reach, carried by the map"
-        );
-        // Without a map: the whole ancestor.
-        let _ = outer.take_invalidated();
-        inner.invalidate_region(rect);
-        with_ancestor(&outer, || {
-            assert!(propagate_from_layer(
-                &inner,
-                &mut slot,
-                &Source {
-                    node: None,
-                    place: None,
-                    reach: 0.0,
-                }
-            ));
+        assert!(surface.take_invalidated());
+        with_layer(&outer, &surface, &node, || {
+            assert!(!propagate_from_layer(&inner, &mut slot, &source));
         });
-        assert!(outer.is_invalidated());
-        assert_eq!(outer.damage_regions(), None, "whole");
-    }
-
-    #[test]
-    fn every_ancestor_on_the_stack_is_invalidated() {
-        let grand = TextureCache::new();
-        let parent = TextureCache::new();
-        let child = TextureCache::new();
-        let _ = (grand.take_invalidated(), parent.take_invalidated());
-        let mut slot = 0;
-
-        with_ancestor(&grand, || {
-            with_ancestor(&parent, || {
-                assert!(propagate(&child, &mut slot));
-            });
-        });
-        assert!(grand.is_invalidated() && parent.is_invalidated());
-    }
-
-    #[test]
-    fn invalidate_ancestors_reaches_every_registered_cache() {
-        let outer = TextureCache::new();
-        let _ = outer.take_invalidated();
-        with_ancestor(&outer, invalidate_ancestors);
-        assert!(outer.is_invalidated());
-    }
-
-    #[test]
-    fn the_stack_is_empty_outside_with_ancestor() {
-        let outer = TextureCache::new();
-        let _ = outer.take_invalidated();
-        with_ancestor(&outer, || {});
-        let mut slot = 0;
-        assert!(propagate(&TextureCache::new(), &mut slot));
+        assert!(!surface.is_invalidated());
         assert!(
             !outer.is_invalidated(),
-            "nothing registered after the scope ended"
+            "a member is not in the own texture"
         );
     }
 
+    /// A member's region reaches the layer around as a region of its layout
+    /// space, grown by the member's reach and carried by its map, at any
+    /// distance from the origin.
     #[test]
-    fn a_panic_inside_the_scope_still_pops() {
-        let outer = TextureCache::new();
-        let _ = outer.take_invalidated();
-        let result = std::panic::catch_unwind(|| {
-            with_ancestor(&outer, || panic!("boom"));
-        });
-        assert!(result.is_err());
-        let mut slot = 0;
-        assert!(propagate(&TextureCache::new(), &mut slot));
-        assert!(!outer.is_invalidated(), "the dead ancestor was popped");
-    }
-
-    /// A layer is not in the texture of the layer around it: a change to it
-    /// stales that layer's surface only; a texture around that bakes it in
-    /// goes stale, and so does the layer whose texture holds that one.
-    #[test]
-    fn a_member_layer_stales_its_parents_surface_not_its_texture() {
-        let (outer, outer_surface) = (TextureCache::new(), TextureCache::new());
-        let page = TextureCache::new();
-        let (inner, inner_surface) = (TextureCache::new(), TextureCache::new());
-        for cache in [&outer, &outer_surface, &page, &inner, &inner_surface] {
-            let _ = cache.take_invalidated();
-        }
-        // outer layer > page (baked) > inner layer > a member layer changes.
-        with_layer(&outer, &outer_surface, None, || {
-            with_ancestor(&page, || {
-                with_layer(&inner, &inner_surface, None, || invalidate_from_layer(None));
-            });
-        });
-        assert!(inner_surface.is_invalidated() && !inner.is_invalidated());
-        assert!(page.is_invalidated(), "the page bakes the inner layer in");
-        assert!(outer.is_invalidated(), "the outer texture holds the page");
-        assert!(!outer_surface.is_invalidated() || outer.is_invalidated());
-
-        // A widget baked into a layer's own plane stales that texture.
-        let _ = (outer.take_invalidated(), outer_surface.take_invalidated());
-        with_layer(&outer, &outer_surface, None, invalidate_ancestors);
-        assert!(outer.is_invalidated());
-        assert!(!outer_surface.is_invalidated());
-
-        // Two layers deep: surfaces all the way out.
-        let _ = outer.take_invalidated();
-        let _ = inner_surface.take_invalidated();
-        with_layer(&outer, &outer_surface, None, || {
-            with_layer(&inner, &inner_surface, None, || invalidate_from_layer(None));
-        });
-        assert!(inner_surface.is_invalidated() && outer_surface.is_invalidated());
-        assert!(!inner.is_invalidated() && !outer.is_invalidated());
-    }
-
-    #[test]
-    fn regional_invalidation_preserves_localisation_past_100_px() {
-        use iced_core::{Point, Rectangle, Size, Vector};
-
-        let outer = TextureCache::new();
+    fn a_members_region_is_told_where_it_lands() {
+        let (outer, surface, node) = layer();
+        let member = Node::new(TextureCache::new());
         let inner = TextureCache::new();
-        let _ = (outer.take_invalidated(), inner.take_invalidated());
+        let _ = inner.take_invalidated();
         let mut slot = inner.generation();
-        let rect = Rectangle::new(Point::new(10.0, 20.0), Size::new(5.0, 5.0));
-
         for offset in [
-            Vector::new(101.0, 0.0),
+            Vector::new(100.0, 0.0),
             Vector::new(1000.0, 2000.0),
             Vector::new(50_000.0, 75_000.0),
         ] {
-            let _ = outer.take_invalidated();
-            inner.invalidate_region(rect);
-            with_ancestor(&outer, || {
+            inner.invalidate_region(rect());
+            with_layer(&outer, &surface, &node, || {
                 assert!(propagate_from_layer(
                     &inner,
                     &mut slot,
                     &Source {
-                        node: None,
+                        node: Some(Rc::clone(&member)),
                         place: Some(Matrix3d::with_translation(offset.x, offset.y, 0.0)),
                         reach: 2.0,
                     },
                 ));
             });
+            let told = node
+                .damage_state
+                .member_told
+                .borrow_mut()
+                .remove(&member.id);
             assert_eq!(
-                outer.damage_regions(),
-                Some(vec![rect.expand(2.0) + offset]),
-                "translation {offset:?} must preserve localised damage"
+                told,
+                Some(Some(vec![rect().expand(2.0) + offset])),
+                "translation {offset:?}: the region, grown by the reach, carried by the map"
             );
+            assert!(surface.take_invalidated());
         }
+        // Without a map: everything.
+        inner.invalidate_region(rect());
+        with_layer(&outer, &surface, &node, || {
+            assert!(propagate_from_layer(
+                &inner,
+                &mut slot,
+                &Source {
+                    node: Some(Rc::clone(&member)),
+                    place: None,
+                    reach: 0.0,
+                },
+            ));
+        });
+        assert_eq!(
+            node.damage_state.member_told.borrow().get(&member.id),
+            Some(&None)
+        );
+    }
 
+    #[test]
+    fn every_layer_on_the_stack_learns_of_a_member() {
+        let (grand, grand_surface, grand_node) = layer();
+        let (parent, parent_surface, parent_node) = layer();
+        with_layer(&grand, &grand_surface, &grand_node, || {
+            with_layer(&parent, &parent_surface, &parent_node, || {
+                invalidate_from_layer(None);
+            });
+        });
+        assert!(grand_surface.is_invalidated() && parent_surface.is_invalidated());
+        assert!(!grand.is_invalidated() && !parent.is_invalidated());
+    }
+
+    /// A widget baked into a layer's own plane stales that texture, and the
+    /// surfaces of the layers further out.
+    #[test]
+    fn a_leaf_stales_the_own_texture_it_is_baked_into() {
+        let (outer, outer_surface, outer_node) = layer();
+        let (inner, inner_surface, inner_node) = layer();
+        with_layer(&outer, &outer_surface, &outer_node, || {
+            with_layer(
+                &inner,
+                &inner_surface,
+                &inner_node,
+                invalidate_ancestors_whole,
+            );
+        });
+        assert!(inner.is_invalidated() && !inner_surface.is_invalidated());
+        assert!(outer_surface.is_invalidated() && !outer.is_invalidated());
+
+        let _ = (inner.take_invalidated(), outer_surface.take_invalidated());
+        with_layer(&outer, &outer_surface, &outer_node, || {
+            invalidate_ancestors_region(rect());
+        });
+        assert_eq!(outer.damage_regions(), Some(vec![rect()]));
+    }
+
+    #[test]
+    fn the_stack_is_empty_outside_with_layer() {
+        let (outer, surface, node) = layer();
+        with_layer(&outer, &surface, &node, || {});
+        invalidate_ancestors_whole();
+        assert!(
+            !outer.is_invalidated(),
+            "nothing registered after the scope ended"
+        );
+        assert!(enclosing_layer().is_none());
+    }
+
+    #[test]
+    fn a_panic_inside_the_scope_still_pops() {
+        let (outer, surface, node) = layer();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_layer(&outer, &surface, &node, || panic!("boom"));
+        }));
+        assert!(result.is_err());
+        invalidate_ancestors_whole();
+        assert!(!outer.is_invalidated(), "the dead ancestor was popped");
+    }
+
+    #[test]
+    fn regional_invalidation_preserves_localisation_under_perspective() {
         // Perspective combined with a large translation must also preserve localisation.
         let perspective = Matrix3d::with_translation(1050.0, 2050.0, 0.0)
             * Matrix3d::with_perspective(Some(800.0))
             * Matrix3d::with_translation(-1050.0, -2050.0, 0.0);
         let tilted = Matrix3d::with_translation(1000.0, 2000.0, 0.0)
             * Matrix3d::with_rotation_y(30.0_f32.to_radians());
-        let mapped = map_regions(&[rect], 1.0, Some(perspective), tilted);
+        let mapped = map_regions(&[rect()], 1.0, Some(perspective), tilted);
         assert!(
             mapped.as_ref().is_some_and(|regions| regions.len() == 1),
             "tilted layer at (1000, 2000) under perspective must preserve localised regions"
@@ -649,9 +581,7 @@ mod tests {
 
     #[test]
     fn singular_and_edge_on_maps_invalidate_whole() {
-        use iced_core::{Point, Rectangle, Size};
-
-        let rect = Rectangle::new(Point::new(10.0, 20.0), Size::new(5.0, 5.0));
+        let rect = rect();
 
         // Zero scale: singular.
         let zero_scale =

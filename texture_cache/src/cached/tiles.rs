@@ -35,8 +35,7 @@ where
         cursor: mouse::Cursor,
         fresh: bool,
     ) {
-        // Its tiles' content draws, made up for and settled as a pass's are
-        // (D30): the tiles draw alike.
+        // Its tiles' content draws, made up for and settled as a pass's are: the tiles draw alike.
         self.first_draw(tree, renderer, theme, style, layout, cursor, None);
         let counts = pass_counts();
         self.record_tiles_counted(tree, renderer, theme, style, layout, cursor, fresh);
@@ -75,7 +74,7 @@ where
         // texture (`record`), at
         // the composited origin, so a snapped origin (`PixelSnap::
         // LayoutOnly`) displaces the image by the snap delta rather than
-        // resampling it. The tiles hold that same image (D87): the layout
+        // resampling it. The tiles hold that same image: the layout
         // point `p` lands at `p - laid` in the picture's frame, `laid` the
         // layout origin less the composited one (zero unsnapped). In `f64`:
         // the two origins are close, their difference exact.
@@ -137,7 +136,7 @@ where
         // compared before anything is reduced); `invalidate_region` only
         // those it overlaps.
         let damage = if fresh || state.tiled.get() != Some(key) || node.tile_state.released.take() {
-            let _ = self.cache.take_damage();
+            let _ = self.own_cache().take_damage();
             // Starting over: no area and no tile of an earlier tiling may
             // stand — a coarse tile remembers its areas by their content
             // counts, which a new area restarts and could match.
@@ -148,7 +147,7 @@ where
             node.surface_state.tiles.borrow_mut().clear();
             Some(None)
         } else {
-            self.cache.take_damage()
+            self.own_cache().take_damage()
         };
         let changed = damage.is_some();
         match &damage {
@@ -194,30 +193,6 @@ where
             .iter()
             .filter_map(|tile| scene_node::tile_of(&picture, tile.key))
             .collect();
-        if std::env::var_os("LUMINATE_TRACE_CULLING_TILES").is_some()
-            && picture.content.height >= 1000.0
-            && picture.content.width <= 64.0
-        {
-            eprintln!(
-                "culling tiles store={} frame={} source={:?} content={:?} fresh={fresh} changed={changed} version={version} wanted={:?} recorded_before={:?}",
-                renderer.frames_of(),
-                renderer.frame(),
-                self.cache.id(),
-                picture.content,
-                wanted.iter().map(|tile| tile.key).collect::<Vec<_>>(),
-                node.tile_state
-                    .tiles
-                    .borrow()
-                    .iter()
-                    .map(|(key, entry)| (
-                        *key,
-                        entry.generation,
-                        entry.version,
-                        renderer.holds(&entry.cache)
-                    ))
-                    .collect::<Vec<_>>(),
-            );
-        }
         node.tile_state
             .tiles
             .borrow_mut()

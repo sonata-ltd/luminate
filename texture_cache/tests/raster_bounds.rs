@@ -265,21 +265,25 @@ fn a_begun_context_draws_at_the_target_scale() {
     }
 }
 
-/// 1 px stripes, alternately red and blue, over the 4×2 target as a
-/// gradient.
+/// Hard-edged stripes over the 4×2 target as a gradient: red for 0.75 px,
+/// then blue for 1.25 px, repeating every 2 px. Every pixel is red and
+/// blue mixed by how much of it each covers, so a raster placed off the
+/// target's scale shows as other mixes.
 fn columns_gradient(renderer: &mut Renderer, scale: f32, mode: Frame) -> Vec<u8> {
     use iced_texture_cache::GradientRenderer as _;
     use iced_texture_cache::iced_animate::gradient::{Gradient, LineOffset, Side};
     let bounds = Rectangle::with_size(Size::new(4.0, 2.0));
-    let stripes = Gradient::linear(Side::Right)
-        .stop_at(Color::from_rgb(1.0, 0.0, 0.0), LineOffset::amount(0.0))
-        .stop_at(Color::from_rgb(0.0, 0.0, 1.0), LineOffset::amount(1.0))
-        .with_repeating(true);
-    let resolved = std::sync::Arc::new(
-        stripes
-            .resolve_for(bounds.size(), renderer.gradient_encoding())
-            .expect("valid"),
+    let (red, blue) = (
+        Color::from_rgb(1.0, 0.0, 0.0),
+        Color::from_rgb(0.0, 0.0, 1.0),
     );
+    let stripes = Gradient::linear(Side::Right)
+        .stop_at(red, LineOffset::px(0.0))
+        .stop_at(red, LineOffset::px(0.75))
+        .stop_at(blue, LineOffset::px(0.75))
+        .stop_at(blue, LineOffset::px(2.0))
+        .with_repeating(true);
+    let resolved = std::sync::Arc::new(stripes.resolve(bounds.size()).expect("valid"));
     let paint = iced_texture_cache::GradientPaint::new(resolved, bounds).with_dither(false);
     let cache = iced_texture_cache::GradientCache::default();
     frame_at(renderer, scale, mode, |r| r.draw_gradient(&paint, &cache))
@@ -424,13 +428,16 @@ mod gpu {
             for scale in [1.0, 1.5, 2.0] {
                 let cpu = case(&mut headless_tiny_skia(), scale, Frame::Begun);
                 let gpu = case(&mut headless_wgpu(), scale, Frame::Settled);
+                if name == "gradient" {
+                    assert_same_mixes(&cpu, &gpu, scale);
+                    continue;
+                }
                 let most = cpu
                     .iter()
                     .zip(&gpu)
                     .map(|(a, b)| a.abs_diff(*b))
                     .max()
                     .unwrap_or(0);
-                eprintln!("{name} @{scale}: max {most}");
                 // The two backends' blurs differ already at 1× over a
                 // target this small (not a matter of scale): the glass is
                 // compared on each backend only.
@@ -439,6 +446,36 @@ mod gpu {
                     "{name} @{scale}: {most}\ncpu {cpu:?}\ngpu {gpu:?}"
                 );
             }
+        }
+    }
+
+    /// The stripes' pixels mix red and blue in each backend's own storage
+    /// space: `iced_tiny_skia` in sRGB-encoded values, `iced_wgpu` in
+    /// linear light under gamma correction. A pixel's bytes are therefore
+    /// compared as the share of red and of blue they mix, not byte for
+    /// byte (a 50/50 mix is 128 encoded but 188 in linear light).
+    /// Tolerance: 2/255 of the share (D-F2, GPU against an exact value):
+    /// the CPU byte rounds the share by 0.5/255, the GPU byte by 0.5/255
+    /// in encoded units, at most 1.2/255 once decoded.
+    fn assert_same_mixes(cpu: &[u8], gpu: &[u8], scale: f32) {
+        let linear = iced_graphics::color::GAMMA_CORRECTION;
+        let decode = |v: u8| {
+            let e = f64::from(v) / 255.0;
+            if !linear {
+                e
+            } else if e <= 0.04045 {
+                e / 12.92
+            } else {
+                ((e + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        for (i, (c, g)) in cpu.iter().zip(gpu).enumerate() {
+            let (cpu_share, gpu_share) = (f64::from(*c) / 255.0, decode(*g));
+            assert!(
+                (cpu_share - gpu_share).abs() <= 2.0 / 255.0,
+                "gradient @{scale} byte {i}: cpu {c} mixes {cpu_share:.4}, gpu {g} mixes \
+                 {gpu_share:.4}\ncpu {cpu:?}\ngpu {gpu:?}"
+            );
         }
     }
 

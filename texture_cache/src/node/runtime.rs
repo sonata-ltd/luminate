@@ -20,7 +20,7 @@ use super::{
 };
 
 /// The snapshots of one renderer texture store and the state of its frame
-/// boundaries (D19), owned by the store (D22): freed with it, so a dropped
+/// boundaries, owned by the store: freed with it, so a dropped
 /// renderer leaves nothing behind, and a renderer created at its address
 /// starts with nothing of it.
 #[derive(Default)]
@@ -42,7 +42,7 @@ pub(crate) struct Registry {
     /// The two latest frames in whose update a snapshot read asked for the
     /// next frame (`Node::feedback_redraw`).
     pub(super) asked: Option<(u64, u64)>,
-    /// The comparisons left on the GPU (D12), by tag: the snapshot's source
+    /// The comparisons left on the GPU, by tag: the snapshot's source
     /// and the boundary frame whose parts each compares.
     pub(super) comparisons: std::collections::HashMap<u64, (TextureCacheId, u64)>,
     /// Per snapshot and boundary whose comparisons are not all back: how
@@ -72,7 +72,7 @@ pub(super) struct SceneRuntime {
         std::sync::Mutex<std::collections::HashMap<TextureCacheId, glass::Held>>,
 }
 
-/// The source snapshots (D19) of one renderer texture store (D22): what its
+/// The source snapshots of one renderer texture store: what its
 /// frame boundaries take and its snapshot reads sample. A backend keeps one
 /// per store, created with [`SnapshotStore::new`], and hands it out from
 /// [`SnapshotRenderer::snapshots`]; renderers sharing the store share it, and
@@ -223,7 +223,7 @@ pub(crate) fn foreign_source_reads() -> u64 {
 
 /// Reports, once per reading renderer's store and source, a named source
 /// that only another renderer drew: read transparent, as nothing carries
-/// it across windows yet (D15) and its pixels are not this window's.
+/// it across windows yet and its pixels are not this window's.
 pub(super) fn note_foreign(store: &SnapshotStore, source: TextureCacheId) {
     if store.note_foreign_seen(source) {
         FOREIGN.with(|count| count.set(count.get() + 1));
@@ -299,8 +299,8 @@ pub(crate) fn snapshot_probe<R: SnapshotRenderer>(renderer: &R) -> Probe {
 
 /// A reader of a snapshot (`Backdrop::of` a source it reads a frame late):
 /// which store's snapshot of which source — the store by a handle that does
-/// not keep it, so a reader outliving its renderer names nothing (D22) —
-/// and whether the read is feedback (D8).
+/// not keep it, so a reader outliving its renderer names nothing —
+/// and whether the read is feedback.
 #[derive(Debug)]
 pub(super) struct Reader {
     pub(super) store: std::sync::Weak<std::sync::Mutex<Registry>>,
@@ -309,8 +309,8 @@ pub(super) struct Reader {
     pub(super) last_demand: DemandRegion,
 }
 
-/// One named source read shared by `Backdrop::of` and `Frosted` (D19/D20).
-/// The public D21 mapping and publisher decorate this same value; snapshot
+/// One named source read shared by `Backdrop::of` and `Frosted`.
+/// The public mapping and publisher decorate this same value; snapshot
 /// selection itself is never reimplemented by either widget.
 #[derive(Debug, Clone)]
 pub(crate) struct SourceRead {
@@ -341,7 +341,7 @@ pub(super) struct ReaderSelection {
     pub(super) placement: ResolvedPlacement,
     pub(super) opacity: f32,
     pub(super) radius: f32,
-    pub(super) corners: [u32; 4],
+    pub(super) corners: [[u32; 2]; 4],
     pub(super) filter: iced_animate::filter::FilterList,
 }
 
@@ -390,7 +390,7 @@ impl ReaderDeclaration {
             placement,
             opacity: opacity.min(1.0),
             radius: frost.radius,
-            corners: <[f32; 4]>::from(frost.corners).map(f32::to_bits),
+            corners: frost.corners.radii().map(|pair| pair.map(f32::to_bits)),
             filter: frost.filter.clone(),
         })
     }
@@ -675,7 +675,8 @@ pub(super) fn repartition_transfer<R: SnapshotRenderer>(
                 pending.push((x0, middle, x1, y1));
                 pending.push((x0, y0, x1, middle));
             } else {
-                log::error!(
+                crate::diagnostics::log_once!(
+                    error,
                     "receiver texture limit cannot hold one source texel and its sampling gutter"
                 );
                 return None;
@@ -753,8 +754,8 @@ pub(super) const fn reader_version(
     }
 }
 
-/// Per-reader D19/D20 binding. Placement-dependent derivative state will be
-/// added here for D21 rather than attached to the shared snapshot texture.
+/// Per-reader binding of a named source. Placement-dependent derivative state will be
+/// added here rather than attached to the shared snapshot texture.
 #[derive(Debug, Default)]
 pub(crate) struct ReadInstance {
     pub(super) binding: Option<ImportedBinding>,
@@ -1014,7 +1015,7 @@ pub(crate) struct TiledSource {
 }
 
 /// From `entry`'s layout space to the window's logical pixels, where the
-/// frame that noted it drew it: a snapshot's placement (D19), which a scale
+/// frame that noted it drew it: a snapshot's placement, which a scale
 /// change since does not move. Drawn straight to the device, its map is in
 /// that frame's device pixels; drawn inside a recording, `resolve` carries
 /// it through the recording's placement, which the store keeps in logical
@@ -1045,9 +1046,30 @@ pub(super) struct ThreadSceneRuntime {
     /// The 3D contexts drawn lately by this store's renderer, by their root's own texture.
     pub(super) contexts: std::collections::HashMap<TextureCacheId, ContextSource>,
     /// Snapshot sources whose widget state left the tree since this store's
-    /// last boundary (D31): kept until that store's next boundary takes them
+    /// last boundary: kept until that store's next boundary takes them
     /// as last drawn, or until the store drops.
     pub(super) closing: std::collections::HashMap<TextureCacheId, Rc<Node>>,
+}
+
+impl ThreadSceneRuntime {
+    /// Forgets the layer and context noted for `id` when node `node_id`
+    /// drew them; a later layer sharing the cache keeps its own noting.
+    fn forget_node(&mut self, id: TextureCacheId, node_id: NodeId) {
+        if self
+            .layers
+            .get(&id)
+            .is_some_and(|entry| entry.node_id == node_id)
+        {
+            let _ = self.layers.remove(&id);
+        }
+        if self
+            .contexts
+            .get(&id)
+            .is_some_and(|context| context.node_id == node_id)
+        {
+            let _ = self.contexts.remove(&id);
+        }
+    }
 }
 
 thread_local! {
@@ -1121,18 +1143,24 @@ pub(super) fn with_store_runtime<R>(
 }
 
 /// `node`'s widget state left the tree (`State`'s drop): if a live
-/// renderer's snapshot reads it (D19) and that renderer noted this node as
-/// the source, the node is kept for the renderer's next boundary
-/// (`closing`, D31), which takes it as last drawn. Glass reading it live
-/// reads it as gone, as before: it is drawn no more. A node no snapshot
-/// reads is not kept.
+/// renderer noted this node as the source, the node is kept for that
+/// renderer's next boundary (`closing`), which takes it as last drawn
+/// when a snapshot reads it (one that starts reading it at that boundary
+/// too). Glass reading it live reads it as gone, as before: it is drawn
+/// no more. The boundary lets it go.
+///
+/// Every store that noted the node but does not keep it forgets it here,
+/// so the per-store maps hold only nodes in the tree or kept for a
+/// boundary; a kept node's entries go when the boundary lets it go
+/// (`release_closing_matching`).
 pub(crate) fn left_tree(node: &Rc<Node>) {
     prune_runtimes();
     let id = node.own.borrow().id();
     let node_id = node.id;
-    let Ok(matching) = RUNTIMES.try_with(|runtimes| {
+    let Ok((kept, forgotten)) = RUNTIMES.try_with(|runtimes| {
         let runtimes = runtimes.borrow();
-        let mut stores = Vec::new();
+        let mut kept = Vec::new();
+        let mut forgotten = Vec::new();
         for (&store, runtime) in runtimes.iter() {
             let layer = runtime
                 .layers
@@ -1145,44 +1173,53 @@ pub(crate) fn left_tree(node: &Rc<Node>) {
             if !layer && !context {
                 continue;
             }
-            if let Some(registry) = runtime.registry.upgrade()
-                && lock(&registry).snapshots.contains_key(&id)
-            {
-                stores.push(store);
+            // Kept whether or not a snapshot reads it yet: a reader that
+            // first appears in the same rebuild (a pane painted before its
+            // source, which moved the source's widget state) must take it
+            // as last drawn by its layer, not as a bare texture.
+            if runtime.registry.strong_count() > 0 {
+                kept.push(store);
+            } else {
+                forgotten.push(store);
             }
         }
-        stores
+        (kept, forgotten)
     }) else {
         return;
     };
-    if matching.is_empty() {
+    if kept.is_empty() && forgotten.is_empty() {
         return;
     }
     let _ = RUNTIMES.try_with(|runtimes| {
         let mut runtimes = runtimes.borrow_mut();
-        for store in matching {
+        for store in kept {
             if let Some(runtime) = runtimes.get_mut(&store) {
                 let _ = runtime.closing.insert(id, Rc::clone(node));
+            }
+        }
+        for store in forgotten {
+            if let Some(runtime) = runtimes.get_mut(&store) {
+                runtime.forget_node(id, node_id);
             }
         }
     });
 }
 
 /// How many sources store `store` drew are kept for its next boundary
-/// (`closing`, D31; `testing::closing_sources`).
+/// (`closing`; `testing::closing_sources`).
 #[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn closing_sources(store: usize) -> usize {
     with_store_runtime(store, |runtime| runtime.closing.len()).unwrap_or(0)
 }
 
 /// Whether the source store `store` drew into `id` left the tree since
-/// that store's last boundary (`closing`, D31).
+/// that store's last boundary (`closing`).
 pub(super) fn is_closing(store: usize, id: TextureCacheId) -> bool {
     with_store_runtime(store, |runtime| runtime.closing.contains_key(&id)).unwrap_or(false)
 }
 
 /// After store `store`'s boundary: the sources that left the tree before it
-/// were taken as last drawn, and are let go of (D31). Dropped outside the
+/// were taken as last drawn, and are let go of. Dropped outside the
 /// runtime's borrow.
 pub(super) fn release_closing(store: usize) {
     release_closing_matching(store, |_, _, _| true);
@@ -1224,9 +1261,22 @@ pub(super) fn release_closing_matching(
             .iter()
             .filter_map(|(&id, node)| matches(id, node, &runtime.layers).then_some(id))
             .collect();
-        keys.into_iter()
-            .filter_map(|id| runtime.closing.remove(&id))
-            .collect()
+        let mut released = Vec::with_capacity(keys.len());
+        for id in keys {
+            if let Some(node) = runtime.closing.remove(&id) {
+                runtime.forget_node(id, node.id);
+                released.push(node);
+            }
+        }
+        // Any noting whose node is gone (dropped without leaving through
+        // `left_tree`, e.g. a store dropped on another thread) goes too.
+        runtime
+            .layers
+            .retain(|_, entry| entry.node.strong_count() > 0);
+        runtime
+            .contexts
+            .retain(|_, context| context.node.strong_count() > 0);
+        released
     });
     drop(released);
 }
@@ -1265,6 +1315,22 @@ pub(super) fn note_for_glass<R: SnapshotRenderer>(
     };
     let id = own.id();
     with_store_runtime_mut(renderer.snapshots(), |runtime| {
+        // Two layers sharing one explicit cache in a window is unsupported
+        // (`TextureCache`): they would re-record each other's texture.
+        if runtime
+            .layers
+            .get(&id)
+            .is_some_and(|noted| noted.frame == frame && noted.node_id != node.id)
+        {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "two layers share one TextureCache in the same window frame; \
+                     each layer needs its own cache"
+                );
+            }
+        }
         let direct = runtime
             .layers
             .get(&id)
@@ -1287,7 +1353,7 @@ pub(super) fn context_entry(store: usize, id: TextureCacheId) -> Option<ContextS
 
 /// The layer drawn into `id` by the reader's renderer (store `store`, the
 /// reader's `Node::drawn_by`): never another renderer's, whatever order
-/// the registry holds them in (D21 review Q7).
+/// the registry holds them in.
 pub(super) fn reader_layer(store: usize, id: TextureCacheId) -> Option<TiledSource> {
     layer_entry(store, id)
 }
@@ -1327,7 +1393,7 @@ pub(crate) fn held_tiles<R: SnapshotRenderer>(renderer: &R, id: TextureCacheId) 
 }
 
 /// How many notings of what store `store` drew stand on this thread
-/// (`testing::glass_registrations`, D27).
+/// (`testing::glass_registrations`).
 #[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn glass_registrations(store: usize) -> usize {
     with_store_runtime(store, |runtime| {
@@ -1337,8 +1403,7 @@ pub(crate) fn glass_registrations(store: usize) -> usize {
 }
 
 /// Forgets `own` as a source of glass drawn by store `store`: that renderer
-/// drew it nowhere this frame. Another renderer's notings of it stand
-/// (D27).
+/// drew it nowhere this frame. Another renderer's notings of it stand.
 pub(super) fn forget_for_glass(own: &TextureCache, store: usize) {
     if !crate::record::placing() {
         return;
@@ -1355,7 +1420,7 @@ pub(super) fn forget_for_glass(own: &TextureCache, store: usize) {
 /// renderer drew it: drawn now as anything but a context's root (flat, a
 /// plane of another context, not at all), its old planes are no longer what
 /// glass over it reads or what the pointer hits. Another renderer's context
-/// of the same cache stands (D27).
+/// of the same cache stands.
 pub(super) fn forget_context(node: &Node, store: usize) {
     if !crate::record::placing() {
         return;

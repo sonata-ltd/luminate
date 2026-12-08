@@ -8,26 +8,9 @@ use iced_core::{Color, Point, Rectangle, Size, Vector, image};
 
 use crate::texture_cache::TextureCache;
 
-use super::core::NativePaint;
 use super::placement::grid_of;
 use super::tiny_skia::TinySkiaRenderer;
 use super::{Backend, FrameEnd as _};
-
-#[derive(Clone, Copy)]
-enum SoftGroupDestination<'a> {
-    Actual,
-    Opening,
-    Continued(&'a [u8]),
-}
-
-fn root_findings_point() -> Option<(i32, i32)> {
-    static POINT: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
-    *POINT.get_or_init(|| {
-        let value = std::env::var("LUMINATE_TRACE_FINDINGS_ROOT_POINT").ok()?;
-        let (x, y) = value.split_once(',')?;
-        Some((x.parse().ok()?, y.parse().ok()?))
-    })
-}
 
 impl TinySkiaRenderer {
     pub(super) fn prepare_glass_scene_soft(
@@ -40,11 +23,11 @@ impl TinySkiaRenderer {
             .prefix
             .as_ref()
             .ok_or_else(|| crate::glass_graph::ResolveError::unsupported(Backend::TinySkia))?;
+        let ((x, y), size) = prefix.target;
         crate::glass_graph::prepare_run_scene(
             run,
             to_device,
-            crate::glass_graph::Tile::from_grid([prefix.grid.0, prefix.grid.1], prefix.size)?,
-            prefix.exact_version(),
+            crate::glass_graph::Tile::from_grid([x, y], size)?,
             |source| self.store.glass_source_scale(source),
         )
     }
@@ -86,16 +69,18 @@ impl TinySkiaRenderer {
                 plane.cache = picture;
             }
         }
+        // The whole target: the prefix copy holds only the window the root
+        // readers read.
+        let ((target_x, target_y), target_size) = prefix.target;
         let full = Rectangle::new(
-            Point::new(prefix.grid.0 as f32, prefix.grid.1 as f32),
-            Size::new(prefix.size.width as f32, prefix.size.height as f32),
+            Point::new(target_x as f32, target_y as f32),
+            Size::new(target_size.width as f32, target_size.height as f32),
         );
-        let prepared = crate::context::prepare(&planes, to_device, self.core.scale_factor, full)
+        let prepared = crate::context::prepare_with_options(&planes, to_device, full, None, None)
             .ok_or(ResolveError::InvalidPicture {
-                region: Tile::new(0, 0, 0, 0),
-                bytes: 0,
-            })?;
-        let versions = plan.exact_run_versions(scene);
+            region: Tile::new(0, 0, 0, 0),
+            bytes: 0,
+        })?;
         let filter_scales: Vec<f32> = scene
             .glasses
             .iter()
@@ -175,10 +160,9 @@ impl TinySkiaRenderer {
                         return Err(ResolveError::InvalidPicture { region, bytes: 0 });
                     };
                     let mut plane = named_source_plane(named)?;
-                    let prepared = crate::context::prepare(
+                    let prepared = crate::context::prepare_with_options(
                         std::slice::from_ref(&plane),
                         to_device,
-                        self.core.scale_factor,
                         Rectangle::new(
                             Point::new(region.x0 as f32, region.y0 as f32),
                             Size::new(
@@ -186,6 +170,8 @@ impl TinySkiaRenderer {
                                 region.y0.abs_diff(region.y1) as f32,
                             ),
                         ),
+                        None,
+                        None,
                     );
                     let mut read = crate::sampling::WindowRead::new(&plane, to_device, named.size);
                     if let (Some(sampling), Some(current_read)) = (plane.snapshot.clone(), read) {
@@ -200,25 +186,16 @@ impl TinySkiaRenderer {
                             (region.x0 + region.x1) as f32 * 0.5,
                             (region.y0 + region.y1) as f32 * 0.5,
                         );
-                        let logical = sampling.pixels.level_size(0);
-                        let level = crate::snapshot::mip_level_for_read(
+                        if let Some((mip, mip_bounds)) = sampling.resolve_mip_window(
+                            self,
                             &current_read.read,
+                            current_read.domain,
+                            current_read.grid,
+                            device_rect,
                             centre,
-                            logical,
-                        );
-                        if level > 0
-                            && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
-                                &current_read.read,
-                                device_rect,
-                                current_read.domain,
-                                current_read.grid,
-                                sampling.pixels.level_size(level),
-                                crate::snapshot::MIP_WINDOW_HALO,
-                            )
-                            && let Some(mip) =
-                                sampling.pixels.read_mip_window(self, level, mip_rect)
-                        {
-                            plane.bounds = plane.layer();
+                            plane.layer(),
+                        ) {
+                            plane.bounds = mip_bounds;
                             plane.window = None;
                             plane.sample_grid = None;
                             plane.mip_window = Some((mip.origin, mip.level_size));
@@ -257,29 +234,15 @@ impl TinySkiaRenderer {
                 {
                     continue;
                 }
-                if cache
-                    .get(root, scene, node, &versions[node_index], frame)
-                    .is_some()
-                {
+                if cache.get(root, scene, node, frame).is_some() {
                     continue;
                 }
-                let region = node
-                    .tiles
-                    .iter()
-                    .fold(None, |bounds, (tile, _)| {
-                        Some(bounds.map_or(*tile, |bounds: Tile| {
-                            Tile::new(
-                                bounds.x0.min(tile.x0),
-                                bounds.y0.min(tile.y0),
-                                bounds.x1.max(tile.x1),
-                                bounds.y1.max(tile.y1),
-                            )
-                        }))
-                    })
-                    .ok_or(ResolveError::InvalidPicture {
+                let region = glass.inputs.iter().copied().reduce(Tile::union).ok_or(
+                    ResolveError::InvalidPicture {
                         region: Tile::new(0, 0, 0, 0),
                         bytes: 0,
-                    })?;
+                    },
+                )?;
                 if matches!(
                     payload.backdrop,
                     crate::glass_graph::GlassBackdrop::Prepared(_)
@@ -402,7 +365,6 @@ impl TinySkiaRenderer {
                         root,
                         scene,
                         node,
-                        Arc::clone(&versions[node_index]),
                         soft::CachedPicture {
                             filtered: picture,
                             post: Vec::new(),
@@ -418,7 +380,12 @@ impl TinySkiaRenderer {
                 ) {
                     let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
                     let backdrop = soft::picture(region, &|_, _| Ok([0; 4]))?;
-                    let mirror = payload.mirror.then_some(pane);
+                    let mirror = payload
+                        .mirror
+                        .then(|| {
+                            crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
+                        })
+                        .transpose()?;
                     let filtered = soft::filter_region_at_mirror(
                         &backdrop,
                         &payload.frost,
@@ -431,7 +398,6 @@ impl TinySkiaRenderer {
                         root,
                         scene,
                         node,
-                        Arc::clone(&versions[node_index]),
                         soft::CachedPicture {
                             filtered,
                             post: Vec::new(),
@@ -480,14 +446,18 @@ impl TinySkiaRenderer {
                         &payload.frost,
                         named.filter_scale,
                         pane,
-                        payload.mirror,
+                        payload
+                            .mirror
+                            .then(|| {
+                                crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
+                            })
+                            .transpose()?,
                         named.lattice_shift,
                     )?;
                     cache.insert(
                         root,
                         scene,
                         node,
-                        Arc::clone(&versions[node_index]),
                         soft::CachedPicture {
                             filtered,
                             post: Vec::new(),
@@ -516,26 +486,25 @@ impl TinySkiaRenderer {
                     if glass.pieces.contains(&plane_idx) {
                         continue;
                     }
-                    let other =
-                        run.elements[plane_idx]
-                            .plane
-                            .glass
-                            .as_ref()
-                            .and_then(|glass| {
-                                scene
-                                    .glasses
-                                    .iter()
-                                    .position(|prepared| prepared.identity == glass.identity)
-                                    .map(|identity| soft::Glass {
-                                        identity,
-                                        opacity: match run.elements[plane_idx].plane.op {
-                                            crate::glass_graph::RunOp::Replace { opacity } => {
-                                                opacity.clamp(0.0, 1.0)
-                                            }
-                                            crate::glass_graph::RunOp::Over => 1.0,
-                                        },
-                                    })
-                            });
+                    let other = run.elements[plane_idx]
+                        .plane
+                        .glass
+                        .as_ref()
+                        .and_then(|glass| {
+                            scene
+                                .glasses
+                                .iter()
+                                .position(|prepared| prepared.identity == glass.identity)
+                                .map(|identity| soft::Glass {
+                                    identity,
+                                    opacity: match run.elements[plane_idx].plane.op {
+                                        crate::glass_graph::RunOp::Replace { opacity } => {
+                                            opacity.clamp(0.0, 1.0)
+                                        }
+                                        crate::glass_graph::RunOp::Over => 1.0,
+                                    },
+                                })
+                        });
                     active_planes.push(plane.clone());
                     active_glasses.push(other);
                     originals.push(Some(plane_idx));
@@ -588,9 +557,6 @@ impl TinySkiaRenderer {
                         .map(|picture| picture.filtered.sample(px, py).unwrap_or([0; 4]))
                 };
                 let destination = |px: i32, py: i32| {
-                    if prefix.authored_scope.is_some() {
-                        return [0; 4];
-                    }
                     let px = i64::from(px) - i64::from(prefix.grid.0);
                     let py = i64::from(py) - i64::from(prefix.grid.1);
                     if px < 0
@@ -629,26 +595,18 @@ impl TinySkiaRenderer {
                     &payload.frost,
                     source_scale,
                     pane,
-                    payload.mirror,
+                    payload
+                        .mirror
+                        .then(|| {
+                            crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
+                        })
+                        .transpose()?,
                     (0, 0),
                 )?;
-                if let Some((x, y)) = root_findings_point() {
-                    eprintln!(
-                        "RootFinding stage=initial slot={node_index} dense={} identity={:?} exclude={:?} children={:?} point=({x},{y}) prefix={:?} B={:?} F={:?} pane={pane:?}",
-                        node.glass,
-                        glass.identity,
-                        node.excluded,
-                        node.children,
-                        destination(x, y),
-                        backdrops.iter().find_map(|part| part.sample(x, y)),
-                        filtered.sample(x, y)
-                    );
-                }
                 cache.insert(
                     root,
                     scene,
                     node,
-                    Arc::clone(&versions[node_index]),
                     soft::CachedPicture {
                         filtered,
                         post: Vec::new(),
@@ -682,7 +640,7 @@ impl TinySkiaRenderer {
                         && !node.children.is_empty();
                 if is_nested_root {
                     if cache
-                        .get(root, scene, node, &versions[node_index], frame)
+                        .get(root, scene, node, frame)
                         .is_some_and(|picture| picture.stored.is_some())
                     {
                         continue;
@@ -710,26 +668,19 @@ impl TinySkiaRenderer {
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
-                    let filtered = crate::glass_graph::soft::filter_inputs(
+                    crate::glass_graph::soft::filter_inputs(
                         &backdrops,
                         &payload.frost,
                         filter_scales[node.glass],
                         pane,
-                        payload.mirror,
+                        payload
+                            .mirror
+                            .then(|| {
+                                crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
+                            })
+                            .transpose()?,
                         (0, 0),
-                    )?;
-                    if let Some((x, y)) = root_findings_point() {
-                        eprintln!(
-                            "RootFinding stage=grouped slot={node_index} dense={} identity={:?} exclude={:?} children={:?} point=({x},{y}) B={:?} F={:?} pane={pane:?}",
-                            node.glass,
-                            scene.glasses[node.glass].identity,
-                            node.excluded,
-                            node.children,
-                            backdrops.iter().find_map(|part| part.sample(x, y)),
-                            filtered.sample(x, y)
-                        );
-                    }
-                    filtered
+                    )?
                 } else {
                     cache
                         .picture(root, scene, node)
@@ -771,12 +722,7 @@ impl TinySkiaRenderer {
                     Vec::new(),
                 );
                 let post = match &payload.post_filter {
-                    Some(filter) => self.post_filter_soft_group(
-                        filter,
-                        &stored,
-                        to_device,
-                        self.core.scale_factor,
-                    )?,
+                    Some(filter) => self.post_filter_soft_group(filter, &stored, to_device)?,
                     None => Vec::new(),
                 };
                 stored.post = post.iter().map(|(_, cache)| cache.clone()).collect();
@@ -786,7 +732,6 @@ impl TinySkiaRenderer {
                         root,
                         scene,
                         node,
-                        Arc::clone(&versions[node_index]),
                         soft::CachedPicture {
                             filtered,
                             post: post_pictures,
@@ -940,127 +885,75 @@ impl TinySkiaRenderer {
         &mut self,
         token: u64,
         prefix: &[u8],
-        history: &crate::tape::ResolveHistory,
         physical: Size<u32>,
         scale_factor: f32,
         released_deferred: &mut bool,
-    ) -> crate::tape::ResolvedImages {
-        use crate::glass_graph::AuthoredRunScope;
-        use crate::tape::{ResolveHistory, ResolvedImages};
+    ) -> Vec<crate::tape::SegmentImage> {
+        use crate::glass_graph::Tile;
 
         let Some(mut deferred) = self.soft_segments.take(token) else {
             log::error!("software composition segment {token} has no retained run payload");
-            return ResolvedImages::default();
+            return Vec::new();
         };
         *released_deferred = true;
-        let first = deferred.authored_scope.and_then(AuthoredRunScope::first);
-        let (rgba, continued, destination) = match history {
-            ResolveHistory::Continued { scope, outside } => {
-                let owner = deferred
-                    .authored_scope
-                    .expect("checked scope itinerary")
-                    .root();
-                (
-                    Arc::clone(scope),
-                    Some(crate::glass_graph::SoftHistory {
-                        scope: owner,
-                        actual: Arc::from(prefix),
-                        outside: Arc::clone(outside),
-                    }),
-                    SoftGroupDestination::Continued(outside),
-                )
-            }
-            _ => (
-                Arc::from(prefix),
-                None,
-                if first.is_some() {
-                    SoftGroupDestination::Opening
-                } else {
-                    SoftGroupDestination::Actual
-                },
-            ),
+        let Ok(target) = Tile::from_grid([deferred.grid.0, deferred.grid.1], physical) else {
+            log::error!("software composition segment {token} lies outside the target lattice");
+            return Vec::new();
         };
-        self.soft_segments.prefix = Some(crate::glass_graph::SoftPrefix {
-            rgba,
-            authored_scope: first,
-            continued,
-            size: physical,
-            grid: deferred.grid,
-        });
+        // Copy only the part of the target the run's root backdrops read.
+        // If the scene cannot be prepared here, copy it all and let the
+        // resolve below report the failure.
+        let window = crate::glass_graph::prepare_run_scene(
+            &deferred.run,
+            deferred.to_device,
+            target,
+            |source| self.store.glass_source_scale(source),
+        )
+        .map_or(Some(target), |scene| {
+            crate::glass_graph::root_input_region(&deferred.run, &scene)
+        })
+        .and_then(|window| window.intersect(target));
+        self.soft_segments.prefix =
+            Some(soft_prefix_window(prefix, physical, deferred.grid, window));
         let resolved = crate::glass_graph::resolve_run(self, &mut deferred.run, deferred.to_device);
         self.soft_segments.prefix = None;
         match resolved {
-            Ok(_) => {
-                let raster = |prefix: &[u8], destination: SoftGroupDestination<'_>| {
-                    self.raster_resolved_frame(
-                        &deferred.run,
-                        deferred.to_device,
-                        deferred.scale,
-                        prefix,
-                        (physical, scale_factor),
-                        deferred.grid,
-                        destination,
-                    )
-                };
-                let actual = raster(prefix, destination);
-                let seed = matches!(history, ResolveHistory::Opening)
-                    .then(|| raster(&vec![0; prefix.len()], SoftGroupDestination::Actual));
-                ResolvedImages { actual, seed }
-            }
+            Ok(_) => self.raster_resolved_frame(
+                &deferred.run,
+                deferred.to_device,
+                prefix,
+                (physical, scale_factor),
+                deferred.grid,
+            ),
             Err(error) => {
                 log::error!("deferred software composition run not drawn: {error}");
-                ResolvedImages::default()
+                Vec::new()
             }
         }
     }
 
-    /// Resolves at the tape's existing native ordering boundaries. Ordinary Root
-    /// reads the actual prefix. An admitted later authored run reads independently
-    /// retained scope pixels and preserves the opening underlay in the exact store.
+    /// Resolves the held software runs at the tape's ordering boundaries,
+    /// each against the actual target prefix.
     pub(crate) fn finish_soft_segments(
         &mut self,
         physical: Size<u32>,
         scale_factor: f32,
         background: Color,
     ) {
-        use crate::tape::NativeReplay;
-
-        self.store.trace_entries("before-soft-resolve");
         let mut released_deferred = false;
         if self.soft_segments.is_empty() {
             self.inner.end_frame(scale_factor);
         } else {
             let mut inner = std::mem::take(&mut self.inner);
-            let itinerary = if self.soft_segments.may_replay_scope_history() {
-                inner.history_itinerary(|token| self.soft_segments.scope(token))
-            } else {
-                Vec::new()
-            };
-            let mut companion =
-                (!itinerary.is_empty()).then(|| self.store.pool.take(|| self.store.new_renderer()));
-            let replay = companion.as_mut().map(|renderer| NativeReplay {
-                itinerary: &itinerary,
-                renderer,
+            inner.end_frame_resolving(physical, scale_factor, background, |token, prefix| {
+                self.resolve_soft_segment(
+                    token,
+                    prefix,
+                    physical,
+                    scale_factor,
+                    &mut released_deferred,
+                )
             });
-            inner.end_frame_resolving_with_history(
-                physical,
-                scale_factor,
-                background,
-                replay,
-                |token, prefix, history| {
-                    self.resolve_soft_segment(
-                        token,
-                        prefix,
-                        &history,
-                        physical,
-                        scale_factor,
-                        &mut released_deferred,
-                    )
-                },
-            );
-            if let Some(companion) = companion {
-                self.store.pool.return_renderer(companion);
-            }
             self.inner = inner;
         }
         // Every software presentation, screenshot and nested recording ends
@@ -1071,7 +964,6 @@ impl TinySkiaRenderer {
         if released_deferred {
             self.store.retire_frozen();
         }
-        self.store.trace_entries("after-soft-resolve");
         debug_assert!(
             self.soft_segments.is_empty(),
             "every deferred software run has an ordering marker"
@@ -1205,8 +1097,7 @@ impl TinySkiaRenderer {
             for px in region.x0..region.x1 {
                 let x = i64::from(px) - i64::from(prefix.grid.0);
                 let y = i64::from(py) - i64::from(prefix.grid.1);
-                if prefix.authored_scope.is_some()
-                    || x < 0
+                if x < 0
                     || y < 0
                     || x >= i64::from(prefix.size.width)
                     || y >= i64::from(prefix.size.height)
@@ -1274,7 +1165,7 @@ impl TinySkiaRenderer {
 
         let missing_texture = std::cell::Cell::new(false);
         self.store.with_textures(&caches, |textures| {
-            crate::context::composite_over_rgba(
+            crate::context::composite_over(
                 &prepared,
                 &active_planes,
                 &groups,
@@ -1335,8 +1226,6 @@ impl TinySkiaRenderer {
                 &mut rgba,
                 Size::new(width, height),
                 (region.x0, region.y0),
-                None,
-                None,
             );
         });
         if missing_texture.get() {
@@ -1350,7 +1239,6 @@ impl TinySkiaRenderer {
         filter: &crate::glass_graph::GroupFilter,
         filtered: &crate::glass_graph::GlassPicture,
         to_device: Affine,
-        scale: f32,
     ) -> Result<
         Vec<(crate::glass_graph::soft::Picture, TextureCache)>,
         crate::glass_graph::ResolveError,
@@ -1358,7 +1246,7 @@ impl TinySkiaRenderer {
         filter
             .parts
             .iter()
-            .map(|part| self.post_filter_soft_part(filter, part, filtered, to_device, scale))
+            .map(|part| self.post_filter_soft_part(filter, part, filtered, to_device))
             .collect()
     }
 
@@ -1372,7 +1260,6 @@ impl TinySkiaRenderer {
         part: &crate::glass_graph::GroupFilterPart,
         filtered: &crate::glass_graph::GlassPicture,
         to_device: Affine,
-        scale: f32,
     ) -> Result<(crate::glass_graph::soft::Picture, TextureCache), crate::glass_graph::ResolveError>
     {
         use crate::glass_graph::{Group, GroupMode, GroupRole, ResolveError, Tile, soft};
@@ -1410,7 +1297,7 @@ impl TinySkiaRenderer {
             source_size.width as f32,
             source_size.height as f32,
         ));
-        let prepared = crate::context::prepare(&planes, to_store, scale, full)
+        let prepared = crate::context::prepare_with_options(&planes, to_store, full, None, None)
             .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
         let groups: Vec<Option<Group>> = (0..planes.len())
             .map(|plane| {
@@ -1504,7 +1391,7 @@ impl TinySkiaRenderer {
             if !part.streamed {
                 let mut rgba =
                     vec![0_u8; source_size.width as usize * source_size.height as usize * 4];
-                crate::context::composite_over_rgba(
+                crate::context::composite_over(
                     &prepared,
                     &planes,
                     &groups,
@@ -1512,13 +1399,11 @@ impl TinySkiaRenderer {
                     &mut rgba,
                     source_size,
                     (0, 0),
-                    None,
-                    None,
                 );
                 return soft::filter_job(&soft::Picture::new(region, rgba)?, job);
             }
 
-            let source = iced_animate::filter::chain::TexelRect::new(
+            let source = crate::effect::TexelRect::new(
                 0,
                 0,
                 i64::from(source_size.width),
@@ -1570,11 +1455,9 @@ impl TinySkiaRenderer {
         &self,
         run: &crate::glass_graph::Run,
         to_device: Affine,
-        _scale: f32,
         prefix: &[u8],
         target: (Size<u32>, f32),
         grid: (i32, i32),
-        destination: SoftGroupDestination<'_>,
     ) -> Vec<crate::tape::SegmentImage> {
         use crate::glass_graph::{GroupMode, GroupRole};
         use crate::resample::Kernel;
@@ -1592,7 +1475,10 @@ impl TinySkiaRenderer {
             Point::new(grid.0 as f32, grid.1 as f32),
             Size::new(physical.width as f32, physical.height as f32),
         );
-        let Some(shown) = to_device.bounds_of(run.clip).intersection(&full) else {
+        let Some(shown) = to_device
+            .map_bounds(run.clip)
+            .and_then(|clip| clip.intersection(&full))
+        else {
             return Vec::new();
         };
         let paintings: Vec<usize> = grouped.roles.iter().map(|role| role.painting).collect();
@@ -1674,13 +1560,8 @@ impl TinySkiaRenderer {
             })
             .collect();
         let mut rgba = prefix.to_vec();
-        let (outside, under) = match destination {
-            SoftGroupDestination::Actual => (None, None),
-            SoftGroupDestination::Opening => (None, Some(prefix)),
-            SoftGroupDestination::Continued(out) => (Some(out), None),
-        };
         self.store.with_textures(&caches, |textures| {
-            crate::context::composite_over_rgba(
+            crate::context::composite_over(
                 &prepared,
                 &planes,
                 &groups,
@@ -1741,8 +1622,6 @@ impl TinySkiaRenderer {
                 &mut rgba,
                 physical,
                 grid,
-                outside,
-                under,
             );
         });
 
@@ -1792,12 +1671,11 @@ impl TinySkiaRenderer {
         let current = self.core.transformations.current();
         let to_device = Affine::with_scale(self.core.scale_factor, self.core.scale_factor)
             * Affine::from(current);
-        let scale = self.core.scale_factor * current.scale_factor();
         // Only what the target shows is rasterised: see `bounded`.
         let Some(shown) = self
             .core
             .shown_device()
-            .and_then(|shown| to_device.bounds_of(clip).intersection(&shown))
+            .and_then(|shown| to_device.map_bounds(clip)?.intersection(&shown))
         else {
             return;
         };
@@ -1816,31 +1694,26 @@ impl TinySkiaRenderer {
                 else {
                     continue;
                 };
-                let projected = (iced_animate::transform::Homography::from(to_device)
+                let Some(raster) = (iced_animate::transform::Homography::from(to_device)
                     * plane.transform.flatten())
-                .bounds_of(plane.content);
-                let Some(raster) = projected.intersection(&shown) else {
+                .map_bounds(plane.content)
+                .and_then(|projected| projected.intersection(&shown)) else {
                     continue;
                 };
                 let centre = (
                     raster.x + raster.width * 0.5,
                     raster.y + raster.height * 0.5,
                 );
-                let logical = sampling.pixels.level_size(0);
-                let level =
-                    crate::snapshot::mip_level_for_read(&current_read.read, centre, logical);
-                if level > 0
-                    && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
-                        &current_read.read,
-                        raster,
-                        current_read.domain,
-                        current_read.grid,
-                        sampling.pixels.level_size(level),
-                        crate::snapshot::MIP_WINDOW_HALO,
-                    )
-                    && let Some(mip) = sampling.pixels.read_mip_window(self, level, mip_rect)
-                {
-                    plane.bounds = plane.layer();
+                if let Some((mip, mip_bounds)) = sampling.resolve_mip_window(
+                    self,
+                    &current_read.read,
+                    current_read.domain,
+                    current_read.grid,
+                    raster,
+                    centre,
+                    plane.layer(),
+                ) {
+                    plane.bounds = mip_bounds;
                     plane.window = None;
                     plane.sample_grid = None;
                     plane.mip_window = Some((mip.origin, mip.level_size));
@@ -1851,7 +1724,9 @@ impl TinySkiaRenderer {
         } else {
             planes
         };
-        let Some(prepared) = crate::context::prepare(planes, to_device, scale, shown) else {
+        let Some(prepared) =
+            crate::context::prepare_with_options(planes, to_device, shown, None, None)
+        else {
             return;
         };
         let raster = prepared.device;
@@ -1862,8 +1737,7 @@ impl TinySkiaRenderer {
         // tiles), but it remains one exact per-pixel operation: stream its
         // output in whole-device-pixel rectangles, with the complete run's
         // partition present for every rectangle. This is an allocation
-        // partition, never a run boundary or an evaluation cap (design
-        // v4 §3.1).
+        // partition, never a run boundary or an evaluation cap.
         let Some(back) = to_device.inverse() else {
             return;
         };
@@ -1892,10 +1766,9 @@ impl TinySkiaRenderer {
                 let rgba = self.store.rasterise_context(&part, planes);
                 let handle = image::Handle::from_rgba(width, height, rgba);
                 let device = Rectangle::new(part.device.position() + offset, part.device.size());
-                let drawn = back.bounds_of(device);
-                if !crate::geometry::is_finite(drawn) {
+                let Some(drawn) = back.map_bounds(device) else {
                     return;
-                }
+                };
                 let image = image::Image {
                     handle,
                     filter_method: image::FilterMethod::Nearest,
@@ -1913,7 +1786,7 @@ impl TinySkiaRenderer {
         }
     }
 
-    /// D93: stores the open run, if any, as one evaluation.
+    /// Stores the open run, if any, as one evaluation.
     pub(super) fn flush_run(&mut self) {
         // Stored under the layers and transformations opened since but not
         // yet handed to the backend (`before_openings`).
@@ -1924,8 +1797,8 @@ impl TinySkiaRenderer {
             ) {
                 // Its elements were accepted while drawing; a boundary met
                 // inside a scope that draws nothing (a measuring walk, say)
-                // still stores them (finish pass RUNSON: glass_reach G5, the
-                // source vanished).
+                // still stores them (otherwise the source would
+                // vanish).
                 renderer.core.primitives.push(true);
                 let to_device =
                     Affine::with_scale(renderer.core.scale_factor, renderer.core.scale_factor)
@@ -1933,13 +1806,12 @@ impl TinySkiaRenderer {
                 // Every composition run folds over the actual destination
                 // at its ordering boundary. Rendering an ordinary run over
                 // transparent and SourceOver-inserting it later would add a
-                // store and change D70/D71 rounding just as it does for
+                // store and an extra rounding, just as it would for
                 // glass. Freeze all accepted source versions now, before
                 // frame cleanup or a same-handle re-record can mutate them.
-                let authored_scope = renderer.core.run.take_scope(&run);
                 if run.elements.iter().any(|e| e.plane.glass.is_some()) {
                     renderer.store.mark_reader();
-                } else if authored_scope.is_none() {
+                } else {
                     if let Some(planes) = run.planes() {
                         renderer.draw_context_soft(&planes, run.clip);
                     }
@@ -1947,8 +1819,6 @@ impl TinySkiaRenderer {
                     return;
                 }
                 let clip = run.clip;
-                let scale = renderer.core.scale_factor
-                    * renderer.core.transformations.current().scale_factor();
                 if let Err(source) = renderer.freeze_run_sources(&mut run) {
                     log::error!(
                         "deferred software composition source {source:?} is unavailable at its \
@@ -1957,20 +1827,49 @@ impl TinySkiaRenderer {
                     let _ = renderer.core.primitives.pop();
                     return;
                 }
-                let token = renderer.soft_segments.push(
-                    run,
-                    to_device,
-                    scale,
-                    grid_of(renderer.core.grid),
-                    authored_scope,
-                );
-                renderer::Renderer::with_layer(renderer, clip, |renderer| {
+                let token =
                     renderer
-                        .drawing_for(NativePaint::Structural)
-                        .defer_segment(token);
+                        .soft_segments
+                        .push(run, to_device, grid_of(renderer.core.grid));
+                renderer::Renderer::with_layer(renderer, clip, |renderer| {
+                    renderer.drawing().defer_segment(token);
                 });
                 let _ = renderer.core.primitives.pop();
             }
         });
+    }
+}
+
+/// The window of a packed RGBA8 target (`size`, texel `(0, 0)` at `grid`)
+/// that a run reads, copied out; empty without one.
+fn soft_prefix_window(
+    target: &[u8],
+    size: Size<u32>,
+    grid: (i32, i32),
+    window: Option<crate::glass_graph::Tile>,
+) -> crate::glass_graph::SoftPrefix {
+    let whole = (grid, size);
+    let Some(window) = window else {
+        return crate::glass_graph::SoftPrefix {
+            rgba: Arc::from([]),
+            size: Size::new(0, 0),
+            grid,
+            target: whole,
+        };
+    };
+    let width = window.x0.abs_diff(window.x1) as usize;
+    let height = window.y0.abs_diff(window.y1) as usize;
+    let row = size.width as usize * 4;
+    let left = window.x0.abs_diff(grid.0) as usize * 4;
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        let start = (window.y0.abs_diff(grid.1) as usize + y) * row + left;
+        rgba.extend_from_slice(&target[start..start + width * 4]);
+    }
+    crate::glass_graph::SoftPrefix {
+        rgba: Arc::from(rgba),
+        size: Size::new(width as u32, height as u32),
+        grid: (window.x0, window.y0),
+        target: whole,
     }
 }

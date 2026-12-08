@@ -24,11 +24,8 @@
 #![cfg(feature = "tiny-skia")]
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
-use std::io::Write as _;
 use std::time::Duration;
 
-#[cfg(feature = "canvas")]
-use iced::Point;
 use iced::advanced::Renderer as _;
 use iced::advanced::clipboard;
 use iced::advanced::renderer;
@@ -37,7 +34,7 @@ use iced::time::Instant;
 use iced::widget::canvas;
 use iced::widget::space;
 use iced::widget::{container, scrollable};
-use iced::{Color, Event, Rectangle, Size, Vector, mouse, window};
+use iced::{Color, Event, Point, Rectangle, Size, Vector, mouse, window};
 #[cfg(feature = "wgpu")]
 use iced_animate::filter::DropShadow;
 use iced_animate::filter::{Filter, FilterList};
@@ -312,7 +309,6 @@ impl Window {
     }
 
     fn frame(&mut self, root: El<'_>) -> Vec<u8> {
-        let trace = std::env::var_os("LUMINATE_SNAPSHOT_TRACE_FRAMES").is_some();
         self.now += Duration::from_millis(16);
         let size = self.size;
         let physical = Size::new(
@@ -322,16 +318,8 @@ impl Window {
         let target = FrameTarget::new(physical, self.scale).expect("valid");
         self.renderer.begin_frame(target).expect("not recording");
         let cache = self.cache.take().expect("returned after every frame");
-        if trace {
-            println!("FRAME STEP build UI");
-            std::io::stdout().flush().expect("progress is writable");
-        }
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
             UserInterface::build(root, size, cache, &mut self.renderer);
-        if trace {
-            println!("FRAME STEP update UI");
-            std::io::stdout().flush().expect("progress is writable");
-        }
         let _ = ui.update(
             &[Event::Window(window::Event::RedrawRequested(self.now))],
             mouse::Cursor::Unavailable,
@@ -340,10 +328,6 @@ impl Window {
             &mut Vec::new(),
         );
         self.renderer.reset(Rectangle::with_size(size));
-        if trace {
-            println!("FRAME STEP draw UI");
-            std::io::stdout().flush().expect("progress is writable");
-        }
         ui.draw(
             &mut self.renderer,
             &iced::Theme::Light,
@@ -353,10 +337,6 @@ impl Window {
             mouse::Cursor::Unavailable,
         );
         self.cache = Some(ui.into_cache());
-        if trace {
-            println!("FRAME STEP screenshot");
-            std::io::stdout().flush().expect("progress is writable");
-        }
         self.renderer
             .screenshot_frame(target, Color::WHITE)
             .expect("drawn for its target")
@@ -370,27 +350,13 @@ fn run(
     scale: f32,
     edge: BackdropEdge,
 ) -> (Vec<Vec<u8>>, iced_texture_cache::testing::SnapshotStats) {
-    let trace_frames = std::env::var_os("LUMINATE_SNAPSHOT_TRACE_FRAMES").is_some();
-    let tiling_label = format!("{tiling:?}");
     snapshot_tiling(tiling);
     let caches = Caches::new();
     let mut window = Window::new(renderer(), scale);
     let mut shots = Vec::new();
     for frame in 0..FRAMES {
-        let started = Instant::now();
-        if trace_frames {
-            println!("FRAME START {tiling_label} {frame}");
-            std::io::stdout().flush().expect("progress is writable");
-        }
         invalidate(&caches, frame);
         shots.push(window.frame(scene(&caches, frame, edge)));
-        if trace_frames {
-            println!(
-                "FRAME DONE {tiling_label} {frame} in {:?}",
-                started.elapsed()
-            );
-            std::io::stdout().flush().expect("progress is writable");
-        }
     }
     let stats = iced_texture_cache::testing::snapshot_stats(&window.renderer);
     snapshot_tiling(SnapshotTiling::Auto);
@@ -405,58 +371,6 @@ fn differences(a: &[u8], b: &[u8]) -> (usize, u8) {
         .fold((0, 0), |(count, worst), (a, b)| {
             (count + 1, worst.max(a.abs_diff(*b)))
         })
-}
-
-/// The device pixels, at `scale`, within `by` of an edge of a pane's box
-/// (`readers`), and those over a box's interior more than `by` in.
-fn pane_rings(scale: f32, by: f32) -> (Vec<bool>, Vec<bool>) {
-    let (width, height) = (
-        (WINDOW.0 * scale).round() as usize,
-        (WINDOW.1 * scale).round() as usize,
-    );
-    let boxes = [
-        (AT.0, AT.1, WINDOW.0 - AT.0, WINDOW.1 - AT.1),
-        (AT.0 + 83.0, AT.1 + 83.0, 90.0, 90.0),
-    ];
-    let mut ring = vec![false; width * height];
-    let mut inside = vec![false; width * height];
-    for y in 0..height {
-        for x in 0..width {
-            let (px, py) = ((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale);
-            for (bx, by_, bw, bh) in boxes {
-                let distance = (px - bx).min(bx + bw - px).min(py - by_).min(by_ + bh - py);
-                if distance.abs() <= by {
-                    ring[y * width + x] = true;
-                } else if distance > by {
-                    inside[y * width + x] = true;
-                }
-            }
-        }
-    }
-    let inside = inside
-        .iter()
-        .zip(&ring)
-        .map(|(inside, ring)| *inside && !ring)
-        .collect();
-    (ring, inside)
-}
-
-/// The largest channel difference of `a` from `b` over the pixels `keep`
-/// selects.
-fn worst_over(a: &[u8], b: &[u8], keep: &[bool]) -> u8 {
-    a.chunks(4)
-        .zip(b.chunks(4))
-        .zip(keep)
-        .filter(|(_, keep)| **keep)
-        .map(|((a, b), _)| {
-            a.iter()
-                .zip(b)
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap_or(0)
-        })
-        .max()
-        .unwrap_or(0)
 }
 
 /// Copy-on-write against the full copy in the same tiles, tiles against
@@ -486,30 +400,10 @@ fn assert_equivalence(renderer: fn() -> Renderer) {
         READER_QUALITY.with(|cell| cell.set(quality));
         {
             let case = format!("{quality:?}, {edge:?}, scale {scale}");
-            if std::env::var("LUMINATE_SNAPSHOT_CASE").is_ok_and(|only| {
-                only.strip_prefix('=')
-                    .map_or_else(|| !case.contains(&only), |exact| case != exact)
-            }) {
-                continue;
-            }
-            println!("START {case}");
-            std::io::stdout().flush().expect("progress is writable");
-            let stage = Instant::now();
             let (cow_shots, cow_stats) = run(renderer, tiles(TILE, true), scale, edge);
-            println!("DONE {case}: copy-on-write in {:?}", stage.elapsed());
-            std::io::stdout().flush().expect("progress is writable");
-            let stage = Instant::now();
             let (full_shots, full_stats) = run(renderer, tiles(TILE, false), scale, edge);
-            println!("DONE {case}: full tiles in {:?}", stage.elapsed());
-            std::io::stdout().flush().expect("progress is writable");
-            let stage = Instant::now();
             let (other_shots, _) = run(renderer, tiles(200, false), scale, edge);
-            println!("DONE {case}: alternate tiles in {:?}", stage.elapsed());
-            std::io::stdout().flush().expect("progress is writable");
-            let stage = Instant::now();
-            let (whole_shots, whole_stats) = run(renderer, SnapshotTiling::Whole, scale, edge);
-            println!("DONE {case}: whole texture in {:?}", stage.elapsed());
-            std::io::stdout().flush().expect("progress is writable");
+            let (whole_shots, _) = run(renderer, SnapshotTiling::Whole, scale, edge);
             // The reader's quality is honoured (D43): in the pane's grid (the
             // tiles) a Catmull-Rom or a nearest (`Snap`) read is a bilinear
             // one where the snapshot lies on the device's texels (scales 1
@@ -526,11 +420,6 @@ fn assert_equivalence(renderer: fn() -> Renderer) {
                     ));
                 }
             }
-            let (ring, inside) = pane_rings(scale, 2.0);
-            println!(
-                "{case}: copy-on-write {cow_stats:?}; full copy {full_stats:?}; one texture \
-                 {whole_stats:?}"
-            );
             if cow_stats.reused == 0 || cow_stats.recorded >= full_stats.recorded {
                 failures.push(format!(
                     "{case}: copy-on-write kept {} tiles and recorded {} (full copy {}): it \
@@ -542,14 +431,6 @@ fn assert_equivalence(renderer: fn() -> Renderer) {
                 // Strict at every scale: where the snapshot in one texture
                 // lies off the device lattice (1.25) its glass read takes the
                 // canonical order (D56), which the tiles' grid read is.
-                let (a, b) = (&full_shots[frame], &whole_shots[frame]);
-                let (at_edges, within) = (worst_over(a, b, &ring), worst_over(a, b, &inside));
-                if at_edges > 0 || within > 0 {
-                    println!(
-                        "{case}, frame {frame}: tiles vs one texture: {at_edges} at the panes' \
-                         edges, {within} inside"
-                    );
-                }
                 let compared = [
                     ("copy-on-write vs full copy", &cow_shots, &full_shots, true),
                     ("tiles of 128 vs of 200", &full_shots, &other_shots, true),
@@ -557,9 +438,6 @@ fn assert_equivalence(renderer: fn() -> Renderer) {
                 ];
                 for (what, a, b, strict) in compared {
                     let (count, worst) = differences(&a[frame], &b[frame]);
-                    if count > 0 {
-                        println!("{case}, frame {frame}: {what}: {count} values, up to {worst}");
-                    }
                     if count > 0 && strict {
                         failures.push(format!(
                             "{case}, frame {frame}: {what}: {count} values differ (up to {worst})"
@@ -1016,26 +894,20 @@ fn assert_stock_primitives_hold_one_snapshot_lattice(renderer: fn() -> Renderer)
     assert_eq!(tiled_shots.len(), whole_shots.len(), "reader frame count");
     for (frame, (tiled, whole)) in tiled_shots.iter().zip(&whole_shots).enumerate() {
         let (count, worst) = differences(tiled, whole);
-        if count != 0 {
-            let index = tiled
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(whole.as_chunks::<4>().0.iter())
-                .position(|(a, b)| a != b)
-                .expect("different pixel");
-            let width = (WINDOW.0 * 1.25).round() as usize;
-            eprintln!(
-                "D42_FIRST_DIFF frame={frame} pixel=({},{}) tiled={:?} whole={:?}",
-                index % width,
-                index / width,
-                &tiled[index * 4..index * 4 + 4],
-                &whole[index * 4..index * 4 + 4]
-            );
-        }
+        let first = tiled
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(whole.as_chunks::<4>().0.iter())
+            .position(|(a, b)| a != b)
+            .map(|index| {
+                let width = (WINDOW.0 * 1.25).round() as usize;
+                (index % width, index / width)
+            });
+        // Exact: tiles and one texture read the same lattice.
         assert_eq!(
             count, 0,
-            "stock primitive reader frame {frame} differs in {count} values, by up to {worst}"
+            "stock primitive reader frame {frame} differs in {count} values, by up to {worst}, first at {first:?}"
         );
     }
 }
@@ -1586,15 +1458,11 @@ fn measure(renderer: fn() -> Renderer, label: &str) {
         values.sort_unstable();
         values[values.len() / 2]
     };
-    let side = std::env::var("LUMINATE_SNAPSHOT_MEASURE_SIDE")
-        .ok()
-        .and_then(|side| side.parse::<f32>().ok())
-        .filter(|side| side.is_finite() && *side > 0.0)
-        .unwrap_or(2048.0);
+    let side = 2048.0_f32;
     let caches: Vec<TextureCache> = (0..64).map(|_| TextureCache::new()).collect();
     let page = TextureCache::new();
     let tiles = |side, reuse| SnapshotTiling::Tiles { side, reuse };
-    let all_tilings = [
+    let tilings = [
         ("one texture", SnapshotTiling::Whole),
         ("tiles 256 full", tiles(256, false)),
         ("tiles 256 cow", tiles(256, true)),
@@ -1603,22 +1471,8 @@ fn measure(renderer: fn() -> Renderer, label: &str) {
         ("tiles 1024 full", tiles(1024, false)),
         ("tiles 1024 cow", tiles(1024, true)),
     ];
-    // The full matrix remains the durable benchmark. This bounded slice is
-    // for policy iteration: the two production candidates at the measured
-    // tile side, across sparse, medium and dense damage. It still measures
-    // complete frames (snapshot capture/replay plus reads/compositing), not
-    // merely the snapshot pass.
-    let short = std::env::var_os("LUMINATE_SNAPSHOT_MEASURE_SHORT").is_some();
-    let tilings: &[(&str, SnapshotTiling)] = if short {
-        &[
-            ("one texture", SnapshotTiling::Whole),
-            ("tiles 512 cow", tiles(512, true)),
-        ]
-    } else {
-        &all_tilings
-    };
     for changing in [1, 16, 64] {
-        for &(name, tiling) in tilings {
+        for &(name, tiling) in &tilings {
             snapshot_tiling(tiling);
             let mut window = Window::new(renderer(), 1.0);
             let started = Instant::now();
@@ -1647,39 +1501,37 @@ fn measure(renderer: fn() -> Renderer, label: &str) {
             snapshot_tiling(SnapshotTiling::Auto);
         }
     }
-    if short {
-        // Switching destroys storage sharing once, so time both directions
-        // explicitly instead of hiding that cost in steady averages. Three
-        // whole frames establish an adopted publication; two tiled frames
-        // distinguish conversion from steady COW; the final whole frame is
-        // the reverse conversion. The source change remains sparse.
-        let mut window = Window::new(renderer(), 1.0);
-        for frame in 0..3 {
-            snapshot_tiling(SnapshotTiling::Whole);
-            let _ = window.frame(policy_scene(&page, &caches, side, frame, 1));
-        }
-        let timed = |window: &mut Window, tiling, frame| {
-            snapshot_tiling(tiling);
-            let before = iced_texture_cache::testing::snapshot_stats(&window.renderer);
-            let started = Instant::now();
-            let _ = window.frame(policy_scene(&page, &caches, side, frame, 1));
-            let wall = started.elapsed();
-            let after = iced_texture_cache::testing::snapshot_stats(&window.renderer);
-            (
-                wall,
-                after.boundary_time.saturating_sub(before.boundary_time),
-            )
-        };
-        let to_tiles = timed(&mut window, tiles(512, true), 3);
-        let tiled_steady = timed(&mut window, tiles(512, true), 4);
-        let to_whole = timed(&mut window, SnapshotTiling::Whole, 5);
-        println!(
-            "MEASURE {label} {side:.0}px: switch whole→512-COW wall {:?}/boundary {:?}; tiled \
-             steady wall {:?}/boundary {:?}; 512-COW→whole wall {:?}/boundary {:?}",
-            to_tiles.0, to_tiles.1, tiled_steady.0, tiled_steady.1, to_whole.0, to_whole.1,
-        );
-        snapshot_tiling(SnapshotTiling::Auto);
+    // Switching destroys storage sharing once, so time both directions
+    // explicitly instead of hiding that cost in steady averages. Three
+    // whole frames establish an adopted publication; two tiled frames
+    // distinguish conversion from steady COW; the final whole frame is
+    // the reverse conversion. The source change remains sparse.
+    let mut window = Window::new(renderer(), 1.0);
+    for frame in 0..3 {
+        snapshot_tiling(SnapshotTiling::Whole);
+        let _ = window.frame(policy_scene(&page, &caches, side, frame, 1));
     }
+    let timed = |window: &mut Window, tiling, frame| {
+        snapshot_tiling(tiling);
+        let before = iced_texture_cache::testing::snapshot_stats(&window.renderer);
+        let started = Instant::now();
+        let _ = window.frame(policy_scene(&page, &caches, side, frame, 1));
+        let wall = started.elapsed();
+        let after = iced_texture_cache::testing::snapshot_stats(&window.renderer);
+        (
+            wall,
+            after.boundary_time.saturating_sub(before.boundary_time),
+        )
+    };
+    let to_tiles = timed(&mut window, tiles(512, true), 3);
+    let tiled_steady = timed(&mut window, tiles(512, true), 4);
+    let to_whole = timed(&mut window, SnapshotTiling::Whole, 5);
+    println!(
+        "MEASURE {label} {side:.0}px: switch whole→512-COW wall {:?}/boundary {:?}; tiled \
+         steady wall {:?}/boundary {:?}; 512-COW→whole wall {:?}/boundary {:?}",
+        to_tiles.0, to_tiles.1, tiled_steady.0, tiled_steady.1, to_whole.0, to_whole.1,
+    );
+    snapshot_tiling(SnapshotTiling::Auto);
 }
 
 #[test]
@@ -1826,34 +1678,6 @@ fn assert_adaptive_storage_layout(
         .zip(&whole)
         .map(|(automatic, whole)| differences(automatic, whole))
         .collect();
-    for (frame, (automatic, whole)) in automatic.iter().zip(&whole).enumerate() {
-        if output_differences[frame].0 == 0 {
-            continue;
-        }
-        let mut bounds = (u32::MAX, u32::MAX, 0, 0);
-        let mut first = None;
-        for (pixel, (automatic, whole)) in automatic
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(whole.as_chunks::<4>().0.iter())
-            .enumerate()
-        {
-            if automatic == whole {
-                continue;
-            }
-            let pixel = u32::try_from(pixel).expect("small screenshot");
-            let (x, y) = (pixel % WINDOW.0 as u32, pixel / WINDOW.0 as u32);
-            bounds = (
-                bounds.0.min(x),
-                bounds.1.min(y),
-                bounds.2.max(x + 1),
-                bounds.3.max(y + 1),
-            );
-            first.get_or_insert((x, y, automatic, whole));
-        }
-        eprintln!("adaptive frame {frame}: differing pixel bounds {bounds:?}, first {first:?}");
-    }
     assert_eq!(
         output_differences,
         vec![(0, 0); FRAMES],
@@ -1985,7 +1809,13 @@ fn assert_policy_placement(
 #[test]
 #[ignore = "release-sized exact D24 transition; run explicitly"]
 fn adaptive_storage_reverses_and_ignores_software_placement_only_boundaries() {
-    assert_policy_placement(headless_tiny_skia, 3072, 1, |_| SnapshotTiling::Auto);
+    // Only the explicit transitions: `Auto` no longer adapts to the change
+    // evidence (the evidence-driven layout policy was retired for a size
+    // rule, `snapshot_layout`), and a 3 076-texel snapshot is past
+    // `SNAPSHOT_WHOLE_MAX_SIDE`, so `Auto` takes it in the tiles the readers
+    // demand (one here), which is no whole-texture publication to compare
+    // texel for texel. Whole and tiles still must agree exactly across both
+    // switches and the placement-only boundaries.
     assert_policy_placement(headless_tiny_skia, 3072, 49, |frame| {
         if (4..21).contains(&frame) {
             SnapshotTiling::Tiles {
@@ -2244,6 +2074,12 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn high_ratio_minifying_reader_stays_under_4mib_and_matches_reference() {
         super::assert_high_ratio_minifying_reader_bounded(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn source_clip_minification_and_fractional_phase_never_bleed_exterior_colors() {
+        super::assert_source_clip_isolates_exterior(headless_wgpu);
     }
 }
 
@@ -3497,4 +3333,463 @@ fn assert_high_ratio_minifying_reader_bounded(renderer: fn() -> Renderer) {
 #[test]
 fn high_ratio_minifying_reader_stays_under_4mib_and_matches_reference() {
     assert_high_ratio_minifying_reader_bounded(headless_tiny_skia);
+}
+
+/// Round 5 Issue #1 reproducer: a named backdrop of a parent layer wrapping a
+/// nested tiled child layer with an offscreen blue patch at `y = 8000` must
+/// propagate snapshot-demanded rects to descendants during planning, keep the
+/// reader opaque blue across 6 consecutive frames (matching naming the child
+/// directly), and stop re-recording offscreen child tiles once settled.
+/// Covers tiled parent, plain/Live parent, and grouped (`opacity(FAINT)`) parent.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn named_backdrop_of_parent_keeps_offscreen_nested_tiled_child_visible() {
+    #[derive(Clone, Copy, Debug)]
+    enum ParentMode {
+        /// `64×20,000` tiled parent (`Strategy::Tiled`, `opacity(1.0)`).
+        Tiled,
+        /// `64×20,000` grouped tiled parent (`Strategy::Tiled`, `opacity(FAINT)`).
+        GroupedTiled,
+        /// `64×10,000` non-tiled (`Strategy::Texture`) parent wrapping a 2×-scaled
+        /// (`128×20,000`, `Strategy::Tiled`) nested child.
+        NonTiledTexture,
+        /// `64×10,000` non-tiled (`Strategy::Live` member inside an outer layer)
+        /// parent wrapping a 2×-scaled (`128×20,000`, `Strategy::Tiled`) nested child.
+        NonTiledLive,
+        /// Direct-child reference (`Backdrop::of(child)`).
+        DirectChild,
+    }
+
+    let _runs = CompositionRuns::new(true);
+    snapshot_tiling(SnapshotTiling::Auto);
+
+    for mode in [
+        ParentMode::DirectChild,
+        ParentMode::Tiled,
+        ParentMode::GroupedTiled,
+        ParentMode::NonTiledTexture,
+        ParentMode::NonTiledLive,
+    ] {
+        let outer_cache = TextureCache::new();
+        let parent_cache = TextureCache::new();
+        let child_cache = TextureCache::new();
+        let reader_cache = TextureCache::new();
+        let mut window = Window::with_size(headless_tiny_skia(), 1.0, Size::new(100.0, 80.0));
+
+        let make_scene = || -> El<'static> {
+            let scaled_child =
+                matches!(mode, ParentMode::NonTiledTexture | ParentMode::NonTiledLive);
+            let child_height = if scaled_child { 10_000.0 } else { 20_000.0 };
+            let patch_y = if scaled_child { 4_000.0 } else { 8_000.0 };
+            let mut child_layer = Layer::with_cache(
+                child_cache.clone(),
+                iced::widget::Stack::with_children(vec![
+                    block(64.0, child_height, rgb(20, 20, 20)),
+                    at(0.0, 0.0, block(64.0, 200.0, rgb(220, 40, 40))),
+                    at(0.0, patch_y, block(64.0, 200.0, rgb(30, 85, 235))),
+                ]),
+            );
+            if scaled_child {
+                child_layer = child_layer
+                    .transform(TransformList::new().scale(2.0, 2.0))
+                    .transform_origin(TransformOrigin::TOP_LEFT);
+            }
+            let child: El<'static> = child_layer.into();
+
+            let parent_widget: El<'static> = match mode {
+                ParentMode::Tiled | ParentMode::DirectChild => Layer::with_cache(
+                    parent_cache.clone(),
+                    iced::widget::Stack::with_children(vec![
+                        block(64.0, 20_000.0, Color::TRANSPARENT),
+                        child,
+                    ]),
+                )
+                .into(),
+                ParentMode::GroupedTiled => Layer::with_cache(
+                    parent_cache.clone(),
+                    iced::widget::Stack::with_children(vec![
+                        block(64.0, 20_000.0, Color::TRANSPARENT),
+                        child,
+                    ]),
+                )
+                .opacity(FAINT)
+                .into(),
+                ParentMode::NonTiledTexture => Layer::with_cache(
+                    parent_cache.clone(),
+                    iced::widget::Stack::with_children(vec![
+                        block(64.0, 10_000.0, Color::TRANSPARENT),
+                        child,
+                    ]),
+                )
+                .into(),
+                ParentMode::NonTiledLive => Layer::with_cache(
+                    outer_cache.clone(),
+                    Layer::with_cache(
+                        parent_cache.clone(),
+                        iced::widget::Stack::with_children(vec![
+                            block(64.0, 10_000.0, Color::TRANSPARENT),
+                            child,
+                        ]),
+                    ),
+                )
+                .into(),
+            };
+
+            let target_source = match mode {
+                ParentMode::DirectChild => child_cache.clone(),
+                ParentMode::Tiled
+                | ParentMode::GroupedTiled
+                | ParentMode::NonTiledTexture
+                | ParentMode::NonTiledLive => parent_cache.clone(),
+            };
+
+            let reader: El<'static> = at(
+                10.0,
+                10.0,
+                Layer::with_cache(reader_cache.clone(), block(20.0, 20.0, Color::TRANSPARENT))
+                    .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+                    .backdrop(
+                        Backdrop::of(target_source)
+                            .edge(BackdropEdge::Mirror)
+                            .mapping(iced_texture_cache::effect::Mapping::with_translation(
+                                Vector::new(0.0, -8_000.0),
+                            )),
+                    ),
+            );
+
+            iced::widget::Stack::with_children(vec![
+                unbounded(parent_widget),
+                block(100.0, 80.0, Color::WHITE),
+                reader,
+            ])
+            .into()
+        };
+
+        // Warm up frame 0 (plan/record) and frame 1 (publish snapshot).
+        let _ = window.frame(make_scene());
+        let _ = window.frame(make_scene());
+
+        for frame_idx in 0..6 {
+            let shot = window.frame(make_scene());
+            let px = pixel_at(&shot, 100, 20, 20);
+            assert!(
+                px[0] < 60 && px[1] < 120 && px[2] > 200 && px[3] > 240,
+                "mode={mode:?} frame={frame_idx}: reader must show opaque blue from nested child at y=8000, got {px:?}"
+            );
+        }
+
+        // Idle redraws must stop re-recording offscreen child tiles once settled.
+        let tile_records_before = iced_texture_cache::testing::tile_work().1;
+        let _ = window.frame(make_scene());
+        let _ = window.frame(make_scene());
+        assert_eq!(
+            iced_texture_cache::testing::tile_work().1,
+            tile_records_before,
+            "mode={mode:?}: idle redraws must not re-record offscreen child tiles once clean"
+        );
+    }
+}
+
+/// Round 5 Issue #2 reproducer: a nearly open Genie (`0.99`) on an `8×8` pane
+/// reading a `16×100,000` source (~6.4 MB, 196 snapshot parts, 98 native
+/// level-0 tiles > `MAX_TILES = 64`) must plan and record every native level-0
+/// tile so ALL 196 published parts have opaque pixels (0 transparent centers),
+/// render opaque blue past tile 64 across 6 consecutive frames, and settle
+/// cleanly with zero idle tile re-records.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn whole_source_warped_read_publishes_all_opaque_tiles_past_64_native_tiles() {
+    let _runs = CompositionRuns::new(true);
+    snapshot_tiling(SnapshotTiling::Auto);
+
+    let source_cache = TextureCache::new();
+    let reader_mid_cache = TextureCache::new();
+    let reader_far_cache = TextureCache::new();
+    let mut window = Window::with_size(headless_tiny_skia(), 1.0, Size::new(64.0, 64.0));
+
+    let make_scene = || -> El<'static> {
+        let tall_source: El<'static> = unbounded(
+            Layer::with_cache(
+                source_cache.clone(),
+                block(16.0, 100_000.0, rgb(35, 90, 230)),
+            )
+            .opacity(FAINT),
+        );
+
+        let reader_mid: El<'static> = at(
+            8.0,
+            8.0,
+            Layer::with_cache(
+                reader_mid_cache.clone(),
+                block(8.0, 8.0, Color::TRANSPARENT),
+            )
+            .genie(0.99, iced_texture_cache::GenieShape::default())
+            .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+            .backdrop(
+                Backdrop::of(source_cache.clone())
+                    .edge(BackdropEdge::Mirror)
+                    .mapping(iced_texture_cache::effect::Mapping::with_translation(
+                        Vector::new(0.0, -50_000.0),
+                    )),
+            ),
+        );
+
+        let reader_far: El<'static> = at(
+            32.0,
+            8.0,
+            Layer::with_cache(
+                reader_far_cache.clone(),
+                block(8.0, 8.0, Color::TRANSPARENT),
+            )
+            .genie(0.99, iced_texture_cache::GenieShape::default())
+            .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+            .backdrop(
+                Backdrop::of(source_cache.clone())
+                    .edge(BackdropEdge::Mirror)
+                    .mapping(iced_texture_cache::effect::Mapping::with_translation(
+                        Vector::new(0.0, -95_000.0),
+                    )),
+            ),
+        );
+
+        iced::widget::Stack::with_children(vec![
+            container(tall_source).width(64.0).height(64.0).into(),
+            block(64.0, 64.0, Color::WHITE),
+            reader_mid,
+            reader_far,
+        ])
+        .into()
+    };
+
+    let _ = window.frame(make_scene());
+    let _ = window.frame(make_scene());
+
+    // Every single one of the 196 published snapshot parts must have an opaque
+    // blue centre (zero transparent parts past tile 64!).
+    let parts = iced_texture_cache::testing::hold_snapshot(&window.renderer, &source_cache);
+    assert_eq!(
+        parts.len(),
+        196,
+        "16x100,000 source under 512-px snapshot tiling must publish all 196 parts, got {}",
+        parts.len()
+    );
+    let mut transparent_parts = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        let (size, bytes) = iced_texture_cache::testing::texture_bytes(&window.renderer, part.id())
+            .unwrap_or_else(|| panic!("part {idx} texture bytes missing"));
+        let cx = size.width / 2;
+        let cy = size.height / 2;
+        let at = ((cy * size.width + cx) * 4) as usize;
+        let px = [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]];
+        if px[3] < 240 {
+            transparent_parts += 1;
+        }
+        assert!(
+            px[0] < 60 && px[1] < 120 && px[2] > 200 && px[3] > 240,
+            "published snapshot part {idx}/{} has non-opaque-blue centre {px:?}",
+            parts.len()
+        );
+    }
+    assert_eq!(
+        transparent_parts, 0,
+        "expected 0 transparent published parts"
+    );
+
+    // Verify 6 consecutive frames render opaque blue at both y=50,000 and y=95,000.
+    for frame_idx in 0..6 {
+        let shot = window.frame(make_scene());
+        let px_mid = pixel_at(&shot, 64, 12, 12);
+        let px_far = pixel_at(&shot, 64, 36, 12);
+        assert!(
+            px_mid[0] < 60 && px_mid[1] < 120 && px_mid[2] > 200 && px_mid[3] > 240,
+            "frame {frame_idx}: warped reader at y=50,000 must render opaque blue, got {px_mid:?}"
+        );
+        assert!(
+            px_far[0] < 60 && px_far[1] < 120 && px_far[2] > 200 && px_far[3] > 240,
+            "frame {frame_idx}: warped reader at y=95,000 must render opaque blue, got {px_far:?}"
+        );
+    }
+
+    // Idle redraws must settle with zero tile re-records.
+    let tile_records_before = iced_texture_cache::testing::tile_work().1;
+    let _ = window.frame(make_scene());
+    let _ = window.frame(make_scene());
+    assert_eq!(
+        iced_texture_cache::testing::tile_work().1,
+        tile_records_before,
+        "idle redraws must not re-record tiles once all 196 parts are cleanly captured"
+    );
+}
+
+/// Round 5 Issue #3 reproducer: mapping a solid red `32×32` crop (both
+/// `2^level`-aligned `(16, 16)` and unaligned `(13, 17)`) into an `8×8`
+/// thumbnail (4× minification) — plus non-integer-phase 1:1 and 2:1 crops —
+/// must NEVER bleed exterior green/blue pixels into the crop and must produce
+/// identical pure red regardless of exterior colour on both `TinySkia` and WGPU.
+#[allow(clippy::too_many_lines)]
+fn assert_source_clip_isolates_exterior(renderer: fn() -> Renderer) {
+    use iced_animate::transform::{Affine, Homography};
+    use iced_texture_cache::effect::{Fit, FitAlign, Mapping};
+
+    let _runs = CompositionRuns::new(true);
+    snapshot_tiling(SnapshotTiling::Auto);
+
+    let green = rgb(0, 255, 0);
+    let blue = rgb(0, 0, 255);
+    let red = rgb(255, 0, 0);
+
+    // 1. 4x minification (32x32 crop -> 8x8 thumbnail): aligned (16, 16) and unaligned (13, 17).
+    for &(cx, cy) in &[(16.0_f32, 16.0_f32), (13.0, 17.0)] {
+        for quality in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
+            let run_with_exterior = |exterior: Color| -> Vec<u8> {
+                let source_cache = TextureCache::new();
+                let reader_cache = TextureCache::new();
+                let mut window = Window::with_size(renderer(), 1.0, Size::new(80.0, 80.0));
+                let src_clip = Rectangle::new(Point::new(cx, cy), Size::new(32.0, 32.0));
+                let dst_rect = Rectangle::new(Point::ORIGIN, Size::new(8.0, 8.0));
+                let mapping = Mapping::fit(src_clip, dst_rect, Fit::Fill, FitAlign::CENTER)
+                    .expect("valid fit mapping");
+                let make_scene = || -> El<'static> {
+                    let source: El<'static> = Layer::with_cache(
+                        source_cache.clone(),
+                        iced::widget::Stack::with_children(vec![
+                            block(64.0, 64.0, exterior),
+                            at(cx, cy, block(32.0, 32.0, red)),
+                        ]),
+                    )
+                    .opacity(FAINT)
+                    .into();
+                    let reader: El<'static> = at(
+                        10.0,
+                        10.0,
+                        Layer::with_cache(
+                            reader_cache.clone(),
+                            block(8.0, 8.0, Color::TRANSPARENT),
+                        )
+                        .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+                        .backdrop(
+                            Backdrop::of(source_cache.clone())
+                                .edge(BackdropEdge::Mirror)
+                                .mapping(mapping),
+                        )
+                        .filter_quality(quality),
+                    );
+                    iced::widget::Stack::with_children(vec![
+                        source,
+                        block(80.0, 80.0, Color::WHITE),
+                        reader,
+                    ])
+                    .into()
+                };
+                let _ = window.frame(make_scene());
+                window.frame(make_scene())
+            };
+
+            let shot_green = run_with_exterior(green);
+            let shot_blue = run_with_exterior(blue);
+            for y in 10..18 {
+                for x in 10..18 {
+                    let g = pixel_at(&shot_green, 80, x, y);
+                    let b = pixel_at(&shot_blue, 80, x, y);
+                    assert_eq!(
+                        g, b,
+                        "4x minified crop ({cx},{cy}) quality={quality:?} at ({x},{y}): exterior green vs blue differed: {g:?} vs {b:?}"
+                    );
+                    assert_eq!(
+                        g,
+                        [255, 0, 0, 255],
+                        "4x minified crop ({cx},{cy}) quality={quality:?} at ({x},{y}): expected pure red [255,0,0,255], got {g:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Non-integer-phase 1:1 and 2:1 crops at unaligned origin (13, 17).
+    for &(scale, pane_side) in &[(1.0_f32, 32.0_f32), (2.0_f32, 16.0_f32)] {
+        for quality in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
+            let run_with_exterior = |exterior: Color| -> Vec<u8> {
+                let source_cache = TextureCache::new();
+                let reader_cache = TextureCache::new();
+                let mut window = Window::with_size(renderer(), 1.0, Size::new(80.0, 80.0));
+                let src_clip = Rectangle::new(Point::new(13.0, 17.0), Size::new(32.0, 32.0));
+                // Shift by -0.25 source texels so the first pixel samples at 13.25
+                // (fractional phase right next to exterior texel 12).
+                let mapping = Mapping::new(Homography::from(
+                    Affine::with_translation(Vector::new(13.0 - 0.25, 17.0 - 0.25))
+                        * Affine::with_scale(scale, scale),
+                ))
+                .expect("invertible fractional-phase mapping")
+                .with_source_clip(src_clip);
+                let make_scene = || -> El<'static> {
+                    let source: El<'static> = Layer::with_cache(
+                        source_cache.clone(),
+                        iced::widget::Stack::with_children(vec![
+                            block(64.0, 64.0, exterior),
+                            at(13.0, 17.0, block(32.0, 32.0, red)),
+                        ]),
+                    )
+                    .opacity(FAINT)
+                    .into();
+                    let reader: El<'static> = at(
+                        10.0,
+                        10.0,
+                        Layer::with_cache(
+                            reader_cache.clone(),
+                            block(pane_side, pane_side, Color::TRANSPARENT),
+                        )
+                        .backdrop_filter(FilterList::new([Filter::Opacity(1.0)]))
+                        .backdrop(
+                            Backdrop::of(source_cache.clone())
+                                .edge(BackdropEdge::Mirror)
+                                .mapping(mapping),
+                        )
+                        .filter_quality(quality),
+                    );
+                    iced::widget::Stack::with_children(vec![
+                        source,
+                        block(80.0, 80.0, Color::WHITE),
+                        reader,
+                    ])
+                    .into()
+                };
+                let _ = window.frame(make_scene());
+                window.frame(make_scene())
+            };
+
+            let shot_green = run_with_exterior(green);
+            let shot_blue = run_with_exterior(blue);
+            let side = pane_side as usize;
+            // Check every interior pixel (skipping the 1-px AA polygon edge at x=10, y=10
+            // where the -0.25 shift places the geometric clip edge at 0.25 px inside the pane).
+            for y in 11..(10 + side - 1) {
+                for x in 11..(10 + side - 1) {
+                    let g = pixel_at(&shot_green, 80, x, y);
+                    let b = pixel_at(&shot_blue, 80, x, y);
+                    assert_eq!(
+                        g, b,
+                        "fractional-phase scale={scale} quality={quality:?} at ({x},{y}): exterior green vs blue differed: {g:?} vs {b:?}"
+                    );
+                    assert_eq!(
+                        g,
+                        [255, 0, 0, 255],
+                        "fractional-phase scale={scale} quality={quality:?} at ({x},{y}): expected pure red [255,0,0,255], got {g:?}"
+                    );
+                }
+            }
+            // Even on the clip border pixel (10, 10) where partial AA blends with
+            // white background, exterior green vs blue MUST NOT change a single channel!
+            let g_edge = pixel_at(&shot_green, 80, 10, 10);
+            let b_edge = pixel_at(&shot_blue, 80, 10, 10);
+            assert_eq!(
+                g_edge, b_edge,
+                "fractional-phase scale={scale} quality={quality:?} border (10,10): exterior green vs blue leaked: {g_edge:?} vs {b_edge:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn source_clip_minification_and_fractional_phase_never_bleed_exterior_colors() {
+    assert_source_clip_isolates_exterior(headless_tiny_skia);
 }

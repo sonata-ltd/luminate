@@ -8,19 +8,11 @@ use iced::time::Instant;
 use iced::{Length, Padding, Pixels};
 use iced_animate::testing::FrameClock;
 use iced_animate::{
-    Anim, AnimLength, Curve, Easing, Motion, MotionKey, Presence, SpringParams, Tier, key,
+    Anim, AnimLength, Curve, Motion, MotionKey, Presence, SpringParams, Tier, TimingFunction, key,
     motion_set,
 };
 
 const FAST: Curve = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)));
-
-fn linear(t: f32) -> f32 {
-    t
-}
-
-fn square(t: f32) -> f32 {
-    t * t
-}
 
 #[test]
 fn a_delayed_spring_holds_through_its_delay_and_then_moves_to_the_latest_target() {
@@ -29,7 +21,7 @@ fn a_delayed_spring_holds_through_its_delay_and_then_moves_to_the_latest_target(
     let delayed = FAST.delayed(Duration::from_millis(100));
     let _ = m.to(k, &delayed, 0.0_f32);
     let mut clock = FrameClock::new(&m);
-    let _ = clock.run(1); // starts the clock
+    let _ = clock.run(1);
 
     let first = m.to(k, &delayed, 100.0_f32);
     let _ = clock.run(3); // ~50 ms: still inside the delay
@@ -49,21 +41,23 @@ fn a_delayed_spring_holds_through_its_delay_and_then_moves_to_the_latest_target(
 }
 
 #[test]
-fn custom_easings_compare_by_function_pointer() {
+fn custom_timing_functions_compare_by_value() {
     let duration = Duration::from_millis(200);
+    let linear = || TimingFunction::CubicBezier(0.0, 0.0, 1.0, 1.0);
+    let square = || TimingFunction::CubicBezier(0.33, 0.0, 0.67, 0.33);
     assert_eq!(
-        Curve::ease(Easing::Custom(linear), duration).kind(),
-        Curve::ease(Easing::Custom(linear), duration).kind()
+        Curve::ease(linear(), duration).kind(),
+        Curve::ease(linear(), duration).kind()
     );
     assert_ne!(
-        Curve::ease(Easing::Custom(linear), duration).kind(),
-        Curve::ease(Easing::Custom(square), duration).kind()
+        Curve::ease(linear(), duration).kind(),
+        Curve::ease(square(), duration).kind()
     );
 
     // Same curve, same target: retargeting is a no-op, so the value keeps moving.
     let motion = Motion::new();
     let key = key!();
-    let curve = Curve::ease(Easing::Custom(linear), duration);
+    let curve = Curve::ease(linear(), duration);
     let _ = motion.to(key, &curve, 0.0_f32);
     let mut clock = FrameClock::new(&motion);
     let first = motion.to(key, &curve, 10.0_f32);
@@ -82,14 +76,14 @@ fn custom_easings_compare_by_function_pointer() {
 fn a_zero_duration_ease_settles_on_its_first_frame() {
     let m = Motion::new();
     let k = key!();
-    let instant = Curve::ease(Easing::Linear, Duration::ZERO);
+    let instant = Curve::ease(TimingFunction::Linear, Duration::ZERO);
     let _ = m.to(k, &instant, 0.0_f32);
     let mut clock = FrameClock::new(&m);
-    let _ = clock.run(1); // starts the clock
+    let _ = clock.run(1);
     let a = m.to(k, &instant, 10.0_f32);
-    // The engine was at rest, so the first frame after the retarget restarts
-    // the clock; the second is the first one with time to spend.
-    let _ = clock.run(2);
+    // Lands on its declaration, no frame needed (CSS `transition: none`).
+    assert_eq!(a.get(), 10.0);
+    let _ = clock.run(1);
     assert_eq!(a.get(), 10.0);
     assert!(!a.is_animating());
     assert!(!clock.run(1).animating, "nothing left to drive");
@@ -100,22 +94,19 @@ fn an_animation_started_after_an_idle_stretch_plays_in_full() {
     // Frames are drawn on demand, so an interface at rest draws none at all.
     // The click that starts an animation therefore arrives an arbitrarily
     // long time after the last frame, and that interval is not animation
-    // time: spending it would play the whole spring in one step.
+    // time: the first frame spends only the time since the click.
     let m = Motion::new();
     let k = key!();
-    let _ = m.to(k, FAST, 0.0_f32);
     let start = Instant::now();
+    iced_animate::testing::declare_at(&m, Some(start));
+    let _ = m.to(k, FAST, 0.0_f32);
     let _ = m.tick(start);
 
-    let a = m.to(k, FAST, 10.0_f32);
+    // The click, five idle seconds later; its frame 16 ms after it.
     let mut at = start + Duration::from_secs(5);
-    let _ = m.tick(at);
-    assert_eq!(
-        a.get(),
-        0.0,
-        "the frame that restarts the clock only starts it"
-    );
-
+    iced_animate::testing::declare_at(&m, Some(at));
+    let a = m.to(k, FAST, 10.0_f32);
+    iced_animate::testing::declare_at(&m, None);
     at += Duration::from_millis(16);
     let _ = m.tick(at);
     let first = a.get();
@@ -195,11 +186,10 @@ fn a_layout_track_stops_invalidating_once_settled() {
     let k = key!();
     let _ = m.to(k, FAST, 0.0_f32);
     let mut clock = FrameClock::new(&m);
-    let _ = clock.run(1); // starts the clock
+    let _ = clock.run(1);
     let a = m.to(k, FAST, 10.0_f32);
     a.mark_tier(Tier::Layout);
-    // One frame to restart the clock after the idle stretch, one to move.
-    let moving = clock.run(2);
+    let moving = clock.run(1);
     assert!(moving.animating && moving.layout_invalid);
     let _ = clock.run_until_settled();
     let settled = clock.run(1);

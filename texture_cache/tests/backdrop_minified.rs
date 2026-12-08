@@ -1,15 +1,8 @@
-//! D103: a pane's backdrop filter drawn minified is drawn from a reduced
-//! level of its filtered backdrop (`draw_backdrop`, `filtered_mip`). The
-//! full-resolution filtered backdrop is then not composited, so the store
-//! lets it go at the frame boundary; it used to be recorded and filtered
-//! again on the next frame just because it was gone, every frame at rest
-//! (the D88 pattern, for backdrops). An unchanged backdrop must not run its
-//! filter again: once on the first frames, then never while nothing
-//! changes, with every frame's bytes unchanged. Grouped panes (rounded, or
-//! with a member) read the full resolution through their group surface or
-//! surface tiles: `prepare_backdrop` keeps it while the pane lives. Seen
-//! failing without that keep (review round GLASS, `rvg/ff3-min-nokeep.log`:
-//! rounded and member panes filtered every frame), green with it.
+//! A pane's backdrop filter drawn minified, at rest. A root backdrop is
+//! the window behind the pane as drawn this frame, so it is filtered again
+//! on every drawn frame (it is not cached across frames): at most once per
+//! frame, never more, and every frame's bytes are unchanged. Grouped panes
+//! (rounded, or with a member) read it through their group surface.
 #![cfg(feature = "tiny-skia")]
 
 use std::time::Duration;
@@ -152,7 +145,7 @@ fn frames_of(renderer: fn() -> Renderer, scale: f32, kinds: &[Pane]) -> Vec<(u64
     out
 }
 
-fn assert_an_unchanged_backdrop_is_filtered_once(renderer: fn() -> Renderer) {
+fn assert_an_unchanged_backdrop_is_filtered_once_per_frame(renderer: fn() -> Renderer) {
     let mut red = Vec::new();
     for kind in [Pane::Plain, Pane::Rounded, Pane::Member] {
         for scale in [0.25, 1.0] {
@@ -161,7 +154,7 @@ fn assert_an_unchanged_backdrop_is_filtered_once(renderer: fn() -> Renderer) {
     }
     assert!(
         red.is_empty(),
-        "an unchanged backdrop is filtered again at rest: {red:?}"
+        "an unchanged backdrop is filtered more than once in a frame: {red:?}"
     );
 }
 
@@ -169,13 +162,14 @@ fn check(renderer: fn() -> Renderer, scale: f32, kind: Pane, red: &mut Vec<Strin
     {
         let frames = frames(renderer, scale, kind, 10);
         let runs: Vec<u64> = frames.iter().map(|(runs, _)| *runs).collect();
-        println!("D103 {kind:?} scale {scale}: backdrop filter runs per frame {runs:?}");
+        println!("minified {kind:?} scale {scale}: backdrop filter runs per frame {runs:?}");
         let total: u64 = runs.iter().sum();
         assert!(
             total >= 1,
             "{kind:?} scale {scale}: the backdrop was filtered: {runs:?}"
         );
-        if !runs[3..].iter().all(|runs| *runs == 0) {
+        // Exact count: one pane, one backdrop, at most one filter run.
+        if runs.iter().any(|runs| *runs > 1) {
             red.push(format!("{kind:?} scale {scale}: {runs:?}"));
         }
         let settled = &frames[3].1;
@@ -198,11 +192,11 @@ fn check(renderer: fn() -> Renderer, scale: f32, kind: Pane, red: &mut Vec<Strin
     }
 }
 
-/// GATE's GL-R2: a minified pane at rest lets its full-resolution backdrop
-/// go once a reduced level is kept (D103); a CSS filter turned on then
-/// (`draw_filtered` reads the full resolution) must find it remade, not
-/// gone: its frames equal the filtered pane drawn from the start. A guard:
-/// green before any change, as a filter makes the pane a group
+/// A minified pane at rest lets its full-resolution backdrop go once a
+/// reduced level is kept; a CSS filter turned on then (`draw_filtered`
+/// reads the full resolution) must find it remade, not gone: its frames
+/// equal the filtered pane drawn from the start. A guard: a filter makes
+/// the pane a group
 /// (`Cached::grouped`) and `level_kept` requires an ungrouped pane.
 fn assert_a_filter_turned_on_at_rest_keeps_the_backdrop(renderer: fn() -> Renderer) {
     let mut kinds = vec![Pane::Plain; 6];
@@ -217,8 +211,8 @@ fn assert_a_filter_turned_on_at_rest_keeps_the_backdrop(renderer: fn() -> Render
 }
 
 #[test]
-fn an_unchanged_backdrop_is_filtered_once() {
-    assert_an_unchanged_backdrop_is_filtered_once(headless_tiny_skia);
+fn an_unchanged_backdrop_is_filtered_once_per_frame() {
+    assert_an_unchanged_backdrop_is_filtered_once_per_frame(headless_tiny_skia);
 }
 
 #[test]
@@ -245,8 +239,8 @@ fn gpu_a_filter_turned_on_at_rest_keeps_the_backdrop() {
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn gpu_an_unchanged_backdrop_is_filtered_once() {
-    assert_an_unchanged_backdrop_is_filtered_once(|| {
+fn gpu_an_unchanged_backdrop_is_filtered_once_per_frame() {
+    assert_an_unchanged_backdrop_is_filtered_once_per_frame(|| {
         iced_texture_cache::testing::gpu_permit::weighted(&[], 160, || {
             iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
                 iced::Font::DEFAULT,

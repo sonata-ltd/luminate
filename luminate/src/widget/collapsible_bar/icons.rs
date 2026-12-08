@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use iced::advanced::svg;
 
-use crate::descriptor::Axis;
+use super::Axis;
 
 static LEFT: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(include_bytes!("assets/chevron-left.svg")));

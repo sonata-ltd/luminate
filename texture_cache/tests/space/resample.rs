@@ -1,7 +1,7 @@
 //! An independent `f64` reference for a composite: a texture read under a
 //! projective map, its quad's edge ramp, its rounded mask or a pane it is cut
 //! to, and the result drawn over a white page, in either backend's blending
-//! space (D62). Typed from the documented contract (`resample.rs`'s and
+//! space. Typed from the documented contract (`resample.rs`'s and
 //! `composite.wgsl`'s rustdoc: the kernels, their integer-phase fold and
 //! clamping, the one-device-pixel ramps measured through the map's Jacobian,
 //! the sample held to a premultiplied colour) and the CSS transform
@@ -394,10 +394,9 @@ pub(crate) struct Composite {
 }
 
 impl Composite {
-    /// D83 (composition runs, finish pass RUNSON): the one sample of the
-    /// composite at device pixel `(px, py)`, its centre mapped into the
-    /// texture (premultiplied, in `space`), whatever covers the pixel; `None`
-    /// behind the eye. Coverage is then the exact area (`coverage_reference`).
+    /// The one sample of the composite at device pixel `(px, py)`, its centre
+    /// mapped into the texture (premultiplied, in `space`), whatever covers
+    /// the pixel; `None` behind the eye. Coverage is then the exact area (`coverage_reference`).
     pub(crate) fn sample_at(&self, space: Space, px: u32, py: u32) -> Option<[f64; 4]> {
         let centre = (f64::from(px) + 0.5, f64::from(py) + 0.5);
         let (lx, ly, w) = apply(self.to_local, centre);
@@ -473,8 +472,12 @@ pub(crate) fn over_white(space: Space, colour: f64, alpha: f64, coverage: f64) -
 }
 
 /// Every pixel of an RGBA `shot` (`width` wide) against `expect`: the exact
-/// colour and coverage drawn there over white (`None`: nothing, so white).
-/// Returns the failures, at most `limit` described, and their count.
+/// colour and coverage drawn there over white (`None`: nothing, so white),
+/// stored either way: exactly in encoded bytes (tiny-skia, CPU arithmetic);
+/// in linear light (wgpu, `f32` against this `f64` model) within 2 levels
+/// more where the pixel is one whole texel, and 8 on an anti-aliased edge
+/// or a filtered mix of texels. Returns the failures, at most `limit`
+/// described, and their count.
 pub(crate) fn check(
     shot: &[u8],
     width: u32,
@@ -487,6 +490,13 @@ pub(crate) fn check(
     for y in 0..height {
         for x in 0..width {
             let at = ((y * width + x) * 4) as usize;
+            let slack = match (space, expect(x, y)) {
+                (Space::Encoded, _) | (Space::Linear, None) => 0,
+                (Space::Linear, Some((c, coverage))) => {
+                    let whole = coverage >= 1.0 && c.iter().all(|&v| v == 0.0 || v == 1.0);
+                    if whole { 2 } else { 8 }
+                }
+            };
             let want: [(u8, u8); 3] = match expect(x, y) {
                 None => [(255, 255); 3],
                 Some((c, coverage)) => {
@@ -494,7 +504,10 @@ pub(crate) fn check(
                 }
             };
             let got = &shot[at..at + 3];
-            if (0..3).any(|i| !(want[i].0..=want[i].1).contains(&got[i])) {
+            if (0..3).any(|i| {
+                !(want[i].0.saturating_sub(slack)..=want[i].1.saturating_add(slack))
+                    .contains(&got[i])
+            }) {
                 count += 1;
                 if first.len() < limit {
                     first.push(format!(

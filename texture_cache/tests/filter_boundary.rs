@@ -19,9 +19,10 @@
 
 mod space;
 
-use iced_animate::filter::{DropShadow, Filter, FilterList, Image, Plan, TexelRect};
+use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::values::Length;
 use iced_core::{Color, Degrees, Size, Vector};
+use iced_texture_cache::effect::{Image, Plan, TexelRect};
 use iced_texture_cache::testing::{filter_load_from_cache, filter_store_into_cache};
 
 /// Analytic `f64` reference for loading a wgpu `Rgba8UnormSrgb` cache texel
@@ -218,9 +219,6 @@ mod gpu {
                 }
             }
         }
-        eprintln!(
-            "boundary: {name}: worst={worst} LSB, {over} channels outside tolerance, first {first:?}"
-        );
         (over > 0).then(|| format!("{name}: {over} channels outside tolerance (worst {worst})"))
     }
 
@@ -233,12 +231,11 @@ mod gpu {
         let (source, size) = every_pair();
         let mut wrong = Vec::new();
         for (name, list) in plans() {
-            let plan = FilterList::new(list).plan(1.0);
+            let plan = Plan::new(&FilterList::new(list), 1.0);
             let got = gpu.run_bytes(&plan, &source, size, (0, 0), size, None);
             let want = model(&plan, &source, size);
             wrong.extend(compare(name, &got, &want, size.width, 2));
         }
-        eprintln!("boundary: adapter {}", gpu.adapter());
         assert!(wrong.is_empty(), "{}: {wrong:?}", gpu.adapter());
     }
 
@@ -262,7 +259,7 @@ mod gpu {
         }
         let mut wrong = Vec::new();
         for (name, list) in plans() {
-            let plan = FilterList::new(list).plan(1.0);
+            let plan = Plan::new(&FilterList::new(list), 1.0);
             let got = gpu.run_bytes(&plan, &source, size, (0, 0), size, None);
             let rect = TexelRect::new(0, 0, i64::from(size.width), i64::from(size.height));
             let mut input = Image::new(rect);
@@ -271,8 +268,6 @@ mod gpu {
                 input.set(x, y, std::array::from_fn(|c| f32::from(texel[c]) / 255.0));
             }
             let output = plan.run(&input, rect);
-            let mut opaque = 0;
-            let mut translucent = 0;
             for (i, got) in got.chunks(4).enumerate() {
                 let (x, y) = (i as i64 % 64, i as i64 / 64);
                 let software: [u8; 4] = output
@@ -288,13 +283,8 @@ mod gpu {
                     wrong.push(format!(
                         "{name} at ({x}, {y}): got={got:?} carried={carried:?} sw={software:?}"
                     ));
-                } else if software[3] == 255 {
-                    opaque += 1;
-                } else if software[3] > 0 {
-                    translucent += 1;
                 }
             }
-            eprintln!("boundary: {name}: {opaque} opaque, {translucent} translucent texels");
         }
         assert!(
             wrong.is_empty(),
@@ -327,7 +317,7 @@ mod gpu {
                 source[at..at + 4].copy_from_slice(&blocks[(x - 8) / 32]);
             }
         }
-        let plan = FilterList::new([Filter::Blur(Length::px(1.5))]).plan(1.0);
+        let plan = Plan::new(&FilterList::new([Filter::Blur(Length::px(1.5))]), 1.0);
         let mut current = source;
         let mut wanted = current.clone();
         let mut wrong = Vec::new();

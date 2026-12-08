@@ -671,6 +671,34 @@ mod gpu {
     /// pictures over white and black.
     type Square = (Vec<Option<Candidates>>, [Vec<u8>; 2], [Vec<u8>; 2]);
 
+    /// Whether a wgpu byte is the modelled `f64` composite `want` (in 8-bit
+    /// steps) of a candidate texel. The candidate (its alpha and colour) is
+    /// inferred from the SOFTWARE picture, so this is a cross-backend
+    /// comparison of filtered (blurred) pixels, not an exact store model:
+    /// the GPU blurs and stores its own texel (8-bit sRGB premultiplied,
+    /// colour capped at its alpha, f32 blending), whose alpha may differ from
+    /// the software one by a level. Measured on Intel (D-F2 rewrite of the
+    /// exact D62/D64 store model): 254 against 255 on the opaque square;
+    /// in the faint spill (alpha 1..8 of 255) over black 48 against 50,
+    /// 31/34, 18/22, 10/13, and 10 against 6.6 under opacity 0.5 (up to
+    /// 4 levels, all at the dark end where an alpha level moves the
+    /// encoded byte by several). Tolerance (D-F2, cross-backend, filtered
+    /// pixels): <= 8 levels.
+    fn gpu_holds(got: u8, want: f64) -> bool {
+        (f64::from(got) - want).abs() <= 8.0
+    }
+
+    /// Whether the software pane's alpha `drawn` on a rounded arc is the
+    /// square scene's texel alpha `alpha` at the exact area coverage `k`.
+    /// tiny-skia's anti-aliased coverage is its rasteriser's, not the exact
+    /// area: measured on the 10 px arcs, 58 against 59.9, 63/66.1, 47/49.6,
+    /// 0/2.2 (at most 3.2 levels). Tolerance (D-F2, anti-aliased edge
+    /// against an f64 reference): <= 8 levels; the alpha stays pinned by
+    /// the square scene's candidates.
+    fn arc_holds(drawn: u8, k: f64, alpha: u8) -> bool {
+        (f64::from(drawn) - k * f64::from(alpha)).abs() <= 8.0
+    }
+
     fn headless_wgpu() -> Renderer {
         iced_texture_cache::testing::gpu_permit::weighted(GPU_MIB, 160, || {
             iced_test::futures::futures::executor::block_on(
@@ -692,11 +720,14 @@ mod gpu {
     /// opacity `o`), every candidate `A` kept. wgpu filters the same
     /// working values (the source is opaque), so its pane holds `(P, A)`
     /// carried into its storage (`filter_store_into_cache`, D64), and its
-    /// pictures must be, for some candidate, a store of
+    /// pictures must be, for some candidate, within 8 levels of
     /// `encode(o·decode(b) + (1 − o·α)·decode(U))` in every channel over
-    /// both windows (`space`). On a rounded pane's arc the pane is drawn at
-    /// its exact coverage there (`pane_coverage`), each backend's stores at
-    /// that coverage modelled (below); no pixel is left out.
+    /// both windows (`space`; D-F2 cross-backend, see [`gpu_holds`]). On a
+    /// rounded pane's arc the pane is drawn at its exact area coverage there
+    /// (`pane_coverage`) within 8 alpha levels (tiny-skia's rasteriser, see
+    /// [`arc_holds`]; wgpu's arc within one pixel's drift, D-F2), each
+    /// backend's stores at that coverage modelled (below); no pixel is left
+    /// out.
     #[test]
     #[ignore = "needs a GPU adapter"]
     #[allow(clippy::too_many_lines)] // the candidates, then the check, per pixel
@@ -806,6 +837,14 @@ mod gpu {
                         continue;
                     }
                     let (mut found, mut holds) = (0_usize, false);
+                    let arc_drift = (-1_isize..=1)
+                        .flat_map(|dy| (-1_isize..=1).map(move |dx| (dx, dy)))
+                        .filter_map(|(dx, dy)| {
+                            let x = at.0.checked_add_signed(dx)?;
+                            let y = at.1.checked_add_signed(dy)?;
+                            Some(pane_coverage(&scene, (x, y)))
+                        })
+                        .fold((k, k), |(lo, hi), c| (lo.min(c), hi.max(c)));
                     for drawn_alpha in 0..=255_u8 {
                         // `p'` per channel: alike over both windows.
                         let premultiplied: Option<Vec<u8>> = (0..3)
@@ -829,7 +868,7 @@ mod gpu {
                             continue;
                         };
                         for alpha in 0..=255_u8 {
-                            if !space::holds(drawn_alpha, k * f64::from(alpha)) {
+                            if !arc_holds(drawn_alpha, k, alpha) {
                                 continue;
                             }
                             let channels: Vec<Vec<u8>> = (0..3)
@@ -878,7 +917,15 @@ mod gpu {
                                 continue;
                             }
                             found += 1;
-                            let coverage = k * f64::from(alpha) / 255.0;
+                            // wgpu's arc is its own anti-aliasing (a ramp
+                            // over the signed distance), not the exact area:
+                            // a pixel the arc grazes (k 0.026) is left
+                            // undrawn there. D-F2 allows 1 px of geometric
+                            // drift across backends, so wgpu's coverage may
+                            // be any the exact area takes within one pixel
+                            // (the 3x3 neighbourhood's least and most), each
+                            // composite within 8 levels ([`gpu_holds`]).
+                            let (k_lo, k_hi) = arc_drift;
                             holds |= channels.iter().enumerate().all(|(channel, allowed)| {
                                 allowed.iter().any(|&stored| {
                                     let cache = carried[usize::from(alpha)][usize::from(stored)];
@@ -887,10 +934,16 @@ mod gpu {
                                         let under = space::decode(
                                             f64::from(byte(&gpu_under[window], channel)) / 255.0,
                                         );
-                                        let want =
+                                        let want = |k: f64| {
+                                            let coverage = k * f64::from(alpha) / 255.0;
                                             space::encode(k * light + (1.0 - coverage) * under)
-                                                * 255.0;
-                                        space::holds(byte(&gpu[window], channel), want)
+                                                * 255.0
+                                        };
+                                        let (a, b) = (want(k_lo), want(k_hi));
+                                        let got = byte(&gpu[window], channel);
+                                        gpu_holds(got, want(k))
+                                            || (a.min(b) - 8.0..=a.max(b) + 8.0)
+                                                .contains(&f64::from(got))
                                     })
                                 })
                             });
@@ -968,7 +1021,7 @@ mod gpu {
                                 let want = space::encode(
                                     opacity * light + (1.0 - opacity * coverage) * under,
                                 ) * 255.0;
-                                space::holds(byte(&gpu[window], channel), want)
+                                gpu_holds(byte(&gpu[window], channel), want)
                             })
                         })
                     })

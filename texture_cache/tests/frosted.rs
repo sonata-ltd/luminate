@@ -228,7 +228,7 @@ fn gpu_distant_shadow_preserves_foreground() {
     check_distant_shadow(renderer);
 }
 
-/// D20: Frosted consumes the same source-owned frame-boundary version as a
+/// Frosted consumes the same source-owned frame-boundary version as a
 /// named Backdrop read. The first unavailable version is transparent, and a
 /// source repaint becomes visible only after the following boundary; the
 /// mutable live cache is never a fallback.
@@ -377,7 +377,7 @@ fn retained_frosted_keeps_the_slots_of_two_panes_that_trade_visibility() {
     assert_eq!(pixel(&right, 2, 1, 0), [255, 0, 0, 255]);
 }
 
-/// D20 draw order cannot choose a source version. The white cover prevents
+/// Draw order cannot choose a source version. The white cover prevents
 /// the source's own paint from determining the asserted pixel; a leading
 /// reader in the source-after case establishes demand before that source is
 /// recorded, and both orders still select only their boundary publication.
@@ -527,7 +527,7 @@ fn direct_frosted_draw_filters_through_the_unified_graph() {
 }
 
 /// A named read is the selected source, not whatever the target accumulated
-/// before the pane. This distinguishes D19/D20's source snapshot from an
+/// before the pane. This distinguishes the source's boundary snapshot from an
 /// implicit root backdrop even when both occupy precisely the same pixel.
 #[test]
 fn composition_run_named_glass_ignores_unrelated_target_prefix() {
@@ -716,7 +716,8 @@ fn composition_run_post_filter_keeps_reader_replace_and_spill_over() {
 
 /// A later glass node reads the earlier node's authored post-C G, not its
 /// P or pre-filter C, and does not rerun that filter on a settled frame.
-/// This is the smallest public D109 dependency that distinguishes the
+/// This is the smallest public glass-behind-glass dependency that
+/// distinguishes the
 /// persistent nested F/G route from the legacy `P over F` adapter.
 #[test]
 fn composition_run_nested_glass_reads_retained_child_g_once() {
@@ -768,11 +769,11 @@ fn composition_run_nested_glass_reads_retained_child_g_once() {
 }
 
 /// Two intersecting glass planes reverse their depth order across the
-/// screen, so each is behind the other somewhere and D109 evaluates a real
-/// cycle. Each exclusion-keyed backdrop omits that glass's own P (D113),
-/// while retaining the other plane exactly once.
+/// screen, so each is behind the other somewhere: a cycle. It is broken by
+/// painting order: the earlier-painted (red) plane's backdrop leaves the
+/// green plane out; the green plane's backdrop holds red, filtered.
 #[test]
-fn composition_run_crossing_glass_cycle_excludes_each_own_picture() {
+fn composition_run_crossing_glass_cycle_is_broken_by_painting_order() {
     use iced::Degrees;
     use iced_texture_cache::transform::TransformList;
     use iced_texture_cache::transform::scene::TransformStyle;
@@ -813,15 +814,14 @@ fn composition_run_crossing_glass_cycle_excludes_each_own_picture() {
     let actual = harness.frame(scene());
     let left = pixel(&actual, 8, 2, 0);
     let right = pixel(&actual, 8, 5, 0);
-    // Each group has opacity 1/2. With green behind red, F_red is the green
-    // group result [0,64,191], so the red group source is
-    // 1/2·([128,0,0]+1/2·F) and its keep is 1/2 of the original blue S:
-    // The current target S already contains that green group. Interpolating
-    // red C with the current S therefore gives [64,48,143]. Reversing depth
-    // gives [48,64,143]. Accept either orientation: the transform convention
-    // chooses which side is nearer, while the two exact values prove the
-    // cycle and own-P exclusion.
-    let expected = [[64, 48, 143, 255], [48, 64, 143, 255]];
+    // Each group has opacity 1/2 and replaces: k·(P over F) + (1 − k)·S.
+    // Where green is in front: red over blue gives [64,0,191]; F_green
+    // holds that, so green gives [48,64,143]. Where red is in front: green
+    // over blue gives [0,64,191]; F_red leaves green out (the cycle is
+    // broken there) and is blue, so red gives [64,32,159]. Which side is
+    // nearer depends on the transform convention: accept either. Exact:
+    // software CPU arithmetic.
+    let expected = [[48, 64, 143, 255], [64, 32, 159, 255]];
     assert!(
         expected.contains(&left),
         "unexpected left cycle byte {left:?}"
@@ -870,13 +870,17 @@ fn composition_run_context_post_filter_keeps_transparent_reader_replace() {
         (Color::BLACK, [0, 0, 0, 255]),
         (Color::TRANSPARENT, [0; 4]),
     ] {
-        // G is zero and full Reader coverage retains exactly half the
-        // opaque blue scope. Compositing that unquantized premultiplied
-        // result over the outside clear contributes half O. Quantise
-        // each channel once, including the exact half-byte ties.
+        // G is zero and full Reader coverage keeps exactly half of what
+        // lies under the pane: the opaque blue (the clear is under it and
+        // in the backdrop too). The target holds that, premultiplied and
+        // quantised (127.5 rounds to 128); the harness then composites it
+        // over `background`, which adds 127/255 of `outside`. Exact:
+        // software CPU arithmetic.
+        let kept: [u8; 4] =
+            blue.map(|channel| u8::try_from(u16::from(channel).div_ceil(2)).unwrap());
         let expected: [u8; 4] = std::array::from_fn(|channel| {
-            let steps = u16::from(blue[channel]) + u16::from(outside[channel]);
-            u8::try_from(steps.div_ceil(2)).unwrap()
+            let under = u16::from(outside[channel]) * u16::from(255 - kept[3]) / 255;
+            u8::try_from(u16::from(kept[channel]) + under).unwrap()
         });
         assert_eq!(harness.frame_over(scene(), background), expected);
     }
@@ -939,9 +943,9 @@ fn composition_run_context_first_named_frame_is_logical_transparent_glass() {
     assert_eq!(actual, expected);
 }
 
-/// D4: a backdrop-only layer is still one logical Reader/P operation even
-/// though no CSS grouping property is set on it. Composition runs must not
-/// leave this case in `prepare_backdrop`, whose historical single B texture
+/// Complete rendering: a backdrop-only layer is still one logical Reader/P
+/// operation even though no CSS grouping property is set on it. Composition
+/// runs must not draw this case through a single backdrop texture, which
 /// refuses when the pane is wider than the backend limit.
 #[test]
 fn composition_run_plain_backdrop_past_limit_uses_bounded_reader() {
@@ -1001,7 +1005,7 @@ fn composition_run_plain_backdrop_past_limit_uses_bounded_reader() {
     assert_eq!(actual, expected);
 }
 
-/// D4: partitioning a grouped P surface into storage tiles does not split
+/// Partitioning a grouped P surface into storage tiles does not split
 /// the logical Reader/P operation or apply group opacity once per tile.
 /// Reversing storage policy alone must preserve every final byte.
 #[test]
@@ -1097,7 +1101,7 @@ fn composition_run_tiled_post_filter_matches_one_texture_across_seam() {
     assert_eq!(tiled.frame(scene()), expected);
 }
 
-/// D4: neither C nor G has to fit one backend texture. The same canonical
+/// Neither C nor G has to fit one backend texture. The same canonical
 /// P windows feed bounded filter jobs whose G windows remain one logical
 /// output: the seam, G-only spill and group opacity are byte-identical to a
 /// fitting whole-image execution.
@@ -1168,7 +1172,7 @@ fn composition_run_oversized_post_filter_streams_c_and_g() {
     assert_eq!(actual, expected);
 }
 
-/// D4: the mathematical read window of one output texel may be wider than
+/// The mathematical read window of one output texel may be wider than
 /// the backend texture limit even though the actual C support it intersects
 /// is small. Planning must clip the read to that finite source support and
 /// stream bounded G windows; rejecting the raw filter reach (or drawing P
@@ -1272,7 +1276,7 @@ impl Drop for RestoreD4Limits {
     }
 }
 
-/// D4 partition invariance: choosing surface windows may only change
+/// Partition invariance: choosing surface windows may only change
 /// storage, never whether a member's painted overflow contributes to C/G.
 #[test]
 fn composition_run_overflow_is_identical_whole_and_surface_windows() {
@@ -1294,7 +1298,7 @@ fn composition_run_overflow_is_identical_whole_and_surface_windows() {
     assert_eq!(actual, expected);
 }
 
-/// D4's second reach boundary: the finite C support itself is wider than a
+/// The second reach boundary: the finite C support itself is wider than a
 /// backend texture and one bounded G window reads across it. The software
 /// adapter must evaluate C through its immutable P windows; assembling C as
 /// one hidden pixmap or drawing P unfiltered is not an allowed fallback.
@@ -1331,10 +1335,10 @@ fn composition_run_actual_c_past_limit_uses_streamed_executor() {
     assert_eq!(actual, expected);
 }
 
-/// D4's ordinary filtered-layer route uses the same finite-support rule as
+/// The ordinary filtered-layer route uses the same finite-support rule as
 /// post-C glass. A raw kernel reach wider than the device limit does not
-/// justify the historical logged-unfiltered fallback when the real source
-/// intersection is one texel.
+/// justify drawing the layer unfiltered when the real source intersection
+/// is one texel.
 #[test]
 fn flat_filter_extreme_reach_reads_bounded_source() {
     struct RestoreLimit {
@@ -1381,10 +1385,10 @@ fn flat_filter_extreme_reach_reads_bounded_source() {
     assert_eq!(actual, expected);
 }
 
-/// D4: unlike `flat_filter_extreme_reach_reads_bounded_source`, the finite
+/// Unlike `flat_filter_extreme_reach_reads_bounded_source`, the finite
 /// source intersection itself is wider than the backend limit for one output
-/// texel. The ordinary filtered-layer path must stream that C window; its old
-/// side-one refusal drew the layer unfiltered.
+/// texel. The ordinary filtered-layer path must stream that C window, not
+/// draw the layer unfiltered.
 #[test]
 fn flat_filter_finite_source_past_limit_streams_instead_of_refusing() {
     struct RestoreLimit {
@@ -1560,7 +1564,7 @@ fn composition_run_grouped_named_matches_canonical_without_old_filter() {
     let actual_second = run.frame(scene(&source));
     assert_eq!(actual_first, expected_first);
     assert_eq!(actual_second, expected_second);
-    // D19's first cross-scene read has transparent B. P=half-blue at group
+    // The first cross-scene read has transparent B. P=half-blue at group
     // opacity 1/2 over the unrelated opaque-green target is [0,191,64].
     assert_eq!(actual_first, [0, 191, 64, 255]);
     // On frame two the completed selected red source is B. P over B makes
@@ -1672,7 +1676,7 @@ fn grouped_run_freezes_each_picture_version_before_deferred_handover() {
 /// the test vacuous rather than failing. Wrapping the base in a sized
 /// `container` gives the stack a 60x60 first child while leaving the square
 /// at 40x40, so the 50x50 pane genuinely spills past the edge and there are
-/// blurred pixels to measure. Task 9 hit this; it is not hypothetical.
+/// blurred pixels to measure.
 fn glass_over_square(source: &TextureCache, radius: f32) -> El<'_> {
     stack![
         container(Layer::with_cache(
@@ -2201,4 +2205,97 @@ fn composition_run_distant_shadow_chains_and_overlapping_tiles_are_exact() {
         actual_overlap, expected_overlap,
         "overlapping tiled source+shadow must have no double-compositing seam"
     );
+}
+
+fn check_frosted_source_clip_minification(make_renderer: impl Fn() -> Renderer) {
+    use iced_texture_cache::effect::{Fit, FitAlign, Mapping};
+
+    let _runs = CompositionRuns::enabled();
+    let green = Color::from_rgb8(0, 255, 0);
+    let blue = Color::from_rgb8(0, 0, 255);
+    let window = Size::new(80.0, 80.0);
+
+    for &(cx, cy) in &[(16.0_f32, 16.0_f32), (13.0, 17.0)] {
+        let render_with_exterior = |exterior: Color| -> Vec<u8> {
+            let source = TextureCache::new();
+            let src_clip = Rectangle::new(iced::Point::new(cx, cy), Size::new(32.0, 32.0));
+            let dst_rect = Rectangle::new(iced::Point::ORIGIN, Size::new(8.0, 8.0));
+            let mapping =
+                Mapping::fit(src_clip, dst_rect, Fit::Fill, FitAlign::CENTER).expect("fit mapping");
+            let scene = || {
+                let patch =
+                    container(shape().width(32.0).height(32.0).fill(RED)).padding(iced::Padding {
+                        top: cy,
+                        left: cx,
+                        right: 0.0,
+                        bottom: 0.0,
+                    });
+                let src = Layer::with_cache(
+                    source.clone(),
+                    stack![shape().width(64.0).height(64.0).fill(exterior), patch],
+                );
+                let pane = container(
+                    frosted(source.clone())
+                        .filter(Filter::Opacity(1.0))
+                        .mapping(mapping)
+                        .width(8.0)
+                        .height(8.0),
+                )
+                .padding(iced::Padding {
+                    top: 10.0,
+                    left: 10.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                });
+                stack![
+                    src,
+                    shape().width(80.0).height(80.0).fill(Color::WHITE),
+                    pane
+                ]
+            };
+            let mut harness = Harness::with_renderer(window, make_renderer());
+            let _ = harness.frame(scene());
+            harness.frame(scene())
+        };
+
+        let shot_green = render_with_exterior(green);
+        let shot_blue = render_with_exterior(blue);
+        for y in 10..18 {
+            for x in 10..18 {
+                let g = pixel(&shot_green, 80, x, y);
+                let b = pixel(&shot_blue, 80, x, y);
+                assert_eq!(
+                    g, b,
+                    "frosted 4x minified crop ({cx},{cy}) at ({x},{y}) differed between green & blue exterior: {g:?} vs {b:?}"
+                );
+                assert_eq!(
+                    g,
+                    [255, 0, 0, 255],
+                    "frosted 4x minified crop ({cx},{cy}) at ({x},{y}) must be pure red [255,0,0,255], got {g:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Round 5 Issue #3 reproducer via `frosted()` widget: mapping a solid red
+/// `32×32` crop (aligned `(16, 16)` and unaligned `(13, 17)`) into an `8×8`
+/// thumbnail must isolate exterior green/blue pixels completely.
+#[test]
+fn frosted_source_clip_minification_isolates_exterior_colors() {
+    check_frosted_source_clip_minification(headless_tiny_skia);
+}
+
+#[cfg(feature = "wgpu")]
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn gpu_frosted_source_clip_minification_isolates_exterior_colors() {
+    check_frosted_source_clip_minification(|| {
+        iced_test::futures::futures::executor::block_on(<Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("wgpu"),
+        ))
+        .expect("a GPU adapter is available")
+    });
 }

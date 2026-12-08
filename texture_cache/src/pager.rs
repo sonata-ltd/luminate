@@ -963,8 +963,13 @@ mod tests {
     /// returns the messages produced.
     fn switch_then_click(motion: Option<&Motion>, frames: u64) -> Vec<Message> {
         let size = Size::new(300.0, 200.0);
-        let mut harness = Harness::new(size, two_pages(motion, 0)).rebuild(two_pages(motion, 1));
+        // The switch is declared at `start`, so the frames below are the
+        // first 16 ms steps of the slide whatever the build costs.
         let start = Instant::now();
+        if let Some(motion) = motion {
+            iced_animate::testing::declare_at(motion, Some(start));
+        }
+        let mut harness = Harness::new(size, two_pages(motion, 0)).rebuild(two_pages(motion, 1));
         for frame in 1..=frames {
             harness.redraw(start + Duration::from_millis(16 * frame));
         }
@@ -988,10 +993,10 @@ mod tests {
     #[test]
     fn mid_slide_the_outgoing_page_is_still_where_it_is_drawn() {
         let motion = Motion::new();
-        // Two frames in, page 0 has moved only a few pixels: its button is
-        // still under the cursor and gets the click. Hit-testing follows the
+        // One frame (16 ms) in, page 0 has moved only a few pixels: its
+        // button is still under the cursor and gets the click. Hit-testing follows the
         // drawn position.
-        assert_eq!(switch_then_click(Some(&motion), 2), vec![Message::A]);
+        assert_eq!(switch_then_click(Some(&motion), 1), vec![Message::A]);
     }
 
     type TestPager<'a> = Pager<'a, (), Theme, crate::Renderer>;
@@ -1071,10 +1076,11 @@ mod tests {
             Pager::new(pages(2)).current(current).motion(motion.clone())
         };
 
+        let start = Instant::now();
+        iced_animate::testing::declare_at(&motion, Some(start));
         let mut tree = tree_of(&build(0));
         build(1).diff(&mut tree);
 
-        let start = Instant::now();
         let _ = motion.tick(start);
         for frame in 1..=200 {
             let _ = motion.tick(start + Duration::from_millis(16 * frame));
@@ -1088,10 +1094,10 @@ mod tests {
             motion.collect();
         }
 
-        // Switching again must still slide rather than jump.
+        // Switching again must still slide rather than jump. Declared at
+        // frame 201, so frames 202 and 203 are 16 and 32 ms into it.
+        iced_animate::testing::declare_at(&motion, Some(start + Duration::from_millis(16 * 201)));
         build(0).diff(&mut tree);
-        // The engine has been at rest, so the first frame after the switch
-        // restarts its clock; the one after it is the first to move.
         let _ = motion.tick(start + Duration::from_millis(16 * 202));
         let _ = motion.tick(start + Duration::from_millis(16 * 203));
         let position = state(&tree).position();

@@ -267,7 +267,6 @@ mod tests {
         plane.glass = Some(crate::glass_graph::GlassPlane {
             identity: cache.id(),
             root: root.id(),
-            authored_scope: None,
             backdrop: GlassBackdrop::Named(crate::node::NamedGlassSource {
                 source: cache.id(),
                 cache: cache.clone(),
@@ -282,6 +281,7 @@ mod tests {
                 sample_family: 0,
                 sample_owned: None,
                 sample_read: None,
+                mip: None,
                 snapshot: None,
                 source_clip: None,
                 destination_clip: None,
@@ -321,7 +321,12 @@ mod tests {
         let bounds = Rectangle::with_size(Size::new(4.0, 1.0));
         let clip = Rectangle::new(Point::new(0.0, 3.0), Size::new(1.0, 1.0));
         let shear = Affine::new(1.0, 1.0, 0.0, 1.0, 0.0, 0.0);
-        assert!(shear.bounds_of(bounds).intersection(&clip).is_some());
+        assert!(
+            shear
+                .map_bounds(bounds)
+                .and_then(|b| b.intersection(&clip))
+                .is_some()
+        );
         let mut hidden = named_run_in(bounds, clip, shear);
         lower(&mut hidden);
         assert!(hidden.elements.is_empty());

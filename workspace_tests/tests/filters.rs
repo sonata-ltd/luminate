@@ -482,7 +482,7 @@ mod gpu {
     /// Each backend draws every scene filtered: far from the scene
     /// unfiltered. (What it draws is checked per backend below; the old
     /// cross-backend comparison within a step was a contract difference
-    /// under D62, takeover 36.)
+    ///, takeover 36.)
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn both_backends_draw_the_scenes_filtered() {
@@ -498,7 +498,6 @@ mod gpu {
             let unfiltered = shot(&mut gpu, plain, size);
             let unfiltered_cpu = shot(&mut software, plain_cpu, size);
             let effect = worst(&wgpu, &unfiltered).min(worst(&cpu, &unfiltered_cpu));
-            println!("gpu: {name}: the filter moves {effect}");
             assert!(effect >= 20, "{name}: drawn unfiltered? ({effect})");
         }
     }
@@ -549,11 +548,11 @@ mod gpu {
     }
 
     /// The minified scene on `renderer`, stage by stage against independent
-    /// `f64` models in the backend's own space (D62), each stage from what
+    /// `f64` models in the backend's own space, each stage from what
     /// the stage before STORED, each store either way (`space::stored`):
     /// - the filtered picture: the software backend's stored texels
     ///   (`filtered`, from the unminified twin), on wgpu carried into its
-    ///   storage (`filter_store_into_cache`, D64, as the other scenes show);
+    ///   storage (`filter_store_into_cache`, as the other scenes show);
     /// - its reduced level, read back: every texel a store of the 2×2
     ///   halving of those texels in linear light (`reduce`, `reduce.rs`'s
     ///   contract), the level as large as the halving makes it;
@@ -661,7 +660,7 @@ mod gpu {
         wrong
     }
 
-    /// Per backend (D62): every scene's filtered texels, recovered from the
+    /// Per backend: every scene's filtered texels, recovered from the
     /// software backend's pictures over black (`P`) and over white
     /// (`P + 255 − A`), are compared against wgpu's analytic sRGB store on
     /// `Rgba16Float`/`R16Float` intermediates. Because wgpu preserves full
@@ -695,12 +694,6 @@ mod gpu {
                     ("wgpu", &mut gpu, third),
                 ] {
                     let bad = minified_wrong(renderer, scene, size, &filtered);
-                    println!(
-                        "{backend}: {name}: {} wrong{}",
-                        bad.len(),
-                        bad.first()
-                            .map_or(String::new(), |f| format!(", first {f}"))
-                    );
                     if !bad.is_empty() {
                         wrong.push(format!("{backend}: {name}: {} ({})", bad.len(), bad[0]));
                     }
@@ -712,7 +705,7 @@ mod gpu {
             let gpu_white = shot(&mut gpu, third, size);
             let gpu_black = shot_over(&mut gpu, fourth, size, Color::BLACK);
             let width = size.width as usize;
-            let (mut checked, mut translucent, mut bad) = (0_usize, 0_usize, Vec::new());
+            let mut bad = Vec::new();
             for (pixel, ((cw, cb), (gw, gb))) in cpu_white
                 .chunks(4)
                 .zip(cpu_black.chunks(4))
@@ -736,10 +729,6 @@ mod gpu {
                     continue;
                 }
                 let alpha = alpha as u8;
-                checked += 1;
-                if alpha > 0 && alpha < 255 {
-                    translucent += 1;
-                }
                 // Software's 8-bit quantized (P, A) bounds the continuous
                 // working value within +/-0.5 steps; allow +/-1.5 steps total
                 // for Rgba16Float/R16Float + FMA + analytic sRGB rounding.
@@ -789,12 +778,6 @@ mod gpu {
                     }
                 }
             }
-            println!(
-                "gpu: {name}: {checked} texels, {translucent} translucent, {} wrong{}",
-                bad.len(),
-                bad.first()
-                    .map_or(String::new(), |first| format!(", first {first}"))
-            );
             if !bad.is_empty() {
                 wrong.push(format!("{name}: {} ({})", bad.len(), bad[0]));
             }
@@ -1252,7 +1235,7 @@ fn assert_a_filtered_group_records_once_and_follows_changes(new_renderer: fn() -
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// D88: a filtered layer drawn minified keeps its REDUCED level, not its
+/// A filtered layer drawn minified keeps its REDUCED level, not its
 /// full-resolution filtered texture, and never runs its filter again only
 /// because that texture was let go. In one window, frame after frame:
 /// - unchanged minified frames run the filter no more (it ran every other
@@ -1267,7 +1250,7 @@ fn assert_a_filtered_group_records_once_and_follows_changes(new_renderer: fn() -
 /// - another level, magnifying and minifying back each draw what a fresh
 ///   window does, running the filter once at the change when the
 ///   full-resolution texture was let go, none when it is held (a transform
-///   change alone does not re-stamp the filter: D102), and none after;
+///   change alone does not re-stamp the filter), and none after;
 /// - the layer removed, its textures go.
 #[allow(clippy::too_many_lines)] // the scene, its phases, then each frame's checks
 fn assert_a_minified_filtered_layer_keeps_only_its_reduced_level(new_renderer: fn() -> Renderer) {
@@ -1350,7 +1333,7 @@ fn assert_a_minified_filtered_layer_keeps_only_its_reduced_level(new_renderer: f
         ("minified", rest, 1, Some(false)),
         ("filter changed", filter_changed, 1, Some(false)),
         ("content changed", changed, 1, Some(false)),
-        // D19 reads native raw source, leaving the CSS reduction sufficient.
+        // A named read reads the native raw source, leaving the CSS reduction sufficient.
         (
             "glass",
             State {
@@ -1381,7 +1364,7 @@ fn assert_a_minified_filtered_layer_keeps_only_its_reduced_level(new_renderer: f
         ),
         // No run: the full-resolution texture is held from the magnified
         // phase, and a change of transform alone leaves the filter's stamp
-        // as it was (D102; one run before).
+        // as it was (one run before).
         ("minified again", changed, 0, Some(false)),
         (
             "removed",
@@ -1426,7 +1409,6 @@ fn assert_a_minified_filtered_layer_keeps_only_its_reduced_level(new_renderer: f
                 SIZE,
             );
             let shown = fresh.iter().zip(&without).filter(|(a, b)| a != b).count();
-            println!("{name}: the pane changes {shown} bytes");
             if shown == 0 {
                 failures.push(format!("{name}: the pane shows nothing of the layer"));
             }
@@ -1480,7 +1462,6 @@ fn assert_a_minified_filtered_layer_keeps_only_its_reduced_level(new_renderer: f
                 ));
             }
         }
-        println!("{name}: filter runs per frame {runs:?}, (filtered, reduced) held {holds:?}");
         if runs[0] > first_runs {
             failures.push(format!(
                 "{name}: {} filter runs at the change, at most {first_runs}",
@@ -1586,11 +1567,11 @@ fn assert_native_matches_raw_source(
         .expect("complete native source bytes");
     assert_eq!(
         native, raw,
-        "D19 source precedes its own CSS drop shadow and minification"
+        "the named source precedes its own CSS drop shadow and minification"
     );
 }
 
-/// D102: a filter's stamp is what its output depends on — the source's
+/// A filter's stamp is what its output depends on — the source's
 /// content (a layer's own, a group's members and where each lies in it),
 /// the filter and the texture's grid — not where or how the layer itself is
 /// composited. A filtered layer alone and a filtered group are moved,
@@ -1772,7 +1753,6 @@ fn assert_a_transform_change_does_not_run_the_filter_again(new_renderer: fn() ->
                 ));
             }
         }
-        println!("{name}: filter runs per frame {runs:?}");
         if runs[0] != first_runs || runs[1..].iter().any(|runs| *runs != 0) {
             failures.push(format!(
                 "{name}: filter runs per frame {runs:?}, expected {first_runs} then none"

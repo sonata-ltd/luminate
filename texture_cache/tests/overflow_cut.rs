@@ -367,59 +367,13 @@ fn assert_group_surface_offset(unit: f32, zoom: f32) {
 }
 
 fn assert_group_surface_offset_using(unit: f32, zoom: f32, make: fn() -> Renderer) {
-    use blending::resample::{Kernel, Texture, apply, invert};
     force_tiles(true);
     let (_, members) = configurations(unit, zoom)[0];
     let mut shots = Vec::new();
     for member in members {
         let mut window = Window::new(make());
         let _ = window.frame(group(unit, member, zoom));
-        iced_texture_cache::testing::log_composites(true);
         let shot = window.frame(group(unit, member, zoom));
-        if std::env::var_os("LUMINATE_OVERFLOW_TRACE").is_some() {
-            for c in iced_texture_cache::testing::take_composites() {
-                let Some((size, bytes)) =
-                    iced_texture_cache::testing::texture_bytes(&window.renderer, c.texture)
-                else {
-                    continue;
-                };
-                let (x, y, _) = apply(invert(c.to_device), (10.5, 9.5));
-                let scale = c
-                    .owned
-                    .map_or(size.width as f32 / c.bounds.width, |(_, _, s)| s);
-                let texture = Texture {
-                    width: size.width as usize,
-                    height: size.height as usize,
-                    texels: bytes.as_chunks::<4>().0.to_vec(),
-                };
-                let tx = (x - f64::from(c.bounds.x)) * f64::from(scale);
-                let ty = (y - f64::from(c.bounds.y)) * f64::from(scale);
-                let opaque = texture.texels.iter().filter(|p| p[3] != 0).count();
-                let occupied = texture
-                    .texels
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, p)| p[3] != 0)
-                    .fold([usize::MAX, usize::MAX, 0, 0], |b, (i, _)| {
-                        [
-                            b[0].min(i % texture.width),
-                            b[1].min(i / texture.width),
-                            b[2].max(i % texture.width),
-                            b[3].max(i / texture.width),
-                        ]
-                    });
-                eprintln!(
-                    "overflow member={member:?} composite={c:?} size={size:?} nonempty={opaque} occupied={occupied:?} local=({x},{y}) texel=({tx},{ty}) sample={:?}",
-                    texture.sample(
-                        blending::Space::of(&window.renderer),
-                        Kernel::Bilinear,
-                        tx,
-                        ty
-                    )
-                );
-            }
-        }
-        iced_texture_cache::testing::log_composites(false);
         shots.push(shot);
     }
     force_tiles(false);

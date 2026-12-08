@@ -1,5 +1,5 @@
 //! Backdrop filters in a 3D rendering context against the same scene drawn
-//! flat (item 4, outside review round 1, findings 5–9, and their class).
+//! flat (the cases labelled findings 5–9, and their class).
 //!
 //! A `preserve-3d` context whose planes all lie in its own plane, in paint
 //! order, is the flat scene: every backdrop and filter feature must draw
@@ -11,7 +11,7 @@
 //! The scenes are drawn four frames each; every frame must equal the first
 //! (what is kept from frame to frame draws what a fresh frame draws) —
 //! except where a pane reads a named source of another scene, which reads
-//! the source's snapshot (D19): transparent on the window's first frame
+//! the source's snapshot: transparent on the window's first frame
 //! (no frame of the source is completed yet), then every frame equal to the
 //! second, and 3D equal to flat on every frame.
 #![cfg(feature = "tiny-skia")]
@@ -41,24 +41,22 @@ const WIDTH: u32 = 160;
 /// The opaque colour the review's scenes invert.
 const BACKGROUND: [u8; 3] = [200, 40, 20];
 
-/// `root` drawn four frames running, each read back over white, and the
-/// glass derivatives blurred in the last two (at rest: none).
+/// `root` drawn four frames running, each read back over `clear`, and the
+/// backdrop filter runs of each frame.
 fn frames(
     renderer: &mut Renderer,
     root: &dyn Fn() -> El<'static>,
     clear: Color,
-) -> (Vec<Vec<u8>>, u64) {
+) -> (Vec<Vec<u8>>, Vec<u64>) {
     let mut cache = user_interface::Cache::default();
     let mut out = Vec::new();
     let canonical_runs = || {
         iced_texture_cache::testing::canonical_software_backdrop_filter_runs()
             + iced_texture_cache::testing::canonical_gpu_backdrop_filter_runs()
     };
-    let mut blurs = 0;
+    let mut runs = Vec::new();
     for frame in 0..4_u64 {
-        if frame == 2 {
-            blurs = canonical_runs();
-        }
+        let before = canonical_runs();
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
             UserInterface::build(root(), SIZE, cache, renderer);
         let now = Instant::now() + Duration::from_millis(16 * (frame + 1));
@@ -80,8 +78,9 @@ fn frames(
         );
         cache = ui.into_cache();
         out.push(renderer.screenshot(Size::new(WIDTH, SIZE.height as u32), 1.0, clear));
+        runs.push(canonical_runs() - before);
     }
-    (out, canonical_runs() - blurs)
+    (out, runs)
 }
 
 fn pixel(shot: &[u8], x: u32, y: u32) -> [u8; 3] {
@@ -550,7 +549,7 @@ fn glass_over_backdrop_pane(three_d: bool, named: &TextureCache) -> El<'static> 
     .into()
 }
 
-/// Finding 8 on fractional places (D5): the source and the pane each moved
+/// Finding 8 on fractional places: the source and the pane each moved
 /// by part of a pixel, the pane mirrored and blurred.
 fn named_fractional(three_d: bool, named: &TextureCache) -> El<'static> {
     stack![
@@ -632,9 +631,9 @@ enum Control {
     None,
     /// Rounding: anywhere, by no more than the control, itself within a
     /// step. Both software paths round each plane's blend to 8 bits to
-    /// nearest (`context::rasterise` since D59), but an exact half step (an
-    /// odd colour at half opacity) the context rounds up and the flat path
-    /// decides by its own arithmetic (D61, `tests/context_rounding.rs`) — at
+    /// nearest (`context::rasterise`), but an exact half step (an odd
+    /// colour at half opacity) the context rounds up and the flat path
+    /// decides by its own arithmetic (`tests/context_rounding.rs`) — at
     /// pixels that depend on the colours, so not the control's. Measured on
     /// tiny-skia: 1 step (1680 px of the opacity control; 34 px of the
     /// corners control, where the corner's coverage is also taken at four
@@ -671,7 +670,7 @@ const CASES: &[(&str, Build, Control)] = &[
     ),
     (NAMED_IN_CONTEXT, named_in_context, Control::None),
     (
-        "named, fractional (finding 8, D5)",
+        "named, fractional (finding 8)",
         named_fractional,
         Control::Edges(fractional_control, fractional_smooth_control),
     ),
@@ -713,14 +712,14 @@ const CASES: &[(&str, Build, Control)] = &[
     ),
 ];
 
-/// Named reads use completed snapshots even inside the same context
-/// (D19/D20). The first read is transparent, and the next boundary
+/// Named reads use completed snapshots even inside the same context. The
+/// first read is transparent, and the next boundary
 /// publishes the source that was drawn in the first frame.
 const SNAPSHOT_READS: &[&str] = &[
     "named invert (finding 8)",
     "named mirror blur (finding 8)",
     NAMED_IN_CONTEXT,
-    "named, fractional (finding 8, D5)",
+    "named, fractional (finding 8)",
     "root's named backdrop (finding 9)",
     "glass over a backdrop pane (the class of finding 6)",
 ];
@@ -769,13 +768,16 @@ fn picture(
     snapshot: bool,
 ) -> (Vec<u8>, Vec<u8>) {
     let named = TextureCache::new();
-    let (shots, blurs) = frames(&mut renderer(), &|| build(three_d, &named), Color::WHITE);
+    let (shots, runs) = frames(&mut renderer(), &|| build(three_d, &named), Color::WHITE);
     if name == NAMED_IN_CONTEXT {
         assert_named_context_frames(&shots, three_d, failures);
     }
-    if blurs != 0 {
+    // Root backdrops are filtered again on every drawn frame, named ones
+    // are kept: at rest a frame costs no more than the one before it, and
+    // the resting frames cost the same. Exact counts.
+    if runs[3] != runs[2] || runs[2] > runs[1] {
         failures.push(format!(
-            "{name} (3D {three_d}): {blurs} glass blurs at rest"
+            "{name} (3D {three_d}): backdrop filter runs per frame {runs:?}"
         ));
     }
     let settled = usize::from(snapshot);
@@ -810,19 +812,8 @@ fn assert_findings(renderer: fn() -> Renderer) {
         }
     };
     let inverted = BACKGROUND.map(|c| 255 - c);
-    let blue = [0, 0, 255];
-    let white = [255, 255, 255];
-    // 5: the shadow at x 50–55 (and none left of it in the pane).
-    check(
-        "shadow right",
-        shadow_right,
-        &[((52, 30), blue), ((45, 30), white), ((32, 30), [0, 0, 0])],
-    );
-    check(
-        "shadow left",
-        shadow_left,
-        &[((67, 30), blue), ((75, 30), white), ((87, 30), [0, 0, 0])],
-    );
+    // 5 (the shadows) depends on the output clear: see
+    // `rooted_surrounding_shadows_read_the_output_clear`.
     // 6: once inverted where one pane lies, twice where both do.
     check(
         "two inverts",
@@ -869,7 +860,7 @@ fn assert_three_d_matches_flat(renderer: fn() -> Renderer) {
         let (flat_first, flat) = picture(renderer, *build, false, &mut failures, name, snapshot);
         let (three_d_first, three_d) =
             picture(renderer, *build, true, &mut failures, name, snapshot);
-        // A snapshot read's first frame (transparent, D19) agrees too.
+        // A snapshot read's first frame (transparent) agrees too.
         if snapshot {
             let (diff, pixels, first) = worst(&flat_first, &three_d_first);
             println!("{name}: frame 0, 3D differs from flat by {diff} at {pixels} px");
@@ -966,26 +957,29 @@ fn findings_draw_their_colours() {
     assert_findings(headless_tiny_skia);
 }
 
+/// Finding 5. A root backdrop is everything painted behind the pane,
+/// including the window's clear (as a page's canvas background is in a
+/// browser). Over a transparent clear the stripe alone casts the blue
+/// shadow; over an opaque white clear the shadow lies behind that white and
+/// does not show. Exact: software CPU arithmetic.
 #[test]
-fn rooted_surrounding_shadows_do_not_read_the_output_clear() {
+fn rooted_surrounding_shadows_read_the_output_clear() {
     let shadows: [(Build, u32, u32, u32); 2] =
         [(shadow_right, 52, 45, 32), (shadow_left, 67, 75, 87)];
     let mut failures = Vec::new();
     for (build, shadow_x, empty_x, stripe_x) in shadows {
         for three_d in [false, true] {
-            for (clear, empty) in [
-                (Color::TRANSPARENT, [0, 0, 0]),
-                (Color::WHITE, [255, 255, 255]),
+            for (clear, empty, shadow) in [
+                (Color::TRANSPARENT, [0, 0, 0], [0, 0, 255]),
+                (Color::WHITE, [255, 255, 255], [255, 255, 255]),
             ] {
                 let named = TextureCache::new();
                 let mut renderer = headless_tiny_skia();
                 let (shots, _) = frames(&mut renderer, &|| build(three_d, &named), clear);
                 for (frame, shot) in shots.iter().enumerate() {
-                    for (x, expected) in [
-                        (shadow_x, [0, 0, 255]),
-                        (empty_x, empty),
-                        (stripe_x, [0, 0, 0]),
-                    ] {
+                    for (x, expected) in
+                        [(shadow_x, shadow), (empty_x, empty), (stripe_x, [0, 0, 0])]
+                    {
                         let actual = pixel(shot, x, 30);
                         if actual != expected {
                             failures.push(format!(
@@ -1000,7 +994,7 @@ fn rooted_surrounding_shadows_do_not_read_the_output_clear() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn scoped_shadow_and_nested_readers(three_d: bool) -> El<'static> {
+fn shadow_and_nested_readers(three_d: bool) -> El<'static> {
     scene(
         three_d,
         vec![
@@ -1027,14 +1021,16 @@ fn scoped_shadow_and_nested_readers(three_d: bool) -> El<'static> {
     )
 }
 
-fn assert_authored_root_after_stock_underlay(make_renderer: fn() -> Renderer) {
+fn assert_root_after_stock_underlay(make_renderer: fn() -> Renderer) {
     let green = [0, 255, 0];
     let inverted = BACKGROUND.map(|channel| 255 - channel);
     let samples = [
-        (12, green),       // only outside stock content
-        (32, [0, 0, 0]),   // the authored stripe
-        (45, green),       // transparent scope over outside stock content
-        (52, [0, 0, 255]), // the stripe's blue shadow, without the green source
+        (12, green),     // only outside stock content
+        (32, [0, 0, 0]), // the authored stripe
+        (45, green),     // the transparent pane over the stock background
+        // The stripe's blue shadow lies behind the opaque green, which is
+        // painted before the pane and so is in its root backdrop.
+        (52, green),
         (110, inverted),   // first reader only
         (130, BACKGROUND), // the second reader inverts the first reader's F
         (150, inverted),   // second reader only, over the authored red source
@@ -1047,7 +1043,7 @@ fn assert_authored_root_after_stock_underlay(make_renderer: fn() -> Renderer) {
             let root = || -> El<'static> {
                 // A stock container draws its background before visiting
                 // the authored luminate subtree, after UserInterface::draw resets.
-                iced::widget::container(scoped_shadow_and_nested_readers(three_d))
+                iced::widget::container(shadow_and_nested_readers(three_d))
                     .width(SIZE.width)
                     .height(SIZE.height)
                     .style(move |_| {
@@ -1072,8 +1068,8 @@ fn assert_authored_root_after_stock_underlay(make_renderer: fn() -> Renderer) {
 }
 
 #[test]
-fn authored_root_after_stock_underlay() {
-    assert_authored_root_after_stock_underlay(headless_tiny_skia);
+fn root_after_stock_underlay() {
+    assert_root_after_stock_underlay(headless_tiny_skia);
 }
 
 fn authored_root_crosses_a_live_member(live: &TextureCache) -> El<'static> {
@@ -1105,9 +1101,7 @@ fn authored_root_crosses_a_live_member(live: &TextureCache) -> El<'static> {
         .into()
 }
 
-fn assert_authored_root_crosses_a_live_stock_segment(
-    make_renderer: fn() -> Renderer,
-) -> Vec<Vec<u8>> {
+fn assert_root_crosses_a_live_stock_segment(make_renderer: fn() -> Renderer) -> Vec<Vec<u8>> {
     let live = TextureCache::new();
     let (shots, _) = frames(
         &mut make_renderer(),
@@ -1123,9 +1117,11 @@ fn assert_authored_root_crosses_a_live_stock_segment(
     for (frame, shot) in shots.iter().enumerate() {
         for (x, expected) in [
             (32, [0, 0, 0]),
-            (52, [0, 0, 255]),
+            // Both shadows lie behind the opaque green stock background,
+            // which is painted before the panes and so is in their backdrop.
+            (52, [0, 255, 0]),
             (61, [0, 255, 0]),
-            (67, [0, 0, 255]),
+            (67, [0, 255, 0]),
             (87, [0, 0, 0]),
         ] {
             let actual = pixel(shot, x, 30);
@@ -1139,8 +1135,8 @@ fn assert_authored_root_crosses_a_live_stock_segment(
 }
 
 #[test]
-fn authored_root_crosses_a_live_stock_segment() {
-    let _ = assert_authored_root_crosses_a_live_stock_segment(headless_tiny_skia);
+fn root_crosses_a_live_stock_segment() {
+    let _ = assert_root_crosses_a_live_stock_segment(headless_tiny_skia);
 }
 
 #[test]
@@ -1176,19 +1172,19 @@ mod gpu {
 
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn gpu_authored_root_after_stock_underlay() {
-        assert_authored_root_after_stock_underlay(headless_wgpu);
+    fn gpu_root_after_stock_underlay() {
+        assert_root_after_stock_underlay(headless_wgpu);
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn gpu_authored_root_crosses_a_live_stock_segment() {
-        let _ = assert_authored_root_crosses_a_live_stock_segment(headless_wgpu);
+    fn gpu_root_crosses_a_live_stock_segment() {
+        let _ = assert_root_crosses_a_live_stock_segment(headless_wgpu);
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn gpu_authored_stock_history_is_exact_under_bounded_glass_and_allocation() {
+    fn gpu_stock_segment_is_exact_under_bounded_glass_and_allocation() {
         use iced_texture_cache::testing;
         struct RestoredLimits(Option<u32>, Option<u32>);
         impl Drop for RestoredLimits {
@@ -1203,29 +1199,15 @@ mod gpu {
         );
         testing::force_glass_tiles(None);
         testing::simulate_max_texture_size(None);
-        let full = assert_authored_root_crosses_a_live_stock_segment(headless_wgpu);
+        let full = assert_root_crosses_a_live_stock_segment(headless_wgpu);
         for (glass, allocation) in [(Some(64), None), (None, Some(96)), (Some(64), Some(96))] {
             testing::force_glass_tiles(glass);
             testing::simulate_max_texture_size(allocation);
-            let (opening, bounded, replay, copied) = testing::authored_scope_history_metrics();
-            let partitioned = assert_authored_root_crosses_a_live_stock_segment(headless_wgpu);
+            let partitioned = assert_root_crosses_a_live_stock_segment(headless_wgpu);
+            // Exact: the same backend; storage partitions change no byte.
             assert_eq!(
                 partitioned, full,
                 "glass={glass:?}, allocation={allocation:?}"
-            );
-            let (end_opening, end_bounded, end_replay, end_copied) =
-                testing::authored_scope_history_metrics();
-            assert_eq!(
-                (
-                    end_opening - opening,
-                    end_bounded - bounded,
-                    end_replay - replay
-                ),
-                (4, 4, 4)
-            );
-            assert!(
-                end_copied > copied,
-                "both physical histories traverse native storage tiles"
             );
         }
     }

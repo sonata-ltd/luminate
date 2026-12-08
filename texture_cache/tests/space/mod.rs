@@ -1,4 +1,4 @@
-//! D62's two blending spaces, as independent `f64` references for tests:
+//! The two blending spaces, as independent `f64` references for tests:
 //! tiny-skia blends sRGB-ENCODED bytes, wgpu blends in LINEAR light (its
 //! caches and targets are `Rgba8UnormSrgb`: decoded on read, encoded on
 //! write). The transfer functions are typed from IEC 61966-2-1 and share no
@@ -48,6 +48,7 @@ impl Space {
         match renderer.gradient_encoding() {
             iced_texture_cache::iced_animate::gradient::Encoding::Srgb => Self::Encoded,
             iced_texture_cache::iced_animate::gradient::Encoding::Linear => Self::Linear,
+            _ => unreachable!("a backend blending in a space this test does not model"),
         }
     }
 
@@ -101,7 +102,7 @@ pub(crate) fn holds(got: u8, steps: f64) -> bool {
 }
 
 /// The largest encoded byte whose decoded value is at most the linear
-/// alpha `alpha / 255`: the D85 limit of a premultiplied colour stored in
+/// alpha `alpha / 255`: the limit of a premultiplied colour stored in
 /// an `Rgba8UnormSrgb` texel at that alpha (decoded colour ≤ alpha).
 pub(crate) fn linear_limit(alpha: u8) -> u8 {
     let a = f64::from(alpha) / 255.0;
@@ -116,7 +117,7 @@ pub(crate) fn linear_limit(alpha: u8) -> u8 {
 /// drawn at `coverage` (or a colour's own alpha) into a TRANSPARENT texture:
 /// - wgpu: the alpha linear, either byte around `255·coverage`; the colour
 ///   `encode(decode(colour)·coverage)`, either byte around it, and also each
-///   capped to [`linear_limit`] of the stored alpha (D85's validity rule:
+///   capped to [`linear_limit`] of the stored alpha (the validity rule:
 ///   both the capped and the uncapped store are accepted, as the cap is
 ///   being built while these references are written);
 /// - tiny-skia: the alpha either byte around `255·coverage`, the colour the

@@ -161,7 +161,6 @@ pub(crate) enum GlassBackdrop {
 pub(crate) struct GlassPlane {
     pub(crate) identity: TextureCacheId,
     pub(crate) root: TextureCacheId,
-    pub(crate) authored_scope: Option<TextureCacheId>,
     pub(crate) backdrop: GlassBackdrop,
     pub(crate) reader: Box<ContextPlane>,
     pub(crate) source: TextureCache,
@@ -219,46 +218,23 @@ pub(crate) struct Run {
 pub(crate) struct DeferredRun {
     pub(crate) run: Run,
     pub(crate) to_device: Affine,
-    pub(crate) scale: f32,
-    pub(crate) authored_scope: Option<AuthoredRunScope>,
     pub(crate) grid: (i32, i32),
 }
 
-/// The software target bytes captured immediately before a deferred glass run.
+/// The part of the software target a deferred glass run can read, captured
+/// immediately before the run: the run's shown extent and its readers'
+/// boxes, grown by their filter reach, cut to the target.
 #[cfg(feature = "tiny-skia")]
 #[derive(Debug, Clone)]
 pub(crate) struct SoftPrefix {
+    /// Packed RGBA8 of the window, row-major.
     pub(crate) rgba: std::sync::Arc<[u8]>,
-    pub(crate) authored_scope: Option<TextureCacheId>,
-    pub(crate) continued: Option<SoftHistory>,
+    /// Size of the window.
     pub(crate) size: Size<u32>,
+    /// Device-lattice coordinate of window texel `(0, 0)`.
     pub(crate) grid: (i32, i32),
-}
-
-#[cfg(feature = "tiny-skia")]
-#[derive(Debug, Clone)]
-pub(crate) struct SoftHistory {
-    pub(crate) scope: TextureCacheId,
-    pub(crate) actual: std::sync::Arc<[u8]>,
-    pub(crate) outside: std::sync::Arc<[u8]>,
-}
-
-#[cfg(feature = "tiny-skia")]
-impl SoftPrefix {
-    pub(crate) fn exact_version(&self) -> super::RootVersion {
-        use super::RootVersion;
-        let pixels =
-            |rgba: &std::sync::Arc<[u8]>| RootVersion::pixels(self.size, self.grid, rgba.as_ref());
-        match &self.continued {
-            Some(history) => RootVersion::AuthoredHistory {
-                scope: history.scope,
-                actual: Box::new(pixels(&history.actual)),
-                scoped: Box::new(pixels(&self.rgba)),
-                opening: Box::new(pixels(&history.outside)),
-            },
-            None => pixels(&self.rgba).in_scope(self.authored_scope),
-        }
-    }
+    /// The whole target on the device lattice: `(origin, size)`.
+    pub(crate) target: ((i32, i32), Size<u32>),
 }
 
 /// Deferred software glass runs owned by the software renderer while
@@ -275,44 +251,19 @@ pub(crate) struct SoftSegments {
 
 #[cfg(feature = "tiny-skia")]
 impl SoftSegments {
-    pub(crate) fn push(
-        &mut self,
-        run: Run,
-        to_device: Affine,
-        scale: f32,
-        grid: (i32, i32),
-        authored_scope: Option<AuthoredRunScope>,
-    ) -> u64 {
+    pub(crate) fn push(&mut self, run: Run, to_device: Affine, grid: (i32, i32)) -> u64 {
         let token = self.next;
-        self.next = self
-            .next
-            .checked_add(1)
-            .expect("a frame cannot contain 2^64 deferred glass runs");
+        self.next = self.next.wrapping_add(1);
         let replaced = self.runs.insert(
             token,
             DeferredRun {
                 run,
                 to_device,
-                scale,
-                authored_scope,
                 grid,
             },
         );
         debug_assert!(replaced.is_none(), "a deferred run token is unique");
         token
-    }
-
-    pub(crate) fn may_replay_scope_history(&self) -> bool {
-        self.runs
-            .values()
-            .filter(|run| run.authored_scope.is_some())
-            .nth(1)
-            .is_some()
-    }
-
-    pub(crate) fn scope(&self, token: u64) -> Option<(AuthoredRunScope, (i32, i32))> {
-        let run = self.runs.get(&token)?;
-        Some((run.authored_scope?, run.grid))
     }
 
     pub(crate) fn take(&mut self, token: u64) -> Option<DeferredRun> {
@@ -356,94 +307,9 @@ impl Run {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ScopeOccurrence {
-    root: TextureCacheId,
-    serial: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ScopePosition {
-    FirstOpen,
-    FirstClosed,
-    ContinuedOpen,
-    ContinuedClosed,
-}
-
-impl ScopePosition {
-    fn is_closed(self) -> bool {
-        matches!(self, Self::FirstClosed | Self::ContinuedClosed)
-    }
-
-    fn close(self) -> Self {
-        match self {
-            Self::FirstOpen | Self::FirstClosed => Self::FirstClosed,
-            Self::ContinuedOpen | Self::ContinuedClosed => Self::ContinuedClosed,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AuthoredRunScope {
-    pub(crate) owner: ScopeOccurrence,
-    position: ScopePosition,
-}
-
-impl AuthoredRunScope {
-    pub(crate) fn root(self) -> TextureCacheId {
-        self.owner.root
-    }
-
-    pub(crate) fn first(self) -> Option<TextureCacheId> {
-        matches!(
-            self.position,
-            ScopePosition::FirstOpen | ScopePosition::FirstClosed
-        )
-        .then_some(self.owner.root)
-    }
-
-    #[cfg(feature = "wgpu")]
-    pub(crate) fn closes_continuation(self) -> bool {
-        self.position == ScopePosition::ContinuedClosed
-    }
-
-    pub(crate) fn continues(self, begin: Self) -> bool {
-        begin.position == ScopePosition::FirstOpen
-            && self.position == ScopePosition::ContinuedClosed
-            && self.owner == begin.owner
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum StockScope {
-    #[default]
-    Empty,
-    Scope(ScopeOccurrence),
-    Unreplayable,
-}
-
-impl StockScope {
-    pub(crate) fn note(&mut self, owner: Option<ScopeOccurrence>, replayable: bool) {
-        let incoming = owner.filter(|_| replayable).map(Self::Scope);
-        *self = match (*self, incoming) {
-            (Self::Empty, Some(scope)) => scope,
-            (previous, Some(scope)) if previous == scope => previous,
-            _ => Self::Unreplayable,
-        };
-    }
-}
-
-fn trace_authored_scope() -> bool {
-    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TRACE.get_or_init(|| std::env::var_os("LUMINATE_TRACE_AUTHORED_ROOT").is_some())
-}
-
-/// Pending glass run assembled by a renderer for backdrop-filtered panes and
-/// passive authored backdrop-root scopes.
+/// Pending glass run assembled by a renderer for backdrop-filtered panes.
 #[derive(Debug, Default)]
 pub(crate) struct PendingRun {
-    authored_scope: Option<AuthoredRunScope>,
-    next_scope: u64,
     elements: Vec<RunElement>,
     generations: Vec<u64>,
     clip: Option<Rectangle>,
@@ -499,88 +365,7 @@ fn carried(mut plane: ContextPlane, to_root: Affine, into: Affine) -> Option<Con
 }
 
 impl PendingRun {
-    pub(crate) fn open_scope(&mut self, id: TextureCacheId) -> bool {
-        if self.authored_scope.is_some() || !self.elements.is_empty() {
-            return false;
-        }
-        let serial = self.next_scope;
-        self.next_scope = self.next_scope.checked_add(1).expect("scope occurrence");
-        self.authored_scope = Some(AuthoredRunScope {
-            owner: ScopeOccurrence { root: id, serial },
-            position: ScopePosition::FirstOpen,
-        });
-        if trace_authored_scope() {
-            eprintln!("authored-root open scope={id:?} serial={serial} pending=0");
-        }
-        true
-    }
-
-    pub(crate) fn stock_owner(&self) -> Option<ScopeOccurrence> {
-        self.authored_scope
-            .filter(|scope| !scope.position.is_closed())
-            .map(|scope| scope.owner)
-    }
-
-    pub(crate) fn invalidate_scope(&mut self) {
-        self.authored_scope = self
-            .authored_scope
-            .filter(|scope| !scope.position.is_closed())
-            .map(|mut scope| {
-                scope.position = ScopePosition::ContinuedOpen;
-                scope
-            });
-    }
-
-    pub(crate) fn close_scope(&mut self) {
-        self.authored_scope = self.matching_scope(&self.elements).map(|mut scope| {
-            scope.position = scope.position.close();
-            scope
-        });
-    }
-
-    fn matching_scope(&self, elements: &[RunElement]) -> Option<AuthoredRunScope> {
-        let scope = self.authored_scope?;
-        let mut rooted = false;
-        for element in elements {
-            match element.plane.glass.as_ref() {
-                Some(glass) if matches!(glass.backdrop, GlassBackdrop::Root) => {
-                    if glass.authored_scope != Some(scope.owner.root) {
-                        return None;
-                    }
-                    rooted = true;
-                }
-                Some(glass) if matches!(glass.backdrop, GlassBackdrop::Prepared(_)) => return None,
-                None if !matches!(element.plane.op, RunOp::Over) => return None,
-                _ => {}
-            }
-        }
-        rooted.then_some(scope)
-    }
-
-    pub(crate) fn take_scope(&mut self, run: &Run) -> Option<AuthoredRunScope> {
-        let scope = self.matching_scope(&run.elements);
-        if let Some(open) = self.authored_scope
-            && trace_authored_scope()
-        {
-            let admitted = scope.and_then(AuthoredRunScope::first);
-            eprintln!(
-                "authored-root run scope={:?} state={:?} elements={} admitted={admitted:?} owner={scope:?}",
-                open.owner.root,
-                open.position,
-                run.elements.len(),
-            );
-        }
-        self.invalidate_scope();
-        scope
-    }
-
     fn accept_element(&mut self, element: RunElement) {
-        if self
-            .authored_scope
-            .is_some_and(|scope| scope.position.is_closed())
-        {
-            self.authored_scope = None;
-        }
         self.elements.push(element);
     }
 
@@ -628,7 +413,9 @@ impl PendingRun {
         let mut drawn_extent = None::<Rectangle>;
         let mut add_extent = |plane: &ContextPlane| {
             let extent = match plane.transform.flatten().to_affine() {
-                Some(affine) => affine.bounds_of(plane.draw_rect()).expand(2.0),
+                Some(affine) => affine
+                    .map_bounds(plane.draw_rect())
+                    .map_or(clip, |bounds| bounds.expand(2.0)),
                 None => clip,
             };
             drawn_extent = Some(match drawn_extent {
@@ -657,7 +444,12 @@ impl PendingRun {
         };
         element.plane = plane;
         let clip = match space.inverse() {
-            Some(back) if space != to_root => (back * to_root).bounds_of(clip),
+            Some(back) if space != to_root => {
+                let Some(clip) = (back * to_root).map_bounds(clip) else {
+                    return;
+                };
+                clip
+            }
             _ => clip,
         };
         self.clip = Some(match self.clip {
@@ -678,7 +470,10 @@ impl PendingRun {
         let clip = if space == to_root {
             clip
         } else {
-            (back * space).bounds_of(clip)
+            let Some(clip) = (back * space).map_bounds(clip) else {
+                return false;
+            };
+            clip
         };
         clip.x >= bounds.x
             && clip.y >= bounds.y
@@ -712,7 +507,7 @@ impl PendingRun {
             })
             .collect();
         let clip = match to_root.inverse() {
-            Some(back) if space != to_root => (back * space).bounds_of(clip?),
+            Some(back) if space != to_root => (back * space).map_bounds(clip?)?,
             _ => clip?,
         };
         Some(Run {
@@ -735,7 +530,7 @@ pub(crate) fn planes_of(
     opacity: f32,
 ) -> Vec<ContextPlane> {
     let warped = composite.warp.is_live();
-    let rounded = !warped && <[f32; 4]>::from(composite.corners).iter().any(|r| *r > 0.0);
+    let rounded = !warped && crate::geometry::rounds(composite.corners.radii());
     let mut plane = ContextPlane::new(cache.clone(), bounds, bounds, transform);
     plane.sample_family = if composite.sample_family == 0 {
         crate::sampling::fresh_family()
@@ -746,7 +541,7 @@ pub(crate) fn planes_of(
     plane.sample_grid = composite.sample_grid;
     plane.snapshot.clone_from(&composite.snapshot);
     plane.corners = if warped {
-        iced_core::border::Radius::default()
+        iced_animate::Corners::ZERO
     } else {
         composite.corners
     };

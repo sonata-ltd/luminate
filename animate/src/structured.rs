@@ -1,4 +1,4 @@
-//! Structured springs (design note R4): a value made of numbers arranged in
+//! Structured springs: a value made of numbers arranged in
 //! a structure — a [`LengthPercentage`](crate::values::LengthPercentage)
 //! expression, a [`TransformOrigin`](crate::transform::TransformOrigin), a
 //! [`Gradient`](crate::gradient::Gradient) — animated number by number.
@@ -7,8 +7,8 @@
 //! curve the engine runs applies to it unchanged: a spring keeps its
 //! velocity across a retarget, an ease restarts its progress. What the
 //! structure adds is the *correspondence* between the leaves of the value
-//! the state holds and those of a new target (R4.2): corresponding leaves
-//! retarget in place, keeping position and velocity (R4.3); parts of the
+//! the state holds and those of a new target: corresponding leaves
+//! retarget in place, keeping position and velocity; parts of the
 //! state the target lacks fade their coefficient to zero and are removed,
 //! exactly, once it rests there; parts new in the target enter at
 //! coefficient zero, at rest.
@@ -22,13 +22,14 @@ use arc_swap::ArcSwap;
 use crate::color::{self, ColorSpace, Component, HueMethod, Interpolation, StopColor};
 use crate::key::{MotionKey, TrackKey};
 use crate::timing::TimingFunction;
-use crate::track::{Curve, CurveKind, Easing, Tier, Track};
+use crate::track::{self, Curve, CurveKind, Nanos, Tier, Track};
 
 /// The space an animated colour moves through from one value to the next.
 ///
 /// Shared by gradient colour stops, drop-shadow colours, and future
 /// colour-bearing CSS properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum ColorAnimation {
     /// CSS `<color>` interpolation's default (Color 4 §13.3): Oklab, or
     /// gamma-encoded sRGB when both colours are legacy. Rectangular: no
@@ -39,31 +40,6 @@ pub enum ColorAnimation {
     /// unwrapped on each retarget against their current position by the hue
     /// method; under a bouncy spring the hue need not move monotonically.
     In(Interpolation),
-}
-
-/// How a discrete change between non-corresponding structured values (e.g.
-/// CSS Images 4 §7.4's abrupt switch at 50% or CSS Filter Effects §14.1's
-/// non-matching filter lists) is timed.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub enum Discrete {
-    /// Under a spring: a linear timeline over the spring's perceptual
-    /// duration (plus its delay), switching once at its middle. Under an
-    /// ease: CSS's rule on the curve's own progress (≥ 0.5), which an
-    /// overshooting easing can cross more than once.
-    #[default]
-    Default,
-    /// A timeline of `duration` with `easing`, switching once, at the first
-    /// instant `easing` reaches 0.5 (found once, when it starts).
-    Timeline {
-        /// How long the timeline runs.
-        duration: Duration,
-        /// Its timing function.
-        easing: TimingFunction,
-    },
-    /// The switch follows a progress under the caller's curve itself
-    /// (≥ 0.5): a pure threshold, which switches again each time an
-    /// overshooting spring crosses back.
-    SpringThreshold,
 }
 
 /// The space a colour's leaves are in, and its hue method when it is polar
@@ -228,7 +204,7 @@ pub(crate) fn color_of(space: LeafSpace, leaves: [f32; 4], missing: [bool; 4]) -
     made.unwrap_or_else(|_| StopColor::from(iced_core::Color::TRANSPARENT))
 }
 
-/// A colour's retarget (R4.7), formed before any leaf changes.
+/// A colour's retarget, formed before any leaf changes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ColorPlan {
     space: LeafSpace,
@@ -240,9 +216,20 @@ pub(crate) struct ColorPlan {
     shift: Option<(usize, f32)>,
     goal: [f32; 4],
     missing: [bool; 4],
+    /// Whether this plan fills any missing non-hue colour channel or missing
+    /// alpha, which would visually jump before a positive delay elapses.
+    fills_visible_missing: bool,
 }
 
-/// Points a colour's leaves at `color` (R4.7): in the pair's space,
+impl ColorPlan {
+    /// Whether carrying forward missing components would change the displayed
+    /// colour immediately if applied ahead of a positive delay.
+    pub(crate) const fn fills_visible_missing(&self) -> bool {
+        self.fills_visible_missing
+    }
+}
+
+/// Points a colour's leaves at `color`: in the pair's space,
 /// converting the state's leaves — position and velocity — when the space
 /// changes; missing components carry forward per CSS Color 4 §13.4–13.5;
 /// polar hues unwrap against the current position.
@@ -409,22 +396,14 @@ pub(crate) fn plan_settled_color(
             from_plain[h] = from;
             to_plain[h] = from;
         } else {
-            let start_powerless = color::is_powerless(space.space, from_plain);
-            let target_powerless = color::is_powerless(space.space, to_plain);
-            if target_powerless {
-                let from = from_plain[h].rem_euclid(360.0);
-                from_plain[h] = from;
-                to_plain[h] = from;
-            } else if start_powerless {
-                let to = to_plain[h].rem_euclid(360.0);
-                from_plain[h] = to;
-                to_plain[h] = to;
-            } else {
-                let base = from_plain[h].rem_euclid(360.0);
-                let (a, b) = color::fix_hues(base, to_plain[h].rem_euclid(360.0), method);
-                from_plain[h] = base;
-                to_plain[h] = base + (b - a);
-            }
+            // Both hues authored (or converted, where a powerless hue came
+            // back missing above): CSS Color 4 makes a hue powerless only
+            // on conversion, so an authored hue always interpolates, as it
+            // does in a gradient between the same two colours.
+            let base = from_plain[h].rem_euclid(360.0);
+            let (a, b) = color::fix_hues(base, to_plain[h].rem_euclid(360.0), method);
+            from_plain[h] = base;
+            to_plain[h] = base + (b - a);
         }
     }
 
@@ -434,6 +413,10 @@ pub(crate) fn plan_settled_color(
             None => [plain[0] as f32, plain[1] as f32, plain[2] as f32, 0.0],
         }
     };
+    let hue_idx = color::hue_index(space.space);
+    let fills_visible_missing = (0..3)
+        .any(|i| Some(i) != hue_idx && start_c[i].is_none() && !missing[i])
+        || (start_alpha.is_none() && !missing[3]);
     let now = pack(from_plain, from_alpha);
     let goal = pack(to_plain, to_alpha);
     (now.iter().all(|v| v.is_finite()) && goal.iter().all(|v| v.is_finite())).then_some(ColorPlan {
@@ -442,6 +425,7 @@ pub(crate) fn plan_settled_color(
         shift: None,
         goal,
         missing,
+        fills_visible_missing,
     })
 }
 
@@ -545,6 +529,9 @@ fn finish_color_plan(
         converted_hue_powerless,
     );
 
+    let fills_visible_missing = (0..3)
+        .any(|i| Some(i) != hue_idx && cur_missing[i] && !next_missing[i])
+        || (cur_missing[3] && !next_missing[3]);
     let goal = match goal_alpha {
         Some(a) => premultiply(space.space, plain, a),
         None => [plain[0] as f32, plain[1] as f32, plain[2] as f32, 0.0],
@@ -555,6 +542,7 @@ fn finish_color_plan(
         shift,
         goal,
         missing: next_missing,
+        fills_visible_missing,
     })
 }
 
@@ -583,9 +571,11 @@ fn adjust_polar_hue(
         plain[h] = f64::from(to);
         return None;
     }
-    let target_powerless = target[h].is_none() || color::is_powerless(space.space, *plain);
-    let current_powerless =
-        converted_hue_powerless || color::is_powerless(space.space, *start_plain);
+    // Powerless only where a conversion made it so (CSS Color 4): an
+    // authored hue interpolates even at zero chroma.
+    let _ = start_plain;
+    let target_powerless = target[h].is_none();
+    let current_powerless = converted_hue_powerless;
     if target_powerless {
         // The missing/powerless target hue takes the current one's.
         plain[h] = current[h];
@@ -636,37 +626,36 @@ pub(crate) fn apply_color(
     }
 }
 
-/// The timeline of a discrete switch, the progress it switches at, and,
-/// for a monotonic timeline, how long after its start it switches.
-pub(crate) fn timeline(curve: &Curve, discrete: &Discrete) -> (Curve, f32, Option<Duration>) {
-    match (discrete, curve.kind()) {
-        (Discrete::SpringThreshold, _) | (Discrete::Default, CurveKind::Ease { .. }) => {
-            (curve.clone().once(), 0.5, None)
-        }
-        (Discrete::Default, CurveKind::Spring(params)) => (
-            Curve::ease(Easing::Linear, params.duration()).delayed(curve.delay()),
+/// The timeline of a discrete switch (CSS's 50% rule), the progress it
+/// switches at, and, for a monotonic single-run timeline, how long after
+/// its start it switches.
+///
+/// Under an ease the switch follows the curve's own progress (≥ 0.5),
+/// which an overshooting timing function can cross more than once. Under a
+/// spring it follows a linear timeline over the spring's perceptual
+/// duration (plus its delay), switching once at its middle.
+pub(crate) fn timeline(curve: &Curve) -> (Curve, f32, Option<Duration>) {
+    match curve.kind() {
+        CurveKind::Ease { .. } => (curve.clone(), 0.5, None),
+        // A spring has no iterations: its repeat and direction are ignored
+        // (warned once by its track), so its switch runs once and forwards.
+        CurveKind::Spring(params) => (
+            Curve::ease(TimingFunction::Linear, params.duration()).delayed(curve.delay()),
             0.5,
-            Some(curve.delay() + params.duration() / 2),
+            Some(after(curve, params.duration().as_secs_f64() / 2.0)),
         ),
-        (Discrete::Timeline { duration, easing }, _) => {
-            let half = first_half(easing);
-            (
-                Curve::ease(Easing::Linear, *duration).delayed(curve.delay()),
-                half,
-                Some(curve.delay() + duration.mul_f64(f64::from(half))),
-            )
-        }
     }
+}
+
+/// How long after a declaration under `curve` a switch `seconds` into its
+/// run happens: at once when a negative delay starts the run past it.
+fn after(curve: &Curve, seconds: f64) -> Duration {
+    Duration::from_secs_f64((curve.delay().as_secs_f64() + seconds).max(0.0))
 }
 
 /// Adds an optional duration to the engine clock in nanoseconds.
 pub(crate) fn instant(clock: u64, after: Option<Duration>) -> Option<u64> {
     after.map(|after| clock.saturating_add(u64::try_from(after.as_nanos()).unwrap_or(u64::MAX)))
-}
-
-/// The first progress at which `easing` reaches 0.5.
-fn first_half(easing: &TimingFunction) -> f32 {
-    easing.first_crossing(0.5)
 }
 
 /// A leaf: an index into the state's tracks.
@@ -683,10 +672,10 @@ pub(crate) trait Structure: Clone + PartialEq + Send + Sync + 'static {
     /// A state resting at `self`.
     fn rest(&self, leaves: &mut Leaves<'_>) -> Self::State;
 
-    /// Points `state` at `self` (R4.2–R4.3).
+    /// Points `state` at `self`.
     fn retarget(&self, state: &mut Self::State, leaves: &mut Leaves<'_>);
 
-    /// Removes, exactly, what rests at no contribution (R4.3 "removal is
+    /// Removes, exactly, what rests at no contribution ("removal is
     /// exact"); the default removes nothing.
     fn prune(_state: &mut Self::State, _leaves: &mut Leaves<'_>) {}
 
@@ -721,11 +710,12 @@ pub(crate) struct Leaves<'a> {
     pub(crate) key: MotionKey,
     pub(crate) group: u64,
     pub(crate) curve: Curve,
-    pub(crate) build: u64,
     /// The strongest tier a consumer has marked on this group.
     pub(crate) tier: Option<Tier>,
     /// The engine's clock, in nanoseconds, at this declaration.
     pub(crate) clock: u64,
+    /// What the engine's tracks share.
+    pub(crate) cx: &'a track::Context,
     pub(crate) map: &'a mut HashMap<TrackKey, Arc<Track>>,
     pub(crate) tracks: &'a mut Vec<Option<Arc<Track>>>,
     /// The `TrackKey::Leaf` ordinal for each occupied slot in `tracks`.
@@ -751,7 +741,7 @@ impl Leaves<'_> {
             group: self.group,
             ordinal,
         };
-        let track = Arc::new(Track::new(&self.curve, &[value], None, self.build));
+        let track = Arc::new(Track::new(&self.curve, &[value], None, key, self.cx));
         if let Some(tier) = self.tier {
             track.mark_tier(tier);
         }
@@ -779,7 +769,7 @@ impl Leaves<'_> {
             group: self.group,
             ordinal,
         };
-        let track = Arc::new(self.track(leaf).fork(self.build));
+        let track = Arc::new(self.track(leaf).fork(key));
         if let Some(tier) = self.tier {
             track.mark_tier(tier);
         }
@@ -811,10 +801,10 @@ impl Leaves<'_> {
     }
 
     /// A new leaf at `from`, at rest, headed for `to` under `curve` rather
-    /// than the value's: a discrete change's timeline (R4.8).
+    /// than the value's: a discrete change's timeline.
     pub(crate) fn enter_with(&mut self, curve: &Curve, from: f32, to: f32) -> Leaf {
         let leaf = self.rest(from);
-        self.track(leaf).retarget(curve, &[to]);
+        self.track(leaf).retarget(curve, &[to], self.clock);
         leaf
     }
 
@@ -826,14 +816,14 @@ impl Leaves<'_> {
     /// Points `leaf` at `to`, keeping its position and velocity.
     pub(crate) fn retarget(&mut self, leaf: Leaf, to: f32) {
         let curve = self.curve.clone();
-        self.track(leaf).retarget(&curve, &[to]);
+        self.track(leaf).retarget(&curve, &[to], self.clock);
     }
 
     /// Puts `leaf` at `position`, moving at `velocity`, headed for `to`.
     pub(crate) fn reseat(&mut self, leaf: Leaf, position: f32, velocity: f32, to: f32) {
         let curve = self.curve.clone();
         self.track(leaf)
-            .reseat(&curve, &[position], &[velocity], &[to]);
+            .reseat(&curve, &[position], &[velocity], &[to], self.clock);
     }
 
     pub(crate) fn value(&self, leaf: Leaf) -> f32 {
@@ -875,7 +865,7 @@ impl Leaves<'_> {
             if skip.contains(&(index as Leaf)) {
                 continue;
             }
-            track.recurve(&curve);
+            track.recurve(&curve, self.clock);
         }
     }
 
@@ -894,7 +884,7 @@ impl Leaves<'_> {
             self.mutated = true;
             if !track.is_settled() {
                 let here = track.value();
-                track.reseat(&self.curve, &here, &[0.0], &here);
+                track.reseat(&self.curve, &here, &[0.0], &here, self.clock);
             }
         }
     }
@@ -972,9 +962,10 @@ impl<T: Structure> Shared<T> {
         group: u64,
         curve: &Curve,
         target: T,
-        build: u64,
         anchor: Arc<Track>,
         clock: Arc<std::sync::atomic::AtomicU64>,
+        now: Nanos,
+        cx: &track::Context,
         map: &mut HashMap<TrackKey, Arc<Track>>,
     ) -> Arc<Self> {
         let mut tracks = Vec::new();
@@ -985,9 +976,9 @@ impl<T: Structure> Shared<T> {
             key,
             group,
             curve: curve.clone(),
-            build,
             tier: None,
-            clock: clock.load(std::sync::atomic::Ordering::Relaxed),
+            clock: now,
+            cx,
             map,
             tracks: &mut tracks,
             ordinals: &mut ordinals,
@@ -1020,22 +1011,24 @@ impl<T: Structure> Shared<T> {
 
     /// Prunes, recurves and retargets an existing structured group in place,
     /// publishing if anything changed.
+    /// Returns whether the target or curve changed.
     pub(crate) fn update(
         &self,
         curve: &Curve,
         target: T,
-        build: u64,
+        now: Nanos,
+        cx: &track::Context,
         map: &mut HashMap<TrackKey, Arc<Track>>,
-    ) {
+    ) -> bool {
         let mut working = lock(self);
         let working = &mut *working;
         let mut leaves = Leaves {
             key: self.key,
             group: self.group,
             curve: curve.clone(),
-            build,
             tier: self.anchor.tier(),
-            clock: self.clock.load(std::sync::atomic::Ordering::Relaxed),
+            clock: now,
+            cx,
             map,
             tracks: &mut working.tracks,
             ordinals: &mut working.ordinals,
@@ -1045,22 +1038,26 @@ impl<T: Structure> Shared<T> {
         };
         T::prune(&mut working.state, &mut leaves);
         let mut dirty = leaves.mutated;
-        // A changed curve alone is a retarget, as for a scalar track.
-        if working.curve != *curve {
+        let mut changed = false;
+        if working.target != target {
+            changed = true;
+            target.retarget(&mut working.state, &mut leaves);
+            working.target = target;
+            working.curve = curve.clone();
+            dirty = true;
+        } else if working.curve != *curve {
+            changed = true;
+            // A changed curve alone is a retarget, as for a scalar track.
             let skip = T::timelines(&working.state);
             leaves.recurve(&skip);
             T::restart_timelines(&mut working.state, &mut leaves);
             working.curve = curve.clone();
             dirty = true;
         }
-        if working.target != target {
-            target.retarget(&mut working.state, &mut leaves);
-            working.target = target;
-            dirty = true;
-        }
         if dirty {
             self.publish(working);
         }
+        changed
     }
 
     pub(crate) fn publish(&self, working: &Working<T>) {
@@ -1111,7 +1108,14 @@ pub(crate) trait Source: std::any::Any + Send + Sync {
     /// from `map` and publishing the pruned state if anything changed.
     ///
     /// Returns `true` when any leaves were released or replaced.
-    fn prune(&self, map: &mut HashMap<TrackKey, Arc<Track>>, build: u64, clock: u64) -> bool;
+    fn prune(
+        &self,
+        map: &mut HashMap<TrackKey, Arc<Track>>,
+        clock: u64,
+        cx: &track::Context,
+    ) -> bool;
+    /// Every leaf track (not the anchor).
+    fn for_each_leaf(&self, f: &mut dyn FnMut(Arc<Track>));
 }
 
 impl<T: Structure> Source for Shared<T> {
@@ -1154,16 +1158,27 @@ impl<T: Structure> Source for Shared<T> {
         }
     }
 
-    fn prune(&self, map: &mut HashMap<TrackKey, Arc<Track>>, build: u64, clock: u64) -> bool {
+    fn for_each_leaf(&self, f: &mut dyn FnMut(Arc<Track>)) {
+        for track in self.published.load().tracks.iter().flatten() {
+            f(Arc::clone(track));
+        }
+    }
+
+    fn prune(
+        &self,
+        map: &mut HashMap<TrackKey, Arc<Track>>,
+        clock: u64,
+        cx: &track::Context,
+    ) -> bool {
         let mut working = lock(self);
         let working = &mut *working;
         let mut leaves = Leaves {
             key: self.key,
             group: self.group,
             curve: working.curve.clone(),
-            build,
             tier: self.anchor.tier(),
             clock,
+            cx,
             map,
             tracks: &mut working.tracks,
             ordinals: &mut working.ordinals,
@@ -1183,7 +1198,7 @@ impl<T: Structure> Source for Shared<T> {
 /// Every leaf of a group settled.
 pub(crate) fn settled(source: &dyn Source) -> bool {
     let mut settled = true;
-    source.for_each(&mut |track| settled &= track.is_settled());
+    source.for_each(&mut |track| settled &= !track.is_moving());
     settled
 }
 
@@ -1204,15 +1219,16 @@ mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
+    use crate::TimingFunction;
     use crate::key::{MotionKey, TrackKey};
     use crate::structured::Leaves;
-    use crate::track::{Curve, Easing};
+    use crate::track::Curve;
 
     #[test]
     fn release_removes_leaf_track_from_engine_map_immediately() {
         let key = MotionKey::unique();
         let group = 7;
-        let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+        let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
         let mut map = HashMap::new();
         let mut tracks = Vec::new();
         let mut ordinals = Vec::new();
@@ -1223,9 +1239,9 @@ mod tests {
             key,
             group,
             curve,
-            build: 0,
             tier: None,
             clock: 0,
+            cx: &crate::track::Context::detached(),
             map: &mut map,
             tracks: &mut tracks,
             ordinals: &mut ordinals,
@@ -1275,5 +1291,27 @@ mod tests {
         }));
         assert_eq!(leaves.value(b), 5.0);
         assert_eq!(leaves.value(c), 9.0);
+    }
+}
+
+#[cfg(test)]
+mod powerless {
+    use crate::color::{HueMethod, Interpolation, PolarSpace, StopColor};
+    use crate::structured::{ColorAnimation, plan_settled_color};
+
+    /// An authored zero-chroma hue still interpolates, as it does in a
+    /// gradient between the same two stops (CSS Color 4: a hue is powerless
+    /// only when a conversion produced it).
+    #[test]
+    fn an_authored_achromatic_hue_interpolates() {
+        let plan = plan_settled_color(
+            &StopColor::oklch(0.5, 0.0, 30.0),
+            &StopColor::oklch(0.7, 0.1, 200.0),
+            ColorAnimation::In(Interpolation::Polar(PolarSpace::Oklch, HueMethod::Shorter)),
+        )
+        .expect("representable");
+        // Exact: authored hues, no conversion.
+        assert_eq!(plan.reseat[2].map(|(hue, _)| hue), Some(30.0));
+        assert_eq!(plan.goal[2], 200.0);
     }
 }

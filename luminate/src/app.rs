@@ -1,45 +1,26 @@
 //! Luminate's entry points: iced's [`application`](iced::application()) and
-//! [`daemon`](iced::daemon()), with every window's view under its settling
-//! root ([`iced_animate::settle`]).
-//!
-//! A frame that draws something soft-edged as moving asks for the frame
-//! after, which draws it at rest; the root of the window serves those asks,
-//! one frame at most per frame, and never in a frame that only settling
-//! asked for. Started from here, an application has that mechanism with no
-//! wiring of its own: each window's complete view is wrapped in a root (for
-//! a daemon, keyed by the window's `window::Id`), and every message the
-//! application processes counts as work for every window it did not come
-//! from. It is as complete as what the root can observe: redraws iced's
-//! runtime makes without telling the interface stay unobserved (see
-//! [`iced_animate::settle`]). Started from `iced::application` instead, an
-//! application puts [`iced_animate::settle::root`] around its complete view
-//! itself (or an [`iced_animate` host](iced_animate::widget::Host) wrapping
-//! it); with neither, its windows draw no settling frame (warned once).
-//!
-//! iced adds nothing of its own around the view these entry points build,
-//! except its devtools (iced's `debug` feature), which wrap the program
-//! outside any view: their widgets are outside the root.
+//! [`daemon`](iced::daemon()), with every window's view in its publication
+//! scope, so textures published in one window wake the windows reading them.
 //!
 //! Both return iced's own builder: every option of it applies.
+//! [`Luminate::application`] goes one step further and also does the kit's
+//! wiring (fonts, theme, default font and the engine's host).
 
 use iced::application::{self, BootFn, UpdateFn};
 use iced::daemon::ViewFn as DaemonViewFn;
 use iced::{Element, Task, theme, window};
-use iced_animate::settle;
+use iced_animate::Motion;
 
-use crate::Renderer;
+use crate::{Luminate, Renderer};
 
-/// [`iced::application()`], with the window's view under its settling root
-/// ([`iced_animate::settle`]), and the messages `update` processes counted
-/// as work for the window's frames.
+/// [`iced::application()`], with the window's view in the application's
+/// publication scope.
 ///
-/// The view of an application is given no window id (iced's
-/// `application` does not pass it), so its root is identified by its
-/// widget state alone, which iced keeps per window (keyed by `window::Id`)
-/// and drops with it. Its publisher identity is likewise one stable
+/// The view of an application is given no window id (iced's `application`
+/// does not pass it), so its publisher identity is one stable
 /// application-window identity: applications that deliberately manage
-/// several independently addressable windows use [`daemon`], whose roots
-/// and publishers are keyed by the actual window id.
+/// several independently addressable windows use [`daemon`], whose
+/// publishers are keyed by the actual window id.
 ///
 /// An unscoped [`iced_texture_cache::effect::Publisher`] used inside this
 /// application resolves in this application's scope, not in a process or
@@ -77,18 +58,17 @@ where
             boot,
             scope: scope.clone(),
         },
-        Counted(update),
-        Rooted {
+        update,
+        Scoped {
             view,
             scope,
-            application: publisher,
+            application: Some(publisher),
         },
     )
 }
 
-/// [`iced::daemon()`], with every window's view under its settling root
-/// keyed by the window's `window::Id` ([`iced_animate::settle`]), and the
-/// messages `update` processes counted as work for the windows' frames.
+/// [`iced::daemon()`], with every window's view in the daemon's publication
+/// scope under a publisher keyed by the window's `window::Id`.
 pub fn daemon<State, Message, Theme>(
     boot: impl BootFn<State, Message>,
     update: impl UpdateFn<State, Message>,
@@ -100,19 +80,96 @@ where
     Theme: theme::Base + 'static,
 {
     let scope = iced_texture_cache::PublicationScope::new();
-    let application = scope.publisher(window::Id::unique());
     iced::daemon(
         Woken {
             boot,
             scope: scope.clone(),
         },
-        Counted(update),
-        Rooted {
+        update,
+        Scoped {
             view,
             scope,
-            application,
+            application: None,
         },
     )
+}
+
+impl Luminate {
+    /// [`application`](crate::application()) with the kit's whole wiring
+    /// done: the bundled fonts registered ([`Luminate::load_fonts`]), this
+    /// kit's theme as the application theme, Inter as the default font, and
+    /// the view inside this kit's [`host`](Luminate::host), so its engine
+    /// advances every frame.
+    ///
+    /// It takes the kit by value (the builder outlives this call): keep a
+    /// clone in the application state and build the view with it, as clones
+    /// share the engine and the theme.
+    ///
+    /// ```no_run
+    /// use iced_luminate::{Element, Luminate};
+    ///
+    /// # #[derive(Debug, Clone)] enum Message { Pressed }
+    /// struct App {
+    ///     luminate: Luminate,
+    /// }
+    ///
+    /// impl App {
+    ///     fn update(&mut self, _: Message) {}
+    ///     fn view(&self) -> Element<'_, Message> {
+    ///         self.luminate.button("Press").on_press(Message::Pressed).into()
+    ///     }
+    /// }
+    ///
+    /// fn main() -> iced::Result {
+    ///     let luminate = Luminate::new();
+    ///     let kit = luminate.clone();
+    ///     luminate
+    ///         .application(move || App { luminate: kit.clone() }, App::update, App::view)
+    ///         .title("an app")
+    ///         .run()
+    /// }
+    /// ```
+    pub fn application<State, Message>(
+        self,
+        boot: impl BootFn<State, Message>,
+        update: impl UpdateFn<State, Message>,
+        view: impl for<'a> application::ViewFn<'a, State, Message, crate::Theme, Renderer>,
+    ) -> iced::Application<impl iced::Program<State = State, Message = Message, Theme = crate::Theme>>
+    where
+        State: 'static,
+        Message: Send + 'static,
+    {
+        Self::load_fonts();
+        let theme = *self.theme();
+
+        application(
+            boot,
+            update,
+            Hosted {
+                view,
+                motion: self.motion().clone(),
+            },
+        )
+        .theme(move |_: &State| theme)
+        .default_font(crate::theme::typography::FONT)
+    }
+}
+
+/// A view inside the kit's engine host.
+struct Hosted<View> {
+    view: View,
+    motion: Motion,
+}
+
+impl<'a, State, Message, View> application::ViewFn<'a, State, Message, crate::Theme, Renderer>
+    for Hosted<View>
+where
+    View: application::ViewFn<'a, State, Message, crate::Theme, Renderer>,
+    Message: 'a,
+{
+    fn view(&self, state: &'a State) -> Element<'a, Message, crate::Theme, Renderer> {
+        self.motion.host(self.view.view(state)).into()
+    }
 }
 
 /// An application's `boot`, its task batched with the publication scope's
@@ -136,54 +193,40 @@ where
     }
 }
 
-/// An application's `update`, each message counted ([`settle::message`]).
-struct Counted<Update>(Update);
-
-impl<State, Message, Update> UpdateFn<State, Message> for Counted<Update>
-where
-    Update: UpdateFn<State, Message>,
-{
-    fn update(&self, state: &mut State, message: Message) -> Task<Message> {
-        settle::message();
-        self.0.update(state, message)
-    }
-}
-
-/// A view under its window's settling root.
-struct Rooted<View> {
+/// A view in its window's publication scope.
+struct Scoped<View> {
     view: View,
     scope: iced_texture_cache::PublicationScope,
-    application: iced_texture_cache::effect::Publisher,
+    /// The application window's publisher; a daemon keys one per window
+    /// from `scope` instead.
+    application: Option<iced_texture_cache::effect::Publisher>,
 }
 
 impl<'a, State, Message, Theme, View> application::ViewFn<'a, State, Message, Theme, Renderer>
-    for Rooted<View>
+    for Scoped<View>
 where
     View: application::ViewFn<'a, State, Message, Theme, Renderer>,
     Message: 'a,
     Theme: 'a,
 {
     fn view(&self, state: &'a State) -> Element<'a, Message, Theme, Renderer> {
-        iced_texture_cache::publishing(
-            self.application,
-            settle::root(None::<window::Id>, self.view.view(state)),
-        )
-        .into()
+        let view = self.view.view(state);
+        match self.application {
+            Some(publisher) => iced_texture_cache::publishing(publisher, view).into(),
+            None => view,
+        }
     }
 }
 
 impl<'a, State, Message, Theme, View> DaemonViewFn<'a, State, Message, Theme, Renderer>
-    for Rooted<View>
+    for Scoped<View>
 where
     View: DaemonViewFn<'a, State, Message, Theme, Renderer>,
     Message: 'a,
     Theme: 'a,
 {
     fn view(&self, state: &'a State, window: window::Id) -> Element<'a, Message, Theme, Renderer> {
-        iced_texture_cache::publishing(
-            self.scope.publisher(window),
-            settle::root(window, self.view.view(state, window)),
-        )
-        .into()
+        iced_texture_cache::publishing(self.scope.publisher(window), self.view.view(state, window))
+            .into()
     }
 }

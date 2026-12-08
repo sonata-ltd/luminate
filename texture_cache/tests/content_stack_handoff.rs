@@ -147,6 +147,9 @@ fn slide() -> (Vec<(f64, f64)>, usize) {
         let _ = harness.frame(0);
     }
 
+    // The switch is declared in the next frame's build, at that frame's
+    // time: animation time is real time, and the harness's clock is not.
+    iced_animate::testing::declare_at(&harness.motion, Some(harness.now + FRAME));
     let measured: Vec<Option<(f64, f64)>> = (0..80).map(|_| harness.frame(1)).collect();
     // The contiguous tail in which the page is on screen.
     let first = measured

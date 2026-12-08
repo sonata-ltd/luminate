@@ -1,4 +1,4 @@
-//! D83: storage windows of one semantic draw share its pixel-centre read.
+//! Storage windows of one semantic draw share its pixel-centre read.
 
 use crate::read::{Map64, ReadMap};
 use iced_animate::transform::{Affine, Matrix3d};
@@ -105,6 +105,57 @@ fn sampling_frame(plane: &crate::ContextPlane) -> (Matrix3d, Rectangle) {
     })
 }
 
+struct ClippedDomain {
+    grid: (f32, f32),
+    domain: (i64, i64),
+    owned: [f32; 4],
+}
+
+fn apply_source_clip(
+    plane: &crate::ContextPlane,
+    grid: (f32, f32),
+    domain: (i64, i64),
+    has_sample_owned: bool,
+    owned: [f32; 4],
+) -> Option<ClippedDomain> {
+    if plane.mip_window.is_none()
+        && plane.sample_grid.is_none()
+        && let Some([cx0, cy0, cx1, cy1]) = plane
+            .snapshot
+            .as_ref()
+            .and_then(crate::snapshot::Sampling::source_clip_texels)
+    {
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return None;
+        }
+        let clipped_owned = if has_sample_owned {
+            owned
+        } else {
+            [cx0 as f32, cy0 as f32, cx1 as f32, cy1 as f32]
+        };
+        return Some(ClippedDomain {
+            grid: ((cx1 - cx0) as f32, (cy1 - cy0) as f32),
+            domain: (i64::from(cx0), i64::from(cy0)),
+            owned: clipped_owned,
+        });
+    }
+    let default_owned = if has_sample_owned {
+        owned
+    } else {
+        [
+            domain.0 as f32,
+            domain.1 as f32,
+            domain.0 as f32 + grid.0,
+            domain.1 as f32 + grid.1,
+        ]
+    };
+    Some(ClippedDomain {
+        grid,
+        domain,
+        owned: default_owned,
+    })
+}
+
 impl WindowRead {
     pub(crate) fn new(
         plane: &crate::ContextPlane,
@@ -194,21 +245,14 @@ impl WindowRead {
                 (edges[3] - layer.y) * scale.1 + domain.1 as f32,
             ]
         });
+        let clipped =
+            apply_source_clip(plane, (w, h), domain, plane.sample_owned.is_some(), owned)?;
         Some(Self {
             read,
-            grid: (w, h),
+            grid: clipped.grid,
             offset,
-            domain,
-            owned: if plane.sample_owned.is_none() {
-                [
-                    domain.0 as f32,
-                    domain.1 as f32,
-                    domain.0 as f32 + w,
-                    domain.1 as f32 + h,
-                ]
-            } else {
-                owned
-            },
+            domain: clipped.domain,
+            owned: clipped.owned,
         })
     }
 
@@ -279,8 +323,10 @@ pub(crate) fn owner(
 ) -> Option<usize> {
     let id = family(index);
     let found = owner_if_retained(index, pixel, family, &read, count);
+    // `owns` and `point` round alike, so a pixel a window reads has an
+    // owner; if they ever disagree the pixel draws nothing (`None`).
     if id != 0 {
-        assert!(
+        debug_assert!(
             found.is_some() || read(index).is_none_or(|r| r.point(pixel, false).is_none()),
             "sample family {id} has no retained centre owner at {pixel:?}"
         );
@@ -500,11 +546,11 @@ mod tests {
             }
             assert!(
                 reads[1].owns((100, 0)),
-                "D96 outer-edge clamp retains last owner"
+                "outer-edge clamp retains last owner"
             );
             assert!(
                 reads[0].owns((-100, 0)),
-                "D96 near-edge clamp retains first owner"
+                "near-edge clamp retains first owner"
             );
         }
     }

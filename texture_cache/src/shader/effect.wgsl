@@ -1,5 +1,5 @@
-// CSS filters on wgpu (`effect/gpu.rs`): Rgba16Float 4-channel intermediates
-// and R16Float 1-channel shadow blur intermediates.
+// CSS filters on wgpu (`effect/gpu.rs`): 4-channel intermediates and
+// 1-channel shadow blur intermediates, half or full floats.
 //
 // Working space is CSS Filter Effects' premultiplied encoded-sRGB RGBA.
 // `fs_load` and `fs_store` convert analytically between sRGB cache textures
@@ -23,17 +23,32 @@ struct Params {
     wrap: u32,
     period: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    // Added to an output texel to place it in `mask_rect`'s frame, a fixed
+    // lattice texel (`CornerMask::relative_to`): a tile and the whole picture
+    // cut the same texel with the same numbers.
+    mask_origin: vec2<i32>,
     color: vec4<f32>,
     mask_rect: vec4<f32>,
     mask_radii: vec4<f32>,
+    // The vertical radii beside `mask_radii` (equal for a circle).
+    mask_radii_y: vec4<f32>,
+}
+
+// One draw's slot of the uniform ring (`effect/gpu.rs`): its parameters, then
+// its data (matrix coefficients or taps), four floats to a vector.
+struct Slot {
+    params: Params,
+    data: array<vec4<f32>, 256>,
 }
 
 @group(0) @binding(0) var input: texture_2d<f32>;
 @group(0) @binding(1) var second: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read> data: array<f32>;
-@group(0) @binding(3) var<uniform> params: Params;
+@group(1) @binding(0) var<uniform> slot: Slot;
+
+// Float `i` of the slot's data.
+fn datum(i: u32) -> f32 {
+    return slot.data[i >> 2u][i & 3u];
+}
 
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -55,7 +70,7 @@ fn texel_in(t: texture_2d<f32>, bounds: vec2<i32>, at: vec2<i32>) -> vec4<f32> {
 
 fn scalar_in(t: texture_2d<f32>, bounds: vec2<i32>, at: vec2<i32>) -> f32 {
     let v = texel_in(t, bounds, at);
-    return select(v.r, v.a, (params.flags & FLAG_FROM_ALPHA) != 0u);
+    return select(v.r, v.a, (slot.params.flags & FLAG_FROM_ALPHA) != 0u);
 }
 
 // --- Analytic IEC 61966-2-1 sRGB transfer ---
@@ -104,7 +119,9 @@ fn to_cache(texel: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(lin * a, a);
 }
 
-// --- Analytic rounded-rect area coverage (matches CornerMask & gradient.wgsl) ---
+// --- Rounded-rect area coverage: the corner bands' arc integrals by 3-node
+// Gauss-Legendre, so within a hair of `CornerMask`'s exact disc area, not
+// equal to it ---
 
 fn band_area(along: vec2<f32>, centre: f32, across: vec2<f32>, edge: f32, rad: f32) -> f32 {
     let start = max(along.x, centre - rad * DIAGONAL);
@@ -156,10 +173,23 @@ fn corner_cut(x: vec2<f32>, y: vec2<f32>, edge: vec2<f32>, rad: f32) -> f32 {
         + band_area(y, centre.y, x, edge.x, rad);
 }
 
+// `corner_cut` for a corner `rx` wide and `ry` tall: the ellipse is a
+// circle of radius `ry` stretched along x by `rx / ry`, so its cut is the
+// circle's over x scaled by `ry / rx`, divided back (`CornerMask::area`).
+// A circle takes `corner_cut` as is.
+fn ellipse_cut(x: vec2<f32>, y: vec2<f32>, edge: vec2<f32>, rx: f32, ry: f32) -> f32 {
+    if (rx == ry) {
+        return corner_cut(x, y, edge, rx);
+    }
+    let s = ry / rx;
+    return corner_cut(x * s, y, vec2<f32>(edge.x * s, edge.y), ry) / s;
+}
+
 fn corner_mask(at: vec2<i32>) -> f32 {
-    let r = params.mask_rect;
-    let x0 = f32(at.x);
-    let y0 = f32(at.y);
+    let r = slot.params.mask_rect;
+    let p = at + slot.params.mask_origin;
+    let x0 = f32(p.x);
+    let y0 = f32(p.y);
     let x1 = x0 + 1.0;
     let y1 = y0 + 1.0;
     var cover = clamp(min(x1, r.z) - max(x0, r.x), 0.0, 1.0)
@@ -167,36 +197,37 @@ fn corner_mask(at: vec2<i32>) -> f32 {
     if (cover <= 0.0) {
         return 0.0;
     }
-    let rad = params.mask_radii;
+    let rad = slot.params.mask_radii;
+    let rad_y = slot.params.mask_radii_y;
     let xp = vec2<f32>(x0, x1);
     let xn = vec2<f32>(-x1, -x0);
     let yp = vec2<f32>(y0, y1);
     let yn = vec2<f32>(-y1, -y0);
-    if (rad.x > 1e-6) { cover -= corner_cut(xp, yp, vec2<f32>(r.x, r.y), rad.x); }
-    if (rad.y > 1e-6) { cover -= corner_cut(xn, yp, vec2<f32>(-r.z, r.y), rad.y); }
-    if (rad.z > 1e-6) { cover -= corner_cut(xn, yn, vec2<f32>(-r.z, -r.w), rad.z); }
-    if (rad.w > 1e-6) { cover -= corner_cut(xp, yn, vec2<f32>(r.x, -r.w), rad.w); }
+    if (rad.x > 1e-6 && rad_y.x > 1e-6) { cover -= ellipse_cut(xp, yp, vec2<f32>(r.x, r.y), rad.x, rad_y.x); }
+    if (rad.y > 1e-6 && rad_y.y > 1e-6) { cover -= ellipse_cut(xn, yp, vec2<f32>(-r.z, r.y), rad.y, rad_y.y); }
+    if (rad.z > 1e-6 && rad_y.z > 1e-6) { cover -= ellipse_cut(xn, yn, vec2<f32>(-r.z, -r.w), rad.z, rad_y.z); }
+    if (rad.w > 1e-6 && rad_y.w > 1e-6) { cover -= ellipse_cut(xp, yn, vec2<f32>(r.x, -r.w), rad.w, rad_y.w); }
     return clamp(cover, 0.0, 1.0);
 }
 
 // --- Axis addressing & B-spline helpers ---
 
 fn wrapped(i: i32) -> i32 {
-    let p = i32(params.period);
-    if (params.wrap == 1u) {
+    let p = i32(slot.params.period);
+    if (slot.params.wrap == 1u) {
         let m = i % (2 * p);
         return select(m, 2 * p - 1 - m, m >= p);
     }
-    if (params.wrap == 2u) {
+    if (slot.params.wrap == 2u) {
         return i % p;
     }
     return i;
 }
 
 fn along_coord(start: vec2<i32>, step: i32) -> vec2<i32> {
-    var p = start + select(vec2<i32>(step, 0), vec2<i32>(0, step), params.axis == 1u);
-    if (params.wrap != 0u) {
-        if (params.axis == 0u) {
+    var p = start + select(vec2<i32>(step, 0), vec2<i32>(0, step), slot.params.axis == 1u);
+    if (slot.params.wrap != 0u) {
+        if (slot.params.axis == 0u) {
             p.x = wrapped(p.x);
         } else {
             p.y = wrapped(p.y);
@@ -206,11 +237,11 @@ fn along_coord(start: vec2<i32>, step: i32) -> vec2<i32> {
 }
 
 fn finish4(sum: vec4<f32>) -> vec4<f32> {
-    return select(sum, clamp(sum, vec4<f32>(0.0), vec4<f32>(1.0)), (params.flags & FLAG_CLAMP) != 0u);
+    return select(sum, clamp(sum, vec4<f32>(0.0), vec4<f32>(1.0)), (slot.params.flags & FLAG_CLAMP) != 0u);
 }
 
 fn finish1(sum: f32) -> f32 {
-    return select(sum, clamp(sum, 0.0, 1.0), (params.flags & FLAG_CLAMP) != 0u);
+    return select(sum, clamp(sum, 0.0, 1.0), (slot.params.flags & FLAG_CLAMP) != 0u);
 }
 
 struct Reconstruct {
@@ -220,15 +251,15 @@ struct Reconstruct {
 }
 
 fn reconstruct_info(at: vec2<i32>) -> Reconstruct {
-    let idx = select(at.x, at.y, params.axis == 1u);
-    let d = i32(params.count);
+    let idx = select(at.x, at.y, slot.params.axis == 1u);
+    let d = i32(slot.params.count);
     var block = 0;
     var phase = idx;
     if (d > 0) {
         block = idx / d;
         phase = idx - block * d;
     }
-    let q = params.color.x + f32(phase) * params.color.y;
+    let q = slot.params.color.x + f32(phase) * slot.params.color.y;
     let whole = i32(floor(q));
     let first = block + whole;
     let f = q - f32(whole);
@@ -241,11 +272,11 @@ fn reconstruct_info(at: vec2<i32>) -> Reconstruct {
         -3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0,
         f3,
     ) * (1.0 / 6.0);
-    let along = select(vec2<i32>(1, 0), vec2<i32>(0, 1), params.axis == 1u);
+    let along = select(vec2<i32>(1, 0), vec2<i32>(0, 1), slot.params.axis == 1u);
     let origin = select(
-        vec2<i32>(first, at.y + params.rel.y),
-        vec2<i32>(at.x + params.rel.x, first),
-        params.axis == 1u,
+        vec2<i32>(first, at.y + slot.params.rel.y),
+        vec2<i32>(at.x + slot.params.rel.x, first),
+        slot.params.axis == 1u,
     );
     return Reconstruct(origin, along, w);
 }
@@ -255,11 +286,11 @@ fn reconstruct_info(at: vec2<i32>) -> Reconstruct {
 @fragment
 fn fs_load(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = out_texel(position);
-    var texel = texel_in(input, params.src_size, at + params.rel);
-    if ((params.flags & FLAG_GAMMA) != 0u) {
+    var texel = texel_in(input, slot.params.src_size, at + slot.params.rel);
+    if ((slot.params.flags & FLAG_GAMMA) != 0u) {
         texel = to_working(texel);
     }
-    if ((params.flags & FLAG_MASKED) != 0u) {
+    if ((slot.params.flags & FLAG_MASKED) != 0u) {
         texel *= corner_mask(at);
     }
     return texel;
@@ -267,19 +298,19 @@ fn fs_load(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_matrix(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = texel_in(input, params.src_size, out_texel(position) + params.rel);
+    let texel = texel_in(input, slot.params.src_size, out_texel(position) + slot.params.rel);
     let alpha = clamp(texel.a, 0.0, 1.0);
     var c = vec4<f32>(0.0);
     if (alpha > 0.0) {
         c = vec4<f32>(clamp(texel.rgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
     }
-    for (var s = 0u; s < params.count; s++) {
+    for (var s = 0u; s < slot.params.count; s++) {
         let base = s * 20u;
         var next = vec4<f32>(0.0);
         for (var row = 0u; row < 4u; row++) {
             let m = base + row * 5u;
-            let k = vec4<f32>(data[m], data[m + 1u], data[m + 2u], data[m + 3u]);
-            next[row] = clamp(dot(k, c) + data[m + 4u], 0.0, 1.0);
+            let k = vec4<f32>(datum(m), datum(m + 1u), datum(m + 2u), datum(m + 3u));
+            next[row] = clamp(dot(k, c) + datum(m + 4u), 0.0, 1.0);
         }
         c = next;
     }
@@ -288,10 +319,10 @@ fn fs_matrix(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_taps(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let start = out_texel(position) + params.rel;
+    let start = out_texel(position) + slot.params.rel;
     var sum = vec4<f32>(0.0);
-    for (var i = 0u; i < params.count; i++) {
-        sum += data[i] * texel_in(input, params.src_size, along_coord(start, i32(i)));
+    for (var i = 0u; i < slot.params.count; i++) {
+        sum += datum(i) * texel_in(input, slot.params.src_size, along_coord(start, i32(i)));
     }
     return finish4(sum);
 }
@@ -299,22 +330,22 @@ fn fs_taps(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 @fragment
 fn fs_halve(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = out_texel(position);
-    let base = select(vec2<i32>(at.x * 2, at.y), vec2<i32>(at.x, at.y * 2), params.axis == 1u);
-    let start = base + params.rel;
-    let sum = 0.125 * texel_in(input, params.src_size, along_coord(start, 0))
-        + 0.375 * texel_in(input, params.src_size, along_coord(start, 1))
-        + 0.375 * texel_in(input, params.src_size, along_coord(start, 2))
-        + 0.125 * texel_in(input, params.src_size, along_coord(start, 3));
+    let base = select(vec2<i32>(at.x * 2, at.y), vec2<i32>(at.x, at.y * 2), slot.params.axis == 1u);
+    let start = base + slot.params.rel;
+    let sum = 0.125 * texel_in(input, slot.params.src_size, along_coord(start, 0))
+        + 0.375 * texel_in(input, slot.params.src_size, along_coord(start, 1))
+        + 0.375 * texel_in(input, slot.params.src_size, along_coord(start, 2))
+        + 0.125 * texel_in(input, slot.params.src_size, along_coord(start, 3));
     return sum;
 }
 
 @fragment
 fn fs_reconstruct(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let r = reconstruct_info(out_texel(position));
-    let sum = r.w.x * texel_in(input, params.src_size, r.origin)
-        + r.w.y * texel_in(input, params.src_size, r.origin + r.along)
-        + r.w.z * texel_in(input, params.src_size, r.origin + 2 * r.along)
-        + r.w.w * texel_in(input, params.src_size, r.origin + 3 * r.along);
+    let sum = r.w.x * texel_in(input, slot.params.src_size, r.origin)
+        + r.w.y * texel_in(input, slot.params.src_size, r.origin + r.along)
+        + r.w.z * texel_in(input, slot.params.src_size, r.origin + 2 * r.along)
+        + r.w.w * texel_in(input, slot.params.src_size, r.origin + 3 * r.along);
     return finish4(sum);
 }
 
@@ -322,27 +353,27 @@ fn fs_reconstruct(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
 fn fs_line(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = out_texel(position);
     var sum = vec4<f32>(0.0);
-    for (var i = 0u; i < params.count; i++) {
-        let p = select(vec2<i32>(i32(i), at.y), vec2<i32>(at.x, i32(i)), params.axis == 1u);
-        sum += texel_in(input, params.src_size, p);
+    for (var i = 0u; i < slot.params.count; i++) {
+        let p = select(vec2<i32>(i32(i), at.y), vec2<i32>(at.x, i32(i)), slot.params.axis == 1u);
+        sum += texel_in(input, slot.params.src_size, p);
     }
-    return finish4(sum * params.color.x);
+    return finish4(sum * slot.params.color.x);
 }
 
 @fragment
 fn fs_broadcast(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let last = max(params.src_size - vec2<i32>(1), vec2<i32>(0));
-    return texel_in(input, params.src_size, min(out_texel(position), last));
+    let last = max(slot.params.src_size - vec2<i32>(1), vec2<i32>(0));
+    return texel_in(input, slot.params.src_size, min(out_texel(position), last));
 }
 
 // --- Fragment passes (1-channel R16Float for shadow blur) ---
 
 @fragment
 fn fs_taps_r(@builtin(position) position: vec4<f32>) -> @location(0) f32 {
-    let start = out_texel(position) + params.rel;
+    let start = out_texel(position) + slot.params.rel;
     var sum = 0.0;
-    for (var i = 0u; i < params.count; i++) {
-        sum += data[i] * scalar_in(input, params.src_size, along_coord(start, i32(i)));
+    for (var i = 0u; i < slot.params.count; i++) {
+        sum += datum(i) * scalar_in(input, slot.params.src_size, along_coord(start, i32(i)));
     }
     return finish1(sum);
 }
@@ -350,21 +381,21 @@ fn fs_taps_r(@builtin(position) position: vec4<f32>) -> @location(0) f32 {
 @fragment
 fn fs_halve_r(@builtin(position) position: vec4<f32>) -> @location(0) f32 {
     let at = out_texel(position);
-    let base = select(vec2<i32>(at.x * 2, at.y), vec2<i32>(at.x, at.y * 2), params.axis == 1u);
-    let start = base + params.rel;
-    return 0.125 * scalar_in(input, params.src_size, along_coord(start, 0))
-        + 0.375 * scalar_in(input, params.src_size, along_coord(start, 1))
-        + 0.375 * scalar_in(input, params.src_size, along_coord(start, 2))
-        + 0.125 * scalar_in(input, params.src_size, along_coord(start, 3));
+    let base = select(vec2<i32>(at.x * 2, at.y), vec2<i32>(at.x, at.y * 2), slot.params.axis == 1u);
+    let start = base + slot.params.rel;
+    return 0.125 * scalar_in(input, slot.params.src_size, along_coord(start, 0))
+        + 0.375 * scalar_in(input, slot.params.src_size, along_coord(start, 1))
+        + 0.375 * scalar_in(input, slot.params.src_size, along_coord(start, 2))
+        + 0.125 * scalar_in(input, slot.params.src_size, along_coord(start, 3));
 }
 
 @fragment
 fn fs_reconstruct_r(@builtin(position) position: vec4<f32>) -> @location(0) f32 {
     let r = reconstruct_info(out_texel(position));
-    let sum = r.w.x * texel_in(input, params.src_size, r.origin).r
-        + r.w.y * texel_in(input, params.src_size, r.origin + r.along).r
-        + r.w.z * texel_in(input, params.src_size, r.origin + 2 * r.along).r
-        + r.w.w * texel_in(input, params.src_size, r.origin + 3 * r.along).r;
+    let sum = r.w.x * texel_in(input, slot.params.src_size, r.origin).r
+        + r.w.y * texel_in(input, slot.params.src_size, r.origin + r.along).r
+        + r.w.z * texel_in(input, slot.params.src_size, r.origin + 2 * r.along).r
+        + r.w.w * texel_in(input, slot.params.src_size, r.origin + 3 * r.along).r;
     return finish1(sum);
 }
 
@@ -373,16 +404,16 @@ fn fs_reconstruct_r(@builtin(position) position: vec4<f32>) -> @location(0) f32 
 @fragment
 fn fs_shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = out_texel(position);
-    let content = texel_in(input, params.src_size, at + params.rel);
-    let s = texel_in(second, params.src2_size, at + params.rel2).r;
-    let shadow = params.color * (s * (1.0 - content.a));
+    let content = texel_in(input, slot.params.src_size, at + slot.params.rel);
+    let s = texel_in(second, slot.params.src2_size, at + slot.params.rel2).r;
+    let shadow = slot.params.color * (s * (1.0 - content.a));
     return clamp(content + shadow, vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
 @fragment
 fn fs_store(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = texel_in(input, params.src_size, out_texel(position) + params.rel);
-    if ((params.flags & FLAG_GAMMA) != 0u) {
+    let texel = texel_in(input, slot.params.src_size, out_texel(position) + slot.params.rel);
+    if ((slot.params.flags & FLAG_GAMMA) != 0u) {
         return to_cache(texel);
     }
     return clamp(texel, vec4<f32>(0.0), vec4<f32>(1.0));

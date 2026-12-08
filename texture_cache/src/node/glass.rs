@@ -57,7 +57,7 @@ pub(crate) trait Places {
     /// the recording it was placed inside when that was not composited
     /// since, else of the window: see [`PlacedTexture`](crate::record::PlacedTexture).
     fn placed_within(&self, id: TextureCacheId) -> Option<crate::record::PlacedTexture>;
-    /// What a pane of glass over `id` reads (D56); `None` when nothing
+    /// What a pane of glass over `id` reads, on its own device lattice; `None` when nothing
     /// placed is there to read.
     fn glass_read(&self, id: TextureCacheId) -> Option<GlassRead>;
 }
@@ -72,9 +72,9 @@ pub(crate) enum NamedSourceSpace {
 }
 
 /// The selected, temporally stable input of a named glass read, resolved
-/// into the target in which the pane is being drawn. This is the same D19/
-/// D20 snapshot-or-live selection and D56 placement/lattice calculation the
-/// canonical derivative uses; the phase-4 graph carries it instead of
+/// into the target in which the pane is being drawn. This is the same
+/// snapshot-or-live selection and placement/lattice calculation the
+/// canonical derivative uses; the glass plan carries it instead of
 /// reconstructing a named source from the pane or target prefix.
 ///
 /// Exposed as an opaque renderer handoff through
@@ -97,14 +97,14 @@ pub(crate) struct NamedSource {
     /// coordinates, through the current recording ancestry when any.
     pub(crate) to_target: iced_animate::transform::Matrix3d,
     pub(crate) filter: FilterQuality,
-    /// Frost resolves in the reader target's device lattice (D56).
+    /// Frost resolves in the reader target's device lattice.
     pub(crate) filter_scale: f32,
-    /// The window-device lattice origin in this target's grid (D57.0).
+    /// The window-device lattice origin in this target's grid.
     pub(crate) lattice_shift: (i64, i64),
-    /// A glass input cut from a tiled layer. Phase 4 must either preserve
+    /// A glass input cut from a tiled layer. The plan must either preserve
     /// this grid map exactly or fail explicitly; it is never a plain image.
     pub(crate) window: Option<[f32; 4]>,
-    /// D83 storage pieces belonging to one semantic source read. Zero means
+    /// Storage pieces belonging to one semantic source read. Zero means
     /// this is not a split sampling family.
     pub(crate) sample_family: u64,
     /// Half-open source-layout rectangle owned by this storage window.
@@ -116,6 +116,10 @@ pub(crate) struct NamedSource {
     /// Version-owned native snapshot bytes. Live same-store reads have no
     /// immutable mip owner and retain the established point/filter path.
     pub(crate) snapshot: Option<crate::snapshot::Sampling>,
+    /// The pooled mip window a minified read of `snapshot` samples
+    /// instead of the native texels, resolved by the backend for one draw
+    /// (`None`: the read is not minified, or nothing resolved it).
+    pub(crate) mip: Option<crate::glass_graph::NamedMip>,
     /// Input crop in the canonical source plane, applied before Frost.
     pub(crate) source_clip: Option<Rectangle>,
     /// Output crop in the current target, applied after Frost.
@@ -282,6 +286,7 @@ pub(crate) fn snapshot_sources(
                         ]
                     }),
                     sample_read: None,
+                    mip: None,
                     snapshot: Some(crate::snapshot::Sampling {
                         filtered: false,
                         pixels: std::sync::Arc::clone(&input.pixels),
@@ -345,6 +350,7 @@ pub(crate) fn live_source(
         sample_family: 0,
         sample_owned: None,
         sample_read: None,
+        mip: None,
         snapshot: None,
         source_clip: None,
         destination_clip: None,
@@ -393,8 +399,8 @@ fn grid_shift(grid: (i32, i32), scale: f32) -> Homography {
 fn own_to_window(places: &dyn Places, id: TextureCacheId, this_frame: bool) -> Option<Homography> {
     // The map accumulated from `id` to `current`'s own coordinates. A
     // recording can be nested arbitrarily deeply; only revisiting the same
-    // identity is a cycle. D109 permits no nesting cap, and an iterative walk
-    // avoids replacing that cap with the call stack's.
+    // identity is a cycle. There is no nesting cap, and an iterative walk
+    // does not bring one back through the call stack.
     let mut current = id;
     let mut ancestry = std::collections::HashSet::new();
     let mut suffix = Homography::IDENTITY;
@@ -662,7 +668,7 @@ fn hash_of(value: impl std::hash::Hash) -> u64 {
 /// Where the window's device lattice origin lies in `target`'s grid, as
 /// the whole device pixels to add to the grid's coordinates to have the
 /// window's: the reductions of a derivative drawn into a recording are
-/// anchored there (D57.0: at the device lattice's origin), so that glass
+/// anchored at the device lattice's origin, so that glass
 /// inside a recording placed on whole device pixels reduces the texels the
 /// window's would. `(0, 0)` outside a recording, and for one not placed by
 /// a whole translation at unit scale (its lattice is its own).
@@ -739,9 +745,8 @@ mod ancestry_tests {
         }
     }
 
-    /// Fail-first for phase 4: the former `depth > 32` guard rejected this
-    /// finite chain even though every identity is distinct. D109 permits no
-    /// nesting cap; ancestry, not depth, decides whether placement recurses.
+    /// A former `depth > 32` guard rejected this finite chain even though
+    /// every identity is distinct. There is no nesting cap; ancestry, not depth, decides whether placement recurses.
     #[test]
     fn an_acyclic_recording_chain_has_no_depth_limit() {
         let caches: Vec<TextureCache> = (0..65).map(|_| TextureCache::new()).collect();

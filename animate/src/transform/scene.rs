@@ -14,7 +14,7 @@ pub enum BackfaceVisibility {
     #[default]
     Visible,
     /// The box is not drawn, nor hit, while its back faces the viewer
-    /// ([`Matrix3d::is_backface_visible`]).
+    /// (when [`Matrix3d::is_front_facing`] is `false`).
     Hidden,
 }
 
@@ -46,7 +46,7 @@ impl Plane {
     /// Whether the plane is drawn at all: not culled as a hidden back face.
     #[must_use]
     pub fn is_shown(&self) -> bool {
-        self.backface == BackfaceVisibility::Visible || self.transform.is_backface_visible()
+        self.backface == BackfaceVisibility::Visible || self.transform.is_front_facing()
     }
 
     /// Whether the plane draws anything when the space its context is drawn
@@ -62,6 +62,11 @@ impl Plane {
     /// content nor as a cut through the planes that do, and is never hit.
     /// The judgement is the whole plane's: the pieces [`order`] cuts a plane
     /// that draws into are all kept, however thin.
+    ///
+    /// The threshold is a heuristic, not a coverage computation: a plane
+    /// thinner than [`THINNEST`] covers less than a sixty-fourth of any pixel
+    /// it crosses (four levels of an 8-bit store at most), and is left out
+    /// of drawing, cutting and hit testing alike so the three agree.
     ///
     /// A `scale_factor` that is not positive and finite counts as one.
     #[must_use]
@@ -208,11 +213,11 @@ impl Fragment {
 /// ordering cuts a plane into are never measured.
 pub const THINNEST: f64 = 1.0 / 64.0;
 
-/// Maximum number of fragments [`order`] will emit through `BSP` splitting
-/// before falling back to centroid depth sorting (with painting-order ties)
-/// for the remaining batches, bounding worst-case scenes of many mutually
-/// intersecting planes.
-pub const MAX_FRAGMENTS: usize = 16_384;
+/// The pieces a [`Budget`] allows by default: what one frame of a 3D
+/// rendering context may cut its planes into. Every piece is drawn on its
+/// own, so this is sized for the frame time of drawing them, not of
+/// cutting them.
+pub const MAX_FRAGMENTS: usize = 4_096;
 
 /// Maximum evenly spaced candidate splitters evaluated per `BSP` node.
 const MAX_SPLITTER_CANDIDATES: usize = 12;
@@ -239,8 +244,38 @@ impl ClippedQuad {
     }
 }
 
-/// A polygon in post-projective space, where the eye is at infinity along
-/// `+z`: the space the ordering is decided in.
+/// A convex polygon in post-projective space, where the eye is at infinity
+/// along `+z`: what [`order_pieces`] places and cuts. [`order`] orders the
+/// pieces of whole planes; a caller with its own pieces (a renderer
+/// re-ordering what one plane holds, say) orders them with the same code.
+pub trait Piece: Sized {
+    /// The corners, in order around the polygon.
+    fn vertices(&self) -> &[[f64; 3]];
+
+    /// The kind of each edge: edge `i` runs from vertex `i` to the next.
+    fn edges(&self) -> &[Edge];
+
+    /// This piece cut down to `vertices` and `edges`, keeping all else.
+    #[must_use]
+    fn cut(&self, vertices: Vec<[f64; 3]>, edges: Vec<Edge>) -> Self;
+
+    /// Its place in painting order: what decides among pieces in one plane.
+    fn painting_order(&self) -> usize;
+
+    /// The plane it lies in. By default Newell's plane of its vertices; a
+    /// piece that knows its plane exactly says so.
+    fn plane(&self) -> Option<Splitter> {
+        Splitter::of_vertices(self.vertices())
+    }
+
+    /// A class of pieces known to lie in one plane, which are then never
+    /// cut by each other however rounding falls; `None` for none.
+    fn coplanar_class(&self) -> Option<usize> {
+        None
+    }
+}
+
+/// A polygon cut from one of [`order`]'s planes.
 #[derive(Debug, Clone)]
 struct Polygon {
     plane: usize,
@@ -248,23 +283,51 @@ struct Polygon {
     edges: Vec<Edge>,
 }
 
-/// A plane through a polygon: `normal · (p − centre)`, the normal of unit
-/// length, so the value is a distance.
-#[derive(Debug, Clone, Copy)]
-struct Splitter {
-    normal: [f64; 3],
-    centre: [f64; 3],
+impl Piece for Polygon {
+    fn vertices(&self) -> &[[f64; 3]] {
+        &self.vertices
+    }
+
+    fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    fn cut(&self, vertices: Vec<[f64; 3]>, edges: Vec<Edge>) -> Self {
+        Self {
+            plane: self.plane,
+            vertices,
+            edges,
+        }
+    }
+
+    fn painting_order(&self) -> usize {
+        self.plane
+    }
+}
+
+/// A plane in post-projective space: `normal · (p − centre)`, the normal
+/// of unit length, so the value is a distance.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Splitter {
+    /// The unit normal.
+    pub normal: [f64; 3],
+    /// A point of the plane.
+    pub centre: [f64; 3],
 }
 
 impl Splitter {
     /// Newell's normal, robust for any convex polygon, taken about the
     /// polygon's own centre so its rounding scales with the polygon's size,
     /// not with where it is; `None` for a polygon with no area in 3D.
+    #[cfg(test)]
     fn of(polygon: &Polygon) -> Option<Self> {
         Self::of_vertices(&polygon.vertices)
     }
 
-    fn of_vertices(v: &[[f64; 3]]) -> Option<Self> {
+    /// Newell's plane of the convex polygon `v`; `None` for one with no area
+    /// in 3D.
+    #[must_use]
+    pub fn of_vertices(v: &[[f64; 3]]) -> Option<Self> {
         if v.len() < 3 {
             return None;
         }
@@ -301,7 +364,8 @@ impl Splitter {
     /// polygon. Each coordinate's rounding counts only along the normal, so
     /// moving everything across the screen — parallel to a screen-facing
     /// plane — widens nothing in depth.
-    fn distance(&self, p: [f64; 3]) -> (f64, f64) {
+    #[must_use]
+    pub fn distance(&self, p: [f64; 3]) -> (f64, f64) {
         let mut distance = 0.0;
         let mut scale = 0.0;
         for ((coordinate, centre), normal) in p.iter().zip(self.centre).zip(self.normal) {
@@ -313,7 +377,7 @@ impl Splitter {
     }
 }
 
-/// Which side of a splitter a polygon falls on, without allocating or
+/// Which side of a splitter a piece falls on, without allocating or
 /// splitting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PolygonSide {
@@ -323,10 +387,21 @@ enum PolygonSide {
     Spanning,
 }
 
-fn classify_side(splitter: &Splitter, polygon: &Polygon) -> PolygonSide {
+/// The splitter a batch is cut by: its plane, and the coplanar class of the
+/// piece it came from.
+#[derive(Debug, Clone, Copy)]
+struct Cutter {
+    splitter: Splitter,
+    class: Option<usize>,
+}
+
+fn classify_side<P: Piece>(cutter: &Cutter, piece: &P) -> PolygonSide {
+    if cutter.class.is_some() && piece.coplanar_class() == cutter.class {
+        return PolygonSide::Coplanar;
+    }
     let (mut front, mut back) = (false, false);
-    for p in &polygon.vertices {
-        let (d, tolerance) = splitter.distance(*p);
+    for p in piece.vertices() {
+        let (d, tolerance) = cutter.splitter.distance(*p);
         front |= d > tolerance;
         back |= d < -tolerance;
         if front && back {
@@ -341,46 +416,46 @@ fn classify_side(splitter: &Splitter, polygon: &Polygon) -> PolygonSide {
     }
 }
 
-/// Where a polygon lies against a splitter.
-enum Side {
-    Front(Polygon),
-    Back(Polygon),
-    Coplanar(Polygon),
-    Spanning(Polygon, Polygon),
+/// Where a piece lies against a splitter.
+enum Side<P> {
+    Front(P),
+    Back(P),
+    Coplanar(P),
+    Spanning(P, P),
 }
 
-fn classify(splitter: &Splitter, polygon: Polygon) -> Side {
-    match classify_side(splitter, &polygon) {
-        PolygonSide::Coplanar => Side::Coplanar(polygon),
-        PolygonSide::Front => Side::Front(polygon),
-        PolygonSide::Back => Side::Back(polygon),
+fn classify<P: Piece>(cutter: &Cutter, piece: P) -> Side<P> {
+    match classify_side(cutter, &piece) {
+        PolygonSide::Coplanar => Side::Coplanar(piece),
+        PolygonSide::Front => Side::Front(piece),
+        PolygonSide::Back => Side::Back(piece),
         PolygonSide::Spanning => {
-            let distances: Vec<(f64, f64)> = polygon
-                .vertices
+            let distances: Vec<(f64, f64)> = piece
+                .vertices()
                 .iter()
-                .map(|p| splitter.distance(*p))
+                .map(|p| cutter.splitter.distance(*p))
                 .collect();
-            let (f, b) = split(&polygon, &distances);
-            match (f.vertices.len() >= 3, b.vertices.len() >= 3) {
+            let (f, b) = split(&piece, &distances);
+            match (f.vertices().len() >= 3, b.vertices().len() >= 3) {
                 (true, true) => Side::Spanning(f, b),
                 (true, false) => Side::Front(f),
                 (false, true) => Side::Back(b),
-                (false, false) => Side::Coplanar(polygon),
+                (false, false) => Side::Coplanar(piece),
             }
         }
     }
 }
 
-/// Appends `(vertex, edge)` to `polygon`, collapsing a zero-length duplicate
-/// against the previous vertex while preserving the real outgoing edge tag.
-fn push_vertex(polygon: &mut Polygon, vertex: [f64; 3], edge: Edge) {
-    if polygon.vertices.last() == Some(&vertex) {
-        if let Some(last_edge) = polygon.edges.last_mut() {
+/// Appends `(vertex, edge)`, collapsing a zero-length duplicate against the
+/// previous vertex while preserving the real outgoing edge tag.
+fn push_vertex(vertices: &mut Vec<[f64; 3]>, edges: &mut Vec<Edge>, vertex: [f64; 3], edge: Edge) {
+    if vertices.last() == Some(&vertex) {
+        if let Some(last_edge) = edges.last_mut() {
             *last_edge = edge;
         }
     } else {
-        polygon.vertices.push(vertex);
-        polygon.edges.push(edge);
+        vertices.push(vertex);
+        edges.push(edge);
     }
 }
 
@@ -414,23 +489,16 @@ fn interpolate_cut(a: [f64; 3], b: [f64; 3], da: f64, db: f64) -> [f64; 3] {
     cut
 }
 
-/// Cuts `polygon` along the plane its vertices are `distances` from (each
+/// Cuts `piece` along the plane its vertices are `distances` from (each
 /// with the tolerance it counts as on the plane within): the front piece and
 /// the back piece, the cut tagged [`Edge::Split`] on both, with the very
 /// same new vertices in each.
 #[allow(clippy::many_single_char_names)] // indices and endpoints of an edge
-fn split(polygon: &Polygon, distances: &[(f64, f64)]) -> (Polygon, Polygon) {
-    let n = polygon.vertices.len();
-    let mut front = Polygon {
-        plane: polygon.plane,
-        vertices: Vec::with_capacity(n + 1),
-        edges: Vec::with_capacity(n + 1),
-    };
-    let mut back = Polygon {
-        plane: polygon.plane,
-        vertices: Vec::with_capacity(n + 1),
-        edges: Vec::with_capacity(n + 1),
-    };
+fn split<P: Piece>(piece: &P, distances: &[(f64, f64)]) -> (P, P) {
+    let (vertices, edges) = (piece.vertices(), piece.edges());
+    let n = vertices.len();
+    let (mut fv, mut fe) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
+    let (mut bv, mut be) = (Vec::with_capacity(n + 1), Vec::with_capacity(n + 1));
     // A vertex within its tolerance counts as on the plane, and goes to
     // both pieces.
     let side = |(d, tolerance): (f64, f64)| {
@@ -444,43 +512,37 @@ fn split(polygon: &Polygon, distances: &[(f64, f64)]) -> (Polygon, Polygon) {
     };
     for i in 0..n {
         let j = (i + 1) % n;
-        let (a, b) = (polygon.vertices[i], polygon.vertices[j]);
+        let (a, b) = (vertices[i], vertices[j]);
         let (sa, sb) = (side(distances[i]), side(distances[j]));
-        let edge = polygon.edges[i];
+        let edge = edges[i];
         if sa >= 0 {
-            push_vertex(
-                &mut front,
-                a,
-                if sa == 0 && sb < 0 { Edge::Split } else { edge },
-            );
+            let tag = if sa == 0 && sb < 0 { Edge::Split } else { edge };
+            push_vertex(&mut fv, &mut fe, a, tag);
         }
         if sa <= 0 {
-            push_vertex(
-                &mut back,
-                a,
-                if sa == 0 && sb > 0 { Edge::Split } else { edge },
-            );
+            let tag = if sa == 0 && sb > 0 { Edge::Split } else { edge };
+            push_vertex(&mut bv, &mut be, a, tag);
         }
         if sa * sb < 0 {
             let cut = interpolate_cut(a, b, distances[i].0, distances[j].0);
             // The new vertex starts the rest of edge `i` on the far side
             // and closes the cut on the near one.
             if sa > 0 {
-                push_vertex(&mut front, cut, Edge::Split);
-                push_vertex(&mut back, cut, edge);
+                push_vertex(&mut fv, &mut fe, cut, Edge::Split);
+                push_vertex(&mut bv, &mut be, cut, edge);
             } else {
-                push_vertex(&mut back, cut, Edge::Split);
-                push_vertex(&mut front, cut, edge);
+                push_vertex(&mut bv, &mut be, cut, Edge::Split);
+                push_vertex(&mut fv, &mut fe, cut, edge);
             }
         }
     }
-    for piece in [&mut front, &mut back] {
-        while piece.vertices.len() > 1 && piece.vertices.last() == piece.vertices.first() {
-            piece.vertices.pop();
-            piece.edges.pop();
+    for (vertices, edges) in [(&mut fv, &mut fe), (&mut bv, &mut be)] {
+        while vertices.len() > 1 && vertices.last() == vertices.first() {
+            vertices.pop();
+            edges.pop();
         }
     }
-    (front, back)
+    (piece.cut(fv, fe), piece.cut(bv, be))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -492,12 +554,12 @@ struct Aabb2d {
 }
 
 impl Aabb2d {
-    fn of(polygon: &Polygon) -> Self {
+    fn of(vertices: &[[f64; 3]]) -> Self {
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
-        for v in &polygon.vertices {
+        for v in vertices {
             min_x = min_x.min(v[0]);
             max_x = max_x.max(v[0]);
             min_y = min_y.min(v[1]);
@@ -560,19 +622,16 @@ impl DisjointSet {
     }
 }
 
-/// Partitions `polygons` into connected components by 2D screen-space `AABB`
+/// Partitions `pieces` into connected components by 2D screen-space `AABB`
 /// overlap, ordering components by their earliest input index and preserving
 /// painting order within each component. Disjoint screen regions can never
 /// occlude or split each other.
-fn connected_components(polygons: Vec<Polygon>) -> Vec<Vec<Polygon>> {
-    let n = polygons.len();
-    if n == 0 {
-        return Vec::new();
+fn connected_components<P: Piece>(pieces: Vec<P>) -> Vec<Vec<P>> {
+    let n = pieces.len();
+    if n <= 1 {
+        return if n == 0 { Vec::new() } else { vec![pieces] };
     }
-    if n == 1 {
-        return vec![polygons];
-    }
-    let aabbs: Vec<Aabb2d> = polygons.iter().map(Aabb2d::of).collect();
+    let aabbs: Vec<Aabb2d> = pieces.iter().map(|p| Aabb2d::of(p.vertices())).collect();
     let mut by_x: Vec<usize> = (0..n).collect();
     by_x.sort_unstable_by(|&a, &b| {
         aabbs[a]
@@ -601,27 +660,26 @@ fn connected_components(polygons: Vec<Polygon>) -> Vec<Vec<Polygon>> {
         }
     }
     let mut slot = vec![usize::MAX; n];
-    let mut components: Vec<Vec<Polygon>> = Vec::new();
-    for (i, polygon) in polygons.into_iter().enumerate() {
+    let mut components: Vec<Vec<P>> = Vec::new();
+    for (i, piece) in pieces.into_iter().enumerate() {
         let root = dsu.find(i);
         let comp = if slot[root] == usize::MAX {
-            let idx = components.len();
-            slot[root] = idx;
+            slot[root] = components.len();
             components.push(Vec::new());
-            idx
+            components.len() - 1
         } else {
             slot[root]
         };
-        components[comp].push(polygon);
+        components[comp].push(piece);
     }
     components
 }
 
 /// Chooses a splitter from a bounded evenly spaced sample (always testing the
 /// middle element first) minimising split count and breaking ties by balance
-/// `|front − back|`. Returns `(pivot, splitter, split_count)`.
-fn select_splitter(polygons: &[Polygon]) -> Option<(usize, Splitter, usize)> {
-    let m = polygons.len();
+/// `|front − back|`. Returns `(pivot, cutter, split_count)`.
+fn select_splitter<P: Piece>(pieces: &[P]) -> Option<(usize, Cutter, usize)> {
+    let m = pieces.len();
     let mid = (m - 1) / 2;
     let mut candidates = [0_usize; MAX_SPLITTER_CANDIDATES];
     let mut count = 0;
@@ -639,24 +697,29 @@ fn select_splitter(polygons: &[Polygon]) -> Option<(usize, Splitter, usize)> {
     } else {
         let samples = MAX_SPLITTER_CANDIDATES - 1;
         for s in 0..samples {
-            let idx = s * (m - 1) / (samples - 1);
-            add(idx);
+            add(s * (m - 1) / (samples - 1));
         }
     }
+    let cutter = |piece: &P| {
+        piece.plane().map(|splitter| Cutter {
+            splitter,
+            class: piece.coplanar_class(),
+        })
+    };
 
     let good_balance = (m / 8).max(1);
-    let mut best: Option<(usize, Splitter, usize, usize)> = None;
+    let mut best: Option<(usize, Cutter, usize, usize)> = None;
     for &idx in &candidates[..count] {
-        let Some(splitter) = Splitter::of(&polygons[idx]) else {
+        let Some(cutter) = cutter(&pieces[idx]) else {
             continue;
         };
         let (mut splits, mut front, mut back) = (0_usize, 0_usize, 0_usize);
         let mut aborted = false;
-        for (i, polygon) in polygons.iter().enumerate() {
+        for (i, piece) in pieces.iter().enumerate() {
             if i == idx {
                 continue;
             }
-            match classify_side(&splitter, polygon) {
+            match classify_side(&cutter, piece) {
                 PolygonSide::Coplanar => {}
                 PolygonSide::Front => front += 1,
                 PolygonSide::Back => back += 1,
@@ -678,118 +741,171 @@ fn select_splitter(polygons: &[Polygon]) -> Option<(usize, Splitter, usize)> {
         if best.is_none_or(|(_, _, best_splits, best_imbalance)| {
             (splits, imbalance) < (best_splits, best_imbalance)
         }) {
-            best = Some((idx, splitter, splits, imbalance));
+            best = Some((idx, cutter, splits, imbalance));
             if splits == 0 && imbalance <= good_balance {
                 break;
             }
         }
     }
 
-    if let Some((pivot, splitter, splits, _)) = best {
-        return Some((pivot, splitter, splits));
+    if let Some((pivot, cutter, splits, _)) = best {
+        return Some((pivot, cutter, splits));
     }
 
     // Fallback when none of the sampled candidates had a usable 3D normal.
-    for (idx, polygon) in polygons.iter().enumerate() {
-        if let Some(splitter) = Splitter::of(polygon) {
-            let splits = polygons
-                .iter()
-                .enumerate()
-                .filter(|&(i, p)| i != idx && classify_side(&splitter, p) == PolygonSide::Spanning)
-                .count();
-            return Some((idx, splitter, splits));
-        }
-    }
-    None
+    pieces.iter().enumerate().find_map(|(idx, piece)| {
+        let cutter = cutter(piece)?;
+        let splits = pieces
+            .iter()
+            .enumerate()
+            .filter(|&(i, p)| i != idx && classify_side(&cutter, p) == PolygonSide::Spanning)
+            .count();
+        Some((idx, cutter, splits))
+    })
 }
 
-fn centroid_z(polygon: &Polygon) -> f64 {
-    let n = polygon.vertices.len();
-    if n == 0 {
+fn centroid_z(vertices: &[[f64; 3]]) -> f64 {
+    if vertices.is_empty() {
         return f64::NEG_INFINITY;
     }
-    polygon.vertices.iter().map(|v| v[2]).sum::<f64>() / n as f64
+    vertices.iter().map(|v| v[2]).sum::<f64>() / vertices.len() as f64
 }
 
-fn centroid_depth_sort(polygons: &mut [Polygon]) {
-    polygons.sort_by(|a, b| {
-        centroid_z(a)
-            .total_cmp(&centroid_z(b))
-            .then_with(|| a.plane.cmp(&b.plane))
-    });
-}
-
-/// Partition each 2D-overlapping component with a split-minimising `BSP`
-/// splitter and visit the partitions in painting order. Each partition
-/// preserves input order, including polygons coincident with the splitter.
-/// Enforces [`MAX_FRAGMENTS`] as a hard split budget, falling back to centroid
-/// depth sorting with painting-order tie-breaking when exceeded.
-fn order_polygons(polygons: Vec<Polygon>) -> Vec<Polygon> {
-    enum Work {
-        Partition(Vec<Polygon>),
-        Emit(Vec<Polygon>),
-    }
-    let mut total_fragments = polygons.len();
-    let components = connected_components(polygons);
-    let mut ordered = Vec::with_capacity(total_fragments);
-    let mut budget_hit = false;
-
-    for component in components {
-        if component.len() <= 1 {
-            ordered.extend(component);
-            continue;
+/// Sorts `pieces` back to front by the depth of their centres, painting
+/// order breaking ties. The pieces of one coplanar class share their mean
+/// depth, so a tilted plane's pieces keep their painting order.
+fn centroid_depth_sort<P: Piece>(pieces: &mut Vec<P>) {
+    let mut keys: Vec<f64> = pieces.iter().map(|p| centroid_z(p.vertices())).collect();
+    let mut classes: std::collections::HashMap<usize, (f64, usize)> =
+        std::collections::HashMap::new();
+    for (piece, &z) in pieces.iter().zip(&keys) {
+        if let Some(class) = piece.coplanar_class() {
+            let entry = classes.entry(class).or_insert((0.0, 0));
+            entry.0 += z;
+            entry.1 += 1;
         }
+    }
+    for (piece, key) in pieces.iter().zip(&mut keys) {
+        if let Some((sum, count)) = piece.coplanar_class().and_then(|c| classes.get(&c)) {
+            *key = sum / *count as f64;
+        }
+    }
+    let mut indices: Vec<usize> = (0..pieces.len()).collect();
+    indices.sort_by(|&a, &b| {
+        keys[a]
+            .total_cmp(&keys[b])
+            .then_with(|| pieces[a].painting_order().cmp(&pieces[b].painting_order()))
+    });
+    let mut slots: Vec<Option<P>> = pieces.drain(..).map(Some).collect();
+    pieces.extend(indices.into_iter().filter_map(|i| slots[i].take()));
+}
+
+/// How many pieces the ordering may still make in one frame. Cutting is the
+/// expensive part of [`order`], and the pieces it makes are drawn one by
+/// one, so a frame that would pass the budget orders what is left by depth
+/// alone: no piece is lost, but where such pieces cross, the nearer may draw
+/// behind. Share one budget among every ordering a frame makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    left: usize,
+    exceeded: bool,
+}
+
+impl Budget {
+    /// A budget of `pieces` pieces.
+    #[must_use]
+    pub const fn new(pieces: usize) -> Self {
+        Self {
+            left: pieces,
+            exceeded: false,
+        }
+    }
+
+    /// Whether some ordering under this budget ran out, and fell back to
+    /// depth alone.
+    #[must_use]
+    pub const fn is_exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    fn charge(&mut self, pieces: usize) {
+        self.left = self.left.saturating_sub(pieces);
+    }
+
+    fn exceed(&mut self) {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !self.exceeded && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::warn!(
+                "3D ordering budget reached: the pieces left are ordered by depth alone, \
+                 so crossing planes may draw out of order (reported once)"
+            );
+        }
+        self.exceeded = true;
+    }
+}
+
+impl Default for Budget {
+    /// [`MAX_FRAGMENTS`].
+    fn default() -> Self {
+        Self::new(MAX_FRAGMENTS)
+    }
+}
+
+/// `pieces` back to front: each 2D-overlapping group of them partitioned by
+/// split-minimising `BSP` splitters, the pieces cut where they cross, those
+/// in one plane (by geometry or by [class](Piece::coplanar_class)) in
+/// painting order. The cuts are charged to `budget`; once it runs out the
+/// rest is sorted by depth (see [`Budget`]). A group in which no piece has a
+/// plane is kept in painting order.
+pub fn order_pieces<P: Piece>(pieces: Vec<P>, budget: &mut Budget) -> Vec<P> {
+    enum Work<P> {
+        Partition(Vec<P>),
+        Emit(Vec<P>),
+    }
+    let mut ordered = Vec::with_capacity(pieces.len());
+    for component in connected_components(pieces) {
         let mut pending = vec![Work::Partition(component)];
         while let Some(work) = pending.pop() {
             let mut batch = match work {
-                Work::Partition(polygons) => polygons,
-                Work::Emit(batch) => {
-                    ordered.extend(batch);
+                Work::Partition(pieces) if pieces.len() > 1 => pieces,
+                Work::Partition(pieces) | Work::Emit(pieces) => {
+                    ordered.extend(pieces);
                     continue;
                 }
             };
-            if batch.len() <= 1 {
-                ordered.extend(batch);
-                continue;
-            }
-            if budget_hit {
+            if budget.exceeded {
                 centroid_depth_sort(&mut batch);
                 ordered.extend(batch);
                 continue;
             }
-            // A very thin fragment can have no usable normal of its own.
-            let Some((pivot, splitter, expected_splits)) = select_splitter(&batch) else {
+            // Only slivers with no plane of their own: nothing to cut by.
+            let Some((pivot, cutter, expected_splits)) = select_splitter(&batch) else {
+                ordered.extend(batch);
                 continue;
             };
-            if expected_splits > 0
-                && total_fragments.saturating_add(expected_splits) > MAX_FRAGMENTS
-            {
-                budget_hit = true;
-                log::warn!(
-                    "3D scene BSP fragment budget ({MAX_FRAGMENTS}) reached; \
-                     falling back to centroid depth sort for remaining polygons"
-                );
+            if expected_splits > budget.left {
+                budget.exceed();
                 centroid_depth_sort(&mut batch);
                 ordered.extend(batch);
                 continue;
             }
             let (mut far, mut same, mut near) = (Vec::new(), Vec::new(), Vec::new());
-            let (front, back) = if splitter.normal[2] >= 0.0 {
+            let (front, back) = if cutter.splitter.normal[2] >= 0.0 {
                 (&mut near, &mut far)
             } else {
                 (&mut far, &mut near)
             };
-            for (i, polygon) in batch.into_iter().enumerate() {
+            for (i, piece) in batch.into_iter().enumerate() {
                 if i == pivot {
-                    same.push(polygon);
+                    same.push(piece);
                     continue;
                 }
-                match classify(&splitter, polygon) {
+                match classify(&cutter, piece) {
                     Side::Coplanar(p) => same.push(p),
                     Side::Front(p) => front.push(p),
                     Side::Back(p) => back.push(p),
                     Side::Spanning(f, b) => {
-                        total_fragments += 1;
+                        budget.charge(1);
                         front.push(f);
                         back.push(b);
                     }
@@ -813,7 +929,7 @@ fn order_polygons(polygons: Vec<Polygon>) -> Vec<Polygon> {
 /// without heap allocation.
 fn clip_plane(plane: &Plane) -> Option<ClippedQuad> {
     let bounds = plane.bounds;
-    let matrix = plane.transform.to_array().map(f64::from);
+    let matrix = plane.transform.to_array_f64();
     let corners = [
         (bounds.x, bounds.y),
         (bounds.x + bounds.width, bounds.y),
@@ -866,11 +982,50 @@ fn polygon_of(index: usize, plane: &Plane) -> Option<Polygon> {
 /// behind the eye is cut away, and every piece the ordering cuts it into is
 /// kept, however thin: the pieces tile it exactly, meeting along shared
 /// edges. Planes in one plane draw in their order in `planes`, which is
-/// painting order. The pieces are convex, and `BSP` splitting is bounded by
-/// [`MAX_FRAGMENTS`] (falling back to centroid depth ordering if an
-/// adversarial scene exceeds that budget).
+/// painting order. The pieces are convex.
+///
+/// The corners are rounded to `f32`, which far from the origin (a corner
+/// the eye's plane cuts can lie `1e9` pixels away) moves them by up to half
+/// a unit there; [`order_deep`] keeps them in `f64`. The cutting is bounded
+/// by a [`Budget`] of [`MAX_FRAGMENTS`] pieces; see [`order_within`] to
+/// share one budget among several orderings.
 #[must_use]
 pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
+    order_within(planes, scale_factor, &mut Budget::default())
+}
+
+/// [`order`], its pieces charged to `budget`.
+#[must_use]
+pub fn order_within(planes: &[Plane], scale_factor: f32, budget: &mut Budget) -> Vec<Fragment> {
+    order_deep(planes, scale_factor, budget)
+        .into_iter()
+        .map(|piece| Fragment {
+            plane: piece.plane,
+            polygon: piece
+                .vertices
+                .iter()
+                .map(|v| Point::new(v[0] as f32, v[1] as f32))
+                .collect(),
+            edges: piece.edges,
+        })
+        .collect()
+}
+
+/// A [`Fragment`] at full precision: its corners in post-projective space
+/// (`x`, `y` in the space the context is drawn into, and depth), in `f64`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeepFragment {
+    /// Which plane, by its index in the slice given to [`order_deep`].
+    pub plane: usize,
+    /// Its corners, in order.
+    pub vertices: Vec<[f64; 3]>,
+    /// `edges[i]` made the edge from `vertices[i]` to the next.
+    pub edges: Vec<Edge>,
+}
+
+/// [`order_within`], its pieces' corners kept in `f64`.
+#[must_use]
+pub fn order_deep(planes: &[Plane], scale_factor: f32, budget: &mut Budget) -> Vec<DeepFragment> {
     let mut polygons = Vec::with_capacity(planes.len());
     // Only planes that draw enter: one that does not would cut the others
     // along its line for nothing, and could leave them in pieces each too
@@ -885,15 +1040,12 @@ pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
             polygons.push(clipped.into_polygon(index));
         }
     }
-    order_polygons(polygons)
+    budget.charge(polygons.len());
+    order_pieces(polygons, budget)
         .into_iter()
-        .map(|polygon| Fragment {
+        .map(|polygon| DeepFragment {
             plane: polygon.plane,
-            polygon: polygon
-                .vertices
-                .iter()
-                .map(|v| Point::new(v[0] as f32, v[1] as f32))
-                .collect(),
+            vertices: polygon.vertices,
             edges: polygon.edges,
         })
         .collect()
@@ -911,6 +1063,11 @@ pub fn order(planes: &[Plane], scale_factor: f32) -> Vec<Fragment> {
 /// (breaking coplanar ties in favour of the later plane in `planes`, matching
 /// [`order`]'s painting order). Planes shown only from behind, or behind the
 /// eye, are never hit, since they are never drawn.
+///
+/// It judges depth exactly, point by point. An ordering that ran out of its
+/// [`Budget`] ([`Budget::is_exceeded`]) drew some crossing pieces by depth
+/// alone, so where they cross the hit may be a plane drawn underneath:
+/// hit-test those fragments with [`front_most_in`] instead.
 #[must_use]
 pub fn front_most(planes: &[Plane], scale_factor: f32, point: Point) -> Option<(usize, Point)> {
     if !(point.x.is_finite() && point.y.is_finite()) {
@@ -987,7 +1144,7 @@ fn depth_at(
     verts: &[[f64; 3]],
     point: Point,
 ) -> Option<(f64, f64)> {
-    let m = transform.to_array().map(f64::from);
+    let m = transform.to_array_f64();
     let z_num = m[2] * lu + m[6] * lv + m[14];
     let w_den = m[3] * lu + m[7] * lv + m[15];
     if w_den > 0.0 && w_den.is_finite() {
@@ -1031,7 +1188,7 @@ fn depth_at(
 /// sign. `None` only for a map with no inverse.
 #[allow(clippy::many_single_char_names)] // a homography's rows and coordinates
 fn local_point_wide(transform: Matrix3d, point: Point) -> Option<(f64, f64, Point)> {
-    let m = transform.to_array().map(f64::from);
+    let m = transform.to_array_f64();
     // Rows x, y, w; columns x, y and the translation.
     let h = [m[0], m[4], m[12], m[1], m[5], m[13], m[3], m[7], m[15]];
     let cofactor = |r0: usize, r1: usize, c0: usize, c1: usize| {
@@ -1167,7 +1324,7 @@ mod tests {
         assert_order_agrees_with_front_most(&planes);
     }
 
-    /// Review finding 6: far from the origin, two parallel cards half a
+    /// Far from the origin, two parallel cards half a
     /// pixel apart in depth are still apart: the drawing order and the hit
     /// test agree on the nearer one.
     #[test]
@@ -1194,7 +1351,7 @@ mod tests {
         assert_eq!(order(&planes, 1.0).last().map(|f| f.plane), Some(1));
     }
 
-    /// Review 3, finding 4, in a scene: the plane is drawn where it is hit.
+    /// In a scene, the plane is drawn where it is hit.
     #[test]
     fn a_sliver_in_front_of_the_eye_is_drawn_where_it_is_hit() {
         let mut m = Matrix3d::IDENTITY.to_array();
@@ -1267,7 +1424,8 @@ mod tests {
         assert!(hits > 1000, "the planes are hit: {hits}");
     }
 
-    /// Review 4, finding 2, in a scene.
+    /// A thin piece far from a distant corner, in a scene: drawn where it
+    /// is hit.
     #[test]
     fn a_sliver_far_from_a_distant_corner_is_drawn_where_it_is_hit() {
         let mut m = Matrix3d::IDENTITY.to_array();
@@ -1287,7 +1445,7 @@ mod tests {
         );
     }
 
-    /// Review 4, finding 3: depth far from zero is not lost to `f32` — the
+    /// Depth far from zero is not lost to `f32` — the
     /// hit test agrees with the drawing order.
     #[test]
     fn depth_far_from_zero_orders_and_hits_alike() {
@@ -1396,8 +1554,9 @@ mod tests {
             }
             // The sliver is drawn where it is seen — when it is large enough
             // to be drawn at all (a far eye shrinks it below `THINNEST`).
-            let extent = h.bounds_of(planes[2].bounds);
-            let seen = extent.width.min(extent.height) >= 1.0;
+            let seen = h
+                .map_bounds(planes[2].bounds)
+                .is_some_and(|extent| extent.width.min(extent.height) >= 1.0);
             if let Some(p) = h
                 .map_point(Point::new(visible * 0.5, 50.0))
                 .filter(|_| seen)
@@ -1427,7 +1586,7 @@ mod tests {
         }
     }
 
-    /// Review 5, finding 1: a fragment with no area — an edge-on plane — is
+    /// A fragment with no area — an edge-on plane — is
     /// never hit, so the plane behind it is, even on its line.
     #[test]
     fn a_plane_seen_edge_on_does_not_block_the_one_behind() {
@@ -1483,7 +1642,7 @@ mod tests {
         }
     }
 
-    /// Review 6: planes that draw nothing must not cut what does. 199
+    /// Planes that draw nothing must not cut what does. 199
     /// edge-on planes at `x = i / 200`, then a 1×100 card: the card alone is
     /// one fragment, and stays whole with the edge-on planes before it.
     #[test]
@@ -1517,7 +1676,7 @@ mod tests {
             .sum()
     }
 
-    /// Review 6, the invariant: planes that cannot draw — edge on, behind
+    /// The invariant: planes that cannot draw — edge on, behind
     /// the eye, of no size, a hidden back facing the viewer, past `f32` on
     /// screen — never enter the ordering, as cutters or as content. Mixed
     /// into random scenes anywhere in painting order, they change neither
@@ -2146,5 +2305,74 @@ mod tests {
                 "front_most_in mismatch for ({z0}, {z1})"
             );
         }
+    }
+
+    /// A batch in which no piece has a plane of its own is kept, in
+    /// painting order, rather than dropped (exact: indices).
+    #[test]
+    fn slivers_with_no_plane_are_kept() {
+        let sliver = |plane| Polygon {
+            plane,
+            vertices: vec![[0.0, 0.0, 0.0], [10.0, 10.0, 1.0], [5.0, 5.0, 0.5]],
+            edges: vec![Edge::Original; 3],
+        };
+        let ordered = order_pieces(vec![sliver(0), sliver(1)], &mut Budget::default());
+        assert_eq!(ordered.iter().map(|p| p.plane).collect::<Vec<_>>(), [0, 1]);
+    }
+
+    /// One budget shared by two orderings: what the first cuts, the second
+    /// cannot, and it falls back to depth alone without losing a plane
+    /// (exact: counts).
+    #[test]
+    fn a_budget_is_shared_between_orderings() {
+        let perspective = Matrix3d::with_perspective(Some(600.0));
+        let crossing: Vec<Plane> = (0..12)
+            .map(|i| {
+                card(
+                    perspective
+                        * Matrix3d::with_rotation_y(Degrees(i as f32 * 15.0 - 80.0))
+                        * Matrix3d::with_rotation_x(Degrees(i as f32 * 7.0 - 40.0)),
+                )
+            })
+            .collect();
+        let alone = order(&crossing, 1.0).len();
+        assert!(alone > crossing.len(), "the planes cross: {alone} pieces");
+
+        let mut budget = Budget::new(alone + 1);
+        let first = order_within(&crossing, 1.0, &mut budget);
+        assert_eq!(first.len(), alone);
+        assert!(!budget.is_exceeded());
+        let second = order_within(&crossing, 1.0, &mut budget);
+        assert!(budget.is_exceeded(), "the second ordering is out of budget");
+        assert_eq!(
+            second.len(),
+            crossing.len(),
+            "out of budget, every plane is still drawn, uncut"
+        );
+    }
+
+    /// Far from the origin, `order_deep` keeps the corners `f32` cannot
+    /// (exact: the corner is a sum of `f32` values).
+    #[test]
+    fn deep_fragments_keep_far_corners() {
+        let far = Plane {
+            transform: Matrix3d::with_translation(1e9, 0.0, 0.0),
+            bounds: Rectangle::new(Point::new(0.25, 0.0), Size::new(10.0, 10.0)),
+            backface: BackfaceVisibility::Visible,
+        };
+        let deep = order_deep(&[far], 1.0, &mut Budget::default());
+        assert_eq!(deep.len(), 1);
+        assert!(
+            deep[0].vertices.iter().any(|v| v[0] == 1e9 + 0.25),
+            "{:?}",
+            deep[0].vertices
+        );
+        let narrow = order(&[far], 1.0);
+        assert!(
+            narrow[0]
+                .polygon
+                .iter()
+                .all(|p| f64::from(p.x) != 1e9 + 0.25)
+        );
     }
 }

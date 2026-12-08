@@ -1,19 +1,21 @@
 //! CSS filters on wgpu: the passes of a plan in `shader/effect.wgsl` on
-//! `Rgba16Float` (4-channel) and `R16Float` (1-channel shadow) intermediates,
-//! with analytic sRGB cache conversion, analytic rounded-rect coverage,
-//! analytic WGSL cubic B-spline reconstruction, and a bucketed intermediate
-//! texture pool.
+//! half-float intermediates (`Rgba16Float`, and `R16Float` for a shadow's
+//! one-channel blur), or full floats where the plan asks for them
+//! ([`Plan::precise`](super::Plan::precise)), with analytic sRGB cache
+//! conversion, analytic rounded-rect coverage, analytic WGSL cubic B-spline
+//! reconstruction, and a bucketed intermediate texture pool.
+//!
+//! Each draw's parameters and data (matrix coefficients, taps) go into one
+//! slot of a uniform ring, uploaded once per batch of draws and bound at a
+//! dynamic offset.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use iced_animate::filter::Pass;
-use iced_animate::filter::chain::TexelRect;
-use iced_animate::filter::kernel::Axis;
 use iced_core::Size;
 
-use super::FilterJob;
+use super::{Axis, FilterJob, Pass, Plan, TexelRect};
 
 #[cfg(test)]
 #[path = "gpu_pipeline_tests.rs"]
@@ -22,8 +24,31 @@ mod pipeline_tests;
 /// The single consolidated filter shader module.
 const SHADER: &str = include_str!("../shader/effect.wgsl");
 
-const INTERMEDIATE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-const SHADOW_INTERMEDIATE: wgpu::TextureFormat = wgpu::TextureFormat::R16Float;
+/// The half-float intermediates: four channels, and a shadow's one.
+const HALF: Formats = Formats {
+    rgba: wgpu::TextureFormat::Rgba16Float,
+    r: wgpu::TextureFormat::R16Float,
+};
+
+/// The full-float intermediates of a [`Plan::precise`] plan.
+const FULL: Formats = Formats {
+    rgba: wgpu::TextureFormat::Rgba32Float,
+    r: wgpu::TextureFormat::R32Float,
+};
+
+/// The intermediate formats a run draws into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Formats {
+    rgba: wgpu::TextureFormat,
+    r: wgpu::TextureFormat,
+}
+
+impl Formats {
+    /// Which pipeline set draws into these formats.
+    fn index(self) -> usize {
+        usize::from(self == FULL)
+    }
+}
 
 const PASS_LOAD: usize = 0;
 const PASS_MATRIX: usize = 1;
@@ -69,9 +94,18 @@ const PASS_LABELS: [&str; PIPELINE_COUNT] = [
     "filter store",
 ];
 
-// Queue writes need separate parameter buffers for each unsubmitted draw.
+/// Draws per batch: the uniform ring's slots. A batch's slots are uploaded
+/// with one queue write before its commands are submitted.
 const BATCH_DRAWS: usize = 64;
-const BATCH_BUFFER_BYTES: u64 = 8 << 20;
+
+/// The most data (matrix coefficients or taps) one draw reads, in floats:
+/// [`MAX_MATRIX_STAGES`](super::MAX_MATRIX_STAGES) matrices of 20, or the
+/// most taps an axis has (77), with room. Mirrors `effect.wgsl`'s
+/// `array<vec4<f32>, 256>`.
+const DATA_FLOATS: usize = 1024;
+
+/// The bytes a slot binds: the WGSL `Slot` struct (`Params`, then the data).
+const SLOT_BYTES: u64 = std::mem::size_of::<Params>() as u64 + DATA_FLOATS as u64 * 4;
 
 const FLAG_CLAMP: u32 = 1;
 const FLAG_GAMMA: u32 = 2;
@@ -85,10 +119,7 @@ const WRAP_MIRROR: u32 = 1;
 /// Reads index `i` of one period of a periodic level: `i mod period`.
 const WRAP_PERIODIC: u32 = 2;
 
-/// Dummy single-element slice for passes that do not read the storage array.
-const EMPTY_DATA: [f32; 1] = [0.0];
-
-/// The WGSL `Params` uniform (112 bytes, 16-byte aligned).
+/// The WGSL `Params` uniform (128 bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -101,10 +132,15 @@ struct Params {
     flags: u32,
     wrap: u32,
     period: u32,
-    _pad: [u32; 3],
+    _pad: u32,
+    /// Added to an output texel's index to place it in `mask_rect`'s frame
+    /// (`CornerMask::relative_to`).
+    mask_origin: [i32; 2],
     color: [f32; 4],
     mask_rect: [f32; 4],
     mask_radii: [f32; 4],
+    /// The vertical radii beside `mask_radii` (equal for a circle).
+    mask_radii_y: [f32; 4],
 }
 
 /// A pass's texture and the logical lattice indices it holds. The physical
@@ -131,6 +167,7 @@ fn bytes_per_texel(format: wgpu::TextureFormat) -> u64 {
     match format {
         wgpu::TextureFormat::R16Float => 2,
         wgpu::TextureFormat::Rgba16Float => 8,
+        wgpu::TextureFormat::Rgba32Float => 16,
         _ => 4,
     }
 }
@@ -159,10 +196,19 @@ pub(crate) fn bucket_side(dim: u32, limit: u32) -> u32 {
 /// The pipelines, built lazily from one compiled shader module per store, and
 /// the bucketed intermediates kept between runs ([`Pools`]).
 pub(crate) struct FilterPipelines {
+    /// Group 0: the input textures, per draw.
     layout: wgpu::BindGroupLayout,
+    /// Group 1: the uniform ring, per batch, at a dynamic offset.
+    slot_layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     shader: wgpu::ShaderModule,
-    passes: [OnceLock<wgpu::RenderPipeline>; PIPELINE_COUNT],
+    /// Per [`Formats::index`]: half-float, then full-float intermediates.
+    passes: [[OnceLock<wgpu::RenderPipeline>; PIPELINE_COUNT]; 2],
+    /// Whether full-float intermediates can be drawn into here.
+    full: bool,
+    /// The ring slot stride: [`SLOT_BYTES`] at the device's offset
+    /// alignment.
+    slot_stride: u64,
     format: wgpu::TextureFormat,
     /// Bucketed intermediates and buffers kept between runs.
     pools: std::sync::Mutex<Pools>,
@@ -179,12 +225,12 @@ pub(crate) const POOL_BUDGET: u64 = 128 << 20;
 pub(crate) const POOL_IDLE_FRAMES: u32 = super::DERIVED_IDLE_FRAMES;
 
 /// What the pools keep between runs: intermediates keyed by `(format, bucket_w,
-/// bucket_h)` and buffers keyed by `(uniform, power-of-two size)`, each with
+/// bucket_h)` and uniform rings keyed by size, each with
 /// its byte footprint, recency clock, and idle frame count.
 #[derive(Default)]
 struct Pools {
     textures: Vec<Kept<(wgpu::TextureFormat, u32, u32), wgpu::Texture>>,
-    buffers: Vec<Kept<(bool, u64), wgpu::Buffer>>,
+    buffers: Vec<Kept<u64, wgpu::Buffer>>,
     bytes: u64,
     clock: u64,
 }
@@ -226,13 +272,14 @@ impl Pools {
         });
     }
 
-    fn put_buffer(&mut self, uniform: bool, class: u64, buffer: wgpu::Buffer) {
+    fn put_buffer(&mut self, buffer: wgpu::Buffer) {
+        let size = buffer.size();
         self.clock += 1;
-        self.bytes += class;
+        self.bytes += size;
         self.buffers.push(Kept {
-            key: (uniform, class),
+            key: size,
             item: buffer,
-            bytes: class,
+            bytes: size,
             returned: self.clock,
             idle: 0,
         });
@@ -412,6 +459,25 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
 }
 
+/// RGBA texels as the bytes of an `Rgba16Float` or `Rgba32Float` texture.
+fn encode_texels(format: wgpu::TextureFormat, texels: &[[f32; 4]]) -> Vec<u8> {
+    if format == FULL.rgba {
+        return bytemuck::cast_slice(texels).to_vec();
+    }
+    let halfs: Vec<u16> = texels.iter().flatten().map(|&c| f32_to_f16(c)).collect();
+    bytemuck::cast_slice(&halfs).to_vec()
+}
+
+/// One channel of a float texture's bytes at `at`, as `f32`.
+fn decode_channel(format: wgpu::TextureFormat, bytes: &[u8], at: usize) -> f32 {
+    match format {
+        wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::R32Float => {
+            f32::from_le_bytes(bytes[at * 4..at * 4 + 4].try_into().expect("four bytes"))
+        }
+        _ => f16_to_f32(u16::from_le_bytes([bytes[at * 2], bytes[at * 2 + 1]])),
+    }
+}
+
 /// Computes `(d_u32, f0, inv_d)` for analytic WGSL cubic B-spline
 /// reconstruction starting at lattice index `out_lo`.
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -436,18 +502,51 @@ fn reconstruct_params(axis: &Axis, out_lo: i64) -> (u32, f32, f32) {
     (d_u32, f0, inv_d)
 }
 
+/// Whether `device` can draw into `Rgba32Float` and `R32Float` textures.
+/// WebGPU guarantees it; a GLES device needs `EXT_color_buffer_float`, so the
+/// answer is what creating one such target reports.
+fn renders_full_floats(device: &wgpu::Device) -> bool {
+    device.push_error_scope(wgpu::ErrorFilter::Validation);
+    for format in [FULL.rgba, FULL.r] {
+        drop(device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("iced_texture_cache filter full-float probe"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        }));
+    }
+    // Native error scopes resolve at once; anything else counts as "no".
+    let mut scope = std::pin::pin!(device.pop_error_scope());
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    matches!(
+        std::future::Future::poll(scope.as_mut(), &mut context),
+        std::task::Poll::Ready(None)
+    )
+}
+
 impl FilterPipelines {
-    /// Construct only a pass that this store actually requests, from the
-    /// single pre-compiled shader module.
-    fn pipeline(&self, device: &wgpu::Device, entry: usize) -> &wgpu::RenderPipeline {
-        self.passes[entry].get_or_init(|| {
-            let started = std::env::var_os("LUMINATE_BENCH_PIPELINES")
-                .is_some()
-                .then(std::time::Instant::now);
+    /// The pass `entry` drawing into `formats` (the store pass into the
+    /// store's format), built on first use from the one shader module.
+    fn pipeline(
+        &self,
+        device: &wgpu::Device,
+        entry: usize,
+        formats: Formats,
+    ) -> &wgpu::RenderPipeline {
+        self.passes[formats.index()][entry].get_or_init(|| {
+            let started = std::time::Instant::now();
             let target = match entry {
                 PASS_STORE => self.format,
-                PASS_TAPS_R | PASS_HALVE_R | PASS_RECONSTRUCT_R => SHADOW_INTERMEDIATE,
-                _ => INTERMEDIATE,
+                PASS_TAPS_R | PASS_HALVE_R | PASS_RECONSTRUCT_R => formats.r,
+                _ => formats.rgba,
             };
             let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("iced_texture_cache filter pipeline"),
@@ -474,23 +573,25 @@ impl FilterPipelines {
                 multiview: None,
                 cache: None,
             });
-            if let Some(started) = started {
-                eprintln!(
-                    "overview filter pipeline variant: {} format={target:?} inclusive_us={}",
-                    ENTRIES[entry],
-                    started.elapsed().as_micros()
-                );
-            }
+            log::debug!(
+                "filter pipeline {} into {target:?} built in {} µs",
+                ENTRIES[entry],
+                started.elapsed().as_micros()
+            );
             pipeline
         })
     }
 
     #[cfg(test)]
     fn constructed(&self) -> usize {
-        self.passes.iter().filter(|p| p.get().is_some()).count()
+        self.passes
+            .iter()
+            .flatten()
+            .filter(|p| p.get().is_some())
+            .count()
     }
 
-    /// Builds the filter shader module and bind-group layout for a store of
+    /// Builds the filter shader module and bind-group layouts for a store of
     /// textures of `format`.
     pub(crate) fn new(
         device: &wgpu::Device,
@@ -507,42 +608,55 @@ impl FilterPipelines {
             },
             count: None,
         };
-        let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty,
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("iced_texture_cache filter bind group layout"),
-            entries: &[
-                texture(0),
-                texture(1),
-                buffer(2, wgpu::BufferBindingType::Storage { read_only: true }),
-                buffer(3, wgpu::BufferBindingType::Uniform),
-            ],
+            label: Some("iced_texture_cache filter textures"),
+            entries: &[texture(0), texture(1)],
+        });
+        let slot_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("iced_texture_cache filter uniform ring"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(SLOT_BYTES),
+                },
+                count: None,
+            }],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("iced_texture_cache filter pipeline layout"),
-            bind_group_layouts: &[&layout],
+            bind_group_layouts: &[&layout, &slot_layout],
             push_constant_ranges: &[],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iced_texture_cache filter shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
+        let alignment = u64::from(device.limits().min_uniform_buffer_offset_alignment).max(1);
         Self {
             layout,
+            slot_layout,
             pipeline_layout,
             shader,
-            passes: std::array::from_fn(|_| OnceLock::new()),
+            passes: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
+            full: renders_full_floats(device),
+            slot_stride: SLOT_BYTES.div_ceil(alignment) * alignment,
             format,
             pools: std::sync::Mutex::new(Pools::default()),
             largest: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The intermediates a run of `plan` draws into: full floats where it
+    /// asks for them and the device can draw into them, half floats
+    /// otherwise.
+    fn formats(&self, plan: &Plan) -> Formats {
+        if plan.precise() && self.full {
+            FULL
+        } else {
+            HALF
         }
     }
 
@@ -608,15 +722,32 @@ impl FilterPipelines {
 
     /// Back to the pools, once the run's commands are submitted (wgpu orders
     /// them before any later run's) or abandoned, then trimmed to the budget.
-    fn release(&self, textures: Vec<Rc<wgpu::Texture>>, buffers: Vec<(bool, u64, wgpu::Buffer)>) {
+    fn release(&self, textures: Vec<Rc<wgpu::Texture>>, ring: Option<wgpu::Buffer>) {
         let mut pools = self.pools();
         for texture in textures {
             pools.put_texture(Rc::unwrap_or_clone(texture));
         }
-        for (uniform, class, buffer) in buffers {
-            pools.put_buffer(uniform, class, buffer);
+        if let Some(ring) = ring {
+            pools.put_buffer(ring);
         }
         pools.trim();
+    }
+
+    /// A uniform ring of `size` bytes, from the pool when one is free.
+    fn ring(&self, device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        let pooled = {
+            let mut pools = self.pools();
+            let Pools { buffers, bytes, .. } = &mut *pools;
+            take(buffers, bytes, &size)
+        };
+        pooled.unwrap_or_else(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("iced_texture_cache filter uniform ring"),
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        })
     }
 
     fn fresh(
@@ -766,39 +897,19 @@ impl FilterPipelines {
         job: &FilterJob,
         device: &wgpu::Device,
     ) -> bool {
-        let source_lattice = job.in_lattice(source);
-        let output = job.in_lattice(job.target_rect());
-        let mirror = job.mirror().map(|bounds| job.in_lattice(bounds));
-        let limit = side_limit(device);
-        let (extra_x, extra_y) = job
-            .plan()
-            .passes()
-            .iter()
-            .fold((0_i64, 0_i64), |(x, y), pass| {
-                let (axis_x, axis_y) = match pass {
-                    Pass::Blur(blur) => (blur.x(), blur.y()),
-                    Pass::Shadow(shadow) => (shadow.x(), shadow.y()),
-                    Pass::Matrix(_) => return (x, y),
-                };
-                (
-                    x.max(reduced_axis_extra(axis_x.halvings() > 0)),
-                    y.max(reduced_axis_extra(axis_y.halvings() > 0)),
-                )
-            });
-        domains(job.plan(), source_lattice, output, mirror)
-            .into_iter()
-            .all(|rect| {
-                rect.is_empty()
-                    || i64::from(width(rect)).saturating_add(extra_x) <= limit
-                        && i64::from(height(rect)).saturating_add(extra_y) <= limit
-            })
+        domains_fit(
+            job.plan(),
+            job.in_lattice(source),
+            job.in_lattice(job.target_rect()),
+            job.mirror().map(|bounds| job.in_lattice(bounds)),
+            side_limit(device),
+        )
     }
 
-    /// Runs `job` from one finite logical cache store supplied texel by texel.
-    /// `sample` returns native cache RGBA storage bytes; analytic sRGB
-    /// conversion and corner cuts happen before the streamed executor, and the
-    /// result is uploaded into a bounded native output texture. Returns `None`
-    /// cleanly if `job.size()` exceeds the device's texture limit.
+    /// Runs `job` from one finite logical cache store supplied texel by texel
+    /// (`sample` returns native cache RGBA bytes) on the CPU, then uploads
+    /// the result into a new target. Returns `None` cleanly if `job.size()`
+    /// exceeds the device's texture limit.
     pub(crate) fn run_streamed_stored(
         &self,
         device: &wgpu::Device,
@@ -816,41 +927,18 @@ impl FilterPipelines {
             );
             return None;
         }
-        let source_lattice = job.in_lattice(source);
-        let (ax, ay) = job.anchor();
-        let is_srgb = self.format.is_srgb();
-        let input = |x: i64, y: i64| {
-            let (sx, sy) = (x.saturating_sub(ax), y.saturating_sub(ay));
-            let raw = sample(sx, sy);
-            let mut texel = if is_srgb {
-                super::cache_to_working(raw)
-            } else {
-                raw.map(|b| f32::from(b) / 255.0)
-            };
-            let cut = job.corners().map_or(1.0, |mask| mask.coverage(sx, sy));
-            for channel in &mut texel {
-                *channel *= cut;
-            }
-            texel
-        };
-        let output_rect = job.in_lattice(job.target_rect());
-        let output = match job.mirror() {
-            Some(bounds) => {
-                job.plan()
-                    .run_mirrored_streamed(job.in_lattice(bounds), output_rect, input)
-            }
-            None => job.plan().run_streamed(source_lattice, output_rect, input),
+        let bytes = if self.format.is_srgb() {
+            super::run_streamed_bytes(
+                source,
+                job,
+                sample,
+                super::cache_to_working,
+                super::working_to_cache,
+            )
+        } else {
+            super::run_streamed_bytes(source, job, sample, super::decode_rgba, super::encode_rgba)
         };
         let target = self.stored_target(device, job.size());
-        let mut bytes = Vec::with_capacity(output.texels().len().saturating_mul(4));
-        for &texel in output.texels() {
-            let stored = if is_srgb {
-                super::working_to_cache(texel)
-            } else {
-                texel.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-            };
-            bytes.extend_from_slice(&stored);
-        }
         if job.size().width > 0 && job.size().height > 0 {
             queue.write_texture(
                 target.render().texture().as_image_copy(),
@@ -910,10 +998,35 @@ impl FilterPipelines {
             return None;
         }
         let plan = job.plan();
+        let formats = self.formats(plan);
         let out_rect = job.in_lattice(job.target_rect());
         let mirror = job.mirror().map(|bounds| job.in_lattice(bounds));
+        let limit = side_limit(device);
+        if !domains_fit(plan, source_rect, out_rect, mirror, limit) {
+            // Unmirrored, the output in tiles whose domains fit, each a
+            // window of the same lattice-anchored operation; a mirrored
+            // pass's domain is its whole box, so it falls back to the CPU.
+            let Some(side) = mirror
+                .is_none()
+                .then(|| tile_side(plan, source_rect, out_rect, limit))
+                .flatten()
+            else {
+                crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
+                return self.through_executor(device, queue, source, source_rect, job, target);
+            };
+            let target = target.unwrap_or_else(|| self.target(device, job.size()));
+            for (index, tile) in tiles(out_rect, side).into_iter().enumerate() {
+                let needed = domains(plan, source_rect, tile, None);
+                let mut run = Run::new(self, device, queue, "iced_texture_cache filter", formats);
+                let current = run.load(source, job, needed[0], source_rect);
+                let current = run.passes(plan, &needed, false, current);
+                run.store_window(&target, &current, out_rect, tile, index == 0);
+                run.submit();
+            }
+            return Some(target);
+        }
         let needed = domains(plan, source_rect, out_rect, mirror);
-        let mut run = Run::new(self, device, queue, "iced_texture_cache filter");
+        let mut run = Run::new(self, device, queue, "iced_texture_cache filter", formats);
         let current = run.load(source, job, needed[0], source_rect);
         let current = run.passes(plan, &needed, job.mirror().is_some(), current);
         if run.oversize {
@@ -922,7 +1035,7 @@ impl FilterPipelines {
             return self.through_executor(device, queue, source, source_rect, job, target);
         }
         let target = target.unwrap_or_else(|| self.target(device, job.size()));
-        run.store(&target, &current, out_rect);
+        run.store_window(&target, &current, out_rect, out_rect, true);
         run.submit();
         Some(target)
     }
@@ -1002,7 +1115,7 @@ impl FilterPipelines {
                 tx0.saturating_add(load_tile_side).min(first.x1),
                 ty0.saturating_add(load_tile_side).min(first.y1),
             );
-            let mut run = Run::new(self, device, queue, "iced_texture_cache filter load");
+            let mut run = Run::new(self, device, queue, "iced_texture_cache filter load", HALF);
             let loaded = run.load(source, job, tile_rect, source_rect);
             let (texels, stride) = run.read_back(&loaded);
             let at = usize::try_from(y - tile_rect.y0).unwrap_or(0) * stride
@@ -1034,25 +1147,13 @@ impl FilterPipelines {
                 Some(bounds) => plan.run_mirrored_streamed(bounds, tile, sample),
                 None => plan.run_streamed(first, tile, sample),
             };
-            let mut run = Run::new(self, device, queue, "iced_texture_cache filter store");
-            let uploaded = run.tex(tile, INTERMEDIATE);
+            let mut run = Run::new(self, device, queue, "iced_texture_cache filter store", HALF);
+            let uploaded = run.tex(tile, HALF.rgba);
             let (w, h) = (width(tile), height(tile));
             if w > 0 && h > 0 {
-                let mut halfs = Vec::with_capacity(w as usize * h as usize * 4);
-                for y in tile.y0..tile.y1 {
-                    for x in tile.x0..tile.x1 {
-                        let t = output.at(x, y);
-                        halfs.extend([
-                            f32_to_f16(t[0]),
-                            f32_to_f16(t[1]),
-                            f32_to_f16(t[2]),
-                            f32_to_f16(t[3]),
-                        ]);
-                    }
-                }
                 queue.write_texture(
                     uploaded.texture.as_image_copy(),
-                    bytemuck::cast_slice(&halfs),
+                    &encode_texels(HALF.rgba, output.texels()),
                     wgpu::TexelCopyBufferLayout {
                         offset: 0,
                         bytes_per_row: Some(w * 8),
@@ -1065,26 +1166,7 @@ impl FilterPipelines {
                     },
                 );
             }
-            let scissor = [
-                u32::try_from(tile.x0 - out_rect.x0).unwrap_or(0),
-                u32::try_from(tile.y0 - out_rect.y0).unwrap_or(0),
-                w,
-                h,
-            ];
-            let params = Params {
-                rel: rel(out_rect, tile).unwrap_or([i32::MAX / 2; 2]),
-                src_size: uploaded.logical_size(),
-                flags: if self.format.is_srgb() { FLAG_GAMMA } else { 0 },
-                ..Params::default()
-            };
-            run.draw_scissored(
-                self.pipeline(device, PASS_STORE),
-                &target,
-                &uploaded.view,
-                params,
-                index == 0,
-                scissor,
-            );
+            run.store_window(&target, &uploaded, out_rect, tile, index == 0);
             run.submit();
         }
         Some(target)
@@ -1092,25 +1174,25 @@ impl FilterPipelines {
 
     /// Runs the passes of `plan` on `input` (premultiplied `f32` texels,
     /// transparent outside), mirrored at `mirror` when given, reading back
-    /// the last `Rgba16Float` intermediate over `output`. For tests.
+    /// the last intermediate over `output`. For tests.
     #[cfg(any(test, feature = "internal-testing"))]
     #[allow(clippy::too_many_lines)]
     pub(crate) fn run_f32(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        plan: &iced_animate::filter::Plan,
-        input: &iced_animate::filter::Image,
+        plan: &Plan,
+        input: &super::Image,
         output: TexelRect,
         mirror: Option<TexelRect>,
-    ) -> iced_animate::filter::Image {
+    ) -> super::Image {
         let needed = domains(plan, input.rect(), output, mirror);
         let executor = || {
             let drawn = match mirror {
                 Some(bounds) => plan.run_mirrored(input, bounds),
                 None => plan.run(input, output),
             };
-            let mut out = iced_animate::filter::Image::new(output);
+            let mut out = super::Image::new(output);
             for y in output.y0..output.y1 {
                 for x in output.x0..output.x1 {
                     out.set(x, y, drawn.at(x, y));
@@ -1118,11 +1200,13 @@ impl FilterPipelines {
             }
             out
         };
+        let formats = self.formats(plan);
         let mut run = Run::new(
             self,
             device,
             queue,
-            "iced_texture_cache filter (f16 readback)",
+            "iced_texture_cache filter readback",
+            formats,
         );
         let first = needed[0];
         let limit = run.limit;
@@ -1132,7 +1216,7 @@ impl FilterPipelines {
         }
         let (w, h) = (width(first).max(1), height(first).max(1));
         let upload = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("iced_texture_cache filter f16 input"),
+            label: Some("iced_texture_cache filter test input"),
             size: wgpu::Extent3d {
                 width: w,
                 height: h,
@@ -1141,34 +1225,29 @@ impl FilterPipelines {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: INTERMEDIATE,
+            format: formats.rgba,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        let mut halfs = Vec::with_capacity(w as usize * h as usize * 4);
+        let mut texels = Vec::with_capacity(w as usize * h as usize);
         for y in 0..i64::from(h) {
             for x in 0..i64::from(w) {
-                let texel = if first.is_empty() {
+                texels.push(if first.is_empty() {
                     [0.0; 4]
                 } else {
                     input.at(first.x0 + x, first.y0 + y)
-                };
-                halfs.extend([
-                    f32_to_f16(texel[0]),
-                    f32_to_f16(texel[1]),
-                    f32_to_f16(texel[2]),
-                    f32_to_f16(texel[3]),
-                ]);
+                });
             }
         }
+        let bytes = encode_texels(formats.rgba, &texels);
         queue.write_texture(
             upload.as_image_copy(),
-            bytemuck::cast_slice(&halfs),
+            &bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(w * 8),
+                bytes_per_row: Some(w * bytes_per_texel(formats.rgba) as u32),
                 rows_per_image: Some(h),
             },
             wgpu::Extent3d {
@@ -1188,7 +1267,7 @@ impl FilterPipelines {
             return executor();
         }
         let (texels, stride) = run.read_back(&last);
-        let mut out = iced_animate::filter::Image::new(output);
+        let mut out = super::Image::new(output);
         let r = last.rect;
         for y in output.y0..output.y1 {
             for x in output.x0..output.x1 {
@@ -1202,6 +1281,58 @@ impl FilterPipelines {
         }
         out
     }
+}
+
+/// Whether every domain of `plan` drawing `output` from `source` (mirrored
+/// at `mirror`) fits a texture of side `limit`, with room for a reduced
+/// axis's reconstruction tail.
+fn domains_fit(
+    plan: &Plan,
+    source: TexelRect,
+    output: TexelRect,
+    mirror: Option<TexelRect>,
+    limit: i64,
+) -> bool {
+    let (extra_x, extra_y) = plan.passes().iter().fold((0_i64, 0_i64), |(x, y), pass| {
+        let (axis_x, axis_y) = match pass {
+            Pass::Blur(blur) => (blur.x(), blur.y()),
+            Pass::Shadow(shadow) => (shadow.x(), shadow.y()),
+            Pass::Matrix(_) => return (x, y),
+        };
+        (
+            x.max(reduced_axis_extra(axis_x.halvings() > 0)),
+            y.max(reduced_axis_extra(axis_y.halvings() > 0)),
+        )
+    });
+    domains(plan, source, output, mirror)
+        .into_iter()
+        .all(|rect| {
+            rect.is_empty()
+                || i64::from(width(rect)).saturating_add(extra_x) <= limit
+                    && i64::from(height(rect)).saturating_add(extra_y) <= limit
+        })
+}
+
+/// The side of the output tiles an unmirrored `plan` over `output` can run
+/// in on the GPU, every tile's domains fitting a texture of side `limit`:
+/// the largest power-of-two fraction of `limit` that works, `None` when not
+/// even 64 does (the reach itself is past a texture).
+fn tile_side(plan: &Plan, source: TexelRect, output: TexelRect, limit: i64) -> Option<i64> {
+    let mut side = limit;
+    while side >= 64 {
+        let across = |lo: i64, hi: i64| (hi.saturating_sub(lo) / side).saturating_add(1);
+        if across(output.x0, output.x1).saturating_mul(across(output.y0, output.y1)) > 16_384 {
+            return None;
+        }
+        if tiles(output, side)
+            .into_iter()
+            .all(|tile| domains_fit(plan, source, tile, None, limit))
+        {
+            return Some(side);
+        }
+        side /= 2;
+    }
+    None
 }
 
 /// `rect` in tiles no side of which is past `limit`, row by row; an empty
@@ -1228,7 +1359,7 @@ fn tiles(rect: TexelRect, limit: i64) -> Vec<TexelRect> {
 
 /// Spatial passes in the native mirrored executor use the whole mirror box
 /// for every output window.
-pub(crate) fn has_spatial_pass(plan: &iced_animate::filter::Plan) -> bool {
+pub(crate) fn has_spatial_pass(plan: &Plan) -> bool {
     plan.passes()
         .iter()
         .any(|pass| !matches!(pass, Pass::Matrix(_)))
@@ -1254,7 +1385,7 @@ fn intersect_regions(a: &[TexelRect], b: &[TexelRect]) -> Vec<TexelRect> {
 /// collapsing disconnected regions prematurely so empty gaps between source
 /// and distant shadows never inflate intermediate domains.
 fn domains(
-    plan: &iced_animate::filter::Plan,
+    plan: &Plan,
     source: TexelRect,
     target: TexelRect,
     mirror: Option<TexelRect>,
@@ -1287,7 +1418,7 @@ impl Run<'_> {
     /// domain.
     fn passes(
         &mut self,
-        plan: &iced_animate::filter::Plan,
+        plan: &Plan,
         needed: &[TexelRect],
         mirrored: bool,
         mut current: Tex,
@@ -1296,7 +1427,7 @@ impl Run<'_> {
             let rect = needed[i + 1];
             current = match pass {
                 Pass::Matrix(matrix) => {
-                    let out = self.tex(rect, INTERMEDIATE);
+                    let out = self.tex(rect, self.formats.rgba);
                     let data = matrix.stages().as_flattened();
                     if let Some(rel) = rel(rect, current.rect) {
                         self.draw(
@@ -1320,11 +1451,11 @@ impl Run<'_> {
                 Pass::Blur(blur) if mirrored => self.mirrored(current, blur.x(), blur.y()),
                 Pass::Blur(blur) => self.separable(current, blur.x(), blur.y(), rect),
                 Pass::Shadow(shadow) => {
-                    // Single-channel R16Float separable blur of content alpha
-                    // (4x less VRAM/bandwidth than Rgba16Float, 8x less than Rgba32Float).
+                    // The content's alpha blurred in one channel: a quarter of
+                    // the four-channel blur's memory and bandwidth.
                     let blurred =
                         self.separable_r16(current.clone(), true, shadow.x(), shadow.y(), rect);
-                    let out = self.tex(rect, INTERMEDIATE);
+                    let out = self.tex(rect, self.formats.rgba);
                     if let Some(r2) = rel(rect, blurred.rect) {
                         let r1 = if current.rect.is_empty() {
                             [i32::MAX / 2; 2]
@@ -1356,41 +1487,45 @@ impl Run<'_> {
         current
     }
 
-    /// Submits the commands, then returns the intermediates and buffers to
+    /// Submits the commands, then returns the intermediates and the ring to
     /// the pools.
-    fn submit(self) {
+    fn submit(mut self) {
+        self.upload_slots();
         let Run {
             pipelines,
             queue,
             encoder,
             used,
-            used_buffers,
+            ring,
             ..
         } = self;
         queue.submit(Some(encoder.finish()));
-        pipelines.release(used, used_buffers);
+        pipelines.release(used, ring.map(|(buffer, _)| buffer));
     }
 
-    /// Draw buffers are filled with queue writes, which precede the entire
-    /// submit. Reuse them only across submissions. Textures with future
-    /// readers stay private to this run across the batch boundary.
-    fn finish_batch(&mut self, wait: bool) {
+    /// Writes the batch's slots into the ring, ahead of the commands that
+    /// read them (a queue write lands before the next submit).
+    fn upload_slots(&mut self) {
+        if let Some((ring, _)) = &self.ring
+            && !self.slots.is_empty()
+        {
+            self.queue.write_buffer(ring, 0, &self.slots);
+        }
+        self.slots.clear();
+    }
+
+    /// Submits the batch so far, freeing the ring's slots for the next one.
+    /// The ring's next writes land after this submit, so the commands keep
+    /// reading what they were recorded with.
+    fn finish_batch(&mut self) {
+        self.upload_slots();
         let next = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("iced_texture_cache filter continuation"),
             });
         let encoder = std::mem::replace(&mut self.encoder, next);
-        let submission = self.queue.submit(Some(encoder.finish()));
-        if wait {
-            let _ = self.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: None,
-            });
-        }
-        self.pipelines
-            .release(Vec::new(), std::mem::take(&mut self.used_buffers));
-        self.buffer_bytes = 0;
+        let _ = self.queue.submit(Some(encoder.finish()));
     }
 
     /// Drops the remaining commands unsubmitted (an intermediate past the
@@ -1399,10 +1534,10 @@ impl Run<'_> {
         let Run {
             pipelines,
             used,
-            used_buffers,
+            ring,
             ..
         } = self;
-        pipelines.release(used, used_buffers);
+        pipelines.release(used, ring.map(|(buffer, _)| buffer));
     }
 }
 
@@ -1428,17 +1563,20 @@ struct Run<'a> {
     device: &'a wgpu::Device,
     queue: &'a wgpu::Queue,
     encoder: wgpu::CommandEncoder,
+    /// The intermediates' formats.
+    formats: Formats,
     /// Intermediates taken during this run, returned to the pool on submit.
     used: Vec<Rc<wgpu::Texture>>,
+    #[cfg(test)]
     texture_bytes: u64,
-    texture_budget: u64,
     #[cfg(test)]
     peak_texture_bytes: u64,
     #[cfg(test)]
     recorded_draws: Vec<RecordedDraw>,
-    /// Buffers taken: `(uniform, size_class, buffer)`.
-    used_buffers: Vec<(bool, u64, wgpu::Buffer)>,
-    buffer_bytes: u64,
+    /// The uniform ring and its bind group, taken on the first draw.
+    ring: Option<(wgpu::Buffer, wgpu::BindGroup)>,
+    /// The batch's slots, uploaded into the ring before its submit.
+    slots: Vec<u8>,
     /// Largest texture side an intermediate may have (real or simulated).
     limit: i64,
     /// Set when an intermediate past `limit` is requested.
@@ -1455,22 +1593,13 @@ pub(crate) fn side_limit(device: &wgpu::Device) -> i64 {
     i64::from(device.min(simulated))
 }
 
-/// A buffer bound at `size` bytes: pooled buffers are larger, and the shader
-/// may read `arrayLength`.
-fn binding(buffer: &wgpu::Buffer, size: u64) -> wgpu::BindingResource<'_> {
-    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-        buffer,
-        offset: 0,
-        size: std::num::NonZeroU64::new(size),
-    })
-}
-
 impl Run<'_> {
     fn new<'a>(
         pipelines: &'a FilterPipelines,
         device: &'a wgpu::Device,
         queue: &'a wgpu::Queue,
         label: &'static str,
+        formats: Formats,
     ) -> Run<'a> {
         Run {
             pipelines,
@@ -1478,15 +1607,16 @@ impl Run<'_> {
             queue,
             encoder: device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) }),
+            formats,
             used: Vec::new(),
+            #[cfg(test)]
             texture_bytes: 0,
-            texture_budget: POOL_BUDGET,
             #[cfg(test)]
             peak_texture_bytes: 0,
             #[cfg(test)]
             recorded_draws: Vec::new(),
-            used_buffers: Vec::new(),
-            buffer_bytes: 0,
+            ring: None,
+            slots: Vec::new(),
             limit: side_limit(device),
             oversize: false,
         }
@@ -1502,7 +1632,7 @@ impl Run<'_> {
         tile: TexelRect,
         source_rect: TexelRect,
     ) -> Tex {
-        let out = self.tex(tile, INTERMEDIATE);
+        let out = self.tex(tile, self.formats.rgba);
         let mut flags = if self.pipelines.format.is_srgb() {
             FLAG_GAMMA
         } else {
@@ -1510,11 +1640,12 @@ impl Run<'_> {
         };
         let tile_local = job.in_source(tile);
         let source_local = job.in_source(source_rect);
-        let (mask_rect, mask_radii) = if let Some(mask) = job.corners() {
+        let (mask_rect, mask_radii, mask_radii_y, mask_origin) = if let Some(mask) = job.corners() {
             flags |= FLAG_MASKED;
-            mask.relative_to((tile_local.x0, tile_local.y0))
+            let (rect, radii, origin) = mask.relative_to((tile_local.x0, tile_local.y0));
+            (rect, radii, mask.vertical_radii(), origin)
         } else {
-            ([0.0; 4], [0.0; 4])
+            ([0.0; 4], [0.0; 4], [0.0; 4], [0; 2])
         };
         let src_size = [
             i32::try_from(width(source_rect)).unwrap_or(i32::MAX),
@@ -1530,6 +1661,8 @@ impl Run<'_> {
                 flags,
                 mask_rect,
                 mask_radii,
+                mask_radii_y,
+                mask_origin,
                 ..Params::default()
             };
             self.draw(PASS_LOAD, &out, source, None, &[], params);
@@ -1539,11 +1672,28 @@ impl Run<'_> {
         out
     }
 
-    /// Reads back the logical region of an `Rgba16Float` intermediate `tex`
+    /// Reads back the logical region of a 4-channel intermediate `tex`
     /// (submitting this run), converting each texel to `[f32; 4]`.
-    fn read_back(mut self, tex: &Tex) -> (Vec<[f32; 4]>, usize) {
+    fn read_back(self, tex: &Tex) -> (Vec<[f32; 4]>, usize) {
+        let (values, stride) = self.read_channels(tex, 4);
+        let texels = values.as_chunks::<4>().0.to_vec();
+        (texels, stride)
+    }
+
+    /// Reads back the logical region of a 1-channel intermediate `tex`
+    /// (submitting this run).
+    #[cfg(test)]
+    fn read_back_r16(self, tex: &Tex) -> (Vec<f32>, usize) {
+        self.read_channels(tex, 1)
+    }
+
+    /// The `channels` floats of each texel of `tex`'s logical region, rows
+    /// `stride` texels apart (submitting this run).
+    fn read_channels(mut self, tex: &Tex, channels: usize) -> (Vec<f32>, usize) {
+        let format = tex.texture.format();
+        let texel = bytes_per_texel(format) as u32;
         let (w, h) = (width(tex.rect).max(1), height(tex.rect).max(1));
-        let row = (w * 8).div_ceil(256) * 256;
+        let row = (w * texel).div_ceil(256) * 256;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iced_texture_cache filter readback"),
             size: u64::from(row) * u64::from(h),
@@ -1571,71 +1721,28 @@ impl Run<'_> {
         readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let mapped = readback.slice(..).get_mapped_range();
-        let stride = row as usize / 8;
-        let mut texels = vec![[0.0_f32; 4]; stride * h as usize];
+        let stride = (row / texel) as usize;
+        let mut values = vec![0.0_f32; stride * h as usize * channels];
         for y in 0..h as usize {
-            let row_bytes = &mapped[y * row as usize..y * row as usize + w as usize * 8];
-            for x in 0..w as usize {
-                let off = x * 8;
-                texels[y * stride + x] = std::array::from_fn(|c| {
-                    let h =
-                        u16::from_le_bytes([row_bytes[off + 2 * c], row_bytes[off + 2 * c + 1]]);
-                    f16_to_f32(h)
-                });
+            let row_bytes = &mapped[y * row as usize..(y + 1) * row as usize];
+            for i in 0..w as usize * channels {
+                values[y * stride * channels + i] = decode_channel(format, row_bytes, i);
             }
         }
-        (texels, stride)
+        (values, stride)
     }
 
-    /// Reads back the logical region of a single-channel `R16Float`
-    /// intermediate `tex` (submitting this run), converting each texel to `f32`.
-    #[cfg(test)]
-    fn read_back_r16(mut self, tex: &Tex) -> (Vec<f32>, usize) {
-        let (w, h) = (width(tex.rect).max(1), height(tex.rect).max(1));
-        let row = (w * 2).div_ceil(256) * 256;
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("iced_texture_cache filter r16 readback"),
-            size: u64::from(row) * u64::from(h),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let device = self.device;
-        self.encoder.copy_texture_to_buffer(
-            tex.texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        self.submit();
-        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        let mapped = readback.slice(..).get_mapped_range();
-        let stride = row as usize / 2;
-        let mut texels = vec![0.0_f32; stride * h as usize];
-        for y in 0..h as usize {
-            let row_bytes = &mapped[y * row as usize..y * row as usize + w as usize * 2];
-            for x in 0..w as usize {
-                let off = x * 2;
-                texels[y * stride + x] =
-                    f16_to_f32(u16::from_le_bytes([row_bytes[off], row_bytes[off + 1]]));
-            }
-        }
-        (texels, stride)
-    }
-
-    /// Stores `current` (over its logical rect) into `target`, whose first
-    /// texel is `out_rect`'s.
-    fn store(&mut self, target: &wgpu::TextureView, current: &Tex, out_rect: TexelRect) {
+    /// Stores `current` over the `window` of `target`, whose first texel is
+    /// `out_rect`'s, clearing the rest of `target` first when `first`; a
+    /// window of all of `out_rect` covers all of `target`.
+    fn store_window(
+        &mut self,
+        target: &wgpu::TextureView,
+        current: &Tex,
+        out_rect: TexelRect,
+        window: TexelRect,
+        first: bool,
+    ) {
         let rel = if current.rect.is_empty() {
             None
         } else {
@@ -1651,93 +1758,32 @@ impl Run<'_> {
             },
             ..Params::default()
         };
-        let (tw, th) = (target.texture().width(), target.texture().height());
+        let scissor = if window == out_rect {
+            [0, 0, target.texture().width(), target.texture().height()]
+        } else {
+            [
+                u32::try_from(window.x0 - out_rect.x0).unwrap_or(0),
+                u32::try_from(window.y0 - out_rect.y0).unwrap_or(0),
+                width(window),
+                height(window),
+            ]
+        };
         self.draw_into(
             PASS_STORE,
             target,
-            (tw, th),
+            scissor,
+            first,
             &current.view,
             None,
             &[],
             params,
-            true,
-            PASS_LABELS[PASS_STORE],
         );
     }
 
-    /// The store's pass over the `scissor` (`[x, y, width, height]`) of
-    /// `target`, clearing the rest of it first when `first`.
-    fn draw_scissored(
-        &mut self,
-        pipeline: &wgpu::RenderPipeline,
-        target: &wgpu::TextureView,
-        input: &wgpu::TextureView,
-        params: Params,
-        first: bool,
-        scissor: [u32; 4],
-    ) {
-        let storage = self.buffer(false, 4);
-        self.queue
-            .write_buffer(&storage, 0, bytemuck::cast_slice(&EMPTY_DATA));
-        let params_size = std::mem::size_of::<Params>() as u64;
-        let uniform = self.buffer(true, params_size);
-        self.queue
-            .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iced_texture_cache filter bind group"),
-            layout: &self.pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: binding(&storage, 4),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: binding(&uniform, params_size),
-                },
-            ],
-        });
-        let timer = crate::timing::begin_on(self.device, self.queue, "filter store");
-        let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iced_texture_cache filter store (tile)"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: if first {
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
-                    } else {
-                        wgpu::LoadOp::Load
-                    },
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: crate::timing::writes(timer.as_ref()),
-            occlusion_query_set: None,
-        });
-        let [x, y, w, h] = scissor;
-        if w > 0 && h > 0 {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_scissor_rect(x, y, w, h);
-            pass.draw(0..3, 0..1);
-        }
-        drop(pass);
-        crate::timing::finish(timer, &mut self.encoder);
-    }
-
     /// Allocates or reuses a bucketed intermediate over `rect` in `format`,
-    /// checked against `self.limit` before allocating.
+    /// checked against `self.limit` before allocating. One whose last reader
+    /// is recorded is reused within the run; the commands that use it run in
+    /// order.
     fn tex(&mut self, rect: TexelRect, format: wgpu::TextureFormat) -> Tex {
         let fits = |a: i64, b: i64| b.saturating_sub(a) <= self.limit;
         let rect = if fits(rect.x0, rect.x1) && fits(rect.y0, rect.y1) {
@@ -1758,27 +1804,12 @@ impl Run<'_> {
                 rect,
             };
         }
-        let bytes = u64::from(bw) * u64::from(bh) * bytes_per_texel(format);
-        if self.texture_bytes + bytes > self.texture_budget
-            && self.used.iter().any(|t| Rc::strong_count(t) == 1)
-        {
-            self.finish_batch(true);
-            self.used.retain(|texture| {
-                if Rc::strong_count(texture) > 1 {
-                    return true;
-                }
-                self.texture_bytes -= u64::from(texture.width())
-                    * u64::from(texture.height())
-                    * bytes_per_texel(texture.format());
-                false
-            });
-        }
         let tex = self
             .pipelines
             .intermediate(self.device, format, (bw, bh), rect);
-        self.texture_bytes += bytes;
         #[cfg(test)]
         {
+            self.texture_bytes += u64::from(bw) * u64::from(bh) * bytes_per_texel(format);
             self.peak_texture_bytes = self.peak_texture_bytes.max(self.texture_bytes);
         }
         self.used.push(tex.texture.clone());
@@ -1811,30 +1842,40 @@ impl Run<'_> {
         });
     }
 
-    /// A storage (or uniform) buffer of at least `size` bytes, from the pool
-    /// (sizes kept by powers of two), returned after the submit.
-    fn buffer(&mut self, uniform: bool, size: u64) -> wgpu::Buffer {
-        let class = size.next_power_of_two().max(256);
-        let pooled = {
-            let mut pools = self.pipelines.pools();
-            let Pools { buffers, bytes, .. } = &mut *pools;
-            take(buffers, bytes, &(uniform, class))
-        };
-        let buffer = pooled.unwrap_or_else(|| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("iced_texture_cache filter buffer"),
-                size: class,
-                usage: if uniform {
-                    wgpu::BufferUsages::UNIFORM
-                } else {
-                    wgpu::BufferUsages::STORAGE
-                } | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
-        self.buffer_bytes += class;
-        self.used_buffers.push((uniform, class, buffer.clone()));
-        buffer
+    /// The next slot of the ring for `params` and `data`, returning its
+    /// offset; a full batch is submitted first.
+    fn slot(&mut self, params: Params, data: &[f32]) -> u32 {
+        assert!(
+            data.len() <= DATA_FLOATS,
+            "a filter draw reads at most {DATA_FLOATS} floats, not {}",
+            data.len()
+        );
+        let stride = self.pipelines.slot_stride;
+        if self.ring.is_none() {
+            let size = stride * BATCH_DRAWS as u64;
+            let buffer = self.pipelines.ring(self.device, size);
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iced_texture_cache filter uniform ring"),
+                layout: &self.pipelines.slot_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &buffer,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(SLOT_BYTES),
+                    }),
+                }],
+            });
+            self.ring = Some((buffer, group));
+        }
+        if self.slots.len() as u64 >= stride * BATCH_DRAWS as u64 {
+            self.finish_batch();
+        }
+        let offset = self.slots.len();
+        self.slots.extend_from_slice(bytemuck::bytes_of(&params));
+        self.slots.extend_from_slice(bytemuck::cast_slice(data));
+        self.slots.resize(offset + stride as usize, 0);
+        u32::try_from(offset).expect("the ring is a few hundred KiB")
     }
 
     fn draw(
@@ -1846,111 +1887,72 @@ impl Run<'_> {
         data: &[f32],
         params: Params,
     ) {
-        let logical = (width(out.rect), height(out.rect));
+        let (w, h) = (width(out.rect), height(out.rect));
         #[cfg(test)]
         if !out.rect.is_empty() {
             self.recorded_draws.push(RecordedDraw {
                 entry,
-                logical_width: logical.0,
-                logical_height: logical.1,
+                logical_width: w,
+                logical_height: h,
                 format: out.texture.format(),
             });
         }
-        self.draw_into(
-            entry,
-            &out.view,
-            logical,
-            input,
-            second,
-            data,
-            params,
-            !out.rect.is_empty(),
-            PASS_LABELS[entry],
-        );
+        let scissor = if out.rect.is_empty() {
+            [0; 4]
+        } else {
+            [0, 0, w, h]
+        };
+        self.draw_into(entry, &out.view, scissor, true, input, second, data, params);
     }
 
+    /// One draw of `entry` into the `scissor` (`[x, y, width, height]`) of
+    /// `out`, clearing all of `out` first when `clear`.
     #[allow(clippy::too_many_arguments)]
     fn draw_into(
         &mut self,
         entry: usize,
         out: &wgpu::TextureView,
-        logical: (u32, u32),
+        scissor: [u32; 4],
+        clear: bool,
         input: &wgpu::TextureView,
         second: Option<&wgpu::TextureView>,
         data: &[f32],
         params: Params,
-        draw: bool,
-        label: &'static str,
     ) {
-        if std::env::var_os("LUMINATE_BENCH_PIPELINES").is_some() {
-            eprintln!(
-                "overview filter pass: {label} input={}x{} output={}x{} logical={}x{} rel={:?} axis={} count={} wrap={} period={} flags={}",
-                input.texture().width(),
-                input.texture().height(),
-                out.texture().width(),
-                out.texture().height(),
-                logical.0,
-                logical.1,
-                params.rel,
-                params.axis,
-                params.count,
-                params.wrap,
-                params.period,
-                params.flags,
-            );
-        }
-        let data = if data.is_empty() {
-            &EMPTY_DATA[..]
-        } else {
-            data
-        };
-        let data_size = (data.len() * 4) as u64;
-        if self.used_buffers.len() >= 2 * BATCH_DRAWS
-            || (!self.used_buffers.is_empty()
-                && self.buffer_bytes + data_size.next_power_of_two().max(256) + 256
-                    > BATCH_BUFFER_BYTES)
-        {
-            self.finish_batch(false);
-        }
-        let storage = self.buffer(false, data_size);
-        self.queue
-            .write_buffer(&storage, 0, bytemuck::cast_slice(data));
-        let params_size = std::mem::size_of::<Params>() as u64;
-        let uniform = self.buffer(true, params_size);
-        self.queue
-            .write_buffer(&uniform, 0, bytemuck::bytes_of(&params));
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("iced_texture_cache filter bind group"),
-            layout: &self.pipelines.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(second.unwrap_or(input)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: binding(&storage, data_size),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: binding(&uniform, params_size),
-                },
-            ],
+        let [x, y, w, h] = scissor;
+        let drawn = w > 0 && h > 0;
+        let offset = drawn.then(|| self.slot(params, data));
+        let textures = drawn.then(|| {
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("iced_texture_cache filter textures"),
+                layout: &self.pipelines.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(input),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(second.unwrap_or(input)),
+                    },
+                ],
+            })
         });
-        let pipeline = self.pipelines.pipeline(self.device, entry);
+        let pipeline = self.pipelines.pipeline(self.device, entry, self.formats);
+        let label = PASS_LABELS[entry];
         let timer = crate::timing::begin_on(self.device, self.queue, label);
         let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("iced_texture_cache filter pass"),
+            label: Some(label),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: out,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load: if clear {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -1958,10 +1960,13 @@ impl Run<'_> {
             timestamp_writes: crate::timing::writes(timer.as_ref()),
             occlusion_query_set: None,
         });
-        if draw && logical.0 > 0 && logical.1 > 0 {
+        if let (Some(offset), Some(textures), Some((_, ring))) =
+            (offset, textures, self.ring.as_ref())
+        {
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_scissor_rect(0, 0, logical.0, logical.1);
+            pass.set_bind_group(0, &textures, &[]);
+            pass.set_bind_group(1, ring, &[offset]);
+            pass.set_scissor_rect(x, y, w, h);
             pass.draw(0..3, 0..1);
         }
         drop(pass);
@@ -1978,7 +1983,7 @@ impl Run<'_> {
         if vertical.rect == bounds {
             return vertical;
         }
-        let out = self.tex(bounds, INTERMEDIATE);
+        let out = self.tex(bounds, self.formats.rgba);
         self.draw(
             PASS_BROADCAST,
             &out,
@@ -2002,7 +2007,7 @@ impl Run<'_> {
         };
         let n = hi - lo;
         if n <= 0 || b.is_empty() {
-            return self.blank(b, INTERMEDIATE);
+            return self.blank(b, self.formats.rgba);
         }
         if axis.mirrored_mean(n.unsigned_abs()) {
             let line = if along == 0 {
@@ -2010,7 +2015,7 @@ impl Run<'_> {
             } else {
                 TexelRect::new(b.x0, b.y0, b.x1, b.y0 + 1)
             };
-            let out = self.tex(line, INTERMEDIATE);
+            let out = self.tex(line, self.formats.rgba);
             let weight = (1.0 / n as f64) as f32;
             self.draw(
                 PASS_LINE,
@@ -2054,7 +2059,7 @@ impl Run<'_> {
         let taps = axis.taps();
         let count = u32::try_from(taps.weights().len()).unwrap_or(0);
         if axis.halvings() == 0 {
-            let output = self.tex(b, INTERMEDIATE);
+            let output = self.tex(b, self.formats.rgba);
             self.draw(
                 PASS_TAPS,
                 &output,
@@ -2075,7 +2080,7 @@ impl Run<'_> {
             return output;
         }
         let mut period = n;
-        let mut level = self.tex(axis_rect(0, period), INTERMEDIATE);
+        let mut level = self.tex(axis_rect(0, period), self.formats.rgba);
         self.draw(
             PASS_HALVE,
             &level,
@@ -2094,7 +2099,7 @@ impl Run<'_> {
         drop(source);
         for _ in 1..axis.halvings() {
             let next_period = if period % 2 == 0 { period / 2 } else { period };
-            let next = self.tex(axis_rect(0, next_period), INTERMEDIATE);
+            let next = self.tex(axis_rect(0, next_period), self.formats.rgba);
             self.draw(
                 PASS_HALVE,
                 &next,
@@ -2116,7 +2121,7 @@ impl Run<'_> {
         let hi = lo + n;
         let (m_lo, _) = axis.reconstruction(lo).expect("reduced");
         let (m_hi, _) = axis.reconstruction(hi - 1).expect("reduced");
-        let blurred = self.tex(axis_rect(m_lo, m_hi.saturating_add(4)), INTERMEDIATE);
+        let blurred = self.tex(axis_rect(m_lo, m_hi.saturating_add(4)), self.formats.rgba);
         self.draw(
             PASS_TAPS,
             &blurred,
@@ -2134,7 +2139,7 @@ impl Run<'_> {
             },
         );
         drop(level);
-        let output = self.tex(b, INTERMEDIATE);
+        let output = self.tex(b, self.formats.rgba);
         self.reconstruct(axis, &blurred, &output, along, lo, clamp, false);
         output
     }
@@ -2143,7 +2148,7 @@ impl Run<'_> {
     fn separable(&mut self, source: Tex, x: &Axis, y: &Axis, rect: TexelRect) -> Tex {
         let s = source.rect;
         if s.is_empty() || rect.is_empty() {
-            return self.blank(rect, INTERMEDIATE);
+            return self.blank(rect, self.formats.rgba);
         }
         let horizontal = self.axis(
             source,
@@ -2169,7 +2174,7 @@ impl Run<'_> {
     ) -> Tex {
         let s = source.rect;
         if s.is_empty() || rect.is_empty() {
-            return self.blank(rect, SHADOW_INTERMEDIATE);
+            return self.blank(rect, self.formats.r);
         }
         let horizontal = self.axis_r16(
             source,
@@ -2214,9 +2219,9 @@ impl Run<'_> {
         clamp: bool,
     ) -> Tex {
         let format = if scalar {
-            SHADOW_INTERMEDIATE
+            self.formats.r
         } else {
-            INTERMEDIATE
+            self.formats.rgba
         };
         let taps_pass = if scalar { PASS_TAPS_R } else { PASS_TAPS };
         let halve_pass = if scalar { PASS_HALVE_R } else { PASS_HALVE };
@@ -2443,7 +2448,7 @@ mod helper_tests {
 
     #[test]
     fn analytic_reconstruct_matches_axis_reconstruction() {
-        use iced_animate::filter::kernel::{Accuracy, Axis};
+        use crate::effect::kernel::{Accuracy, Axis};
 
         for (sigma, shift) in [(13.0, 0.0), (25.0, 3.3), (40.0, -2.1), (120.0, 0.5)] {
             let axis = Axis::new(sigma, shift, Accuracy::Standard);

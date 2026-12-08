@@ -447,7 +447,15 @@ fn footprint(node: &Node, depth: usize) -> Footprint {
     if picture.composite.warp.is_live() || picture.preserves {
         return Footprint::Anywhere;
     }
-    let own = Footprint::At(picture.geometry.cache_bounds.expand(node.reach()));
+    // Its ink, as the damage path counts it (`node::tree::covered`): the
+    // texture's extent grown by own-plane ink overflow and its reach.
+    let own = Footprint::At(
+        picture
+            .effects
+            .ink_outset()
+            .expand_rect(picture.geometry.cache_bounds)
+            .expand(node.reach()),
+    );
     let perspective = picture.perspective.unwrap_or(Matrix3d::IDENTITY);
     // Its members: those its own walk found, or those that joined it in a
     // full pass; otherwise unknown.
@@ -473,6 +481,21 @@ fn footprint(node: &Node, depth: usize) -> Footprint {
         }
         None => Footprint::Anywhere,
     };
+    if !picture.effects.filter.is_identity() {
+        // Drawn through its filter as one picture in its own layout space
+        // (`node::tree::filtered_covered`): everything it and its members
+        // show there, grown by every blur's and shadow's reach.
+        let local = own.union(members);
+        let grown = match local {
+            Footprint::At(at) => Footprint::At(crate::effect::extent(
+                &picture.effects.filter,
+                at,
+                picture.geometry.texture_scale,
+            )),
+            other => other,
+        };
+        return grown.carried(picture.composite.transform.to_matrix());
+    }
     own.carried(picture.composite.transform.to_matrix())
         .union(members.carried(picture.children))
 }
@@ -932,6 +955,63 @@ pub(crate) fn reset_counts() {
             counter.set(0);
         }
     });
+}
+
+#[cfg(test)]
+mod footprint_tests {
+    use super::*;
+    use crate::TextureCache;
+    use crate::filter::FilterQuality;
+    use crate::geometry::composite_geometry;
+    use crate::node::{Picture, VisualEffects};
+    use crate::record::Composite;
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::transform::scene::BackfaceVisibility;
+    use iced_animate::values::Length;
+    use iced_core::{Point, Size};
+
+    fn picture(bounds: Rectangle, effects: VisualEffects) -> Picture {
+        let geometry = composite_geometry(0, bounds, 1.0, 1.0, None);
+        Picture {
+            layout_origin: bounds.position(),
+            geometry,
+            content: geometry.content_bounds,
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            preserves: false,
+            grouped: false,
+            backface: BackfaceVisibility::Visible,
+            hidden: false,
+            grown_from: None,
+            effects,
+        }
+    }
+
+    /// A member whose box lies just above the view, but whose blur halo
+    /// reaches into it, is selected: its ink is in view (SCENE-1).
+    #[test]
+    fn a_filtered_member_whose_halo_is_in_view_is_selected() {
+        let node = Node::new(TextureCache::new());
+        // Its members are known (none): only its own ink counts.
+        node.discovery_state.joined.set(true);
+        let boxed = Rectangle::new(Point::new(0.0, -60.0), Size::new(100.0, 50.0));
+        let effects = VisualEffects {
+            filter: FilterList::new([Filter::Blur(Length::px(30.0))]),
+            ..VisualEffects::default()
+        };
+        node.picture.set(Some(picture(boxed, effects)));
+        let visible = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        assert!(
+            footprint(&node, 0).meets(visible),
+            "the blur's halo (3σ = 90 px) reaches 80 px into the view"
+        );
+        // The same box without the filter shows nowhere in view.
+        node.picture
+            .set(Some(picture(boxed, VisualEffects::default())));
+        assert!(!footprint(&node, 0).meets(visible));
+    }
 }
 
 #[cfg(test)]

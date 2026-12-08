@@ -97,22 +97,35 @@ impl Animatable for Size {
     }
 }
 
+/// A colour blends premultiplied, as CSS interpolates colours (Color 4
+/// §12.3): its components are `r·a, g·a, b·a, a`, so a fade between a
+/// colour and transparent never darkens through grey. Read back, the
+/// channels are divided by the alpha (in `f64`), and the alpha is clamped
+/// to `[0, 1]` (an overshooting spring); a colour with no alpha left reads
+/// as transparent black. An opaque colour comes back exactly; a translucent
+/// one to within an `f32` rounding of its channels.
 impl Animatable for Color {
     const COMPONENTS: usize = 4;
 
     fn write(self, out: &mut [f32]) {
-        out[0] = self.r;
-        out[1] = self.g;
-        out[2] = self.b;
+        let a = f64::from(self.a);
+        out[0] = (f64::from(self.r) * a) as f32;
+        out[1] = (f64::from(self.g) * a) as f32;
+        out[2] = (f64::from(self.b) * a) as f32;
         out[3] = self.a;
     }
 
     fn read(src: &[f32]) -> Self {
+        let a = src[3];
+        if a <= 0.0 || a.is_nan() {
+            return Color::TRANSPARENT;
+        }
+        let divide = |c: f32| (f64::from(c) / f64::from(a)) as f32;
         Color {
-            r: src[0],
-            g: src[1],
-            b: src[2],
-            a: src[3],
+            r: divide(src[0]),
+            g: divide(src[1]),
+            b: divide(src[2]),
+            a: a.min(1.0),
         }
     }
 }
@@ -292,6 +305,9 @@ enum Inner<T> {
     /// A structured value read from a group of tracks, one per leaf (see
     /// `crate::structured`).
     Group(Arc<dyn Source>, GroupProject<T>),
+    /// A value computed from a progress someone else drives (a scroll
+    /// timeline): see [`Anim::driven`].
+    Driven(Progress, Arc<dyn Fn(f32) -> T + Send + Sync>),
 }
 
 /// A projection from a group of tracks.
@@ -309,6 +325,10 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Inner<T> {
             Self::Group(source, _) => f
                 .debug_struct("Group")
                 .field("leaves", &source.leaf_count())
+                .finish_non_exhaustive(),
+            Self::Driven(progress, _) => f
+                .debug_tuple("Driven")
+                .field(&progress.get())
                 .finish_non_exhaustive(),
         }
     }
@@ -349,6 +369,9 @@ impl<T: Animatable> Anim<T> {
             },
             Inner::Group(source, project) => Anim {
                 inner: Inner::Group(source, Arc::new(move |reading| cast(project(reading)))),
+            },
+            Inner::Driven(progress, project) => Anim {
+                inner: Inner::Driven(progress, Arc::new(move |p| cast(project(p)))),
             },
         }
     }
@@ -441,6 +464,12 @@ impl<T: Clone + 'static> Anim<T> {
                     ),
                 }
             }
+            Inner::Driven(progress, project) => {
+                let project = Arc::clone(project);
+                Anim {
+                    inner: Inner::Driven(progress.clone(), Arc::new(move |p| f(project(p)))),
+                }
+            }
         }
     }
 
@@ -472,6 +501,7 @@ impl<T: Clone + 'static> Anim<T> {
                 crate::structured::touch(&**source);
                 project(Reading::Value)
             }
+            Inner::Driven(progress, project) => project(progress.get()),
         }
     }
 
@@ -501,6 +531,7 @@ impl<T: Clone + 'static> Anim<T> {
                 crate::structured::touch(&**source);
                 project(Reading::Target)
             }
+            Inner::Driven(progress, project) => project(progress.get()),
         }
     }
 
@@ -508,8 +539,8 @@ impl<T: Clone + 'static> Anim<T> {
     #[must_use]
     pub fn is_animating(&self) -> bool {
         match &self.inner {
-            Inner::Const(_) => false,
-            Inner::Live(track, _) | Inner::Derived(track, _) => !track.is_settled(),
+            Inner::Const(_) | Inner::Driven(..) => false,
+            Inner::Live(track, _) | Inner::Derived(track, _) => track.is_moving(),
             Inner::Group(source, _) => !crate::structured::settled(&**source),
         }
     }
@@ -520,7 +551,7 @@ impl<T: Clone + 'static> Anim<T> {
     pub fn is_live(&self) -> bool {
         matches!(
             self.inner,
-            Inner::Live(..) | Inner::Derived(..) | Inner::Group(..)
+            Inner::Live(..) | Inner::Derived(..) | Inner::Group(..) | Inner::Driven(..)
         )
     }
 
@@ -532,7 +563,7 @@ impl<T: Clone + 'static> Anim<T> {
     /// to the compositor.
     pub fn mark_tier(&self, tier: Tier) {
         match &self.inner {
-            Inner::Const(_) => {}
+            Inner::Const(_) | Inner::Driven(..) => {}
             Inner::Live(track, _) | Inner::Derived(track, _) => track.mark_tier(tier),
             Inner::Group(source, _) => source.mark_tier(tier),
         }
@@ -544,9 +575,77 @@ impl<T: Clone + 'static> Anim<T> {
     #[must_use]
     pub fn tier(&self) -> Option<Tier> {
         match &self.inner {
-            Inner::Const(_) => None,
+            Inner::Const(_) | Inner::Driven(..) => None,
             Inner::Live(track, _) | Inner::Derived(track, _) => track.tier(),
             Inner::Group(source, _) => source.tier(),
+        }
+    }
+}
+
+/// A progress someone other than the engine drives: a scroll timeline's
+/// position, a gesture, a slider. Cheap to clone: every clone is the same
+/// progress.
+///
+/// The host writes it ([`set`](Self::set)) and requests the redraw the
+/// change needs; handles made with [`Anim::driven`] read it on every
+/// [`get`](Anim::get). The engine never ticks it, so a driven handle never
+/// asks for frames ([`Anim::is_animating`] is `false`).
+///
+/// ```
+/// use iced_animate::{Anim, Keyframes, Progress};
+///
+/// let scroll = Progress::new(0.0);
+/// let fade = Keyframes::between(0.0_f32, 1.0);
+/// let opacity = Anim::driven(&scroll, move |p| fade.at(p));
+/// scroll.set(0.25);
+/// assert_eq!(opacity.get(), 0.25);
+/// ```
+#[derive(Debug, Clone)]
+pub struct Progress(Arc<std::sync::atomic::AtomicU32>);
+
+impl Progress {
+    /// A progress starting at `value`.
+    #[must_use]
+    pub fn new(value: f32) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU32::new(
+            Self::sanitise(value).to_bits(),
+        )))
+    }
+
+    fn sanitise(value: f32) -> f32 {
+        if value.is_finite() { value } else { 0.0 }
+    }
+
+    /// Moves the progress to `value` (a non-finite one counts as `0`).
+    pub fn set(&self, value: f32) {
+        self.0.store(
+            Self::sanitise(value).to_bits(),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    /// The progress now.
+    #[must_use]
+    pub fn get(&self) -> f32 {
+        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self::new(0.0)
+    }
+}
+
+impl<T: Clone + 'static> Anim<T> {
+    /// A handle whose value is `f` of `progress`, computed on every read:
+    /// how a value follows a progress the host drives (CSS scroll-driven
+    /// animations, item 8). Sample a [`Keyframes`](crate::Keyframes) list,
+    /// or [`Interpolate`](crate::Interpolate) two ends, in `f`.
+    #[must_use]
+    pub fn driven(progress: &Progress, f: impl Fn(f32) -> T + Send + Sync + 'static) -> Self {
+        Self {
+            inner: Inner::Driven(progress.clone(), Arc::new(f)),
         }
     }
 }
@@ -733,7 +832,7 @@ mod tests {
         }
     }
 
-    /// Review finding 3: a wide value's exit is over only when every component
+    /// A wide value's exit is over only when every component
     /// has settled; so is its entrance.
     #[test]
     fn presence_waits_for_every_component() {
@@ -789,12 +888,12 @@ mod tests {
         assert!(found.is_animating());
     }
 
-    /// Review 2, finding 2: retargeting one component of a wide value retimes the
+    /// Retargeting one component of a wide value retimes the
     /// whole value, so components with the same history and target stay
     /// together.
     #[test]
     fn a_partial_retarget_keeps_the_components_in_step() {
-        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(100));
+        let linear = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(100));
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let k = key!();
@@ -808,7 +907,7 @@ mod tests {
         assert_eq!(now[3], now[4], "{now:?}");
     }
 
-    /// Review 3, finding 2: a wide entrance is still an entrance while any
+    /// A wide entrance is still an entrance while any
     /// component of it moves.
     #[test]
     fn a_wide_entrance_is_entering_until_it_has_finished() {
@@ -828,7 +927,7 @@ mod tests {
         assert_eq!(m.presence(k), Presence::Entering);
     }
 
-    /// Review 3, finding 3: a repeating wide value turns round as one, so
+    /// A repeating wide value turns round as one, so
     /// components with the same history and target stay identical however
     /// long another component takes to settle.
     #[test]
@@ -860,7 +959,7 @@ mod tests {
     /// entrance or exit must be reported exactly while the value moves.
     #[test]
     fn wide_values_move_as_one_whatever_happens_to_them() {
-        use crate::{Easing, Presence, Repeat};
+        use crate::{Presence, Repeat, TimingFunction};
         #[derive(Clone, Copy, PartialEq)]
         enum Phase {
             Present,
@@ -896,7 +995,7 @@ mod tests {
                     ))
                 } else {
                     Curve::ease(
-                        Easing::EaseInOut,
+                        TimingFunction::EASE_IN_OUT,
                         Duration::from_millis(50 + 50 * u64::from(next(4))),
                     )
                 };
@@ -1097,7 +1196,8 @@ mod tests {
         assert_eq!(value.target(), value.get());
     }
 
-    const LINEAR_100: Curve = Curve::ease(crate::Easing::Linear, Duration::from_millis(100));
+    const LINEAR_100: Curve =
+        Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(100));
 
     #[test]
     fn a_mapped_constant_is_a_constant_and_a_mapped_track_follows_it() {

@@ -176,25 +176,10 @@ fn scenes(layers: Vec<El<'static>>) -> El<'static> {
     iced::widget::Stack::with_children(layers.into_iter().map(|layer| at(AT.0, AT.1, layer))).into()
 }
 
-/// Serialises tests that toggle the process-wide `set_filter_quality` override
-/// against tests that assert stable cache recording counts.
-static FILTER_QUALITY_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-/// Runs `body` while holding the process-wide `set_filter_quality` override,
-/// restoring `None` on drop.
+/// Runs `body` with `quality` as this thread's filter quality (a
+/// thread-scoped override: tests running in parallel do not see it).
 fn with_filter_quality<R>(quality: FilterQuality, body: impl FnOnce() -> R) -> R {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            iced_texture_cache::set_filter_quality(None);
-        }
-    }
-    let _write = FILTER_QUALITY_LOCK
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    iced_texture_cache::set_filter_quality(Some(quality));
-    let _reset = Reset;
-    body()
+    iced_texture_cache::testing::with_filter_quality(quality, body)
 }
 
 /// A window drawn frame by frame.
@@ -1195,9 +1180,6 @@ fn desktop_placement_uses_window_dpi_through_supersampled_recordings() {
 fn assert_cached_desktop_reader(make_renderer: impl Fn() -> Renderer) {
     use iced_animate::transform::scene::TransformStyle;
 
-    let _filter_quality = FILTER_QUALITY_LOCK
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let scope = PublicationScope::new();
     let publisher = scope.publisher(window::Id::unique());
     let source = TextureCache::new();
@@ -1999,10 +1981,6 @@ fn assert_low_alpha_named_snapshot_area(
         let white = (10 * SIZE.0 as usize + 78) * 4;
         let at = (10 * SIZE.0 as usize + 80) * 4;
         let first = frames.first().expect("first publication frame");
-        eprintln!(
-            "lowalpha first grouped={grouped} postfilter={postfilter} RGBA={:?}",
-            &first[at..at + 4]
-        );
         // The fresh named source has no previous-frame publication. At
         // probe0 (away from the P member atlocal2), its transparent F
         // contributes nothing, even when a G brightness filter is present.
@@ -2021,10 +1999,6 @@ fn assert_low_alpha_named_snapshot_area(
             &frame[white..white + 4],
             &[255; 4],
             "authored white backdrop control"
-        );
-        eprintln!(
-            "lowalpha grouped={grouped} postfilter={postfilter} final RGBA={:?}",
-            &frame[at..at + 4]
         );
         assert_eq!(
             frame[at + 3],
@@ -2142,19 +2116,23 @@ fn assert_g20_narrow_projective_area(renderer: fn() -> Renderer) {
 /// is a separate contract and is not assumed to reject this centre.
 #[test]
 fn finite_near_cut_reads_area_with_centre_outside_visible_domain() {
-    assert_finite_near_cut_visible_area(headless_tiny_skia, [223; 3], true);
+    assert_finite_near_cut_visible_area(headless_tiny_skia, [223; 3], 0, true);
 }
 
 #[test]
 fn finite_near_cut_point_kernel_applies_visibility_once() {
-    assert_finite_near_cut_visible_area(headless_tiny_skia, [223; 3], false);
+    assert_finite_near_cut_visible_area(headless_tiny_skia, [223; 3], 0, false);
 }
 
 #[test]
 #[cfg(feature = "wgpu")]
 #[ignore = "needs a GPU adapter"]
 fn finite_near_cut_point_kernel_applies_visibility_once_on_gpu() {
-    assert_finite_near_cut_visible_area(low_alpha_headless_wgpu, [240; 3], false);
+    // The f64 reference is 240.44 (linear-light white under black at the
+    // visible eighth, sRGB-encoded); the GPU takes the cut as an edge, its
+    // coverage the pixel's visible part in f32: within 2 levels (D-F2,
+    // GPU against an f64 reference). Measured 241 on Intel.
+    assert_finite_near_cut_visible_area(low_alpha_headless_wgpu, [240; 3], 2, false);
 }
 
 #[test]
@@ -2173,7 +2151,7 @@ fn finite_near_cut_reads_area_with_centre_outside_visible_domain_on_gpu() {
         })
         .expect("a GPU adapter is available")
     }
-    assert_finite_near_cut_visible_area(headless_wgpu, [240; 3], true);
+    assert_finite_near_cut_visible_area(headless_wgpu, [240; 3], 2, true);
 }
 
 fn finite_near_cut_mapping(minifying: bool, source_shift: f32, vertical: f32) -> Mapping {
@@ -2241,6 +2219,7 @@ fn finite_near_cut_mapping(minifying: bool, source_shift: f32, vertical: f32) ->
 fn assert_finite_near_cut_visible_area(
     renderer: fn() -> Renderer,
     expected: [u8; 3],
+    tolerance: u8,
     minifying: bool,
 ) {
     let _runs = CompositionRuns::enabled();
@@ -2312,10 +2291,6 @@ fn assert_finite_near_cut_visible_area(
             &[255; 4],
             "authored white backdrop control"
         );
-        eprintln!(
-            "finite-cut minifying={minifying} final RGBA={:?}",
-            &frame[at..at + 4]
-        );
         assert_eq!(
             frame[at + 3],
             255,
@@ -2337,7 +2312,14 @@ fn assert_finite_near_cut_visible_area(
     } else {
         // Native black alpha round(255/8)=32: encoded Tiny source-over gives
         // 223; WGPU's linear-light source-over sRGB-encodes 223/255 to 240.
-        assert_eq!(whole, expected);
+        // `tolerance` is 0 on tiny-skia (exact CPU arithmetic).
+        assert!(
+            whole
+                .iter()
+                .zip(expected)
+                .all(|(&got, want)| got.abs_diff(want) <= tolerance),
+            "visible eighth of black over white: {whole:?}, want {expected:?} within {tolerance}"
+        );
     }
     assert_eq!(parts, whole);
 }
@@ -2832,6 +2814,13 @@ enum Cycle {
     Meeting,
     /// `B`'s block `GREEN`: a red chain and a green one, which never settle.
     Apart,
+    /// [`Cycle::Apart`] on a backend whose fixed point at one step is not
+    /// exact: the chains may also both fade to 0 and settle, but nothing else.
+    /// On wgpu the last step of each chain goes through the hardware's sRGB
+    /// encode, which is not correctly rounded: on Intel 0.7 of a step stored
+    /// 0 (measured, `brightness(0.7)` in place of 0.5), so no contraction
+    /// keeps a fixed point above 0 on every adapter.
+    ApartOrFaded,
 }
 
 /// A cycle across scenes: `A` holds a pane reading `B`, `B` one reading
@@ -2843,7 +2832,7 @@ fn assert_cross_scene_cycle(renderer: fn() -> Renderer, cycle: Cycle) {
     let orders: [[usize; 3]; 3] = [[0, 1, 2], [1, 0, 2], [2, 1, 0]];
     let b_rgb = match cycle {
         Cycle::Meeting => RED,
-        Cycle::Apart => GREEN,
+        Cycle::Apart | Cycle::ApartOrFaded => GREEN,
     };
     let mut runs = Vec::new();
     for order in orders {
@@ -2909,7 +2898,19 @@ fn assert_cross_scene_cycle(renderer: fn() -> Renderer, cycle: Cycle) {
                 failures.push(format!("never stopped asking: {asked:?}"));
             }
         }
-        Cycle::Apart => {
+        Cycle::ApartOrFaded if asked.last() == Some(&false) => {
+            // Settled: only where both chains reached 0, `A`'s right half
+            // transparent, which `R` inverts to the page; exact (the
+            // settled frames are the same pipeline's bytes).
+            let n = shots.len();
+            let right = pixel(&shots[n - 1], AT.0 + SIDE * 0.75, AT.1 + SIDE / 2.0);
+            if right != PAGE || n < 2 || shots[n - 1] != shots[n - 2] {
+                failures.push(format!(
+                    "settled at {right:?} over A's pane: the chains met short of 0"
+                ));
+            }
+        }
+        Cycle::Apart | Cycle::ApartOrFaded => {
             // Still asking at the cap, the last frames alternating.
             let n = shots.len();
             if asked.last() != Some(&true) {
@@ -3877,7 +3878,7 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn a_cross_scene_cycle_apart_runs_on_alike_in_any_order() {
-        assert_cross_scene_cycle(headless_wgpu, Cycle::Apart);
+        assert_cross_scene_cycle(headless_wgpu, Cycle::ApartOrFaded);
     }
 
     #[test]

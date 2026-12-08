@@ -1,4 +1,4 @@
-//! D12 on wgpu: an exact change reduction of two textures. A compute pass
+//! On wgpu: an exact change reduction of two textures. A compute pass
 //! compares them texel for texel and reduces to one flag ("any value
 //! changed"), which is copied to a staging buffer and mapped
 //! asynchronously: the answer reaches the CPU a frame or more later, tagged,

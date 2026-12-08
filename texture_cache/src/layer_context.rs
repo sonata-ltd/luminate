@@ -47,7 +47,26 @@ pub(crate) struct Parent {
 
 impl Parent {
     /// Makes `member` a member of this layer, where the renderer stands now.
+    ///
+    /// A layer is drawn once per pass of the layer around it: it has one
+    /// attachment. Content that draws the same layer widget twice in one
+    /// pass (a reflection drawn by drawing it again) joins it once, at its
+    /// first place; the second draw shows it there too. Effects that need a
+    /// second copy (a shadow of the content) belong below the scene, on the
+    /// recorded texture, not on drawing widgets twice.
     pub(crate) fn join<R: TextureRenderer>(&self, member: &Rc<Node>, renderer: &R) {
+        let pass = self.node.discovery_state.pass.get();
+        if pass != 0 && member.discovery_state.joined_in.replace(pass) == pass {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::warn!(
+                    "a layer was drawn twice in one pass of the layer around it; \
+                     it is shown at its first place only"
+                );
+            }
+            return;
+        }
         let to_parent = self.origin.inverse();
         // Every layer opened past the parent's depth is a clip, but those
         // that only stack (`TextureRenderer::with_stacking_layer`).
@@ -232,7 +251,7 @@ pub(crate) enum Role {
     /// Not a member: drawn where it is reached, as any widget.
     Own,
     /// A member of the layer drawing its own content.
-    Member(Parent),
+    Member(Box<Parent>),
     /// Inside a part of a layer's own plane drawn again: nothing to do.
     Skip,
 }
@@ -328,7 +347,7 @@ pub(crate) fn forward_caret<Message>(target: &Shell<'_, Message>, area: Caret) -
 /// The role of a layer drawn now.
 pub(crate) fn role() -> Role {
     FRAMES.with(|frames| match frames.borrow().last() {
-        Some(Frame::Exclude(parent)) => Role::Member(parent.clone()),
+        Some(Frame::Exclude(parent)) => Role::Member(Box::new(parent.clone())),
         Some(Frame::Skip(_)) => Role::Skip,
         _ => Role::Own,
     })

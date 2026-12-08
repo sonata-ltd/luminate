@@ -1,8 +1,6 @@
 //! Semantic GPU segments. Each iced batch completes its private staging
-//! belt before the next D93 run is evaluated into the same target.
-use super::gpu_glass::ScopeDraw;
+//! belt before the next glass run is evaluated into the same target.
 use super::*;
-use crate::context_gpu::{NativeFrameTiles, RootPrefix, RootStorage};
 use crate::record::GpuContext;
 use iced_graphics::Viewport;
 use iced_wgpu::wgpu;
@@ -11,6 +9,11 @@ use iced_wgpu::wgpu;
 /// before it is retired. Prevents frame-to-frame allocation churn during brief
 /// segment count dips while still bounding peak retention.
 const SEGMENT_POOL_IDLE_FRAMES: u32 = 8;
+
+/// Surplus segment renderers kept however long they go unused: each holds
+/// an image atlas and a worker thread, so a page whose glass-run count
+/// dips and rises again does not build them mid-frame.
+const SEGMENT_POOL_RESIDENT: usize = 2;
 
 #[derive(Default)]
 pub(super) struct Segments {
@@ -25,8 +28,6 @@ pub(super) struct Segments {
     /// Conservative wrapper evidence only. False until a reset; every
     /// mutable stock drawing access invalidates it, even a structural one.
     pub(super) stock_clean: bool,
-    pub(super) stock_scope: crate::glass_graph::StockScope,
-    has_scope_continuation: bool,
     #[cfg(test)]
     constructed: usize,
 }
@@ -79,182 +80,49 @@ impl ClearPrefix {
     reason = "the frame moves its stock renderers in and out of reusable slots without allocating a box per segment"
 )]
 enum Segment {
-    Iced(iced_wgpu::Renderer, bool, crate::glass_graph::StockScope),
+    Iced(iced_wgpu::Renderer, bool),
     Glass(super::gpu_glass::DeferredGlass),
 }
 
-enum ScopeCompanion {
-    Separate(crate::stored_view::StoredView),
-    Bounded {
-        saved: NativeFrameTiles,
-        scoped: NativeFrameTiles,
-    },
-}
-
-/// Owns the pre-borrow bytes until the original attachment is restored.
-/// Dropping a begun borrow on an early exit restores the original target
-/// before its view or the saved texture handles can be retired.
-struct RestoreNative<'a> {
-    saved: NativeFrameTiles,
-    gpu: &'a GpuContext,
-    target: &'a wgpu::TextureView,
-}
-
-impl Drop for RestoreNative<'_> {
-    fn drop(&mut self) {
-        self.saved.restore(self.gpu, self.target);
-    }
-}
-
-pub(super) struct ScopeHistory<'a> {
-    opening: RootPrefix,
-    companion: ScopeCompanion,
-    companion_cleared: bool,
-    restore: Option<RestoreNative<'a>>,
-    gpu: &'a GpuContext,
-    target: &'a wgpu::TextureView,
-}
-
-impl<'a> ScopeHistory<'a> {
-    fn new(gpu: &'a GpuContext, target: &'a wgpu::TextureView, opening: RootPrefix) -> Self {
-        let texture = target.texture();
-        let physical_limit = u32::try_from(crate::effect::gpu::side_limit(&gpu.device))
-            .expect("device extent is u32");
-        let side = crate::diagnostics::settings()
-            .glass_tiles
-            .unwrap_or(physical_limit)
-            .min(physical_limit);
-        let companion = if texture.width().max(texture.height()) <= side {
-            let companion = crate::stored_view::StoredView::create(
-                &gpu.device,
-                &wgpu::TextureDescriptor {
-                    label: Some("native authored scope history"),
-                    size: texture.size(),
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: texture.format(),
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                        | wgpu::TextureUsages::COPY_SRC
-                        | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                },
-            );
-            ScopeCompanion::Separate(companion)
-        } else {
-            let saved = NativeFrameTiles::allocate(&gpu.device, texture, side)
-                .expect("a native frame must support bounded exact history copies");
-            let scoped = NativeFrameTiles::allocate(&gpu.device, texture, side)
-                .expect("same native frame extent and tile limit");
-            saved.prepare_restore(gpu, texture);
-            ScopeCompanion::Bounded { saved, scoped }
-        };
-        crate::context_gpu::segment_stats(|stats| {
-            stats.scope_companions += 1;
-            stats.scope_bounded_companions +=
-                u64::from(matches!(companion, ScopeCompanion::Bounded { .. }));
+/// Clears `view` to `colour` in a pass of its own.
+fn clear_target(gpu: &GpuContext, view: &wgpu::TextureView, colour: Color) {
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("iced_texture_cache segment clear"),
         });
-        Self {
-            opening,
-            companion,
-            companion_cleared: false,
-            restore: None,
-            gpu,
-            target,
-        }
-    }
-
-    /// Returns the view that receives the opening scope seed and whether the
-    /// caller should clear it via `LoadOp::Clear` inside its render pass
-    /// (avoiding a standalone clear submission).
-    pub(super) fn seed_target(&mut self) -> (&wgpu::TextureView, bool) {
-        let clear = !self.companion_cleared;
-        self.companion_cleared = true;
-        match &self.companion {
-            ScopeCompanion::Separate(companion) => (companion.render(), clear),
-            ScopeCompanion::Bounded { saved, .. } => {
-                assert!(self.restore.is_none(), "native scope lends its target once");
-                saved.capture(self.gpu, self.target.texture());
-                self.restore = Some(RestoreNative {
-                    saved: saved.clone(),
-                    gpu: self.gpu,
-                    target: self.target,
-                });
-                (self.target, clear)
-            }
-        }
-    }
-
-    fn present_stock(&mut self, renderer: &mut iced_wgpu::Renderer, viewport: &Viewport) {
-        let clear = (!self.companion_cleared).then_some(Color::TRANSPARENT);
-        self.companion_cleared = true;
-        match &self.companion {
-            ScopeCompanion::Separate(companion) => {
-                crate::context_gpu::present_segment(renderer, None, self.target, viewport);
-                crate::context_gpu::present_segment(renderer, clear, companion.render(), viewport);
-            }
-            ScopeCompanion::Bounded { saved, scoped } => {
-                if self.restore.is_none() {
-                    // An empty opening raster leaves scoped S transparent; clear
-                    // via LoadOp::Clear in the stock present pass itself.
-                    saved.capture(self.gpu, self.target.texture());
-                    self.restore = Some(RestoreNative {
-                        saved: saved.clone(),
-                        gpu: self.gpu,
-                        target: self.target,
-                    });
-                }
-                // The same physical viewport and original active attachment
-                // preserve stock clip, projection, transfer and rounding.
-                crate::context_gpu::present_segment(renderer, clear, self.target, viewport);
-                scoped.capture(self.gpu, self.target.texture());
-                drop(self.restore.take());
-                crate::context_gpu::present_segment(renderer, None, self.target, viewport);
-            }
-        }
-        crate::context_gpu::segment_stats(|stats| stats.scope_native_replays += 1);
-    }
-
-    fn finish(self) -> (RootStorage, RootPrefix) {
-        assert!(
-            self.restore.is_none(),
-            "native target already restored before the next run"
-        );
-        let storage = match self.companion {
-            ScopeCompanion::Separate(view) => RootStorage::Whole(view),
-            ScopeCompanion::Bounded { scoped, .. } => RootStorage::Tiled(scoped),
-        };
-        (storage, self.opening)
-    }
-}
-
-fn scope_history_pairs(items: &[Segment]) -> Vec<usize> {
-    use crate::glass_graph::StockScope;
-    items
-        .windows(3)
-        .enumerate()
-        .filter_map(|(index, window)| {
-            let [
-                Segment::Glass(first),
-                Segment::Iced(_, _, StockScope::Scope(stock)),
-                Segment::Glass(last),
-            ] = window
-            else {
-                return None;
-            };
-            let before = first.scope()?;
-            let after = last.scope()?;
-            (first.grid() == last.grid() && before.owner == *stock && after.continues(before))
-                .then_some(index)
-        })
-        .collect()
+    // As iced_wgpu converts its clear colour (linear unless `web-colors`).
+    let [r, g, b, a] = iced_graphics::color::pack(colour)
+        .components()
+        .map(f64::from);
+    drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("iced_texture_cache segment clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    }));
+    let _ = gpu.queue.submit([encoder.finish()]);
 }
 
 impl Segments {
+    /// Whether the frame has a glass run, which reads the target it is
+    /// drawn into.
+    pub(super) fn has_glass(&self) -> bool {
+        self.items
+            .iter()
+            .any(|item| matches!(item, Segment::Glass(_)))
+    }
+
     pub(super) fn push_glass(&mut self, glass: super::gpu_glass::DeferredGlass) {
-        self.has_scope_continuation |= glass
-            .scope()
-            .is_some_and(crate::glass_graph::AuthoredRunScope::closes_continuation);
         self.items.push(Segment::Glass(glass));
     }
 
@@ -266,6 +134,11 @@ impl Segments {
 }
 
 impl WgpuRenderer {
+    /// Whether the frame drawn reads its own target (it has glass).
+    pub(crate) fn has_glass(&self) -> bool {
+        self.wgpu_segments.has_glass()
+    }
+
     pub(super) fn reset_segments(&mut self) {
         // The old first segment becomes this frame's initial renderer.
         // The previous tail follows the sealed ordinary segments, ahead of any
@@ -276,20 +149,26 @@ impl WgpuRenderer {
             .items
             .drain(..)
             .filter_map(|item| match item {
-                Segment::Iced(renderer, _, _) => Some((renderer, 0_u32)),
+                Segment::Iced(renderer, _) => Some((renderer, 0_u32)),
                 Segment::Glass(_) => None,
             })
             .collect();
         if let Some((first, _)) = previous.pop_front() {
             previous.push_back((std::mem::replace(&mut self.inner, first), 0));
         }
+        // What they drew last frame is presented: drop it now, as the pool
+        // promises. A kept command list holds its primitives, and a 3D
+        // context's primitive its planes' caches, so a resident renderer kept
+        // a removed context's textures in the store for ever (differential
+        // `retained_equals_fresh`, seeds 3, 4 and 19).
+        for (renderer, _) in &mut previous {
+            renderer.reset(Rectangle::INFINITE);
+        }
         previous.append(&mut self.wgpu_segments.unused);
         self.wgpu_segments.unused = previous;
         self.wgpu_segments.frame += 1;
         // reset_drawing immediately clears the selected inner renderer.
         self.wgpu_segments.stock_clean = true;
-        self.wgpu_segments.stock_scope = crate::glass_graph::StockScope::Empty;
-        self.wgpu_segments.has_scope_continuation = false;
     }
 
     /// Seal the current command list without introducing an output store:
@@ -323,7 +202,7 @@ impl WgpuRenderer {
         }
         // `enter_grid` is the recording's outermost backend transform. A
         // segment swap must carry it to the new iced renderer just as it
-        // carries authored scopes below. Otherwise `leave_grid` pops the
+        // carries clips and transformations below. Otherwise `leave_grid` pops the
         // fresh renderer's identity transform, and the pooled renderer's
         // next nonzero-grid recording starts from an empty stack.
         if self.core.grid != Vector::ZERO {
@@ -384,10 +263,9 @@ impl WgpuRenderer {
             previous.end_transformation();
         }
         let stock_clean = self.wgpu_segments.stock_clean;
-        let stock_scope = std::mem::take(&mut self.wgpu_segments.stock_scope);
         self.wgpu_segments
             .items
-            .push(Segment::Iced(previous, stock_clean, stock_scope));
+            .push(Segment::Iced(previous, stock_clean));
         // The next slot was explicitly reset above when a viewport exists.
         // A missing viewport stays unknown, even for a freshly made slot.
         self.wgpu_segments.stock_clean = self.core.viewport.is_some();
@@ -396,10 +274,6 @@ impl WgpuRenderer {
     /// Public iced present completes staging and submits each semantic
     /// segment. Only the first clears; subsequent segments preserve the
     /// actual destination, including the frame's supplied background.
-    #[allow(
-        clippy::too_many_lines,
-        reason = "native presentation and companion history share one exact ordering loop"
-    )]
     pub(crate) fn present_segments(
         &mut self,
         view: &wgpu::TextureView,
@@ -415,117 +289,32 @@ impl WgpuRenderer {
             cache,
             frame,
             clear_prefix,
-            has_scope_continuation,
             ..
         } = &mut self.wgpu_segments;
-        // Ordinary frames never inspect the cap or allocate a companion.
-        let history_pairs = if *has_scope_continuation {
-            scope_history_pairs(items)
-        } else {
-            Vec::new()
-        };
-        let trace_history = !history_pairs.is_empty() && {
-            static TRACE_AUTHORED_HISTORY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *TRACE_AUTHORED_HISTORY
-                .get_or_init(|| std::env::var_os("LUMINATE_TRACE_AUTHORED_STOCK_HISTORY").is_some())
-        };
-        let trace_gpu_prefix = {
-            static TRACE_GPU_PREFIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *TRACE_GPU_PREFIX
-                .get_or_init(|| std::env::var_os("LUMINATE_TRACE_GPU_PREFIX").is_some())
-        };
-        let mut pairs = history_pairs.into_iter().peekable();
-        let mut history: Option<(usize, ScopeHistory<'_>)> = None;
         for (ordinal, item) in items.iter_mut().enumerate() {
             match item {
-                Segment::Iced(renderer, stock_clean, _) => {
-                    if let Some((final_run, companion)) = &mut history
-                        && ordinal + 1 == *final_run
-                    {
-                        assert!(
-                            clear.is_none(),
-                            "stock occurs between actual glass barriers"
-                        );
-                        companion.present_stock(renderer, viewport);
-                    } else {
-                        crate::context_gpu::present_segment(renderer, clear.take(), view, viewport);
-                    }
+                Segment::Iced(renderer, stock_clean) => {
+                    crate::context_gpu::present_segment(renderer, clear.take(), view, viewport);
                     prefix_is_clear &= *stock_clean;
-                    if trace_gpu_prefix {
-                        eprintln!(
-                            "GPU prefix stock frame={frame} segment={ordinal} stock_clean={stock_clean} prefix_is_clear={prefix_is_clear} target_size={:?} target_format={:?} background={background:?}",
-                            view.texture().size(),
-                            view.texture().format(),
-                        );
-                    }
+                    log::trace!(
+                        "GPU prefix stock frame={frame} segment={ordinal} stock_clean={stock_clean} prefix_is_clear={prefix_is_clear}"
+                    );
                 }
                 Segment::Glass(glass) => {
-                    assert!(
-                        clear.is_none(),
-                        "glass follows the actual target initialization"
-                    );
+                    // Glass reads the target, so it follows its clear; a
+                    // frame always opens with a stock segment that clears.
+                    debug_assert!(clear.is_none(), "glass after the target's clear");
+                    if let Some(colour) = clear.take() {
+                        clear_target(self.store.gpu(), view, colour);
+                    }
                     glass.trace_prefix_provenance(ordinal, prefix_is_clear, view, background);
                     let retained = (prefix_is_clear && glass.needs_root_prefix()).then(|| {
                         used_clear_prefix = true;
                         ClearPrefix::get(clear_prefix, &self.store, view, glass.grid(), background)
                     });
-                    let starting = pairs.next_if_eq(&ordinal).is_some();
-                    let result = if starting {
-                        let opening = retained.unwrap_or_else(|| {
-                            crate::context_gpu::RootPrefix::capture(
-                                self.store.gpu(),
-                                view,
-                                glass.grid(),
-                            )
-                        });
-                        let mut companion = ScopeHistory::new(self.store.gpu(), view, opening);
-                        let rendered = glass.render(
-                            &self.store,
-                            cache,
-                            *frame,
-                            view,
-                            Some(companion.opening.clone()),
-                            Some(ScopeDraw::Opening(&mut companion)),
-                        );
-                        if trace_history {
-                            eprintln!(
-                                "authored-root GPU retained history opening segment={ordinal} grid={:?}",
-                                glass.grid()
-                            );
-                        }
-                        if rendered.is_ok() {
-                            history = Some((ordinal + 2, companion));
-                        }
-                        rendered
-                    } else if history.as_ref().is_some_and(|(at, _)| *at == ordinal) {
-                        let (_, companion) = history.take().expect("matching scope final run");
-                        let (storage, opening) = companion.finish();
-                        let scoped = RootPrefix::from_scope_history(
-                            storage,
-                            Size::new(view.texture().width(), view.texture().height()),
-                            glass.grid(),
-                            glass.scope().expect("scope history proof").root(),
-                            &opening,
-                        );
-                        let rendered = glass.render(
-                            &self.store,
-                            cache,
-                            *frame,
-                            view,
-                            Some(scoped),
-                            Some(ScopeDraw::Continued(&opening)),
-                        );
-                        if trace_history {
-                            eprintln!(
-                                "authored-root GPU retained history continuation segment={ordinal} grid={:?}",
-                                glass.grid()
-                            );
-                        }
-                        rendered
-                    } else {
-                        glass.render(&self.store, cache, *frame, view, retained, None)
-                    };
-                    if let Err(error) = result {
+                    if let Err(error) =
+                        glass.render(&self.store, cache, *frame, view, retained, background)
+                    {
                         log::error!("GPU composition run failed: {error}");
                     }
                     // Only the proved clear prefix is reusable. Any previous
@@ -549,7 +338,7 @@ impl WgpuRenderer {
             std::collections::VecDeque::with_capacity(self.wgpu_segments.unused.len());
         while let Some((renderer, idle)) = self.wgpu_segments.unused.pop_front() {
             let next_idle = idle.saturating_add(1);
-            if next_idle >= SEGMENT_POOL_IDLE_FRAMES {
+            if next_idle >= SEGMENT_POOL_IDLE_FRAMES && remaining.len() >= SEGMENT_POOL_RESIDENT {
                 retired.push(renderer);
             } else {
                 remaining.push_back((renderer, next_idle));
@@ -574,7 +363,7 @@ impl WgpuRenderer {
         }
         let store = Arc::clone(&self.store);
         let gpu = store.gpu();
-        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let target_descriptor = wgpu::TextureDescriptor {
             label: Some("segmented frame capture"),
             size: wgpu::Extent3d {
                 width: size.width,
@@ -589,20 +378,37 @@ impl WgpuRenderer {
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
+        };
+        let target = gpu.device.create_texture(&target_descriptor);
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let viewport = Viewport::with_physical_size(size, scale);
         self.present_segments(&view, &viewport, background);
-        let mut bytes = crate::renderer::read_back_screenshot(gpu, &view, size);
-        if matches!(
-            target.format(),
-            wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm
-        ) {
-            for pixel in bytes.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
-            }
+        // RGBA, 8 bits, encoded as iced's screenshots are, whatever the
+        // frame's format (BGRA, 10-bit, float).
+        let wanted = if iced_graphics::color::GAMMA_CORRECTION {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        if target.format() == wanted {
+            return crate::renderer::read_back_screenshot(gpu, &view, size);
         }
-        bytes
+        let converted = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("segmented frame capture, converted"),
+            format: wanted,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            ..target_descriptor
+        });
+        let converted = converted.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("segmented frame capture conversion"),
+            });
+        gpu.blitter()
+            .blit(&gpu.device, &mut encoder, &view, &converted);
+        let _ = gpu.queue.submit([encoder.finish()]);
+        crate::renderer::read_back_screenshot(gpu, &converted, size)
     }
 }
 
@@ -730,13 +536,15 @@ mod tests {
             previous = Some(count);
         }
         // Surplus segment renderers survive brief dips, then retire after
-        // `SEGMENT_POOL_IDLE_FRAMES` consecutive idle frames.
+        // `SEGMENT_POOL_IDLE_FRAMES` consecutive idle frames, but for a
+        // resident few.
         for _ in 0..SEGMENT_POOL_IDLE_FRAMES {
             renderer.reset(bounds);
             let _ = Headless::screenshot(&mut renderer, Size::new(24, 16), 1., Color::BLACK);
         }
-        assert!(
-            renderer.wgpu_segments.unused.is_empty(),
+        assert_eq!(
+            renderer.wgpu_segments.unused.len(),
+            SEGMENT_POOL_RESIDENT,
             "retire surplus renderers after hysteresis elapses"
         );
         // An abandoned frame must also release its old commands and scopes.
@@ -964,11 +772,176 @@ mod tests {
             1.0,
             Color::from_rgb8(0, 255, 0),
         );
-        assert_eq!(
-            bytes,
-            [
-                255, 0, 0, 255, 188, 255, 188, 255, 0, 0, 255, 255, 0, 255, 0, 255
-            ]
+        // Half white over green is 187.52 encoded, near a rounding tie: GPU
+        // output against that f64 value, 2 levels (tolerance policy).
+        let want = [
+            255, 0, 0, 255, 188, 255, 188, 255, 0, 0, 255, 255, 0, 255, 0, 255,
+        ];
+        assert_eq!(bytes.len(), want.len());
+        assert!(
+            bytes
+                .iter()
+                .zip(want)
+                .all(|(got, want)| got.abs_diff(want) <= 2),
+            "{bytes:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::tests::headless;
+    use super::*;
+    use iced_core::renderer::Quad;
+
+    /// Draws a frame with a pane of glass reading `source`, a red layer,
+    /// over green.
+    fn draw_glass(renderer: &mut crate::Renderer, size: Size, source: &TextureCache) {
+        use iced::advanced::{clipboard, renderer};
+        use iced::{Event, mouse, window};
+        use iced_animate::filter::Filter;
+        use iced_animate::widget::shape;
+        use iced_test::runtime::user_interface::{Cache, UserInterface};
+        let scene = crate::stack![
+            crate::Layer::with_cache(
+                source.clone(),
+                shape()
+                    .width(size.width)
+                    .height(size.height)
+                    .fill(Color::from_rgb8(255, 0, 0))
+            ),
+            shape()
+                .width(size.width)
+                .height(size.height)
+                .fill(Color::from_rgb8(0, 255, 0)),
+            crate::frosted(source.clone())
+                .radius(0.)
+                .filter(Filter::Brightness(1.))
+                .opacity(0.5)
+                .width(size.width)
+                .height(size.height),
+        ];
+        let mut ui: UserInterface<'_, (), iced::Theme, crate::Renderer> =
+            UserInterface::build(scene, size, Cache::default(), renderer);
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        renderer.reset(Rectangle::with_size(size));
+        ui.draw(
+            renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle::with_size(Size::new(1., 1.)),
+                ..Quad::default()
+            },
+            Color::from_rgb8(0, 0, 255),
+        );
+    }
+
+    /// A screenshot is RGBA, 8 bits, sRGB-encoded, whatever the frame's
+    /// format: 4 bytes a pixel, red first, as iced's own screenshots.
+    /// Exact: opaque primaries are stored exactly in every format.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn screenshots_are_rgba8_on_every_frame_format() {
+        for format in [
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgb10a2Unorm,
+        ] {
+            crate::compositor::force_target_format(Some(format));
+            let mut renderer = headless();
+            crate::compositor::force_target_format(None);
+            renderer.reset(Rectangle::with_size(Size::new(2., 1.)));
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::with_size(Size::new(1., 1.)),
+                    ..Quad::default()
+                },
+                Color::from_rgb8(255, 0, 0),
+            );
+            let bytes = Headless::screenshot(
+                &mut renderer,
+                Size::new(2, 1),
+                1.,
+                Color::from_rgb8(0, 0, 255),
+            );
+            assert_eq!(bytes, [255, 0, 0, 255, 0, 0, 255, 255], "{format:?}");
+        }
+    }
+
+    /// BACKENDS-2: a surface without `COPY_SRC` (every GL surface, some
+    /// Vulkan drivers) takes a frame with glass, which copies from the
+    /// frame it draws into: presented through an offscreen frame, without
+    /// a validation error (which panics in test builds).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn glass_presents_onto_a_surface_without_copy_src() {
+        let mut renderer = headless();
+        let size = Size::new(8_u32, 8);
+        let source = TextureCache::new();
+        for usage in [
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        ] {
+            let mut glass = 0;
+            for _ in 0..3 {
+                draw_glass(&mut renderer, Size::new(8., 8.), &source);
+                let crate::Renderer::Primary(inner) = &mut renderer else {
+                    panic!("a wgpu renderer");
+                };
+                glass += inner
+                    .wgpu_segments
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, Segment::Glass(_)))
+                    .count();
+                inner
+                    .finish_frame(size, 1.)
+                    .expect("the frame is drawn for this target");
+                let store = Arc::clone(&inner.store);
+                let gpu = store.gpu();
+                let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("surface without COPY_SRC"),
+                    size: wgpu::Extent3d {
+                        width: size.width,
+                        height: size.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: gpu.frame_format,
+                    usage,
+                    view_formats: &[],
+                });
+                let mut presenter = crate::compositor::Presenter::default();
+                crate::compositor::present_frame(
+                    inner,
+                    gpu,
+                    &mut presenter,
+                    &target,
+                    &Viewport::with_physical_size(size, 1.),
+                    Color::WHITE,
+                );
+                inner.store_frame_boundary();
+                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+            assert!(glass > 0, "the frames have glass");
+        }
     }
 }

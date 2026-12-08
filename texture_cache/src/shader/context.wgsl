@@ -19,7 +19,9 @@ struct FragmentUniform {
     // Optional half-open ownership bounds [ox0, oy0, ox1, oy1] in source texels
     // (active when from_dev_0.w > 0.5, for multipart F/G/tiled sample families).
     owned: vec4<f32>,
-    // Device -> plane local space homography rows (for rounded corners & warp).
+    // Device -> plane local space homography, by rows (`xyz` of `from_dev_0`
+    // gives local x, of `from_dev_1` local y, of `from_dev_2` w), for rounded
+    // corners and warp.
     // from_dev_0.w > 0.5 enables `owned` half-open filtering.
     from_dev_0: vec4<f32>,
     from_dev_1: vec4<f32>,
@@ -30,7 +32,7 @@ struct FragmentUniform {
     radii: vec4<f32>,
     // [filter_mode (0=CatmullRom, 1=Bilinear, 2=Nearest), opacity, _unused, edge_count]
     flags: vec4<f32>,
-    // [op_mode, group_opacity, has_outside, has_warp]
+    // [op_mode, group_opacity, _unused, has_warp]
     // op_mode:
     //   0 = Over (unused in fs_over)
     //   1 = Standalone Replace
@@ -38,7 +40,6 @@ struct FragmentUniform {
     //   3 = Group FilteredGroup
     //   4 = Group NamedFilteredGroup
     //   5 = Group NamedBackdropPicture
-    //   6 = Underlay (src + (1 - src.a) * dst)
     //   7 = Mask Role Reader (writes cov to R)
     //   8 = Mask Role Picture (writes cov to G)
     op_info: vec4<f32>,
@@ -54,10 +55,21 @@ struct FragmentUniform {
     reader_bounds: vec4<f32>,
     reader_rows: vec4<f32>,
     reader_radius: vec4<f32>,
+    // The window clear under a root backdrop's run, as stored in the
+    // target (zero inside a recording, whose target starts transparent).
+    // A root pane replaces what was painted, and the result lies over the
+    // clear: with dst already holding the clear, `o·F + (1 − o)·dst` gains
+    // `(o − α(o·F))·clear`. Zero for named backdrops, which composite over.
+    clear: vec4<f32>,
     // Up to 8 convex polygon edge half-planes:
     //   xy = inward unit normal, z = offset c,
     //   w = 0.0 (AA Original/Near), +1.0 (Split top-left inclusive), -1.0 (Split non-top-left).
     edges: array<vec4<f32>, 8>,
+    // The vertical radii beside `radii`, `warp_radius` and `reader_radius`
+    // (equal for circular corners).
+    radii_y: vec4<f32>,
+    warp_radius_y: vec4<f32>,
+    reader_radius_y: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> u: FragmentUniform;
@@ -67,7 +79,6 @@ struct FragmentUniform {
 @group(1) @binding(0) var dst_tex: texture_2d<f32>;
 @group(1) @binding(1) var aux_tex: texture_2d<f32>;
 @group(1) @binding(2) var mask_tex: texture_2d<f32>;
-@group(1) @binding(3) var outside_tex: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -83,7 +94,10 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOutput {
         vec2<f32>(u.rect.z, u.rect.w),
         vec2<f32>(u.rect.x, u.rect.w),
     );
-    let dev = corners[vid] - u.viewport.xy;
+    // Clamped to the viewport: pixels past it are never drawn, and a
+    // fragment reaching far off screen would rely on the guard band.
+    let corner = clamp(corners[vid], u.viewport.xy, u.viewport.xy + u.viewport.zw);
+    let dev = corner - u.viewport.xy;
     let ndc_x = (dev.x / u.viewport.z) * 2.0 - 1.0;
     let ndc_y = 1.0 - (dev.y / u.viewport.w) * 2.0;
     var out: VertexOutput;
@@ -126,7 +140,8 @@ fn dev_to_local(centre: vec2<f32>) -> vec3<f32> {
 }
 
 fn local_jacobian(centre: vec2<f32>, local: vec2<f32>, lw: f32) -> vec4<f32> {
-    // d(lx/lw)/dx = (m00 - local.x * m20) / lw, etc.
+    // The Jacobian of device -> local, in `Affine`'s layout `[dlx/dx, dly/dx,
+    // dlx/dy, dly/dy]`, from the rows: d(lx/lw)/dx = (m00 - lx * m20) / lw, etc.
     let inv_w = 1.0 / lw;
     let jx = (u.from_dev_0.x - local.x * u.from_dev_2.x) * inv_w;
     let jy = (u.from_dev_1.x - local.y * u.from_dev_2.x) * inv_w;
@@ -199,24 +214,46 @@ fn rounded_coverage(centre: vec2<f32>) -> f32 {
             ),
         );
     }
-    let top_left = vec2<f32>(r.x, r.x);
-    if (r.x > 0.0 && point.x < top_left.x && point.y < top_left.y) {
-        distance = max(distance, ctx_arc_distance(point, top_left, r.x, j));
+    // `r` holds the horizontal radii, `ry` the vertical ones (equal for a
+    // circle).
+    let ry = u.radii_y;
+    let top_left = vec2<f32>(r.x, ry.x);
+    if (r.x > 0.0 && ry.x > 0.0 && point.x < top_left.x && point.y < top_left.y) {
+        distance = max(distance, ctx_corner_distance(point, top_left, top_left, j));
     }
-    let top_right = vec2<f32>(size.x - r.y, r.y);
-    if (r.y > 0.0 && point.x > top_right.x && point.y < top_right.y) {
-        distance = max(distance, ctx_arc_distance(point, top_right, r.y, j));
+    let top_right = vec2<f32>(r.y, ry.y);
+    if (r.y > 0.0 && ry.y > 0.0 && point.x > size.x - r.y && point.y < ry.y) {
+        distance = max(distance, ctx_corner_distance(point, vec2<f32>(size.x - r.y, ry.y), top_right, j));
     }
-    let bottom_right = size - vec2<f32>(r.z);
-    if (r.z > 0.0 && point.x > bottom_right.x && point.y > bottom_right.y) {
-        distance = max(distance, ctx_arc_distance(point, bottom_right, r.z, j));
+    let bottom_right = vec2<f32>(r.z, ry.z);
+    if (r.z > 0.0 && ry.z > 0.0 && point.x > size.x - r.z && point.y > size.y - ry.z) {
+        distance = max(distance, ctx_corner_distance(point, size - bottom_right, bottom_right, j));
     }
-    let bottom_left = vec2<f32>(r.w, size.y - r.w);
-    if (r.w > 0.0 && point.x < bottom_left.x && point.y > bottom_left.y) {
-        distance = max(distance, ctx_arc_distance(point, bottom_left, r.w, j));
+    let bottom_left = vec2<f32>(r.w, ry.w);
+    if (r.w > 0.0 && ry.w > 0.0 && point.x < r.w && point.y > size.y - ry.w) {
+        distance = max(distance, ctx_corner_distance(point, vec2<f32>(r.w, size.y - ry.w), bottom_left, j));
     }
     return clamp(0.5 - distance, 0.0, 1.0);
 }
+
+// `composite.wgsl`'s `corner_distance`: a circle's arc distance when the
+// radii are equal, else the ellipse's along its gradient.
+fn ctx_corner_distance(point: vec2<f32>, centre: vec2<f32>, radii: vec2<f32>, j: vec4<f32>) -> f32 {
+    if (radii.x == radii.y) {
+        return ctx_arc_distance(point, centre, radii.x, j);
+    }
+    let q = (point - centre) / radii;
+    let reach = warp_scaled_length(q);
+    if (reach <= 0.0) {
+        return -1.0e9;
+    }
+    let g = vec2<f32>(warp_ratio(q.x, reach) / radii.x, warp_ratio(q.y, reach) / radii.y);
+    let gradient = warp_scaled_length(g);
+    let n = g / gradient;
+    let per_pixel = length(vec2<f32>(j.x * n.x + j.y * n.y, j.z * n.x + j.w * n.y));
+    return (reach - 1.0) / gradient / per_pixel;
+}
+
 
 fn load_src_texel(coord: vec2<i32>) -> vec4<f32> {
     let dims = vec2<i32>(textureDimensions(src_tex));
@@ -226,8 +263,25 @@ fn load_src_texel(coord: vec2<i32>) -> vec4<f32> {
 
 fn sample_bilinear(at: vec2<f32>) -> vec4<f32> {
     let dims = vec2<f32>(textureDimensions(src_tex));
-    let local = clamp(at - u.read_base.zw, vec2<f32>(0.5), dims - vec2<f32>(0.5));
-    return textureSampleLevel(src_tex, src_sampler, local / dims, 0.0);
+    let local = clamp(
+        at - u.read_base.zw,
+        vec2<f32>(0.5),
+        max(dims - vec2<f32>(0.5), vec2<f32>(0.5)),
+    );
+    // Four loads weighted in f32, not the sampler: the hardware rounds the
+    // weights to a few bits of the normalised coordinate `local / dims`,
+    // which differs between a texture and a tile of it, so one plane drawn
+    // from tiles would not match itself drawn from one texture. Here the
+    // weights depend on `at` alone (the tile's offset is a whole texel).
+    let p = local - vec2<f32>(0.5);
+    let base = floor(p);
+    let f = p - base;
+    let last = vec2<i32>(dims) - vec2<i32>(1);
+    let i0 = vec2<i32>(base);
+    let i1 = min(i0 + vec2<i32>(1), last);
+    let top = mix(textureLoad(src_tex, i0, 0), textureLoad(src_tex, vec2<i32>(i1.x, i0.y), 0), f.x);
+    let bottom = mix(textureLoad(src_tex, vec2<i32>(i0.x, i1.y), 0), textureLoad(src_tex, i1, 0), f.x);
+    return mix(top, bottom, f.y);
 }
 
 fn catmull_weights(t: f32) -> vec4<f32> {
@@ -241,13 +295,13 @@ fn catmull_weights(t: f32) -> vec4<f32> {
     );
 }
 
-fn catmull_row(v: f32, ux: vec3<f32>, wx: vec3<f32>) -> vec4<f32> {
-    var sum = textureSampleLevel(src_tex, src_sampler, vec2<f32>(ux.y, v), 0.0) * wx.y;
-    if (wx.x != 0.0) {
-        sum = sum + textureSampleLevel(src_tex, src_sampler, vec2<f32>(ux.x, v), 0.0) * wx.x;
-    }
-    if (wx.z != 0.0) {
-        sum = sum + textureSampleLevel(src_tex, src_sampler, vec2<f32>(ux.z, v), 0.0) * wx.z;
+// One row of four texels of a Catmull-Rom read, weighted in f32.
+fn catmull_row(y: i32, xs: vec4<i32>, wx: vec4<f32>) -> vec4<f32> {
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        if (wx[i] != 0.0) {
+            sum = sum + textureLoad(src_tex, vec2<i32>(xs[i], y), 0) * wx[i];
+        }
     }
     return sum;
 }
@@ -258,53 +312,59 @@ fn sample_catmull_rom(at: vec2<f32>) -> vec4<f32> {
     let f = coord - base;
     let near_x = f.x < 0.01 || f.x > 0.99;
     let near_y = f.y < 0.01 || f.y > 0.99;
-    if (near_x && near_y) {
-        return load_src_texel(vec2<i32>(round(coord)));
-    }
-    let wx = catmull_weights(f.x);
-    let wy = catmull_weights(f.y);
     let dims = vec2<f32>(textureDimensions(src_tex));
     let last = dims - vec2<f32>(1.0);
     let ox = u.read_base.z;
     let oy = u.read_base.w;
-    let x0 = clamp(base.x - 1.0 - ox, 0.0, last.x);
-    let x1 = clamp(base.x - ox, 0.0, last.x);
-    let x2 = clamp(base.x + 1.0 - ox, 0.0, last.x);
-    let x3 = clamp(base.x + 2.0 - ox, 0.0, last.x);
-    let y0 = clamp(base.y - 1.0 - oy, 0.0, last.y);
-    let y1 = clamp(base.y - oy, 0.0, last.y);
-    let y2 = clamp(base.y + 1.0 - oy, 0.0, last.y);
-    let y3 = clamp(base.y + 2.0 - oy, 0.0, last.y);
+    let dom = u.read_grid.zw;
+    let grid = u.read_grid.xy;
+    let min_c = min(max(vec2<f32>(0.0), dom - vec2<f32>(ox, oy)), last);
+    let max_c = max(
+        min_c,
+        min(
+            last,
+            dom + max(ceil(grid) - vec2<f32>(1.0), vec2<f32>(0.0)) - vec2<f32>(ox, oy),
+        ),
+    );
+    if (near_x && near_y) {
+        let local = clamp(vec2<f32>(round(coord)) - vec2<f32>(ox, oy), min_c, max_c);
+        return textureLoad(src_tex, vec2<i32>(local), 0);
+    }
+    let wx = catmull_weights(f.x);
+    let wy = catmull_weights(f.y);
+    let x0 = clamp(base.x - 1.0 - ox, min_c.x, max_c.x);
+    let x1 = clamp(base.x - ox, min_c.x, max_c.x);
+    let x2 = clamp(base.x + 1.0 - ox, min_c.x, max_c.x);
+    let x3 = clamp(base.x + 2.0 - ox, min_c.x, max_c.x);
+    let y0 = clamp(base.y - 1.0 - oy, min_c.y, max_c.y);
+    let y1 = clamp(base.y - oy, min_c.y, max_c.y);
+    let y2 = clamp(base.y + 1.0 - oy, min_c.y, max_c.y);
+    let y3 = clamp(base.y + 2.0 - oy, min_c.y, max_c.y);
 
-    var wx0 = wx.x;
-    var wx12 = wx.y + wx.z;
-    var wx3 = wx.w;
-    let sx = wx.z / max(wx12, 1.0e-6);
+    // Sixteen loads weighted in f32, not the sampler's bilinear taps: the
+    // hardware rounds a tap's weight to a few bits of the normalised
+    // coordinate, which differs between a texture and a tile of it, so a
+    // plane read from tiles would not match itself read from one texture.
+    // Within 0.01 of a texel centre on an axis, the read along it is the
+    // middle two texels alone, in the ratio of their weights (as the taps
+    // were).
+    var weights_x = wx;
     if (near_x) {
-        wx0 = 0.0;
-        wx12 = 1.0;
-        wx3 = 0.0;
+        let s = wx.z / max(wx.y + wx.z, 1.0e-6);
+        weights_x = vec4<f32>(0.0, 1.0 - s, s, 0.0);
     }
-    var wy0 = wy.x;
-    var wy12 = wy.y + wy.z;
-    var wy3 = wy.w;
-    let sy = wy.z / max(wy12, 1.0e-6);
+    var weights_y = wy;
     if (near_y) {
-        wy0 = 0.0;
-        wy12 = 1.0;
-        wy3 = 0.0;
+        let s = wy.z / max(wy.y + wy.z, 1.0e-6);
+        weights_y = vec4<f32>(0.0, 1.0 - s, s, 0.0);
     }
-
-    let ux = (vec3<f32>(x0, mix(x1, x2, sx), x3) + vec3<f32>(0.5)) / dims.x;
-    let uy = (vec3<f32>(y0, mix(y1, y2, sy), y3) + vec3<f32>(0.5)) / dims.y;
-    let wxs = vec3<f32>(wx0, wx12, wx3);
+    let xs = vec4<i32>(vec4<f32>(x0, x1, x2, x3));
+    let ys = vec4<i32>(vec4<f32>(y0, y1, y2, y3));
     var acc = vec4<f32>(0.0);
-    if (wy0 != 0.0) {
-        acc = acc + catmull_row(uy.x, ux, wxs) * wy0;
-    }
-    acc = acc + catmull_row(uy.y, ux, wxs) * wy12;
-    if (wy3 != 0.0) {
-        acc = acc + catmull_row(uy.z, ux, wxs) * wy3;
+    for (var j = 0; j < 4; j = j + 1) {
+        if (weights_y[j] != 0.0) {
+            acc = acc + catmull_row(ys[j], xs, weights_x) * weights_y[j];
+        }
     }
     return acc;
 }
@@ -314,14 +374,17 @@ fn reconstruct_texel(at: vec2<f32>) -> vec4<f32> {
     let grid = u.read_grid.xy;
     let mode = u.flags.x;
     if (mode > 1.5) {
-        // Nearest: transparent outside the logical grid.
-        let t = floor(at);
-        if (t.x < dom.x || t.y < dom.y || t.x >= dom.x + ceil(grid.x) || t.y >= dom.y + ceil(grid.y)) {
-            return vec4<f32>(0.0);
-        }
+        // Nearest: the texel under `at`, held to the logical grid as the
+        // software path holds it (`point` in `sampling.rs`): a pixel an edge's
+        // ramp reaches past the box shows the edge texel, its coverage
+        // doing the fading.
+        let last = dom + max(ceil(grid) - vec2<f32>(1.0), vec2<f32>(0.0));
+        let t = clamp(floor(at), dom, last);
         return load_src_texel(vec2<i32>(t));
     }
-    let clamped = clamp(at, dom + vec2<f32>(0.5), dom + grid - vec2<f32>(0.5));
+    let lo = dom + vec2<f32>(0.5);
+    let hi = max(dom + grid - vec2<f32>(0.5), lo);
+    let clamped = clamp(at, lo, hi);
     if (mode > 0.5) {
         return sample_bilinear(clamped);
     }
@@ -343,9 +406,20 @@ fn in_owned(at: vec2<f32>) -> bool {
 // Evaluates plane's premultiplied linear sample at `centre`.
 // Sets `sample_owned_hit = false` if rejected by `owned` half-open bounds.
 var<private> sample_owned_hit: bool = true;
+// The coverage of a live warp (its edges and the reader's corners) or of a
+// read's near cut at the last sample: 1 without either. `evaluate_sample`
+// applies it; a group's masks and a replace take it as coverage instead, as
+// the edge coverage is.
+var<private> sample_mask: f32 = 1.0;
 
 fn evaluate_sample(centre: vec2<f32>) -> vec4<f32> {
+    let colour = evaluate_unmasked(centre);
+    return colour * sample_mask;
+}
+
+fn evaluate_unmasked(centre: vec2<f32>) -> vec4<f32> {
     sample_owned_hit = true;
+    sample_mask = 1.0;
 
     if (u.op_info.w > 0.5) {
         // Genie warp path.
@@ -360,15 +434,18 @@ fn evaluate_sample(centre: vec2<f32>) -> vec4<f32> {
             u.warp_extent,
             u.warp_inset_span,
             u.warp_radius,
+            u.warp_radius_y,
         );
         let warped = sample_warp(warp, uv);
         if (warped.z <= 0.0) {
+            sample_mask = 0.0;
             return vec4<f32>(0.0);
         }
-        let reader = ReaderUniform(u.reader_bounds, u.reader_rows, u.reader_radius);
+        let reader = ReaderUniform(u.reader_bounds, u.reader_rows, u.reader_radius, u.reader_radius_y);
         let rmask = warp_reader_mask(warp, reader, uv, warped.xy);
-        let mask = warped.z * rmask;
-        if (mask <= 0.0) {
+        sample_mask = warped.z * rmask;
+        if (sample_mask <= 0.0) {
+            sample_mask = 0.0;
             return vec4<f32>(0.0);
         }
         let at = u.read_grid.zw + warped.xy * u.read_grid.xy;
@@ -376,12 +453,36 @@ fn evaluate_sample(centre: vec2<f32>) -> vec4<f32> {
             sample_owned_hit = false;
             return vec4<f32>(0.0);
         }
-        return hold_premultiplied(reconstruct_texel(at)) * mask;
+        return hold_premultiplied(reconstruct_texel(at));
     }
 
-    let rel = centre - u.read_base.xy;
-    let w = u.read_w.x * rel.x + u.read_w.y * rel.y + u.read_w.z;
-    if (!(w > 0.0) || (u.read_w.w > 0.0 && w > u.read_w.w)) {
+    var rel = centre - u.read_base.xy;
+    var w = u.read_w.x * rel.x + u.read_w.y * rel.y + u.read_w.z;
+    if (u.read_w.w > 0.0) {
+        // The read's near cut (`w` at most `read_w.w`) is a straight line in
+        // device space, an edge: the part of this pixel in front of it
+        // covers, as the software read takes the visible area. A centre past
+        // the cut reads at the nearest point on it.
+        let g = u.read_w.xy;
+        let len = length(g);
+        if (len > 0.0) {
+            let d = (u.read_w.w - w) / len;
+            let cut = clamp(0.5 + d, 0.0, 1.0);
+            if (cut <= 0.0) {
+                sample_mask = 0.0;
+                return vec4<f32>(0.0);
+            }
+            sample_mask = sample_mask * cut;
+            if (d < 0.0) {
+                rel = rel + g * (d / len);
+                w = u.read_w.w;
+            }
+        } else if (w > u.read_w.w) {
+            sample_mask = 0.0;
+            return vec4<f32>(0.0);
+        }
+    }
+    if (!(w > 0.0)) {
         return vec4<f32>(0.0);
     }
     let at = vec2<f32>(
@@ -418,8 +519,9 @@ fn fs_sample_unmasked(in: VertexOutput) -> @location(0) vec4<f32> {
     if (cov <= 0.0) {
         discard;
     }
-    let colour = evaluate_sample(centre);
-    if (!sample_owned_hit) {
+    // A live warp's mask is coverage too: the group's mask holds it.
+    let colour = evaluate_unmasked(centre);
+    if (!sample_owned_hit || sample_mask <= 0.0) {
         discard;
     }
     return colour * clamp(u.flags.y, 0.0, 1.0);
@@ -429,14 +531,20 @@ fn fs_sample_unmasked(in: VertexOutput) -> @location(0) vec4<f32> {
 @fragment
 fn fs_mask(in: VertexOutput) -> @location(0) vec4<f32> {
     let centre = in.position.xy + u.viewport.xy;
-    let cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
+    var cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
     if (cov <= 0.0) {
         return vec4<f32>(0.0);
     }
-    // Check half-open ownership when multipart tiles share a role.
-    if (u.from_dev_0.w > 0.5) {
-        let _s = evaluate_sample(centre);
+    // Check half-open ownership when multipart tiles share a role, and take
+    // a live warp's mask (its edges, the reader's frame and corners: a
+    // warped plane draws across its whole warp frame) or a near cut's.
+    if (u.from_dev_0.w > 0.5 || u.op_info.w > 0.5 || u.read_w.w > 0.0) {
+        let _s = evaluate_unmasked(centre);
         if (!sample_owned_hit) {
+            return vec4<f32>(0.0);
+        }
+        cov = cov * sample_mask;
+        if (cov <= 0.0) {
             return vec4<f32>(0.0);
         }
     }
@@ -453,13 +561,6 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
     let centre = in.position.xy + u.viewport.xy;
     let op = i32(u.op_info.x + 0.5);
 
-    if (op == 6) {
-        // Scope-opening underlay: src over dst.
-        let s = textureLoad(src_tex, local_px, 0);
-        let under = textureLoad(dst_tex, local_px, 0);
-        return s + max(1.0 - s.a, 0.0) * under;
-    }
-
     let dst = textureLoad(dst_tex, local_px, 0);
 
     if (op == 1) {
@@ -468,12 +569,14 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
         if (cov <= 0.0) {
             return dst;
         }
-        let colour = evaluate_sample(centre);
+        // A live warp's mask is coverage, as the edges' is: outside it the
+        // pane replaces nothing.
+        let colour = evaluate_unmasked(centre);
         if (!sample_owned_hit) {
             discard;
         }
-        let o = cov * clamp(u.op_info.y, 0.0, 1.0);
-        return o * colour + (1.0 - o) * dst;
+        let o = cov * sample_mask * clamp(u.op_info.y, 0.0, 1.0);
+        return o * colour + (1.0 - o) * dst + o * (1.0 - colour.a) * u.clear;
     }
 
     // Grouped glass combine (op == 2..=5):
@@ -514,11 +617,8 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     let keep = 1.0 - opacity * coverage;
-    var source = value * opacity;
-    if (u.op_info.z > 0.5 && (op == 2 || op == 3)) {
-        let outside = textureLoad(outside_tex, local_px, 0);
-        let gap = max(coverage - value.a, 0.0) * opacity;
-        source = source + gap * outside;
-    }
-    return source + keep * dst;
+    // The clear under what the group replaced (zero for the named modes,
+    // whose coverage is the value's alpha).
+    let under = opacity * max(coverage - value.a, 0.0);
+    return value * opacity + keep * dst + under * u.clear;
 }

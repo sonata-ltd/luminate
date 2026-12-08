@@ -7,7 +7,6 @@ use std::sync::Arc;
 use super::{Length, Offset};
 use crate::gradient::prefix::Prefix;
 use crate::structured::{Leaf, Leaves, Reader, Structure};
-use crate::transform::Interpolate;
 use crate::{Anim, Curve, Motion, MotionKey, Target};
 
 /// Maximum nesting depth of a [`LengthPercentage`] comparison expression.
@@ -591,11 +590,7 @@ impl NodeSummary {
             let (px, pct) = child.parts();
             has_px |= px;
             has_pct |= pct;
-            let child_units = match &child.0 {
-                Repr::Affine(_) => 1,
-                Repr::Calc(calc) => calc.tree_units_upper,
-            };
-            tree_units_upper = tree_units_upper.saturating_add(child_units);
+            tree_units_upper = tree_units_upper.saturating_add(child.tree_units_upper());
             children_hash = mix_u64(children_hash, child.struct_hash());
         }
         Self {
@@ -690,16 +685,6 @@ impl Node {
         child_depth.saturating_add(1)
     }
 
-    fn tree_units_upper(&self) -> u32 {
-        self.children().iter().fold(1_u32, |acc, child| {
-            let child_units = match &child.0 {
-                Repr::Affine(_) => 1,
-                Repr::Calc(calc) => calc.tree_units_upper,
-            };
-            acc.saturating_add(child_units)
-        })
-    }
-
     fn summary(&self) -> NodeSummary {
         match self {
             Self::Prefix(p) => {
@@ -713,13 +698,18 @@ impl Node {
                     let operands_hash = summary.map_or(0, |s| s.operands_hash);
                     mix_u64(mix_u64(TAG_UNBOUND_PREFIX, p.index as u64), operands_hash)
                 };
+                let tree_units_upper = if p.values.bound {
+                    1
+                } else {
+                    1_u32.saturating_add(summary.map_or(0, |s| s.tree_units_upper))
+                };
                 NodeSummary {
                     depth: summary.map_or(0, |s| s.max_depth).saturating_add(1),
                     finite: summary.is_some_and(|s| s.finite),
                     has_nan: summary.is_some_and(|s| s.has_nan),
                     has_px: summary.is_some_and(|s| s.has_px),
                     has_pct: summary.is_some_and(|s| s.has_pct),
-                    tree_units_upper: self.tree_units_upper(),
+                    tree_units_upper,
                     struct_hash,
                 }
             }
@@ -1088,6 +1078,14 @@ impl LengthPercentage {
         }
     }
 
+    /// Upper bound on tree units (affine leaves + comparison nodes), saturating.
+    pub(crate) fn tree_units_upper(&self) -> u32 {
+        match &self.0 {
+            Repr::Affine(_) => 1,
+            Repr::Calc(calc) => calc.tree_units_upper,
+        }
+    }
+
     /// Whether every number in it is finite and every `min`/`max` has an
     /// argument.
     #[must_use]
@@ -1297,9 +1295,9 @@ impl std::ops::Sub for LengthPercentage {
     }
 }
 
-impl Interpolate for LengthPercentage {
+impl crate::Interpolate for LengthPercentage {
     /// CSS Values 4 mixing: `(1 − t)·self + t·to`, kept as an expression.
-    fn interpolate(&self, to: &Self, t: f32) -> Self {
+    fn interpolate(&self, to: &Self, t: f32, _: &crate::InterpolateContext) -> Self {
         if t == 0.0 {
             return self.clone();
         }
@@ -1316,7 +1314,7 @@ impl Interpolate for LengthPercentage {
     }
 }
 
-/// The leaves of a [`LengthPercentage`] animated leaf by leaf (R4.1): the
+/// The leaves of a [`LengthPercentage`] animated leaf by leaf: the
 /// affine part's pixels and fraction, and per node its coefficient and its
 /// operands, stored in a compact DAG arena so shared sub-expressions share
 /// animation tracks rather than expanding exponentially.
@@ -2166,7 +2164,7 @@ impl Structure for LengthPercentage {
         }
     }
 
-    /// R4.2–R4.3: the affine leaves always correspond; a node of the state
+    /// The affine leaves always correspond; a node of the state
     /// pairs with the first unpaired node of the target with its operator
     /// and arity (operand by operand, recursively); unpaired nodes of the
     /// state send their coefficient to 0; unpaired nodes of the target
@@ -2360,6 +2358,7 @@ impl Target for LengthPercentage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Interpolate as _;
     use crate::gradient::prefix::PrefixValues;
 
     fn lp(px: f32, fraction: f32) -> LengthPercentage {
@@ -2551,7 +2550,7 @@ mod tests {
         assert_eq!(default.get(), LengthPercentage::ZERO);
     }
 
-    /// Review round 6: an expression blended with a `t` outside `[0, 1]`
+    /// An expression blended with a `t` outside `[0, 1]`
     /// whose numbers (pixels, fraction, coefficients) are past `f32`
     /// saturates them at `±f32::MAX` rather than overflowing; within
     /// `f32` it is the exact `f64` mix, rounded once. A copy a period on
@@ -2563,7 +2562,7 @@ mod tests {
         let a = LengthPercentage::min([lp(100.0, 0.0), lp(0.0, 0.5)]) + lp(-max, -max);
         let b = lp(max, max);
         for t in [1.5_f32, -0.5, 3.0, 0.5, 0.25] {
-            let blend = a.interpolate(&b, t);
+            let blend = a.interpolate(&b, t, &crate::InterpolateContext::DEFAULT);
             assert!(blend.is_finite(), "at {t}: {blend:?}");
             let (affine, terms) = blend.split();
             let wide = |x: f32, y: f32| {
@@ -2575,7 +2574,7 @@ mod tests {
             assert!(terms.iter().all(|(w, _)| w.is_finite()), "at {t}");
         }
         let huge = (LengthPercentage::min([lp(1.0, 0.0), lp(0.0, 1.0)])).scaled(max);
-        let blend = huge.interpolate(&lp(0.0, 0.0), -2.0);
+        let blend = huge.interpolate(&lp(0.0, 0.0), -2.0, &crate::InterpolateContext::DEFAULT);
         let (_, terms) = blend.split();
         assert_eq!(terms[0].0, max, "a coefficient past f32");
         assert!(!lp(max, 0.0).shifted(&lp(max, 0.0), 1.0).is_finite());
@@ -2583,7 +2582,8 @@ mod tests {
 
     #[test]
     fn affine_blends_stay_affine_and_allocation_free() {
-        let blend = lp(0.0, 0.0).interpolate(&lp(10.0, 1.0), 0.25);
+        let blend =
+            lp(0.0, 0.0).interpolate(&lp(10.0, 1.0), 0.25, &crate::InterpolateContext::DEFAULT);
         assert_eq!(blend.as_offset(), Some(Offset::new(2.5, 0.25)));
     }
 
@@ -2593,7 +2593,7 @@ mod tests {
     fn a_mixed_blend_resolves_each_end_at_the_current_reference() {
         let a = LengthPercentage::min([lp(100.0, 0.0), lp(0.0, 0.5)]);
         let b = lp(0.0, 1.0);
-        let mid = a.interpolate(&b, 0.5);
+        let mid = a.interpolate(&b, 0.5, &crate::InterpolateContext::DEFAULT);
         for reference in [50.0, 100.0, 400.0, 1000.0] {
             let expected = 0.5 * a.resolve(reference) + 0.5 * b.resolve(reference);
             assert!(
@@ -2607,8 +2607,14 @@ mod tests {
     fn the_ends_of_a_blend_are_returned_unchanged() {
         let a = LengthPercentage::min([lp(100.0, 0.0), lp(0.0, 0.5)]);
         let b = lp(3.0, 0.2);
-        assert_eq!(a.interpolate(&b, 0.0), a);
-        assert_eq!(a.interpolate(&b, 1.0), b);
+        assert_eq!(
+            a.interpolate(&b, 0.0, &crate::InterpolateContext::DEFAULT),
+            a
+        );
+        assert_eq!(
+            a.interpolate(&b, 1.0, &crate::InterpolateContext::DEFAULT),
+            b
+        );
     }
 
     /// Retargeting back and forth between the same expressions, as a
@@ -2622,7 +2628,7 @@ mod tests {
         let mut expected_a = 1.0_f64;
         for frame in 0..1000 {
             let (target, p) = if frame % 2 == 0 { (&b, 0.1) } else { (&a, 0.3) };
-            pose = pose.interpolate(target, p);
+            pose = pose.interpolate(target, p, &crate::InterpolateContext::DEFAULT);
             // Track the weight on `a` exactly, in f64, to check the result.
             expected_a = if frame % 2 == 0 {
                 expected_a * 0.9
@@ -2671,7 +2677,7 @@ mod tests {
             handle.get().resolve(reference)
         }
 
-        /// R4.3: a retarget to another shape keeps the resolved value and
+        /// A retarget to another shape keeps the resolved value and
         /// its velocity continuous: the only new terms enter at 0, at rest.
         #[test]
         fn a_retarget_to_another_shape_is_continuous() {
@@ -2704,7 +2710,7 @@ mod tests {
             assert!((v1 - v0).abs() < 0.02 * v0.abs(), "{v0} then {v1}");
         }
 
-        /// R4.4: back and forth between two shapes never grows the state
+        /// Back and forth between two shapes never grows the state
         /// beyond their union; once settled it is exactly the target's.
         #[test]
         fn alternating_two_shapes_is_bounded_and_removal_is_exact() {
@@ -2737,7 +2743,7 @@ mod tests {
             }
         }
 
-        /// R4.4: ever-new shapes every frame stay within the settle-time
+        /// Ever-new shapes every frame stay within the settle-time
         /// bound: nodes leave exactly when their coefficient rests at 0.
         #[test]
         fn ever_new_shapes_stay_within_the_settle_bound() {
@@ -2791,8 +2797,6 @@ mod tests {
                 spring
             });
             let dt = crate::testing::FRAME.as_secs_f32();
-            // The engine's clock restarts on the first frame after a rest.
-            let _ = clock.run(1);
             for _ in 0..90 {
                 let _ = clock.run(1);
                 for spring in &mut leaves {
@@ -2815,14 +2819,14 @@ mod tests {
             }
         }
 
-        /// R4.5: where `min` changes branch the resolved velocity jumps by
+        /// Where `min` changes branch the resolved velocity jumps by
         /// the difference of the leaf velocities; the position does not.
         #[test]
         fn a_branch_change_jumps_in_velocity_only() {
             let m = Motion::new();
             let mut clock = FrameClock::new(&m);
             let k = key!();
-            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1));
             // At reference 100 px: a moves 0 → 100 px, b stays 50% (50 px);
             // min(a, b) follows a, then holds at b.
             let _ = m.to(
@@ -2854,15 +2858,15 @@ mod tests {
             );
         }
 
-        /// Review finding 4: a changed curve with the same target reaches
+        /// A changed curve with the same target reaches
         /// the leaves, as it does a scalar track.
         #[test]
         fn a_curve_change_alone_reaches_the_leaves() {
             let m = Motion::new();
             let mut clock = FrameClock::new(&m);
             let (ks, kl) = (key!(), key!());
-            let slow = Curve::ease(crate::Easing::Linear, Duration::from_secs(10));
-            let fast = Curve::ease(crate::Easing::Linear, Duration::from_millis(1));
+            let slow = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(10));
+            let fast = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(1));
             let _ = m.to(ks, &slow, 0.0_f32);
             let _ = m.to(kl, &slow, lp(0.0, 0.0));
             let _ = clock.run(1);
@@ -2882,7 +2886,7 @@ mod tests {
             assert_eq!(length.get().resolve(0.0), 100.0);
         }
 
-        /// Issue #9: exact reproducer — `min(10px, 50%)` wrapped 12 and 30
+        /// Exact reproducer — `min(10px, 50%)` wrapped 12 and 30
         /// times in `max(x.clone(), x)` simplifies idempotently and binds into
         /// a tiny bounded number of tracks (not 40,958+).
         #[test]
@@ -2910,7 +2914,7 @@ mod tests {
             }
         }
 
-        /// Issue #9: non-identical shared diamond DAG
+        /// Non-identical shared diamond DAG
         /// `a = min(x, cap_a); b = min(x, cap_b); x = max(a, b)` wrapped 12–20
         /// times binds in O(unique nodes) tracks, evaluates accurately,
         /// retargets cleanly, and prunes cleanly on settle.
@@ -2989,7 +2993,7 @@ mod tests {
             }
         }
 
-        /// Issue #9: shared `Node` operands under distinct outer `Calc`s
+        /// Shared `Node` operands under distinct outer `Calc`s
         /// (`max(x + 1px, x + 2px)`) also stay O(unique nodes).
         #[test]
         fn shared_node_with_offset_shifts_binds_in_linear_tracks() {
@@ -3013,7 +3017,7 @@ mod tests {
             assert_eq!(handle.get().resolve(40.0), 50.0);
         }
 
-        /// Issue #9: when a previously shared sub-DAG diverges into two
+        /// When a previously shared sub-DAG diverges into two
         /// different sub-expressions on retarget, each branch forks cleanly
         /// with continuous motion and settles to its own target.
         #[test]
@@ -3048,7 +3052,7 @@ mod tests {
             }
         }
 
-        /// Issue #9: `NaN` propagation still works through deduplication and
+        /// `NaN` propagation still works through deduplication and
         /// idempotent `min`/`max`/`clamp`, and oversized non-shared trees
         /// collapse cleanly to `NaN` at [`MAX_CALC_NODES`].
         #[test]
@@ -3128,7 +3132,7 @@ mod tests {
             }
         }
 
-        /// Issue #5: reading an animated 32-branch shared-operand expression
+        /// Reading an animated 32-branch shared-operand expression
         /// preserves `Arc` / `NodeKey` sharing so `.scaled(1.0)` stays finite
         /// at rest, mid-animation, and while fading.
         #[test]
@@ -3144,7 +3148,7 @@ mod tests {
             let m = Motion::new();
             let mut clock = FrameClock::new(&m);
             let k = key!();
-            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1));
             let (handle, shared) = m.structured(k, &curve, x32);
             assert_eq!(shared.published.load().state.stored_operand_count(), 64);
 
@@ -3174,12 +3178,12 @@ mod tests {
             assert_eq!(fading_read.node_count(), 2);
         }
 
-        /// Issue #5: a 500-branch expression sharing 500 operands stays
+        /// A 500-branch expression sharing 500 operands stays
         /// O(1,000) in DAG storage and `read()` (not 250,000), preserves `Arc`
         /// sharing across `min`/`max`/`clamp`, and keeps `.scaled(1.0)` finite.
         #[test]
         fn reading_shared_500_branch_and_clamp_expressions_preserves_arc_sharing() {
-            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1));
             let x500 = build_shared_branches(500, 0.0);
             let y500 = build_shared_branches(500, 10.0);
             assert!(x500.is_finite());
@@ -3241,7 +3245,7 @@ mod tests {
             }
         }
 
-        /// Issue #12: exact reproducer — `min(s, 100%) + max(s, 0%)` with
+        /// Exact reproducer — `min(s, 100%) + max(s, 0%)` with
         /// cloned `s = min(10px, 50%)` retargeted linearly to
         /// `min(min(90px, 50%), 100%)` matches independently constructed trees
         /// identically (midpoint 55 px, not 75 px, at reference 200 px).
@@ -3259,11 +3263,13 @@ mod tests {
                 lp(0.0, 1.0),
             ]);
 
-            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1));
             let m_shared = Motion::new();
             let m_unshared = Motion::new();
             let (k_shared, k_unshared) = (key!(), key!());
             let mut now = std::time::Instant::now();
+            m_shared.declare_at(Some(now));
+            m_unshared.declare_at(Some(now));
 
             let _ = m_shared.to(k_shared, &curve, shared_start);
             let _ = m_unshared.to(k_unshared, &curve, unshared_start);
@@ -3272,8 +3278,7 @@ mod tests {
 
             let h_shared = m_shared.to(k_shared, &curve, goal.clone());
             let h_unshared = m_unshared.to(k_unshared, &curve, goal);
-            // The first tick after rest anchors the start of the motion (`dt = 0`).
-            now += Duration::from_millis(1);
+            // A frame at the declarations' instant: nothing spent yet.
             let _ = m_shared.tick(now);
             let _ = m_unshared.tick(now);
 
@@ -3305,7 +3310,7 @@ mod tests {
             }
         }
 
-        /// Issue #12: nested shared grandchildren animate identically to
+        /// Nested shared grandchildren animate identically to
         /// unshared trees when some outer branches pair, some retarget to
         /// affine values, and some inner terms fade out.
         #[test]
@@ -3332,11 +3337,13 @@ mod tests {
                 ]),
             ]);
 
-            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1));
             let m_s = Motion::new();
             let m_u = Motion::new();
             let (ks, ku) = (key!(), key!());
             let mut now = std::time::Instant::now();
+            m_s.declare_at(Some(now));
+            m_u.declare_at(Some(now));
             let _ = m_s.to(ks, &curve, build_nested(true));
             let _ = m_u.to(ku, &curve, build_nested(false));
             let _ = m_s.tick(now);
@@ -3344,7 +3351,6 @@ mod tests {
 
             let hs = m_s.to(ks, &curve, nested_goal.clone());
             let hu = m_u.to(ku, &curve, nested_goal);
-            now += Duration::from_millis(1);
             let _ = m_s.tick(now);
             let _ = m_u.tick(now);
             for quarter in 0..=4 {
@@ -3365,14 +3371,14 @@ mod tests {
             }
         }
 
-        /// Issue #12: a shared sub-expression already moving mid-flight under
+        /// A shared sub-expression already moving mid-flight under
         /// an ease or a bouncy spring that splits into an unchanged branch, a
         /// newly retargeted branch, and a fading branch matches the unshared
         /// tree at every frame.
         #[test]
         fn mid_flight_diverging_shared_subexpression_matches_unshared_tree() {
             for curve in [
-                Curve::ease(crate::Easing::Linear, Duration::from_secs(1)),
+                Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1)),
                 spring(0.35),
             ] {
                 let make_pose = |px: f32, share: bool| {
@@ -3432,7 +3438,7 @@ mod tests {
             }
         }
 
-        /// Round 4 Issue #10: `min`, `max`, and `clamp` must deduplicate
+        /// `min`, `max`, and `clamp` must deduplicate
         /// operands by structural equality rather than `Arc` pointer identity,
         /// so cloning vs independently constructing an expression produces
         /// equal values and identical animations (`min(s(10), s(10)) -> s(90)`
@@ -3468,11 +3474,13 @@ mod tests {
             assert_eq!(wide_fresh, wide_unique);
 
             // Exact animation reproducer: `min(s(10), s(10))` -> `s(90)` at ref 40px.
-            let curve = Curve::ease(crate::Easing::Linear, Duration::from_secs(1));
+            let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1));
             let m_cloned = Motion::new();
             let m_fresh = Motion::new();
             let (kc, kf) = (key!(), key!());
             let mut now = std::time::Instant::now();
+            m_cloned.declare_at(Some(now));
+            m_fresh.declare_at(Some(now));
 
             let _ = m_cloned.to(kc, &curve, min_cloned);
             let _ = m_fresh.to(kf, &curve, min_fresh);
@@ -3481,7 +3489,6 @@ mod tests {
 
             let hc = m_cloned.to(kc, &curve, s(90.0));
             let hf = m_fresh.to(kf, &curve, s(90.0));
-            now += Duration::from_millis(1);
             let _ = m_cloned.tick(now);
             let _ = m_fresh.tick(now);
 

@@ -6,28 +6,18 @@
 //! the frame needs a relayout or merely a redraw. Keeping one clock here means
 //! there is exactly one place a frame delta is derived.
 
-use iced_core::widget::{Tree, tree};
+use iced_core::widget::Tree;
 use iced_core::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced_core::{Element, Event, Length, Rectangle, Size, Vector, window};
 
+use crate::Motion;
 use crate::engine::HostId;
-use crate::{Motion, settle};
 
 /// Wraps the application root and advances the [`Motion`] engine each frame.
 ///
 /// Place this at the very top of your view. Everything that animates must live
 /// inside it, because a widget only sees fresh values if the tick has already
 /// run when its own `update` is called.
-///
-/// Wrapping the complete view, the host is also the window's settling root
-/// ([`settle`](crate::settle)): it keeps the window's record and serves the
-/// settling asks of everything in it, its overlays included, so an
-/// application started from `iced::application` gets settling frames with
-/// a host alone, within what iced lets a root observe (see `settle`).
-/// Under a root (`iced_luminate`'s entry points put one around every view,
-/// [`settle::root`]) it passes everything through to it, scheduling
-/// nothing itself. A host wrapping only part of a view serves only that
-/// part: it cannot settle the whole window.
 ///
 /// Use exactly one per view, and one [`Motion`] per window. A second host in
 /// the same view is ignored for timing (the engine advances once per
@@ -120,22 +110,11 @@ impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer,
 {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<settle::Window>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(settle::Window::new(None))
-    }
-
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
 
     fn diff(&self, tree: &mut Tree) {
-        // At the top of the view, the host is its window's settling root
-        // (`settle`); under a root it passes through.
-        let _rooted = tree.state.downcast_ref::<settle::Window>().rebuilt(None);
         tree.diff_children(std::slice::from_ref(&self.content));
     }
 
@@ -169,44 +148,37 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // The window's settling root at the top of the view (`settle`): it
-        // sees every request the frame makes, its own included.
-        let Tree {
-            state, children, ..
-        } = tree;
-        let (motion, id, content) = (&self.motion, self.id, &mut self.content);
-        state
-            .downcast_ref::<settle::Window>()
-            .update(event, shell, |shell| {
-                if let Event::Window(window::Event::RedrawRequested(now)) = event {
-                    let status = motion.tick_from(*now, Some(id));
+        if let Event::Window(window::Event::Rescaled(factor)) = event {
+            crate::pixel::adopt_window_scale(*factor);
+        }
+        if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            let status = self.motion.tick_from(*now, Some(self.id));
 
-                    // A moving `Layout`-tier track invalidates the layout; a
-                    // moving transform or opacity does not. Keeping these
-                    // separate is what stops a pure fade from dragging a full
-                    // relayout behind it.
-                    if status.layout_invalid {
-                        shell.invalidate_layout();
-                    }
+            // A moving `Layout`-tier track invalidates the layout; a
+            // moving transform or opacity does not. Keeping these
+            // separate is what stops a pure fade from dragging a full
+            // relayout behind it.
+            if status.layout_invalid {
+                shell.invalidate_layout();
+            }
 
-                    if status.animating {
-                        shell.request_redraw();
-                    }
+            if status.animating {
+                shell.request_redraw();
+            }
 
-                    motion.gc_if_built();
-                }
+            self.motion.gc_if_built();
+        }
 
-                content.as_widget_mut().update(
-                    &mut children[0],
-                    event,
-                    layout,
-                    cursor,
-                    renderer,
-                    clipboard,
-                    shell,
-                    viewport,
-                );
-            });
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
     }
 
     fn draw(
@@ -219,18 +191,15 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        // The root, drawn once per frame: the frame is over (`settle`).
-        tree.state.downcast_ref::<settle::Window>().draw(|| {
-            self.content.as_widget().draw(
-                &tree.children[0],
-                renderer,
-                theme,
-                style,
-                layout,
-                cursor,
-                viewport,
-            );
-        });
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
     }
 
     fn operate(
@@ -270,22 +239,13 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        // iced updates overlays apart from the root: the host relays them
-        // too, so it sees every request of the window (`settle`).
-        let Tree {
-            state, children, ..
-        } = tree;
-        let state: &'b tree::State = state;
-        let content = &mut self.content;
-        state.downcast_ref::<settle::Window>().overlay(|| {
-            content.as_widget_mut().overlay(
-                &mut children[0],
-                layout,
-                renderer,
-                viewport,
-                translation,
-            )
-        })
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 
@@ -357,6 +317,8 @@ mod tests {
     #[test]
     fn the_host_requests_frames_while_moving_and_relayouts_only_for_layout_tracks() {
         let motion = Motion::new();
+        let start = Instant::now();
+        motion.declare_at(Some(start));
         let fill_key = key!();
         let size_key = key!();
         let _ = motion.to(fill_key, QUICK, Color::BLACK);
@@ -366,15 +328,13 @@ mod tests {
 
         let mut host: Root<'_> = Host::new(&motion, shape().width(&side).height(40.0).fill(fill));
         let mut tree = Tree::new(&host as &dyn Widget<(), (), ()>);
-        let start = Instant::now();
 
         let (request, relayout) = redraw(&mut host, &mut tree, start);
-        assert_eq!(
-            request,
-            RedrawRequest::NextFrame,
-            "the clock starts; more frames wanted"
+        assert_eq!(request, RedrawRequest::NextFrame, "more frames wanted");
+        assert!(
+            !relayout,
+            "a frame at the declaration's instant moves nothing"
         );
-        assert!(!relayout, "nothing moved on the first frame");
 
         let (request, relayout) = redraw(&mut host, &mut tree, start + Duration::from_millis(16));
         assert_eq!(request, RedrawRequest::NextFrame);
@@ -455,7 +415,7 @@ mod tests {
 
         let motion = Motion::new();
         let size_key = key!();
-        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+        let step_start = Curve::ease(TimingFunction::STEP_START, Duration::from_secs(1));
 
         // Seed settled at 40.0 and lay out once so the track is marked `Tier::Layout`.
         let side = motion.to(size_key, &step_start, 40.0_f32);

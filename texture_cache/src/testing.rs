@@ -11,20 +11,6 @@
 //! `snapshot_tiles` is a renderer's, and `set_filter_quality`
 //! (an application's preference, not a test hook) is process-wide.
 
-/// Authored companion histories, bounded companions, native stock
-/// replays, and raw region copies on this thread. Diagnostics only.
-#[cfg(feature = "wgpu")]
-#[must_use]
-pub fn authored_scope_history_metrics() -> (u64, u64, u64, u64) {
-    let stats = crate::context_gpu::segment_metrics();
-    (
-        stats.scope_companions,
-        stats.scope_bounded_companions,
-        stats.scope_native_replays,
-        stats.scope_native_tile_copies,
-    )
-}
-
 /// Cumulative semantic segments, public presents, queue submissions,
 /// blocking readbacks and readback elapsed nanoseconds on this thread.
 #[cfg(feature = "wgpu")]
@@ -120,9 +106,7 @@ pub fn headless_tiny_skia() -> crate::Renderer {
 /// quads (unclipped, culled by the quad, outside the quad's damage) and
 /// `iced_tiny_skia`'s own damage (text pairs mapped with the previous
 /// item's transformation). `false`, the default, is luminate's software
-/// frame: the mechanism switched off, for comparisons. The
-/// `LUMINATE_STOCK_SOFTWARE` environment variable turns it on for every
-/// thread.
+/// frame: the mechanism switched off, for comparisons.
 #[cfg(feature = "tiny-skia")]
 pub fn stock_software_frames(on: bool) {
     crate::tape::set_stock(on);
@@ -245,7 +229,7 @@ pub struct FilteredReduction {
     /// The filtered picture's texels per layout unit.
     pub scale: f32,
     /// The full-resolution filtered texture it is reduced from (let go
-    /// while only the reduced level is needed, D88).
+    /// while only the reduced level is needed).
     pub filtered: crate::TextureCacheId,
     /// The reduced texture composited.
     pub reduced: crate::TextureCacheId,
@@ -406,50 +390,10 @@ pub fn gpu_filter_executor_fallbacks() -> u64 {
     crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks)
 }
 
-/// Destination samples integrated from immutable native snapshot mip
-/// windows (D44 R2-F) on this thread so far. Diagnostics only.
-#[must_use]
-pub fn snapshot_footprint_samples() -> u64 {
-    crate::diagnostics::get(|local| &local.snapshot_footprint_samples)
-}
-
-/// Final retained Reader/G roles whose actual WGPU composite consumed
-/// an R4 area raster. Internal filtered-store resampling is excluded.
-#[must_use]
-pub fn final_reader_footprint_samples() -> u64 {
-    crate::diagnostics::get(|local| &local.final_reader_footprint_samples)
-}
-
-/// Exact shader-generated warped pixel polygons, excluding cache hits.
-#[must_use]
-pub fn snapshot_warp_footprints() -> u64 {
-    crate::diagnostics::get(|local| &local.snapshot_warp_footprints)
-}
-
 /// Physical GPU transfers of immutable warped footprint vertices.
 #[must_use]
 pub fn snapshot_warp_readbacks() -> u64 {
     crate::diagnostics::get(|local| &local.snapshot_warp_readbacks)
-}
-
-/// Physical native mip windows consumed by WGPU R2-F on this thread.
-/// Diagnostics only.
-#[must_use]
-pub fn snapshot_area_windows() -> u64 {
-    crate::diagnostics::get(|local| &local.snapshot_area_windows)
-}
-/// AREA geometry plans, exact refinements, translated templates, replay
-/// terms and retained raster hits, respectively. Counts expose changing
-/// map work separately from idle reuse.
-#[must_use]
-pub fn snapshot_area_work() -> [u64; 5] {
-    [
-        crate::diagnostics::get(|l| &l.snapshot_area_geometry),
-        crate::diagnostics::get(|l| &l.snapshot_area_exact),
-        crate::diagnostics::get(|l| &l.snapshot_area_templates),
-        crate::diagnostics::get(|l| &l.snapshot_area_terms),
-        crate::diagnostics::get(|l| &l.snapshot_area_reused),
-    ]
 }
 
 /// Configured grouped named reads emitted as logical transparent glass
@@ -489,7 +433,7 @@ pub fn texture_bytes(
 /// present to `format` (their window engine's target), as a windowed
 /// compositor would on a swapchain of that format; `None` restores the
 /// default ([`CACHE_FORMAT`](crate::CACHE_FORMAT)). Cache textures keep
-/// their own fixed format whatever this is (D58, D60). Tests only.
+/// their own fixed format whatever this is. Tests only.
 #[cfg(feature = "wgpu")]
 pub fn force_target_format(format: Option<wgpu::TextureFormat>) {
     crate::compositor::force_target_format(format);
@@ -596,7 +540,7 @@ pub fn force_tiles_setting() -> bool {
 /// texels (gutter excluded; `None`: the crate's choice), as a group too
 /// large for one texture is drawn, so that a group's surface in tiles
 /// of several sides can be compared with the same group in one texture
-/// (D44 R1': the partition changes no pixel). A layer's own tiles keep
+/// (the partition changes no pixel). A layer's own tiles keep
 /// their side. Diagnostics only.
 pub fn force_surface_tiles(side: Option<u32>) {
     crate::diagnostics::configure(|settings| {
@@ -632,7 +576,7 @@ pub fn force_glass_tiles_setting() -> Option<u32> {
     crate::diagnostics::settings().glass_tiles
 }
 
-/// The source snapshots (D19) kept for `renderer`, and the snapshot
+/// The source snapshots kept for `renderer`, and the snapshot
 /// textures this thread has recorded so far (one per part taken at a
 /// frame boundary): every reader of one source shares its snapshot.
 /// Diagnostics only.
@@ -654,15 +598,15 @@ pub fn simulate_max_snapshot_bytes(bytes: Option<u64>) {
     crate::diagnostics::configure(|settings| settings.max_snapshot_bytes = bytes);
 }
 
-/// Current simulated aggregate snapshot byte budget on this thread.
-/// Diagnostics only.
-#[must_use]
-pub fn simulated_max_snapshot_bytes() -> Option<u64> {
-    crate::diagnostics::settings().max_snapshot_bytes
+/// Runs `body` with every composite on this thread reconstructed with
+/// `quality`, whatever [`set_filter_quality`](crate::set_filter_quality)
+/// says: unlike that process-wide setting, tests running side by side on
+/// other threads are not affected.
+pub fn with_filter_quality<R>(quality: crate::FilterQuality, body: impl FnOnce() -> R) -> R {
+    crate::filter::with_scoped(quality, body)
 }
 
-/// How source snapshots (D19) are laid out and taken on this thread
-/// (D23): see [`SnapshotTiling`]. Diagnostics only, to compare
+/// How source snapshots are laid out and taken on this thread: see [`SnapshotTiling`]. Diagnostics only, to compare
 /// copy-on-write tiles with a full copy and to measure them.
 pub fn snapshot_tiling(tiling: SnapshotTiling) {
     let tiling = match tiling {
@@ -711,7 +655,7 @@ pub enum SnapshotTiling {
     },
 }
 
-/// What `renderer`'s frame boundaries did with snapshots (D23):
+/// What `renderer`'s frame boundaries did with snapshots:
 /// textures recorded, tiles kept from the version before, boundaries
 /// that took any snapshot, and the time spent in them. Diagnostics
 /// only.
@@ -727,7 +671,7 @@ pub fn snapshot_stats(renderer: &crate::Renderer) -> SnapshotStats {
 }
 
 /// Retained member subtrees actually traversed while snapshot parts were
-/// recorded on this thread. D24's spatial culling reduces this without
+/// recorded on this thread. Spatial culling reduces this without
 /// changing the snapshot's bytes. Diagnostics only.
 #[must_use]
 pub fn snapshot_member_draws() -> u64 {
@@ -749,7 +693,7 @@ pub fn snapshot_version(
 /// Handles to the textures of `source`'s published snapshot version on
 /// `renderer` (one per part or tile, in order; empty when none is
 /// published), held as a reader or a transfer holds a version: until
-/// they are dropped, those textures keep what they hold (D23), whatever
+/// they are dropped, those textures keep what they hold, whatever
 /// later boundaries publish. Diagnostics only.
 #[must_use]
 pub fn hold_snapshot(
@@ -972,7 +916,7 @@ pub fn held_snapshot_content_version(held: &HeldSnapshotVersion) -> u64 {
 }
 
 /// The own textures of the members `source`'s published snapshot version
-/// on `renderer` was taken with, in paint order (D26: a snapshot holds
+/// on `renderer` was taken with, in paint order (a snapshot holds
 /// the source as the frame before completed it, members included);
 /// `None` when none is published, or it was not taken from a layer's
 /// members (a texture no layer draws, a 3D context). Diagnostics only.
@@ -987,7 +931,7 @@ pub fn snapshot_members(
 /// How many notings of what the renderer of store `store` (its
 /// [`frames_of`](crate::TextureRenderer::frames_of)) drew stand on this
 /// thread: the layers, flattened pictures, tiled layers, 3D contexts and
-/// texture sources glass and snapshot reads look up (D27). A dropped
+/// texture sources glass and snapshot reads look up. A dropped
 /// renderer's go at the next boundary of any renderer on the thread.
 /// Diagnostics only.
 #[must_use]
@@ -998,7 +942,7 @@ pub fn glass_registrations(store: usize) -> usize {
 /// How many snapshot sources the renderer of store `store` drew whose
 /// widget state left the tree since that renderer's last frame boundary
 /// stand on this thread, kept until that boundary has taken them as the
-/// frame before completed them (D31). Zero after every boundary.
+/// frame before completed them. Zero after every boundary.
 /// Diagnostics only.
 #[must_use]
 pub fn closing_sources(store: usize) -> usize {
@@ -1019,7 +963,7 @@ pub struct SnapshotStats {
     pub boundary_time: std::time::Duration,
 }
 
-/// A handle on `renderer`'s snapshot store (D22) that does not keep it:
+/// A handle on `renderer`'s snapshot store that does not keep it:
 /// [`SnapshotProbe::alive`] tells whether the store's snapshots are
 /// still held anywhere, and how many. Diagnostics only, for tests that
 /// assert a dropped renderer frees its snapshots.
@@ -1041,7 +985,7 @@ impl SnapshotProbe {
 }
 
 /// How many reads of a named source drawn only by another renderer
-/// (another window's, D21 review Q10) were reported on this thread: each
+/// (another window's) were reported on this thread: each
 /// such source is reported once per reading renderer, and reads
 /// transparent. Diagnostics only.
 #[must_use]
@@ -1051,17 +995,16 @@ pub fn foreign_source_reads() -> u64 {
 
 /// Where `renderer`'s texture store lives in memory: what a renderer at
 /// a reused address shares with a dropped one, and what must not serve
-/// as its identity (D22; the identity is
+/// as its identity (the identity is
 /// [`frames_of`](crate::TextureRenderer::frames_of)). Diagnostics only.
 #[must_use]
 pub fn store_address(renderer: &crate::Renderer) -> usize {
     crate::renderer::store_address(renderer)
 }
 
-/// Makes every feedback read (D8) on this thread publish each new
+/// Makes every feedback read on this thread publish each new
 /// capture and count it as changed, whatever its comparison would say:
-/// feedback that never stops, independent of the change detection
-/// (D12), as a reference for where it should stop. Diagnostics only.
+/// feedback that never stops, independent of the change detection, as a reference for where it should stop. Diagnostics only.
 pub fn feedback_never_same(on: bool) {
     crate::diagnostics::configure(|settings| settings.feedback_never_same = on);
 }
@@ -1109,47 +1052,7 @@ pub fn recorded_tile_levels() -> u32 {
     crate::diagnostics::local(|local| local.tile_levels.replace(0))
 }
 
-/// Composites drawn on this thread on wgpu blend by the hardware's
-/// fixed-function blending (`true`), as before D67, in place of the one
-/// exact shader blend: flat composites in their own pass, a 3D context
-/// in one multisampled pass resolved by the hardware. The reference
-/// the exact blend's fail-first tests and cost measurements compare
-/// with. Diagnostics only.
-pub fn fixed_function_blend(on: bool) {
-    crate::diagnostics::configure(|settings| {
-        settings.gpu.fixed_function_blend = on;
-    });
-}
-
-/// The exact blend's work on wgpu so far, in this process (D67):
-/// `(passes, destination copies, bytes copied, refused draws)`. A
-/// refused draw is one onto a target the exact blend cannot take, which
-/// is not drawn (D70: no fixed-function fallback; unreachable by
-/// construction, so always 0). Diagnostics only.
-#[cfg(feature = "wgpu")]
-#[must_use]
-pub fn blend_counts() -> (u64, u64, u64, u64) {
-    crate::blend::counts::read()
-}
-
-/// D70's presentation work on wgpu so far: `(conversions of an
-/// offscreen frame onto a presentation target, on this thread;
-/// offscreen frame bytes allocated, in this process)`. Diagnostics only.
-#[cfg(feature = "wgpu")]
-#[must_use]
-pub fn presentation_counts() -> (u64, u64) {
-    crate::blend::counts::presentation()
-}
-
-/// D72: `false` turns the identity copy off for composites drawn on this
-/// thread (an identity then blends as any composite does, its source
-/// held to a premultiplied colour); `true` (the default) restores it.
-/// The reference of D72's fail-first runs. Diagnostics only.
-pub fn identity_copies(on: bool) {
-    crate::diagnostics::configure(|settings| settings.gpu.identity_copy_off = !on);
-}
-
-/// D70: makes presentation on this thread treat every target as one
+/// Makes presentation on this thread treat every target as one
 /// without `COPY_SRC` (a swapchain that cannot be copied from): the
 /// frame is drawn offscreen and converted onto it. Tests only.
 pub fn force_uncopyable_surface(on: bool) {
@@ -1162,9 +1065,10 @@ pub fn force_uncopyable_surface_enabled() -> bool {
     crate::diagnostics::settings().gpu.uncopyable_surface
 }
 
-/// D46: wgpu devices requested on this thread from now on ask for
+/// Wgpu devices requested on this thread from now on ask for
 /// timestamp queries when their adapter has them, and then time the
-/// crate's composite, 3D-context, filter and gradient passes; the
+/// filter executor's passes (composites, 3D contexts and gradients are
+/// drawn inside iced's render pass and are not timed); the
 /// timings are collected asynchronously by [`take_gpu_timings`].
 /// Devices requested without it time nothing. Diagnostics only.
 #[cfg(feature = "wgpu")]
@@ -1205,37 +1109,11 @@ pub fn held_tiles(renderer: &crate::Renderer, cache: &crate::TextureCache) -> us
     crate::node::held_tiles(renderer, cache.id())
 }
 
-/// D76: `false` makes composites drawn on this thread read their source
-/// through its sRGB view, each texel's decode snapped to its byte by
-/// search (the read before D76); `true` (the default) lets a composite
-/// read a GPU-local copy of the source's stored bytes, each decoded by
-/// one table lookup. The two give the same bytes (`tests/read_bytes.rs`);
-/// the reference of that comparison and of cost measurements.
-/// Diagnostics only.
-#[cfg(feature = "wgpu")]
-pub fn source_byte_reads(on: bool) {
-    crate::diagnostics::configure(|settings| settings.gpu.source_bytes_off = !on);
-}
-
-/// `(composites that copied source bytes, bytes copied)` — always `(0, 0)`
-/// since hardware sampling reads cache textures directly. Diagnostics only.
-#[cfg(feature = "wgpu")]
-#[must_use]
-pub fn source_byte_copies() -> (u64, u64) {
-    (0, 0)
-}
-
 /// One pass's GPU time (see [`take_gpu_timings`]).
 #[cfg(feature = "wgpu")]
 pub use crate::timing::GpuTiming;
 
-/// D89: what the gradient CPU rasters' refinement did on this thread.
-pub use crate::gradient::{
-    Refinement as GradientRefinement, refinement as gradient_refinement,
-    reset_refinement as reset_gradient_refinement,
-};
-
-/// D46: the GPU times of the timed passes whose results have come back
+/// The GPU times of the timed passes whose results have come back
 /// since the last call, in recording order, plus how many are still on
 /// their way and how many failed to map. Never waits: it asks for the
 /// readings of every pass recorded so far (call it after the frames
@@ -1262,7 +1140,7 @@ pub fn write_texture_bytes(
     crate::renderer::write_texture_bytes(renderer, cache, size, bytes)
 }
 
-/// D70: ends the frame `renderer` drew (as a screenshot does) and
+/// Ends the frame `renderer` drew (as a screenshot does) and
 /// presents it, as the window's compositor presents a frame, onto a
 /// new presentation target of `format` and `size` (with `COPY_SRC`, so
 /// it can be read back; [`force_uncopyable_surface`] makes presentation
@@ -1296,7 +1174,7 @@ pub fn content_draws() -> (u64, u64, u64, u64) {
     )
 }
 
-/// D107: one composite drawn onto a frame (not into a recording) on
+/// One composite drawn onto a frame (not into a recording) on
 /// this thread while [`log_composites`] is on, as `draw_cached` was
 /// handed it: what a test needs to hold the frame's pixels to a model
 /// over the texels the backend recorded ([`texture_bytes`] of
@@ -1319,9 +1197,8 @@ pub struct LoggedComposite {
     pub quality: crate::FilterQuality,
     /// The group opacity, as handed over.
     pub opacity: f32,
-    /// Rounded corners of the content (`top_left`, `top_right`,
-    /// `bottom_right`, `bottom_left`).
-    pub corners: [f32; 4],
+    /// Rounded corners of the content.
+    pub corners: iced_animate::Corners,
     /// For a tile: the part of `bounds` it owns (`[x0, y0, x1, y1]`,
     /// half-open), the whole layer's rectangle, and the layer's texels
     /// per unit.
@@ -1334,7 +1211,7 @@ pub struct LoggedComposite {
     pub other: bool,
 }
 
-/// D107: logs every composite drawn onto a frame on this thread while
+/// Logs every composite drawn onto a frame on this thread while
 /// `on` (see [`LoggedComposite`]); off drops the log. Tests only.
 pub fn log_composites(on: bool) {
     crate::diagnostics::local(|local| {
@@ -1342,7 +1219,7 @@ pub fn log_composites(on: bool) {
     });
 }
 
-/// D107: the composites logged on this thread since the last take.
+/// The composites logged on this thread since the last take.
 #[must_use]
 pub fn take_composites() -> Vec<LoggedComposite> {
     crate::diagnostics::local(|local| {
@@ -1390,7 +1267,6 @@ pub(crate) fn log_composite(
             mul(device, rows(current)),
             rows(composite.transform.flatten()),
         );
-        let corners = composite.corners;
         log.push(LoggedComposite {
             texture,
             bounds,
@@ -1399,12 +1275,7 @@ pub(crate) fn log_composite(
             to_device,
             quality: composite.quality,
             opacity: composite.opacity,
-            corners: [
-                corners.top_left,
-                corners.top_right,
-                corners.bottom_right,
-                corners.bottom_left,
-            ],
+            corners: composite.corners,
             owned: composite.owned,
             cut: composite.cut.as_ref().map(|cut| cut.rects().to_vec()),
             other: composite.warp.is_live() || composite.clip.is_some() || composite.to_content,
@@ -1466,6 +1337,15 @@ pub fn group_surface_records() -> u64 {
     crate::diagnostics::get(|local| &local.group_surface_records)
 }
 
+/// Group surfaces whose whole-subtree evidence was walked on this thread so
+/// far: only when something in the scene changed since the surface was
+/// built (the scene epoch). Diagnostics only, for tests that assert a
+/// settled frame walks nothing.
+#[must_use]
+pub fn surface_evidence_walks() -> u64 {
+    crate::diagnostics::get(|local| &local.surface_evidence_walks)
+}
+
 /// Clips allocated to be carried on this thread so far: a layer keeps
 /// the clip it is drawn under while it is unchanged, so an unchanged
 /// clip allocates nothing frame after frame. Diagnostics only.
@@ -1485,15 +1365,6 @@ pub fn live_clips() -> i64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Makes what is drawn on this thread keep its clips' planes in a
-/// texture on `wgpu`, as a device without storage buffers (WebGL2) does,
-/// rather than in a storage buffer: so a test can compare the two on
-/// one adapter. A pipeline follows from its next frame. Reset it after.
-#[cfg(feature = "wgpu")]
-pub fn force_clip_texture(force: bool) {
-    crate::diagnostics::configure(|settings| settings.gpu.clip_texture = force);
-}
-
 /// Simulates, for what is drawn on this thread, a device whose clip
 /// storage holds at most `planes` planes (`None`: the device's own
 /// limit; a texture holds at least one row of 1 024), so a test reaches
@@ -1502,42 +1373,6 @@ pub fn force_clip_texture(force: bool) {
 #[cfg(feature = "wgpu")]
 pub fn simulate_clip_plane_limit(planes: Option<u32>) {
     crate::diagnostics::configure(|settings| settings.gpu.clip_plane_limit = planes);
-}
-
-/// Simulates, for what is drawn on this thread, a device whose
-/// textures hold at most `side` texels a side for a clip's coverage
-/// mask (`None`: 2 048, or the device's limit if lower), so a test
-/// reaches several mask tiles. Reset it after.
-#[cfg(feature = "wgpu")]
-pub fn simulate_clip_mask_tile(side: Option<u32>) {
-    crate::diagnostics::configure(|settings| settings.gpu.clip_mask_tile = side);
-}
-
-/// Clip coverage-mask tiles rasterised for what was drawn on this
-/// thread (the fallback for a clip with more planes than a store
-/// holds). Diagnostics only.
-#[cfg(feature = "wgpu")]
-#[must_use]
-pub fn clip_masks_made() -> u64 {
-    crate::diagnostics::read(&crate::diagnostics::gpu().clip_masks_made)
-}
-
-/// Clip storage pages past each pipeline's first made for what was
-/// drawn on this thread (see `simulate_clip_plane_limit`). Diagnostics
-/// only.
-#[cfg(feature = "wgpu")]
-#[must_use]
-pub fn clip_pages() -> u64 {
-    crate::diagnostics::read(&crate::diagnostics::gpu().clip_pages)
-}
-
-/// Makes `wgpu` gradient pipelines keep the segments of what is drawn
-/// on this thread in a texture (the WebGL2 path) rather than a storage
-/// buffer, so a test can compare the two on one adapter. A pipeline
-/// follows from its next frame. Reset it after.
-#[cfg(feature = "wgpu")]
-pub fn force_gradient_texture(force: bool) {
-    crate::diagnostics::configure(|settings| settings.gpu.gradient_texture = force);
 }
 
 /// Simulates, for what is drawn on this thread, a device whose gradient
@@ -1604,18 +1439,12 @@ pub fn simulate_gradient_snapshot_side(side: Option<u32>) {
     crate::diagnostics::configure(|settings| settings.gpu.gradient_snapshot_side = side);
 }
 
-/// Gradient segment stores the `wgpu` pipelines allocated for what was
-/// drawn on this thread, as storage buffers and as textures.
-/// Diagnostics only.
+/// Gradient segment storage buffers the `wgpu` pipelines allocated
+/// (created or grown) for what was drawn on this thread. Diagnostics only.
 #[cfg(feature = "wgpu")]
 #[must_use]
-pub fn gradient_store_allocations() -> (usize, usize) {
-    let gpu = crate::diagnostics::gpu();
-    let read = |counter| usize::try_from(crate::diagnostics::read(counter)).unwrap_or(usize::MAX);
-    (
-        read(&gpu.gradient_buffer_stores),
-        read(&gpu.gradient_texture_stores),
-    )
+pub fn gradient_store_allocations() -> u64 {
+    crate::diagnostics::read(&crate::diagnostics::gpu().gradient_buffer_stores)
 }
 
 /// Clip storages the `wgpu` composite pipelines allocated (created, or
@@ -1641,17 +1470,17 @@ pub fn probing_wgpu<T>(f: impl FnOnce() -> T) -> T {
 /// `f32` over `output` before any store (mirrored at `mirror`, as a
 /// backdrop filter, when given), on the adapter `WGPU_BACKEND` and
 /// `VK_ICD_FILENAMES` select: the adapter's name and the texels. What
-/// [`Plan::run`](iced_animate::filter::Plan::run) (or `run_mirrored`)
+/// [`Plan::run`](crate::effect::Plan::run) (or `run_mirrored`)
 /// computes on the CPU, for bit-for-bit comparisons. `None` without an
 /// adapter.
 #[cfg(feature = "wgpu")]
 #[must_use]
 pub fn gpu_filter_f32(
-    plan: &iced_animate::filter::Plan,
-    input: &iced_animate::filter::Image,
-    output: iced_animate::filter::TexelRect,
-    mirror: Option<iced_animate::filter::TexelRect>,
-) -> Option<(String, iced_animate::filter::Image)> {
+    plan: &crate::effect::Plan,
+    input: &crate::effect::Image,
+    output: crate::effect::TexelRect,
+    mirror: Option<crate::effect::TexelRect>,
+) -> Option<(String, crate::effect::Image)> {
     let filters = GpuFilters::new()?;
     let out = filters.run_f32(plan, input, output, mirror);
     Some((filters.adapter().to_owned(), out))
@@ -1790,11 +1619,11 @@ impl GpuFilters {
     #[must_use]
     pub fn run_f32(
         &self,
-        plan: &iced_animate::filter::Plan,
-        input: &iced_animate::filter::Image,
-        output: iced_animate::filter::TexelRect,
-        mirror: Option<iced_animate::filter::TexelRect>,
-    ) -> iced_animate::filter::Image {
+        plan: &crate::effect::Plan,
+        input: &crate::effect::Image,
+        output: crate::effect::TexelRect,
+        mirror: Option<crate::effect::TexelRect>,
+    ) -> crate::effect::Image {
         self.pipelines
             .run_f32(&self.device, &self.queue, plan, input, output, mirror)
     }
@@ -1809,12 +1638,12 @@ impl GpuFilters {
     #[must_use]
     pub fn run_bytes(
         &self,
-        plan: &iced_animate::filter::Plan,
+        plan: &crate::effect::Plan,
         source: &[u8],
         source_size: iced_core::Size<u32>,
         offset: (i64, i64),
         size: iced_core::Size<u32>,
-        mirror: Option<iced_animate::filter::TexelRect>,
+        mirror: Option<crate::effect::TexelRect>,
     ) -> Vec<u8> {
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("iced_texture_cache testing filter source"),

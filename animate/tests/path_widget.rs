@@ -11,7 +11,7 @@ use iced::{Color, Event, Font, Pixels, Point, Rectangle, Size, mouse, window};
 use iced_animate::path::{DrawRange, Fit, Morph, PathData};
 use iced_animate::testing::{self, FrameClock};
 use iced_animate::widget::{FillRule, LineCap, path};
-use iced_animate::{Curve, Easing, Motion, SpringParams, key};
+use iced_animate::{Curve, Motion, SpringParams, TimingFunction, key};
 use iced_test::runtime::user_interface::{self, State, UserInterface};
 
 const SIDE: u32 = 100;
@@ -252,7 +252,7 @@ fn geometry_is_rebuilt_only_when_a_value_changes() {
     let mut clock = FrameClock::new(&m);
     let range = m.play(
         key!(),
-        Curve::ease(Easing::Linear, Duration::from_millis(100)),
+        Curve::ease(TimingFunction::Linear, Duration::from_millis(100)),
         DrawRange::EMPTY,
         DrawRange::FULL,
     );
@@ -942,7 +942,7 @@ fn on_wgpu_a_moving_perspective_reuses_the_flat_tessellation() {
     let mut clock = FrameClock::new(&m);
     let tilt = m.play(
         key!(),
-        Curve::ease(Easing::Linear, Duration::from_millis(500)),
+        Curve::ease(TimingFunction::Linear, Duration::from_millis(500)),
         Perspective::new(0.1, 0.0, 400.0),
         Perspective::new(0.6, 0.3, 400.0),
     );

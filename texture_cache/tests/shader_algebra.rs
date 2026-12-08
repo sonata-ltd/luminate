@@ -398,8 +398,8 @@ fn verdict(got: f32, pattern: &Pattern) -> &'static str {
     }
 }
 
-/// Every guarded pattern exactly as the CPU rounds it; every plain one
-/// reported.
+/// Every guarded pattern exactly as the CPU rounds it (exact: bit for bit);
+/// a failure reports what each plain form came out as.
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn guarded_arithmetic_rounds_as_the_cpu_on_the_gpu() {
@@ -415,19 +415,15 @@ fn guarded_arithmetic_rounds_as_the_cpu_on_the_gpu() {
     let Some((name, out)) = run(&patterns) else {
         panic!("no adapter");
     };
-    eprintln!("adapter: {name}");
     let mut wrong = Vec::new();
     for (i, pattern) in patterns.iter().enumerate() {
         let (plain, guarded) = (out[2 * i], out[2 * i + 1]);
-        eprintln!(
-            "algebra: {:<20} plain {:<6} ({plain:e}), guarded {} ({guarded:e}); cpu {:e}",
-            pattern.name,
-            verdict(plain, pattern),
-            verdict(guarded, pattern),
-            pattern.ieee,
-        );
         if guarded.to_bits() != pattern.ieee.to_bits() {
-            wrong.push(pattern.name);
+            wrong.push(format!(
+                "{} (plain form {})",
+                pattern.name,
+                verdict(plain, pattern)
+            ));
         }
     }
     assert!(

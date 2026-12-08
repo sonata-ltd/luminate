@@ -4,7 +4,7 @@
 //! filter's whole reach around it. They must show what one filtered texture
 //! shows (the same scene drawn without tiles or limits), byte for byte —
 //! never the layer unfiltered. Glass over a filtered layer in tiles shows
-//! exactly what it shows over one texture (D75: 0 bytes).
+//! exactly what it shows over one texture.
 
 #![cfg(feature = "tiny-skia")]
 
@@ -157,7 +157,7 @@ fn scenes() -> Vec<(&'static str, El<'static>)> {
     ]);
     let place = |e: El<'static>| -> El<'static> { container(e).padding(30.0).into() };
     // The filtered layer a plane of its parent's 3D context: filtered before
-    // projection, its chunks pieces of the plane (D9).
+    // projection, its chunks pieces of the plane.
     let context = |e: El<'static>, turn: f32| -> El<'static> {
         use iced_texture_cache::transform::TransformList;
         use iced_texture_cache::transform::scene::TransformStyle;
@@ -250,15 +250,6 @@ fn scenes() -> Vec<(&'static str, El<'static>)> {
     ]
 }
 
-/// With `FILTER_DUMP` set to a directory, writes `image` there as a PPM.
-fn dump(name: &str, image: &[u8], size: Size) {
-    if let Some(dir) = std::env::var_os("FILTER_DUMP") {
-        let mut ppm = format!("P6 {} {} 255\n", size.width, size.height).into_bytes();
-        ppm.extend(image.chunks(4).flat_map(|p| [p[0], p[1], p[2]]));
-        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ppm")), ppm).unwrap();
-    }
-}
-
 fn worst(a: &[u8], b: &[u8]) -> u8 {
     a.iter()
         .zip(b)
@@ -296,7 +287,7 @@ fn root_reference_picture(
     shot(&mut renderer(), scene, size)
 }
 
-/// D62's independent reference for the stores/composites used by the
+/// An independent reference for the stores/composites used by the
 /// partition tests below. The large fixtures check EVERY output byte
 /// against the same backend's one-texture picture; these small constant
 /// fixtures separately establish what that backend's one-texture result
@@ -365,13 +356,15 @@ fn assert_filter_stores_and_composites_meet_the_reference(renderer: fn() -> Rend
 
     let filtered_expected: [(u8, u8); 3] =
         std::array::from_fn(|channel| space::opaque_over(space, SOURCE[channel], 0.5, 255));
-    // D108: opacity-one Root Replacement removes S inside the authored
-    // scope. F is half-alpha inverted SOURCE; only the completed scope is
-    // then composited over the independent outer underlay.
+    // A root backdrop reads everything painted before the pane, the clear
+    // and any underlay included (F12 gone): here the opaque SOURCE. F,
+    // inverted SOURCE at half alpha, replaces what was painted inside the
+    // pane (the replace rule), and the result is composited over the
+    // window's clear outside it, white in the screenshot. So an underlay,
+    // white or black, never shows.
     let inverted_expected: [(u8, u8); 3] =
         std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 255));
-    let black_expected: [(u8, u8); 3] =
-        std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 0));
+    let black_expected = inverted_expected;
     let named_expected: [(u8, u8); 3] =
         std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 255));
     let check = |name: &str, image: &[u8], expected: [(u8, u8); 3]| {
@@ -420,8 +413,7 @@ fn assert_filtered_pictures_match_one_texture(
         for ((name, scene), (_, want)) in scenes().into_iter().zip(&plain) {
             let got = shot(&mut renderer(), scene, size);
             let diff = worst(&got, want);
-            println!("{setting}: {name}: worst {diff} steps");
-            // Exactly (D95's prerequisite): chunks, tiles and one texture
+            // Exactly: chunks, tiles and one texture
             // run the same filter in the same lattice.
             assert_eq!(diff, 0, "{setting}: {name}: {diff} steps from one texture");
         }
@@ -455,7 +447,7 @@ fn software_filter_stores_and_composites_meet_the_reference() {
     assert_filter_stores_and_composites_meet_the_reference(headless_tiny_skia);
 }
 
-/// D4: the number of exact filtered windows is a property of the visible
+/// The number of exact filtered windows is a property of the visible
 /// picture, not a semantic limit. A 1,100-texel cache limit makes the planner
 /// choose 1,024-texel chunks for this blur, so the 67,000-texel picture needs
 /// more than the historical 64 chunks. It must still equal the same picture
@@ -497,11 +489,13 @@ fn more_than_sixty_four_filter_chunks_match_one_texture() {
         .enumerate()
         .find(|(_, (a, b))| a != b)
         .map(|(at, (a, b))| (at, *a, *b));
-    println!("more than 64 chunks: first {first:?}, worst {diff}");
-    assert_eq!(diff, 0, "more than 64 chunks differ by {diff} steps");
+    assert_eq!(
+        diff, 0,
+        "more than 64 chunks differ by {diff} steps; first: {first:?}"
+    );
 }
 
-/// D4: 64 texels was also an arbitrary minimum chunk side. This blur's
+/// 64 texels was also an arbitrary minimum chunk side. This blur's
 /// apron makes a 64-texel output window exceed the simulated 366-texel
 /// cache limit, while a 32-texel window fits. The planner must keep halving
 /// and filter exactly instead of substituting the unfiltered stripes. The
@@ -541,20 +535,16 @@ fn filter_chunks_can_shrink_below_sixty_four_texels() {
         .enumerate()
         .find(|(_, (a, b))| a != b)
         .map(|(at, (a, b))| (at, *a, *b));
-    let painted = actual
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|p| **p != [255; 4])
-        .count();
-    println!("sub-64 chunks: first {first:?}, worst {diff}, painted {painted}");
-    assert_eq!(diff, 0, "sub-64 chunks differ by {diff} steps");
+    assert_eq!(
+        diff, 0,
+        "sub-64 chunks differ by {diff} steps; first: {first:?}"
+    );
 }
 
 /// Glass over a filtered layer with corners, in tiles: its cells are read
 /// through the layer's filter with the layer's corners cut first, as the
 /// layer cuts them — the picture glass over it shows in one texture
-/// (D9). Returns the one-texture picture.
+///. Returns the one-texture picture.
 /// One scene of glass over a filtered layer: the layer's corner radius and
 /// filter, where the layer lies (its padding) and where the pane lies.
 #[derive(Clone)]
@@ -608,7 +598,7 @@ fn glass_shot(renderer: fn() -> Renderer, case: &GlassCase, tiles: bool) -> Vec<
     shot
 }
 
-/// The scenes of glass over a filtered layer in tiles (D75): the rounded
+/// The scenes of glass over a filtered layer in tiles: the rounded
 /// layer under invert and a shadow (a translucent shadow, so stored
 /// intermediates that round), the pane at fractional places, translucent
 /// throughout, and through a long repeated chain with blurs, shadows and
@@ -672,7 +662,7 @@ fn glass_cases() -> Vec<GlassCase> {
 }
 
 /// The layer itself at fractional places (with the pane at one too), on
-/// every backend since D87.
+/// every backend.
 fn fractional_layer_cases() -> Vec<GlassCase> {
     let base = glass_cases().remove(0);
     vec![
@@ -695,20 +685,12 @@ fn assert_glass_over_a_rounded_filtered_layer_matches_one_texture(
     renderer: fn() -> Renderer,
     cases: Vec<GlassCase>,
 ) -> Vec<Vec<u8>> {
-    let size = Size::new(2460.0, 180.0);
     let mut pictures = Vec::new();
     let mut failed = Vec::new();
     for case in cases {
         let want = glass_shot(renderer, &case, false);
         let got = glass_shot(renderer, &case, true);
-        dump(&format!("glass-{}-one-texture", case.name), &want, size);
-        dump(&format!("glass-{}-tiles", case.name), &got, size);
         let differing = want.iter().zip(&got).filter(|(a, b)| a != b).count();
-        println!(
-            "glass over a filtered layer in tiles, {}: {differing} bytes differ (worst {})",
-            case.name,
-            worst(&got, &want)
-        );
         if differing != 0 {
             failed.push(case.name);
         }
@@ -815,7 +797,7 @@ fn resting_stripes_model(at: (f32, f32)) -> (Vec<u8>, usize) {
     (out, partial_unsnapped)
 }
 
-/// D87: a cached layer at a fractional layout place, with no filter and no
+/// A cached layer at a fractional layout place, with no filter and no
 /// glass, in tiles shows exactly what it shows in one texture, and both
 /// what the model of a resting layer says (its origin snapped, the image
 /// moved with it). The tiles used to draw the content at the unsnapped
@@ -833,6 +815,13 @@ fn a_tiled_layer_at_a_fractional_place_matches_one_texture_and_the_model() {
         (29.75, 29.25),
     ] {
         let (model, partial) = resting_stripes_model(at);
+        // Only the whole place covers whole pixels unsnapped: the other
+        // cases test the snap.
+        assert_eq!(
+            partial == 0,
+            at == (30.0, 30.0),
+            "{at:?}: {partial} partial pixels"
+        );
         let one = layer_shot(headless_tiny_skia, at, PixelSnap::LayoutOnly, false);
         let tiles = layer_shot(headless_tiny_skia, at, PixelSnap::LayoutOnly, true);
         let count = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
@@ -841,19 +830,12 @@ fn a_tiled_layer_at_a_fractional_place_matches_one_texture_and_the_model() {
             count(&tiles, &model),
             count(&tiles, &one),
         );
-        println!(
-            "{at:?}: one texture vs model {one_model}, tiles vs model {tiles_model}, \
-             tiles vs one texture {tiles_one} bytes (worst {}); unsnapped would cover \
-             {partial} pixels in part",
-            worst(&tiles, &one)
-        );
         if one_model + tiles_model + tiles_one != 0 {
             failed.push(at);
         }
         let never_one = layer_shot(headless_tiny_skia, at, PixelSnap::Never, false);
         let never_tiles = layer_shot(headless_tiny_skia, at, PixelSnap::Never, true);
         let never = count(&never_tiles, &never_one);
-        println!("{at:?}, never snapped: tiles vs one texture {never} bytes");
         if never != 0 {
             failed.push(at);
         }
@@ -904,7 +886,6 @@ fn assert_a_backdrop_over_a_tiled_root_matches_one_texture(renderer: fn() -> Ren
     let got = shot(&mut renderer(), scene(), size);
     testing::force_tiles(false);
     let diff = worst(&got, &want);
-    println!("backdrop over a tiled root: worst {diff} steps");
     assert_eq!(diff, 0, "{diff} steps from one texture");
     // The pane really filters: inverted there, unlike its surroundings.
     let at = ((60 * 2460 + 1200) * 4) as usize;
@@ -977,10 +958,7 @@ fn assert_a_backdrop_over_a_minified_tiled_root_matches_one_texture(
     testing::force_tiles(true);
     let got = shot(&mut renderer(), scene(), size);
     testing::force_tiles(false);
-    dump("minified-one-texture", &want, size);
-    dump("minified-tiles", &got, size);
     let diff = worst(&got, &want);
-    println!("backdrop over a minified tiled root: worst {diff} steps");
     assert_eq!(diff, 0, "{diff} steps from one texture");
     // The pane really filters: inverted there, unlike its surroundings.
     let plain = shot(
@@ -1077,7 +1055,7 @@ fn a_backdrop_over_a_minified_tiled_root_matches_one_texture() {
     assert_minified_backdrop_reduction_meets_the_reference(headless_tiny_skia);
 }
 
-/// Issue #2 on ordinary filtered layers (`draw_filtered_windowed` /
+/// On ordinary filtered layers (`draw_filtered_windowed` /
 /// `filtered_chunks`): disconnected drop-shadow regions stay separate, respect
 /// viewport demand, and never tile across empty transparent gaps.
 #[test]
@@ -1187,7 +1165,7 @@ fn extreme_finite_blur_does_not_panic() {
     assert_extreme_finite_blur_does_not_panic(headless_tiny_skia);
 }
 
-/// Issue #1: a live genie warp on a filtered layer computes a conservative
+/// A live genie warp on a filtered layer computes a conservative
 /// bounded local demand instead of `OutputDemand::Unbounded`, so `blur(1e19)`
 /// completes immediately without hanging and `blur(200)` at a simulated
 /// 64-texel limit plans only a bounded number of chunks and matches the
@@ -1259,7 +1237,7 @@ fn genie_blur_extreme_and_limited_matches_reference_without_hanging() {
     assert_genie_blur_bounded_and_matches_reference(headless_tiny_skia, 0);
 }
 
-/// Issue #5: 7 doubling diagonal zero-blur shadows (`16..=1024`) on an `8×8`
+/// 7 doubling diagonal zero-blur shadows (`16..=1024`) on an `8×8`
 /// layer in a `32×32` viewport must stay on the sparse windowed path (never
 /// densely allocating a `2040×2040` texture) and render exact pixels.
 fn assert_seven_doubling_sparse_shadows_bounded_and_exact(make: impl Fn() -> Renderer) {
@@ -1354,7 +1332,7 @@ mod gpu {
     }
 
     /// Glass over a rounded filtered layer in tiles on the GPU: exactly what
-    /// one texture gives (D75).
+    /// one texture gives.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn gpu_glass_over_a_rounded_filtered_layer_matches_one_texture() {
@@ -1364,7 +1342,7 @@ mod gpu {
             assert_glass_over_a_rounded_filtered_layer_matches_one_texture(headless_wgpu, cases);
     }
 
-    /// D87 on the GPU: a cached layer at fractional places, no filter, no
+    /// A cached layer at fractional places, no filter, no
     /// glass, in tiles exactly as in one texture, snapped or not.
     #[test]
     #[ignore = "needs a GPU adapter"]
@@ -1376,10 +1354,6 @@ mod gpu {
                 let one = layer_shot(headless_wgpu, at, snap, false);
                 let tiles = layer_shot(headless_wgpu, at, snap, true);
                 let differing = one.iter().zip(&tiles).filter(|(a, b)| a != b).count();
-                println!(
-                    "gpu: {at:?}, {snap:?}: tiles vs one texture {differing} bytes (worst {})",
-                    worst(&tiles, &one)
-                );
                 if differing != 0 {
                     failed.push((at, snap));
                 }
@@ -1388,7 +1362,7 @@ mod gpu {
         assert!(failed.is_empty(), "differ at {failed:?}");
     }
 
-    /// D62: wgpu's filter, backdrop and named-glass stores/composites meet
+    /// Wgpu's filter, backdrop and named-glass stores/composites meet
     /// their independent linear-light references. The complex rounded-glass
     /// scenes are checked at every byte, whole versus tiled, by the test
     /// above; comparing their final bytes to tiny-skia is not their contract.

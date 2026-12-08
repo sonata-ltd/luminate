@@ -1,8 +1,6 @@
 #![doc = include_str!("../README.md")]
 
 mod ancestors;
-#[cfg(feature = "wgpu")]
-mod blend;
 mod cached;
 #[cfg(feature = "wgpu")]
 mod change_gpu;
@@ -23,11 +21,7 @@ mod frame;
 mod frosted;
 mod geometry;
 mod glass_graph;
-#[cfg(feature = "wgpu")]
-#[cfg_attr(
-    not(any(test, feature = "internal-testing")),
-    allow(dead_code, unreachable_pub)
-)]
+#[cfg(all(feature = "wgpu", any(test, feature = "internal-testing")))]
 mod gpu_permit;
 mod gradient;
 #[cfg(any(feature = "tiny-skia", test))]
@@ -65,10 +59,6 @@ mod test_support;
 pub mod testing;
 mod texture_cache;
 #[cfg(feature = "wgpu")]
-#[cfg_attr(
-    not(any(test, feature = "internal-testing")),
-    allow(dead_code, unreachable_pub)
-)]
 mod timing;
 mod wake;
 mod warp;

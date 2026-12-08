@@ -107,13 +107,13 @@ impl Transform {
     }
 
     /// The smallest axis-aligned rectangle containing the part of `rect`
-    /// that is drawn (in front of the eye). Every field is NaN when nothing
-    /// is, or the map overflows `f32`; callers check.
+    /// that is drawn (in front of the eye); `None` when nothing is, or the
+    /// map overflows `f32`.
     #[must_use]
-    pub fn bounds_of(self, rect: Rectangle) -> Rectangle {
+    pub fn map_bounds(self, rect: Rectangle) -> Option<Rectangle> {
         match self.repr {
-            Repr::Affine(affine) => affine.bounds_of(rect),
-            Repr::Matrix(matrix) => matrix.flatten().bounds_of(rect),
+            Repr::Affine(affine) => affine.map_bounds(rect),
+            Repr::Matrix(matrix) => matrix.flatten().map_bounds(rect),
         }
     }
 
@@ -136,13 +136,13 @@ impl Transform {
     }
 
     /// Whether the front of a box drawn under this transform faces the
-    /// viewer; see [`Matrix3d::is_backface_visible`]. Always for a 2D
+    /// viewer; see [`Matrix3d::is_front_facing`]. Always for a 2D
     /// transform, mirrors included.
     #[must_use]
-    pub fn is_backface_visible(self) -> bool {
+    pub fn is_front_facing(self) -> bool {
         match self.repr {
             Repr::Affine(_) => true,
-            Repr::Matrix(matrix) => matrix.is_backface_visible(),
+            Repr::Matrix(matrix) => matrix.is_front_facing(),
         }
     }
 }
@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn a_turned_away_box_shows_its_back() {
         let flipped = Transform::from(Matrix3d::with_rotation_y(Degrees(180.0)));
-        assert!(!flipped.is_backface_visible());
-        assert!(Transform::from(Affine::with_scale(-1.0, 1.0)).is_backface_visible());
+        assert!(!flipped.is_front_facing());
+        assert!(Transform::from(Affine::with_scale(-1.0, 1.0)).is_front_facing());
     }
 }

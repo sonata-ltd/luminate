@@ -4,7 +4,7 @@ use std::ops::Mul;
 
 use iced_core::Radians;
 
-use super::affine::{Affine, SINGULAR};
+use super::affine::Affine;
 use super::decompose3d::Decomposed3d;
 use super::homography::Homography;
 
@@ -18,10 +18,14 @@ use super::homography::Homography;
 ///
 /// Products follow [`Affine`]'s convention: in `outer * inner`, `inner`
 /// applies first, and [`then`](Self::then) reads in application order.
-/// Determinants and inverses are computed in `f64`.
+/// Values are held in `f64`, so a chain of products (an element's matrix in
+/// its 3D rendering context) keeps planes that are coplanar by construction
+/// coplanar to within `f64` rounding. They are authored and read back as
+/// `f32` ([`new`](Self::new), [`to_array`](Self::to_array)), or at full
+/// width ([`new_f64`](Self::new_f64), [`to_array_f64`](Self::to_array_f64)).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Matrix3d {
-    m: [f32; 16],
+    m: [f64; 16],
 }
 
 impl Default for Matrix3d {
@@ -46,29 +50,49 @@ impl Matrix3d {
     /// CSS `matrix3d(…)`: the sixteen values in column-major order.
     #[must_use]
     pub const fn new(columns: [f32; 16]) -> Self {
+        let mut m = [0.0; 16];
+        let mut i = 0;
+        while i < 16 {
+            m[i] = columns[i] as f64;
+            i += 1;
+        }
+        Self { m }
+    }
+
+    /// [`new`](Self::new) at full width.
+    #[must_use]
+    pub const fn new_f64(columns: [f64; 16]) -> Self {
         Self { m: columns }
     }
 
-    /// The sixteen values in `matrix3d()` (column-major) order.
+    /// The sixteen values in `matrix3d()` (column-major) order, rounded to
+    /// `f32`.
     #[must_use]
-    pub const fn to_array(self) -> [f32; 16] {
+    pub fn to_array(self) -> [f32; 16] {
+        self.m.map(|value| value as f32)
+    }
+
+    /// The sixteen values in `matrix3d()` (column-major) order, at full
+    /// width.
+    #[must_use]
+    pub const fn to_array_f64(self) -> [f64; 16] {
         self.m
     }
 
     /// The value in `column` and `row`, both `0..4`: CSS's
-    /// `m{column+1}{row+1}`.
+    /// `m{column+1}{row+1}`, rounded to `f32`.
     #[must_use]
     pub const fn get(self, column: usize, row: usize) -> f32 {
-        self.m[column * 4 + row]
+        self.m[column * 4 + row] as f32
     }
 
     /// CSS `translate3d(x, y, z)`.
     #[must_use]
     pub const fn with_translation(x: f32, y: f32, z: f32) -> Self {
         let mut m = Self::IDENTITY.m;
-        m[12] = x;
-        m[13] = y;
-        m[14] = z;
+        m[12] = x as f64;
+        m[13] = y as f64;
+        m[14] = z as f64;
         Self { m }
     }
 
@@ -76,9 +100,9 @@ impl Matrix3d {
     #[must_use]
     pub const fn with_scale(x: f32, y: f32, z: f32) -> Self {
         let mut m = Self::IDENTITY.m;
-        m[0] = x;
-        m[5] = y;
-        m[10] = z;
+        m[0] = x as f64;
+        m[5] = y as f64;
+        m[10] = z as f64;
         Self { m }
     }
 
@@ -143,7 +167,7 @@ impl Matrix3d {
         let mut m = Self::IDENTITY.m;
         for (row, values) in rows.iter().enumerate() {
             for (column, value) in values.iter().enumerate() {
-                m[column * 4 + row] = *value as f32;
+                m[column * 4 + row] = *value;
             }
         }
         Self { m }
@@ -157,7 +181,7 @@ impl Matrix3d {
         match distance {
             Some(d) if d.is_finite() && d >= 0.0 => {
                 let mut m = Self::IDENTITY.m;
-                m[11] = -1.0 / d.max(MIN_PERSPECTIVE);
+                m[11] = -1.0 / f64::from(d.max(MIN_PERSPECTIVE));
                 Self { m }
             }
             _ => Self::IDENTITY,
@@ -178,14 +202,16 @@ impl Matrix3d {
         Self::with_translation(x, y, z) * self * Self::with_translation(-x, -y, -z)
     }
 
-    /// Whether every value is a finite number.
+    /// Whether every value is a finite number that `f32` can hold.
     #[must_use]
     pub fn is_finite(self) -> bool {
-        self.m.iter().all(|value| value.is_finite())
+        self.m
+            .iter()
+            .all(|value| value.is_finite() && value.abs() <= f64::from(f32::MAX))
     }
 
     fn wide(self) -> [f64; 16] {
-        self.m.map(f64::from)
+        self.m
     }
 
     /// The determinant, computed in `f64`.
@@ -194,35 +220,32 @@ impl Matrix3d {
         determinant4(&self.wide()) as f32
     }
 
-    /// Whether the matrix has no inverse: a determinant closer to zero than
-    /// [`Affine`]'s threshold, measured on the matrix scaled so its bottom
-    /// row is at most one in size (a homogeneous matrix and any positive
-    /// multiple of it are one map; a 2D matrix is tested exactly as
-    /// [`Affine::is_singular`] tests it), or a value that is not finite.
+    /// Whether the matrix has no [inverse](Self::inverse), as
+    /// [`Affine::is_singular`]: a determinant of exactly zero, a value that
+    /// is not finite, or an inverse past `f32`. However small, a matrix that
+    /// can be undone is not singular.
     ///
     /// A matrix singular in depth alone — `scaleZ(0)`, say — can still be
     /// drawn: what draws is its [flattening](Self::flatten), which has its
     /// own inverse.
     #[must_use]
     pub fn is_singular(self) -> bool {
-        let m = self.wide();
-        let size = m[3].abs().max(m[7].abs()).max(m[11].abs()).max(m[15].abs());
-        !self.is_finite()
-            || size == 0.0
-            || determinant4(&m).abs() < f64::from(SINGULAR) * size.powi(4)
+        self.inverse().is_none()
     }
 
     /// The matrix that undoes this one; `None` when it is
-    /// [singular](Self::is_singular) or its inverse cannot be held in `f32`.
+    /// [singular](Self::is_singular).
     #[must_use]
     pub fn inverse(self) -> Option<Self> {
-        if self.is_singular() {
-            return None;
-        }
         let wide = self.wide();
         let det = determinant4(&wide);
-        let inverse = Self::new(inverse4(&wide, det).map(|value| value as f32));
-        // As `Affine::inverse`: narrowed to `f32` it must still be one.
+        if !self.is_finite() || det == 0.0 || !det.is_finite() {
+            return None;
+        }
+        let inverse = Self::new_f64(inverse4(&wide, det));
+        // It must undo this one: finite, held by `f32` when read back, and
+        // with the reciprocal determinant (which rounding in a matrix too
+        // ill-conditioned to invert would break).
         let undoes = (determinant4(&inverse.wide()) * det - 1.0).abs() < 1e-3;
         (inverse.is_finite() && undoes).then_some(inverse)
     }
@@ -244,17 +267,25 @@ impl Matrix3d {
     #[must_use]
     pub fn to_affine(self) -> Option<Affine> {
         let m = &self.m;
-        self.is_2d()
-            .then(|| Affine::new(m[0], m[1], m[4], m[5], m[12], m[13]))
+        self.is_2d().then(|| {
+            Affine::new(
+                m[0] as f32,
+                m[1] as f32,
+                m[4] as f32,
+                m[5] as f32,
+                m[12] as f32,
+                m[13] as f32,
+            )
+        })
     }
 
     /// Where `point` goes, as the homogeneous `(x, y, z, w)` before the
     /// perspective division.
     #[must_use]
     pub fn map_point(self, point: [f32; 3]) -> [f32; 4] {
-        let [x, y, z] = point;
+        let [x, y, z] = point.map(f64::from);
         let m = &self.m;
-        [0, 1, 2, 3].map(|row| m[row] * x + m[4 + row] * y + m[8 + row] * z + m[12 + row])
+        [0, 1, 2, 3].map(|row| (m[row] * x + m[4 + row] * y + m[8 + row] * z + m[12 + row]) as f32)
     }
 
     /// The plane `z = 0` drawn flat: the projective map of the plane this
@@ -270,12 +301,20 @@ impl Matrix3d {
     #[must_use]
     pub fn flatten(self) -> Homography {
         let m = &self.m;
-        Homography::new([
+        let h = [
             m[0], m[4], m[12], //
             m[1], m[5], m[13], //
             m[3], m[7], m[15],
-        ])
-        .normalised()
+        ];
+        // Scaled in `f64` first, so a matrix past `f32` at its own scale
+        // still reaches `f32` intact.
+        let size = h[6].abs().max(h[7].abs()).max(h[8].abs());
+        let scale = if size.is_finite() && size > 0.0 && [h[6], h[7], h[8]] != [0.0, 0.0, 1.0] {
+            size
+        } else {
+            1.0
+        };
+        Homography::new(h.map(|value| (value / scale) as f32)).normalised()
     }
 
     /// This matrix with its depth output dropped: CSS's flattening of a
@@ -292,6 +331,8 @@ impl Matrix3d {
     }
 
     /// Whether the front of a box drawn under this matrix faces the viewer.
+    /// `false` is CSS's "back face showing": the state in which
+    /// `backface-visibility: hidden` culls the box.
     ///
     /// CSS Transforms 2 §10 says to test the sign of `m33`, and its own issue
     /// (#917) says that cannot be enough. This tests the front's normal
@@ -302,7 +343,7 @@ impl Matrix3d {
     /// back; and an off-axis perspective is judged as drawn. When the
     /// determinant is zero (`scaleZ(0)`), the spec's own `m33 ≥ 0` decides.
     #[must_use]
-    pub fn is_backface_visible(self) -> bool {
+    pub fn is_front_facing(self) -> bool {
         let wide = self.wide();
         let det = determinant4(&wide);
         if det == 0.0 || !det.is_finite() {
@@ -325,8 +366,7 @@ impl Mul for Matrix3d {
 
     /// The matrix product: `rhs` applies first, then `self`.
     fn mul(self, rhs: Self) -> Self {
-        let (a, b) = (self.wide(), rhs.wide());
-        Self::new(multiply4(&a, &b).map(|value| value as f32))
+        Self::new_f64(multiply4(&self.m, &rhs.m))
     }
 }
 
@@ -401,6 +441,27 @@ pub(super) fn inverse4(m: &[f64; 16], det: f64) -> [f64; 16] {
 mod tests {
     use super::*;
     use iced_core::{Degrees, Point};
+
+    /// Only a matrix with no inverse is singular, whatever its scale: a
+    /// tiny but drawable plane is invertible in 3D as it is in 2D.
+    #[test]
+    fn tiny_invertible_matrices_are_not_singular() {
+        for m in [
+            Matrix3d::with_scale(0.01, 0.01, 1e-4),
+            Matrix3d::with_scale(5e-5, 5e-5, 1.0),
+            Matrix3d::with_scale(1e-20, 1e-20, 1e-20),
+        ] {
+            assert!(!m.is_singular(), "{m:?}");
+            let inverse = m.inverse().expect("invertible");
+            assert!(close(inverse * m, Matrix3d::IDENTITY), "{inverse:?}");
+        }
+        assert!(Matrix3d::with_scale(1.0, 1.0, 0.0).is_singular());
+        assert_eq!(
+            Matrix3d::with_scale(1e-39, 1.0, 1.0).inverse(),
+            None,
+            "inverse past f32"
+        );
+    }
 
     fn close(a: Matrix3d, b: Matrix3d) -> bool {
         a.m.iter().zip(b.m).all(|(x, y)| (x - y).abs() < 1e-4)
@@ -522,7 +583,7 @@ mod tests {
     #[test]
     fn collapsed_and_broken_matrices_have_no_inverse() {
         assert_eq!(Matrix3d::with_scale(1.0, 1.0, 0.0).inverse(), None);
-        let mut broken = Matrix3d::IDENTITY.m;
+        let mut broken = Matrix3d::IDENTITY.to_array();
         broken[5] = f32::NAN;
         assert_eq!(Matrix3d::new(broken).inverse(), None);
         // Huge but invertible: exact in f64.
@@ -549,16 +610,16 @@ mod tests {
 
     #[test]
     fn back_faces_follow_the_normal_not_the_mirror() {
-        assert!(Matrix3d::IDENTITY.is_backface_visible());
-        assert!(!Matrix3d::with_rotation_y(Degrees(180.0)).is_backface_visible());
-        assert!(!Matrix3d::with_rotation_x(Degrees(120.0)).is_backface_visible());
-        assert!(Matrix3d::with_rotation_y(Degrees(60.0)).is_backface_visible());
+        assert!(Matrix3d::IDENTITY.is_front_facing());
+        assert!(!Matrix3d::with_rotation_y(Degrees(180.0)).is_front_facing());
+        assert!(!Matrix3d::with_rotation_x(Degrees(120.0)).is_front_facing());
+        assert!(Matrix3d::with_rotation_y(Degrees(60.0)).is_front_facing());
         // A 2D mirror is not a back face.
-        assert!(Matrix3d::with_scale(-1.0, 1.0, 1.0).is_backface_visible());
-        assert!(Matrix3d::from(Affine::with_scale(-1.0, -1.0)).is_backface_visible());
+        assert!(Matrix3d::with_scale(-1.0, 1.0, 1.0).is_front_facing());
+        assert!(Matrix3d::from(Affine::with_scale(-1.0, -1.0)).is_front_facing());
         // scaleZ(-1) turns the front away; scaleZ(0) falls back to m33.
-        assert!(!Matrix3d::with_scale(1.0, 1.0, -1.0).is_backface_visible());
-        assert!(Matrix3d::with_scale(1.0, 1.0, 0.0).is_backface_visible());
+        assert!(!Matrix3d::with_scale(1.0, 1.0, -1.0).is_front_facing());
+        assert!(Matrix3d::with_scale(1.0, 1.0, 0.0).is_front_facing());
     }
 
     /// Off axis under perspective, a plane turned by less than 90° can show
@@ -570,17 +631,17 @@ mod tests {
         let perspective = Matrix3d::with_perspective(Some(100.0));
         let turned = Matrix3d::with_rotation_y(Degrees(80.0));
         let centred = perspective * turned;
-        assert!(centred.is_backface_visible());
+        assert!(centred.is_front_facing());
         let right = perspective * Matrix3d::with_translation(1000.0, 0.0, 0.0) * turned;
-        assert!(!right.is_backface_visible());
+        assert!(!right.is_front_facing());
     }
 
     /// Computing `cof₃₃(M)` directly in `f64` avoids overflowing `f32` when
     /// `m[0..13] / w_max > f32::MAX` (where `flatten().normalised()` overflows
     /// to infinity) and avoids underflowing `cofactor * det` for tiny scales.
     #[test]
-    fn is_backface_visible_handles_extreme_scales_without_f32_overflow() {
-        let mut front = Matrix3d::IDENTITY.m;
+    fn is_front_facing_handles_extreme_scales_without_f32_overflow() {
+        let mut front = Matrix3d::IDENTITY.to_array();
         front[0] = 10.0;
         front[5] = 10.0;
         front[15] = 1e-38;
@@ -589,11 +650,11 @@ mod tests {
             !front.flatten().is_finite(),
             "test setup: flatten().normalised() overflows f32"
         );
-        assert!(front.is_backface_visible());
+        assert!(front.is_front_facing());
 
-        let mut back = front.m;
+        let mut back = front.to_array();
         back[10] = -1.0;
-        assert!(!Matrix3d::new(back).is_backface_visible());
+        assert!(!Matrix3d::new(back).is_front_facing());
 
         // Very small entries whose `cofactor * det` product would underflow
         // `f64` to zero, even though both signs are well-defined.
@@ -603,9 +664,9 @@ mod tests {
             0.0, 0.0, 1e-45, 0.0, //
             0.0, 0.0, 0.0, 1e-45,
         ]);
-        assert!(tiny_front.is_backface_visible());
-        let mut tiny_back = tiny_front.m;
+        assert!(tiny_front.is_front_facing());
+        let mut tiny_back = tiny_front.to_array();
         tiny_back[10] = -1e-45;
-        assert!(!Matrix3d::new(tiny_back).is_backface_visible());
+        assert!(!Matrix3d::new(tiny_back).is_front_facing());
     }
 }

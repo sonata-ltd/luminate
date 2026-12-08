@@ -435,14 +435,14 @@ impl Genie {
     pub(crate) fn source_point_with_corners(
         self,
         bounds: Rectangle,
-        corners: iced_core::border::Radius,
+        corners: iced_animate::Corners,
         point: Point,
     ) -> Option<Point> {
-        let raw: [f32; 4] = corners.into();
+        let raw = corners.radii();
         if !self.is_live() {
-            let has_corners = raw.iter().any(|r| *r > 0.0);
-            return (!has_corners || crate::geometry::point_in_rounded_rect(point, bounds, raw))
-                .then_some(point);
+            return (!crate::geometry::rounds(raw)
+                || crate::geometry::point_in_corners(point, bounds, raw))
+            .then_some(point);
         }
         if self.progress <= CLOSED || bounds.width <= 0.0 || bounds.height <= 0.0 {
             return None;
@@ -471,26 +471,40 @@ impl Genie {
             return None;
         }
 
-        let clamped = crate::geometry::clamp_radii(bounds.size(), raw);
-        if clamped != [0.0; 4] {
-            let anchor_radii = self.anchor_corners(clamped);
+        let clamped = crate::geometry::clamp_corners(bounds.size(), raw);
+        if crate::geometry::rounds(clamped) {
+            let anchor_x = self.anchor_corners(clamped.map(|[x, _]| x));
+            let anchor_y = self.anchor_corners(clamped.map(|[_, y]| y));
             let far = self.far_edge();
             let width_px = w * bounds.width;
             let dl = px * bounds.width;
             let dr = (w - px) * bounds.width;
             let dt = py * bounds.height;
             let db = (far - py) * bounds.height;
-            let corner_r = match (dl <= dr, dt <= db) {
-                (true, true) => anchor_radii[0],
-                (false, true) => anchor_radii[1],
-                (false, false) => anchor_radii[2],
-                (true, false) => anchor_radii[3],
+            let corner = match (dl <= dr, dt <= db) {
+                (true, true) => 0,
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, false) => 3,
             };
-            let r = corner_r.min(0.5 * width_px.min(far * bounds.height));
-            if r > 0.0 {
-                let dx = dl.min(dr);
-                let dy = dt.min(db);
-                if dx < r && dy < r && (r - dx).hypot(r - dy) > r {
+            let (corner_x, corner_y) = (anchor_x[corner], anchor_y[corner]);
+            let (dx, dy) = (dl.min(dr), dt.min(db));
+            if corner_x == corner_y {
+                let r = corner_x.min(0.5 * width_px.min(far * bounds.height));
+                if r > 0.0 && dx < r && dy < r && (r - dx).hypot(r - dy) > r {
+                    return None;
+                }
+            } else {
+                // An ellipse: each radius clamped to half the visible shape
+                // along its own axis, as `warp_corner_alpha` does.
+                let rx = corner_x.min(0.5 * width_px);
+                let ry = corner_y.min(0.5 * far * bounds.height);
+                if rx > 0.0
+                    && ry > 0.0
+                    && dx < rx
+                    && dy < ry
+                    && ((rx - dx) / rx).hypot((ry - dy) / ry) > 1.0
+                {
                     return None;
                 }
             }
@@ -508,7 +522,7 @@ impl Genie {
     pub(crate) fn contains_destination_corners(
         self,
         bounds: Rectangle,
-        corners: iced_core::border::Radius,
+        corners: iced_animate::Corners,
         point: Point,
     ) -> bool {
         self.source_point_with_corners(bounds, corners, point)
@@ -798,7 +812,7 @@ impl Warp {
 pub(crate) struct SampleWarp {
     pub(crate) warp: Warp,
     pub(crate) content: Rectangle,
-    pub(crate) corners: iced_core::border::Radius,
+    pub(crate) corners: iced_animate::Corners,
     pub(crate) reader: Option<SampleReader>,
 }
 
@@ -807,12 +821,12 @@ impl SampleWarp {
         use std::hash::Hash;
         self.warp.hash_canonical(hasher);
         crate::node::hash_rect(self.content, hasher);
-        crate::node::hash_radius(self.corners, hasher);
+        crate::node::hash_corners(self.corners, hasher);
         match self.reader {
             Some(reader) => {
                 1_u8.hash(hasher);
                 crate::node::hash_rect(reader.bounds, hasher);
-                crate::node::hash_radius(reader.corners, hasher);
+                crate::node::hash_corners(reader.corners, hasher);
             }
             None => 0_u8.hash(hasher),
         }
@@ -824,7 +838,7 @@ impl SampleWarp {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SampleReader {
     pub(crate) bounds: Rectangle,
-    pub(crate) corners: iced_core::border::Radius,
+    pub(crate) corners: iced_animate::Corners,
 }
 
 #[cfg(feature = "wgpu")]
@@ -833,7 +847,10 @@ pub(crate) struct SampleReader {
 pub(crate) struct ReaderUniform {
     pub(crate) bounds: [f32; 4],
     pub(crate) rows: [f32; 4],
+    /// The corners' horizontal radii, in anchor space; the vertical ones
+    /// are `radius_y` (equal for a circle).
     pub(crate) radius: [f32; 4],
+    pub(crate) radius_y: [f32; 4],
 }
 
 /// Shared layout of the legacy composite and run Stage-S warp inputs.
@@ -845,7 +862,10 @@ pub(crate) struct SampleUniform {
     pub(crate) curve: [f32; 4],
     pub(crate) extent: [f32; 4],
     pub(crate) inset_span: [f32; 4],
+    /// The corners' horizontal radii, in anchor space; the vertical ones
+    /// are `radius_y` (equal for a circle).
     pub(crate) radius: [f32; 4],
+    pub(crate) radius_y: [f32; 4],
 }
 
 impl Warp {
@@ -1033,15 +1053,15 @@ impl Warp {
     pub(crate) fn source_point_with_corners(
         self,
         bounds: Rectangle,
-        corners: iced_core::border::Radius,
+        corners: iced_animate::Corners,
         point: Point,
     ) -> Option<Point> {
         match self {
             Self::None => {
-                let raw: [f32; 4] = corners.into();
-                let has_corners = raw.iter().any(|r| *r > 0.0);
-                (!has_corners || crate::geometry::point_in_rounded_rect(point, bounds, raw))
-                    .then_some(point)
+                let raw = corners.radii();
+                (!crate::geometry::rounds(raw)
+                    || crate::geometry::point_in_corners(point, bounds, raw))
+                .then_some(point)
             }
             Self::Genie(genie) => genie.source_point_with_corners(bounds, corners, point),
         }
@@ -1052,7 +1072,7 @@ impl Warp {
     pub(crate) fn map_cursor_with_corners(
         self,
         bounds: Rectangle,
-        corners: iced_core::border::Radius,
+        corners: iced_animate::Corners,
         cursor: mouse::Cursor,
     ) -> mouse::Cursor {
         let map = |point| self.source_point_with_corners(bounds, corners, point);
@@ -1125,7 +1145,7 @@ pub(crate) fn corner_alpha(dl: f32, dr: f32, dt: f32, db: f32, r: f32) -> f32 {
         return 1.0;
     }
 
-    // Not squared: past 1.8e19 that overflows (review round 6).
+    // Not squared: past 1.8e19 that overflows.
     let reach = (r - dx).hypot(r - dy);
 
     ((r - reach) / CORNER_FEATHER + 0.5).clamp(0.0, 1.0)
@@ -1792,7 +1812,8 @@ mod tests {
     #[test]
     fn destination_rounded_genie_reproducer_and_near_far_edge_and_tiny_skia() {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
-        let corners = iced_core::border::Radius::from(40.0);
+        let radius = iced_core::border::Radius::from(40.0);
+        let corners = iced_animate::Corners::from(radius);
         let genie = Genie::new(0.5, GenieShape::default());
         let warp = Warp::Genie(genie);
 
@@ -1804,7 +1825,7 @@ mod tests {
             .source_point(true, bounds, clipped_corner)
             .expect("unrounded genie reaches (2.5, 2.5)");
         assert!(
-            crate::geometry::point_in_rounded_rect(mapped_unrounded, bounds, corners.into()),
+            crate::geometry::point_in_rounded_rect(mapped_unrounded, bounds, radius.into()),
             "source-space check falsely accepts (2.5, 2.5) via {mapped_unrounded:?}"
         );
         assert!(
@@ -1834,7 +1855,7 @@ mod tests {
             .source_point(true, bounds, near_far_corner)
             .expect("near-far-corner lies inside genie");
         assert!(
-            !crate::geometry::point_in_rounded_rect(mapped_far, bounds, corners.into()),
+            !crate::geometry::point_in_rounded_rect(mapped_far, bounds, radius.into()),
             "source-space check falsely rejects visible near-far-corner via {mapped_far:?}"
         );
         assert!(
@@ -1850,7 +1871,7 @@ mod tests {
         assert!(!crate::geometry::point_in_rounded_rect(
             skia_corner,
             bounds,
-            corners.into()
+            radius.into()
         ));
         let skia_inside = warp
             .source_point(false, bounds, Point::new(20.0, 20.0))
@@ -1858,7 +1879,7 @@ mod tests {
         assert!(crate::geometry::point_in_rounded_rect(
             skia_inside,
             bounds,
-            corners.into()
+            radius.into()
         ));
     }
 
@@ -1898,7 +1919,11 @@ mod tests {
                         offset_bounds.x + norm_x * offset_bounds.width,
                         offset_bounds.y + norm_y * offset_bounds.height,
                     );
-                    let got = genie.contains_destination_corners(offset_bounds, non_uniform, pt);
+                    let got = genie.contains_destination_corners(
+                        offset_bounds,
+                        iced_animate::Corners::from(non_uniform),
+                        pt,
+                    );
                     let Some(_) = genie.source(norm_x, norm_y) else {
                         assert!(
                             !got,

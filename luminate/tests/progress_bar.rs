@@ -16,13 +16,19 @@ use iced_luminate::iced::{
     window,
 };
 use iced_luminate::texture::testing::headless_tiny_skia;
-use iced_luminate::{Element, Luminate, Renderer, Theme, descriptor};
+use iced_luminate::{Element, Luminate, Renderer, Theme};
 use iced_test::{
     Simulator,
     runtime::user_interface::{self, UserInterface},
 };
 
-fn render(root: Element<'_, ()>, theme: &Theme, seconds: f32, size: Size) -> Vec<u8> {
+fn render<'a>(
+    root: impl Into<Element<'a, ()>>,
+    theme: &Theme,
+    seconds: f32,
+    size: Size,
+) -> Vec<u8> {
+    let root: Element<'a, ()> = root.into();
     let mut renderer = headless_tiny_skia();
     let mut ui = UserInterface::build(root, size, user_interface::Cache::default(), &mut renderer);
     let start = Instant::now();
@@ -71,11 +77,9 @@ fn all_variants_use_custom_theme_tokens_and_errors_have_the_requested_extent() {
     let kit = Luminate::with_theme(theme);
     for (error, show) in [(false, false), (false, true), (true, false), (true, true)] {
         let pixels = render(
-            kit.progress_bar(
-                descriptor::ProgressBar::new(20.0..=60.0, 30.0)
-                    .errored(error)
-                    .show_progress(show),
-            ),
+            kit.progress_bar(20.0..=60.0, 30.0)
+                .errored(error)
+                .show_progress(show),
             &theme,
             0.0,
             Size::new(300.0, 30.0),
@@ -112,12 +116,12 @@ fn percentage_uses_the_range_and_is_hidden_only_while_indeterminate() {
         (true, false, false),
         (true, true, true),
     ] {
-        let root: Element<'_, ()> = kit.progress_bar(
-            descriptor::ProgressBar::new(20.0..=60.0, 30.0)
-                .show_progress(true)
-                .indeterminate(indeterminate)
-                .errored(error),
-        );
+        let root: Element<'_, ()> = kit
+            .progress_bar(20.0..=60.0, 30.0)
+            .show_progress(true)
+            .indeterminate(indeterminate)
+            .errored(error)
+            .into();
         let mut ui: Simulator<'_, (), Theme, Renderer> =
             Simulator::with_size(Settings::default(), Size::new(300.0, 30.0), root);
         assert_eq!(ui.find("25%").is_ok(), visible);
@@ -130,7 +134,7 @@ fn rendered_highlights_match_css_source_over_at_startup_and_across_cycles() {
     let theme = *kit.theme();
     for seconds in [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.25, 5.25] {
         let pixels = render(
-            kit.progress_bar(descriptor::ProgressBar::new(0.0..=1.0, 0.0).indeterminate(true)),
+            kit.progress_bar(0.0..=1.0, 0.0).indeterminate(true),
             &theme,
             seconds,
             Size::new(300.0, 6.0),
@@ -174,7 +178,7 @@ fn rendered_highlights_match_css_source_over_at_startup_and_across_cycles() {
 fn vertical_progress_fills_from_the_bottom() {
     let kit = Luminate::new();
     let pixels = render(
-        kit.progress_bar(descriptor::ProgressBar::new(0.0..=100.0, 25.0).vertical()),
+        kit.progress_bar(0.0..=100.0, 25.0).vertical(),
         kit.theme(),
         0.0,
         Size::new(6.0, 100.0),
@@ -193,13 +197,14 @@ fn vertical_progress_fills_from_the_bottom() {
 fn fixed_length_includes_the_percentage_label() {
     let kit = Luminate::new();
     for vertical in [false, true] {
-        let mut descriptor = descriptor::ProgressBar::new(0.0..=100.0, 30.0)
+        let mut bar = kit
+            .progress_bar(0.0..=100.0, 30.0)
             .length(180.0)
             .show_progress(true);
         if vertical {
-            descriptor = descriptor.vertical();
+            bar = bar.vertical();
         }
-        let root: Element<'_, ()> = kit.progress_bar(descriptor);
+        let root: Element<'_, ()> = bar.into();
         let mut ui: Simulator<'_, (), Theme, Renderer> =
             Simulator::with_size(Settings::default(), Size::new(300.0, 300.0), root);
         let label = ui.find("30%").expect("percentage").bounds();

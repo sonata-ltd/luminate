@@ -20,6 +20,7 @@ pub(crate) struct PrefixSummary {
     pub(crate) has_pct: bool,
     pub(crate) node_count: usize,
     pub(crate) max_depth: u16,
+    pub(crate) tree_units_upper: u32,
     pub(crate) operands_hash: u64,
 }
 
@@ -53,6 +54,7 @@ impl PrefixValues {
             has_pct: false,
             node_count: 0,
             max_depth: 0,
+            tree_units_upper: 0,
             operands_hash: 0,
         };
         let summaries = operands
@@ -65,6 +67,9 @@ impl PrefixValues {
                 summary.has_pct |= pct;
                 summary.node_count = summary.node_count.saturating_add(value.node_count());
                 summary.max_depth = summary.max_depth.max(value.depth());
+                summary.tree_units_upper = summary
+                    .tree_units_upper
+                    .saturating_add(value.tree_units_upper());
                 summary.operands_hash = mix_u64(summary.operands_hash, value.struct_hash());
                 summary
             })
@@ -526,6 +531,48 @@ impl<'a> Moving<'a> {
                 }
                 mean.plan(state.operand(operand_idx), leaves, out, visited);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_summary_tree_units_upper_matches_naive_fold() {
+        let a = LengthPercentage::px(10.0);
+        let b = LengthPercentage::min([
+            LengthPercentage::px(4.0),
+            LengthPercentage::fraction(0.2),
+            LengthPercentage::px(8.0) + LengthPercentage::fraction(0.1),
+            LengthPercentage::px(12.0),
+        ]);
+        let c = LengthPercentage::clamp(
+            LengthPercentage::px(0.0),
+            LengthPercentage::max([LengthPercentage::px(5.0), LengthPercentage::fraction(0.5)]),
+            LengthPercentage::fraction(0.9),
+        );
+        let d = LengthPercentage::fraction(0.75);
+        let operands = vec![a, b, c, d];
+
+        let bound = PrefixValues::bound(operands.clone());
+        let snapshot = PrefixValues::snapshot(operands.clone());
+
+        for i in 0..operands.len() {
+            let naive_sum: u32 = operands[..=i]
+                .iter()
+                .fold(0_u32, |acc, v| acc.saturating_add(v.tree_units_upper()));
+            assert_eq!(bound.summary(i).unwrap().tree_units_upper, naive_sum);
+            assert_eq!(snapshot.summary(i).unwrap().tree_units_upper, naive_sum);
+
+            // Bound prefix counts as 1 unit (shared tracks); unbound snapshot
+            // counts `1 + sum(operands[..=i])`.
+            assert_eq!(bound.maximum(i).tree_units_upper(), 1);
+            assert_eq!(
+                snapshot.maximum(i).tree_units_upper(),
+                1_u32.saturating_add(naive_sum)
+            );
         }
     }
 }

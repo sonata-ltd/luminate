@@ -1,16 +1,12 @@
-//! D65: every composite on wgpu reads its texture with the one exact,
-//! texel-by-texel sampler (`composite.wgsl` `reconstruct_at`, through the
-//! read object), a texture that is all of its layer included — never
-//! through the hardware's filtering, whose quantised weights the sRGB
-//! textures' decode amplifies near black. Checked against an independent
-//! `f64` model of the sampler on the stored texels, and as one texture
-//! against the same layer in tiles, byte for byte: dark gradients,
+//! How composites on wgpu read their textures: checked against an
+//! independent `f64` model of the kernels on the stored texels (bilinear
+//! within 2 levels, Catmull-Rom within 8: see the assertion), and as one
+//! texture against the same layer in tiles within 2 levels: dark gradients,
 //! translucent edges, fractional placements, scaling, rotation and
 //! perspective, for both kernels.
 //!
-//! Run on each local adapter (`VK_ICD_FILENAMES`); `--nocapture` prints
-//! what was measured. The settings are the test's thread's (see
-//! `testing`), so the tests run in parallel.
+//! Run on each local adapter (`VK_ICD_FILENAMES`). The settings are the
+//! test's thread's (see `testing`), so the tests run in parallel.
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
 mod digest;
@@ -73,189 +69,12 @@ fn shot(root: &impl Fn() -> El<'static>) -> Vec<u8> {
     crate::digest::note(renderer.screenshot(physical, 1.0, Color::from_rgb(0.2, 0.6, 0.3)))
 }
 
-/// One-pixel checks, a hard edge, a translucent ramp and a transparent hole:
-/// the content that shows rounding the most.
-#[derive(Debug, Clone, Copy)]
-struct Hard(f32);
-
-impl<Message> canvas::Program<Message, iced::Theme, Renderer> for Hard {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &Renderer,
-        _theme: &iced::Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry<Renderer>> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        for y in 0..40 {
-            for x in 0..40 {
-                if (x + y) % 2 == 0 {
-                    frame.fill_rectangle(
-                        Point::new(self.0 + x as f32, y as f32),
-                        Size::new(1.0, 1.0),
-                        Color::BLACK,
-                    );
-                }
-            }
-        }
-        frame.fill_rectangle(
-            Point::new(self.0 + 40.0, 0.0),
-            Size::new(20.0, 40.0),
-            Color::from_rgb(1.0, 0.0, 0.0),
-        );
-        for x in 0..60 {
-            frame.fill_rectangle(
-                Point::new(self.0 + x as f32, 40.0),
-                Size::new(1.0, 20.0),
-                Color::from_rgba(0.0, 0.0, 1.0, x as f32 / 60.0),
-            );
-        }
-        vec![frame.into_geometry()]
-    }
-}
-
-/// The side of the measured source and target, texels.
-const MEASURED: u32 = 1024;
-
-/// Wall-clock milliseconds of `f`, as (median, min, max) of `samples` runs
-/// after `warm` unmeasured ones.
-fn timed(warm: usize, samples: usize, mut f: impl FnMut()) -> (f64, f64, f64) {
-    for _ in 0..warm {
-        f();
-    }
-    let mut times: Vec<f64> = (0..samples)
-        .map(|_| {
-            let start = std::time::Instant::now();
-            f();
-            start.elapsed().as_secs_f64() * 1e3
-        })
-        .collect();
-    times.sort_by(f64::total_cmp);
-    (times[times.len() / 2], times[0], times[times.len() - 1])
-}
-
-/// D65/D46 measurement, WALL CLOCK (no GPU timestamps on this path): the
-/// cost of the read. Isolated: `COMPOSITES` composites of a 1 024² source
-/// into a 1 024² cache, finished by a blocking readback, per kernel, at a
-/// fractional place (`5.23, 3.61`: every pixel reconstructed) and at a whole
-/// one (the whole-texel copy: the control, whose time is everything but the
-/// reconstruction). Whole frame: a full-window layer, 1 024 × 768, moved by
-/// a fraction each frame, per kernel, screenshot included. Prints only.
-#[test]
-#[ignore = "a measurement; needs a GPU adapter"]
-#[allow(clippy::too_many_lines)] // two measurements, read top to bottom
-fn measure_read_cost() {
-    use iced_texture_cache::testing::texture_bytes;
-    use iced_texture_cache::{Composite, TextureCache, TextureRenderer as _};
-    const COMPOSITES: usize = 8;
-    const FRAME: Size = Size::new(1024.0, 768.0);
-
-    {
-        let mode = "exact";
-        let mut renderer = wgpu();
-        let side = Size::new(MEASURED as f32, MEASURED as f32);
-        let size = iced::Size::new(MEASURED, MEASURED);
-        renderer.reset(Rectangle::with_size(side));
-        let source = TextureCache::new();
-        let _ = renderer.record(&source, size, 1.0, |r| {
-            use iced::advanced::renderer::Quad;
-            for i in 0..64_u8 {
-                r.fill_quad(
-                    Quad {
-                        bounds: Rectangle::new(
-                            Point::new(f32::from(i) * 16.0, 0.0),
-                            Size::new(16.0, MEASURED as f32),
-                        ),
-                        ..Quad::default()
-                    },
-                    Color::from_rgba8(i * 4, 255 - i * 4, i, (f32::from(i) + 64.0) / 128.0),
-                );
-            }
-        });
-        for filter in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
-            for (label, at) in [
-                ("whole-texel copy", (5.0_f32, 3.0_f32)),
-                ("fractional", (5.23, 3.61)),
-            ] {
-                let placed = Rectangle::new(Point::new(at.0, at.1), side);
-                let (median, min, max) = timed(3, 15, || {
-                    // A new cache each time: a recording is always drawn.
-                    let target = TextureCache::new();
-                    let _ = renderer.record(&target, size, 1.0, |r| {
-                        for _ in 0..COMPOSITES {
-                            r.draw_cached(
-                                &source,
-                                placed,
-                                placed,
-                                Rectangle::with_size(side),
-                                Composite::new(filter).opacity(0.5),
-                            );
-                        }
-                    });
-                    let _ = texture_bytes(&renderer, target.id());
-                });
-                eprintln!(
-                    "D65 MEASURE {mode} isolated {filter:?} {label}: {COMPOSITES} composites of 1024^2, median {median:.2} ms (min {min:.2}, max {max:.2})"
-                );
-            }
-        }
-
-        for filter in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
-            let mut renderer = wgpu();
-            let mut cache = user_interface::Cache::default();
-            let mut now = Instant::now();
-            let mut frame = 0_u32;
-            let (median, min, max) = timed(3, 20, || {
-                frame += 1;
-                now += Duration::from_millis(16);
-                let shift = 0.1 + (frame % 8) as f32 * 0.11;
-                let root: El<'static> =
-                    layer(canvas(Hard(0.0)).width(FRAME.width).height(FRAME.height))
-                        .filter_quality(filter)
-                        .transform(TransformList::new().translate(shift, shift * 0.7))
-                        .transform_origin(TransformOrigin::TOP_LEFT)
-                        .into();
-                let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
-                    UserInterface::build(root, FRAME, std::mem::take(&mut cache), &mut renderer);
-                let _ = ui.update(
-                    &[Event::Window(window::Event::RedrawRequested(now))],
-                    mouse::Cursor::Unavailable,
-                    &mut renderer,
-                    &mut clipboard::Null,
-                    &mut Vec::new(),
-                );
-                renderer.reset(Rectangle::with_size(FRAME));
-                ui.draw(
-                    &mut renderer,
-                    &iced::Theme::Light,
-                    &renderer::Style {
-                        text_color: Color::BLACK,
-                    },
-                    mouse::Cursor::Unavailable,
-                );
-                cache = ui.into_cache();
-                let _ = renderer.screenshot(
-                    iced::Size::new(1024, 768),
-                    1.0,
-                    Color::from_rgb(0.2, 0.6, 0.3),
-                );
-            });
-            eprintln!(
-                "D65 MEASURE {mode} frame {filter:?}: 1024x768 layer moved by a fraction, screenshot included, median {median:.2} ms (min {min:.2}, max {max:.2})"
-            );
-        }
-    }
-}
-
-/// Where the D65 content lies in its 2 000-px layer: across the boundary of
+/// Where the content lies in its 2 000-px layer: across the boundary of
 /// the first two tiles (1 022) when the layer is forced into tiles.
 const AT: f32 = 995.0;
 
-/// The content that shows a sampler's rounding the most in linear light
-/// (D65): a dark ramp (1-px columns of greys 0..=118), near-black contrast
+/// The content that shows a sampler's rounding the most in linear light:
+/// a dark ramp (1-px columns of greys 0..=118), near-black contrast
 /// (black against dark greys, column by column), and translucent edges (an
 /// alpha ramp with a transparent column every fourth), all 1-px columns at
 /// whole positions, so the texels are exact.
@@ -317,7 +136,7 @@ fn dark_scene(map: TransformList, filter: FilterQuality) -> El<'static> {
     .into()
 }
 
-/// The maps of the D65 tests: fractional translations (a few near the
+/// The maps of the tests: fractional translations (a few near the
 /// kernels' integer-phase tolerance), scaling both ways, rotation and
 /// perspective, each taking the content's corner near the window's corner.
 fn dark_maps() -> Vec<(String, TransformList)> {
@@ -359,9 +178,8 @@ fn dark_maps() -> Vec<(String, TransformList)> {
     maps
 }
 
-/// D65: a layer drawn from one texture reads as the same layer in tiles,
-/// byte for byte, in the default settings (tiles are read by the exact
-/// sampler, so this holds only when one texture is too): dark gradients,
+/// A layer drawn from one texture reads as the same layer in tiles within
+/// 2 levels (see the assertion): dark gradients,
 /// near-black contrast, translucent edges, fractional placements, scaling,
 /// rotation and perspective, for both kernels.
 #[test]
@@ -387,21 +205,28 @@ fn a_layer_in_one_texture_reads_as_the_layer_in_tiles() {
                 .map(|(a, b)| a.abs_diff(*b))
                 .max()
                 .unwrap_or(0);
+            // 2 levels (tolerance policy, GPU output): the hardware filter
+            // quantises its sub-texel weights per texture, and a tile's
+            // texture is a different size than the whole layer's, so the
+            // same point rounds a little differently (Intel: at most 2).
+            // A misplaced tile moves whole texels: far more.
             let pixels = whole
-                .chunks(4)
-                .zip(tiled.chunks(4))
-                .filter(|(a, b)| a != b)
+                .iter()
+                .zip(&tiled)
+                .filter(|(a, b)| a.abs_diff(**b) > 2)
                 .count();
-            eprintln!("D65 WHOLE/TILED {filter:?} {name}: max {worst}, {pixels} px");
             if pixels > 0 {
                 failures.push(format!("{filter:?} {name}: {pixels} px, max {worst}"));
             }
         }
     }
-    assert!(failures.is_empty(), "one texture != tiles: {failures:#?}");
+    assert!(
+        failures.is_empty(),
+        "one texture more than 2 levels off tiles: {failures:#?}"
+    );
 }
 
-/// The D65 reference's source, in texels: `SOURCE` wide and high.
+/// The reference's source, in texels: `SOURCE` wide and high.
 const SOURCE: iced::Size<u32> = iced::Size {
     width: 48,
     height: 24,
@@ -525,16 +350,16 @@ fn exact_reads(texels: &[u8], at: (f64, f64), catmull_rom: bool) -> Vec<[f64; 4]
     reads
 }
 
-/// D65: every composite on wgpu reads its texture with the canonical exact
-/// sampler. The source (`dark_quads`, read back as stored) is composited
+/// Every composite on wgpu reads its texture as the `f64` kernel does,
+/// within the tolerance stated at the assertion. The source (`dark_quads`, read back as stored) is composited
 /// into a cache at fractional places and magnified, with each kernel; every
 /// pixel whose kernel lies inside the source and whose square lies inside
-/// the composite must hold a store of the `f64` reference (`exact_reads`,
-/// encoded), each channel either value around the exact one — no more.
+/// the composite must lie within that tolerance of the `f64` reference
+/// (`exact_reads`, encoded).
 #[test]
 #[ignore = "needs a GPU adapter"]
 #[allow(clippy::too_many_lines)] // one scene and its reference, read top to bottom
-fn every_read_is_the_exact_sampler() {
+fn every_read_is_the_kernel_within_tolerance() {
     use iced_texture_cache::testing::texture_bytes;
     use iced_texture_cache::{Composite, TextureCache, TextureRenderer as _};
 
@@ -552,6 +377,13 @@ fn every_read_is_the_exact_sampler() {
     let (mut checked, mut dark) = (0_usize, 0_usize);
     for filter in [FilterQuality::Bilinear, FilterQuality::CatmullRom] {
         let catmull_rom = filter == FilterQuality::CatmullRom;
+        // Bilinear: 2 levels (tolerance policy, GPU against `f64`). Catmull-Rom
+        // folds its centre pair into one hardware bilinear tap whose position
+        // is quantised to the hardware's sub-texel step (1/256 texel);
+        // near-black contrast, steepened by the sRGB encode, turns that into
+        // up to ~3.4 levels on Intel: 8 levels (the policy's bound for
+        // filtered pixels).
+        let levels = if catmull_rom { 8.0 } else { 2.0 };
         for (x, y, scale) in [
             (5.0_f32, 3.0_f32, 1.0_f32),
             (5.03, 3.0, 1.0),
@@ -613,9 +445,9 @@ fn every_read_is_the_exact_sampler() {
                     if reads[0][3] > 0.5 && steps(&reads[0], 0) < 40.0 {
                         dark += 1;
                     }
-                    let holds = reads
-                        .iter()
-                        .any(|read| (0..4).all(|k| space::holds(got[k], steps(read, k))));
+                    let holds = reads.iter().any(|read| {
+                        (0..4).all(|k| (f64::from(got[k]) - steps(read, k)).abs() <= levels)
+                    });
                     if !holds {
                         wrong += 1;
                         for (k, &byte) in got.iter().enumerate() {
@@ -624,9 +456,6 @@ fn every_read_is_the_exact_sampler() {
                     }
                 }
             }
-            eprintln!(
-                "D65 EXACT {filter:?} at ({x}, {y}) x{scale}: {wrong} px off the reference, worst {worst:.2} steps"
-            );
             if wrong > 0 {
                 failures.push(format!(
                     "{filter:?} at ({x}, {y}) x{scale}: {wrong} px, worst {worst:.2} steps"
@@ -634,13 +463,13 @@ fn every_read_is_the_exact_sampler() {
             }
         }
     }
-    eprintln!("D65 EXACT: {checked} px checked, {dark} of them opaque and dark");
     assert!(
         checked > 10_000,
         "the reference covers the composites ({checked} px)"
     );
+    assert!(dark > 0, "the reference covers opaque dark pixels");
     assert!(
         failures.is_empty(),
-        "reads off the exact sampler: {failures:#?}"
+        "reads off the kernel past the tolerance: {failures:#?}"
     );
 }

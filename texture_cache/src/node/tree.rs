@@ -24,6 +24,162 @@ use super::{
 /// it filtered, and the stamp both are of.
 pub(super) type FilteredChunk = (TextureCache, TextureCache, Option<u64>);
 
+/// Counts every change to what a group surface's evidence holds
+/// ([`SurfaceEvidence`]): a node's picture, members, attachment, own
+/// texture handle, tiles and versions, and a texture's generation, record
+/// count or pending invalidation. While it holds still nothing a surface
+/// was built from can have changed, and the surface skips its subtree walk.
+static SCENE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The one bump site of [`SCENE_EPOCH`]: every path that changes what the
+/// evidence holds calls it (through [`Tracked`]).
+pub(crate) fn scene_changed() {
+    if QUIET.with(Cell::get) > 0 {
+        return;
+    }
+    let _ = SCENE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+thread_local! {
+    /// Above zero inside [`quietly`].
+    static QUIET: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Runs `f`, whose changes to textures no surface's evidence can hold (a
+/// private copy made and recorded inside it), without moving the epoch.
+/// Only for code that touches nothing else: a node or another texture
+/// changed inside would be missed (tests catch it: the evidence is still
+/// walked and compared in debug builds).
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn quietly<R>(f: impl FnOnce() -> R) -> R {
+    struct Loud;
+    impl Drop for Loud {
+        fn drop(&mut self) {
+            QUIET.with(|quiet| quiet.set(quiet.get() - 1));
+        }
+    }
+    QUIET.with(|quiet| quiet.set(quiet.get() + 1));
+    let _loud = Loud;
+    f()
+}
+
+/// The current [`SCENE_EPOCH`].
+pub(crate) fn scene_epoch() -> u64 {
+    SCENE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// A surface's [`SurfaceEvidence`], with the scene epoch it was taken at
+/// when that is known. Any other write (`borrow_mut`) forgets the epoch,
+/// so only evidence taken through [`Self::set_at`] skips a walk.
+#[derive(Debug, Default)]
+pub(crate) struct HeldEvidence {
+    held: RefCell<Option<SurfaceEvidence>>,
+    epoch: Cell<Option<u64>>,
+}
+
+impl HeldEvidence {
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, Option<SurfaceEvidence>> {
+        self.held.borrow()
+    }
+
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, Option<SurfaceEvidence>> {
+        self.epoch.set(None);
+        self.held.borrow_mut()
+    }
+
+    /// Holds `evidence`, taken when the scene epoch was `epoch`.
+    pub(crate) fn set_at(&self, evidence: SurfaceEvidence, epoch: u64) {
+        *self.held.borrow_mut() = Some(evidence);
+        self.epoch.set(Some(epoch));
+    }
+
+    /// Whether the evidence held was taken at scene epoch `epoch`.
+    pub(crate) fn taken_at(&self, epoch: u64) -> bool {
+        self.epoch.get() == Some(epoch) && self.held.borrow().is_some()
+    }
+
+    /// Marks the evidence held, found equal to the scene's at `epoch`, as
+    /// taken then.
+    pub(crate) fn confirm_at(&self, epoch: u64) {
+        self.epoch.set(Some(epoch));
+    }
+}
+
+/// A node field a surface's evidence holds: written only through
+/// [`scene_changed`], so no write is missed.
+#[derive(Debug, Default)]
+pub(crate) struct Tracked<C>(C);
+
+impl<T: Copy + PartialEq> Tracked<Cell<T>> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(Cell::new(value))
+    }
+
+    pub(crate) fn get(&self) -> T {
+        self.0.get()
+    }
+
+    /// Sets it; a change bumps the epoch, the same value does not.
+    pub(crate) fn set(&self, value: T) {
+        if self.0.replace(value) != value {
+            scene_changed();
+        }
+    }
+
+    /// Sets it, returning the old value; a change bumps the epoch.
+    pub(crate) fn replace(&self, value: T) -> T {
+        let old = self.0.replace(value);
+        if old != value {
+            scene_changed();
+        }
+        old
+    }
+}
+
+impl<T> Tracked<RefCell<T>> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(RefCell::new(value))
+    }
+
+    pub(crate) fn borrow(&self) -> std::cell::Ref<'_, T> {
+        self.0.borrow()
+    }
+
+    /// A mutable borrow: counted as a change whether or not it writes.
+    pub(crate) fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
+        scene_changed();
+        self.0.borrow_mut()
+    }
+
+    /// Replaces it, counted as a change unless `same` says the new value
+    /// holds what the old one did.
+    pub(crate) fn set_unless(&self, value: T, same: impl FnOnce(&T, &T) -> bool) {
+        let mut held = self.0.borrow_mut();
+        if !same(&held, &value) {
+            scene_changed();
+        }
+        *held = value;
+    }
+
+    /// Unique access (a node being dropped): nothing else can read it.
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+}
+
+impl Tracked<PictureCell> {
+    pub(crate) fn get(&self) -> Option<Picture> {
+        self.0.get()
+    }
+
+    /// Sets it; a change bumps the epoch, the same picture does not.
+    pub(crate) fn set(&self, picture: Option<Picture>) {
+        if self.0.get() != picture {
+            scene_changed();
+            self.0.set(picture);
+        }
+    }
+}
 /// Group-surface cache state owned by a [`Node`].
 #[derive(Debug)]
 pub(crate) struct SurfaceState {
@@ -31,14 +187,15 @@ pub(crate) struct SurfaceState {
     /// read through [`Node::surface`], and let go when a frame passes
     /// without it (see [`Node::release_unused`]).
     pub(super) surface: RefCell<TextureCache>,
-    /// The sum of versions its surface was last built from.
+    /// The folded versions its surface was last built from: a quick hint
+    /// that it is stale. `evidence` decides that it is not.
     pub(crate) built: Cell<u64>,
-    pub(super) evidence: RefCell<Option<SurfaceEvidence>>,
+    pub(super) evidence: HeldEvidence,
     /// The part of the layer its surface holds: all of it, or of a layer
     /// too large for one texture the part that was visible.
     pub(crate) region: Cell<Rectangle>,
     /// The placement its surface was last built under, hashed, when that
-    /// placement decides what it holds (`placed_stamp`, D44 P2).
+    /// placement decides what it holds (`placed_stamp`).
     pub(super) placed: Cell<u64>,
     /// Its group surface in tiles, for a tiled layer drawn as one group: by
     /// key, with the stamp each was recorded from (see [`surface_stamp`]).
@@ -62,7 +219,7 @@ impl Default for SurfaceState {
         Self {
             surface: RefCell::new(TextureCache::new()),
             built: Cell::new(u64::MAX),
-            evidence: RefCell::new(None),
+            evidence: HeldEvidence::default(),
             region: Cell::new(Rectangle::default()),
             placed: Cell::new(0),
             tiles: RefCell::new(HashMap::new()),
@@ -105,7 +262,7 @@ impl Default for FilterCacheState {
 #[derive(Debug)]
 pub(crate) struct TileState {
     /// Its tiles, by key, with the content version each was recorded from.
-    pub(crate) tiles: RefCell<HashMap<TileKey, TileEntry>>,
+    pub(crate) tiles: Tracked<RefCell<HashMap<TileKey, TileEntry>>>,
     /// The reduction pyramid of a tiled layer's content, kept between frames:
     /// see [`Area`].
     pub(crate) areas: RefCell<HashMap<AreaKey, Area>>,
@@ -116,7 +273,7 @@ pub(crate) struct TileState {
     /// The tiles the latest plan wants, and that plan.
     pub(crate) wanted: RefCell<(u64, Vec<Tile>)>,
     /// Bumped when the content changes: every tile is recorded again.
-    pub(crate) version: Cell<u64>,
+    pub(crate) version: Tracked<Cell<u64>>,
     /// Whether a wanted tile is missing or stale.
     pub(crate) needs_tiles: Cell<bool>,
     /// The latest plan (`PLAN`) that drew its own plane minified past
@@ -134,12 +291,12 @@ pub(crate) struct TileState {
 impl Default for TileState {
     fn default() -> Self {
         Self {
-            tiles: RefCell::new(HashMap::new()),
+            tiles: Tracked::<RefCell<_>>::new(HashMap::new()),
             areas: RefCell::new(HashMap::new()),
             pyramid_bytes: Cell::new(0),
             pyramid_textures: Cell::new(0),
             wanted: RefCell::new((u64::MAX, Vec::new())),
-            version: Cell::new(0),
+            version: Tracked::<Cell<u64>>::new(0),
             needs_tiles: Cell::new(false),
             past_exact: Cell::new(0),
             released: Cell::new(false),
@@ -155,10 +312,10 @@ pub(crate) struct GlassReaderState {
     /// form of this pane. Pixels and source placement are published as one
     /// token for retained/capture reads.
     pub(super) publication: RefCell<Option<crate::glass_graph::GlassPublication>>,
-    /// For a backdrop filter over a named source read as its snapshot (D8,
-    /// D11): which snapshot it reads (`Reader`, `Snapshot`, D19).
+    /// For a backdrop filter over a named source read as its snapshot (feedback or
+    /// cross-scene): which snapshot it reads (`Reader`, `Snapshot`).
     pub(super) backdrop_history: RefCell<Option<Reader>>,
-    /// Per-reader binding for the shared D19/D20 named-source resolver.
+    /// Per-reader binding for the shared named-source resolver.
     pub(super) source_read: RefCell<ReadInstance>,
     /// Direct widget readers declared in this node's current layout.
     /// The source ID does not retain pixels or publication interest.
@@ -216,6 +373,11 @@ pub(crate) struct DiscoveryState {
     /// Whether what is in view left what its last culled passes covered: its
     /// content is drawn again (its list captured again) next.
     pub(crate) uncovered: Cell<bool>,
+    /// The pass that is finding its members now (`members_drawn_again`),
+    /// unique in the process; `0` before its first.
+    pub(crate) pass: Cell<u64>,
+    /// The pass of the layer around it it last joined in.
+    pub(crate) joined_in: Cell<u64>,
 }
 
 /// Version & member-damage state owned by a [`Node`].
@@ -226,8 +388,8 @@ pub(crate) struct DamageState {
     pub(crate) version: Cell<u64>,
     /// Bumped as `version` is, except when only where or how its picture is
     /// composited changed (`Picture::composite`): what its own content, and
-    /// a filter of it, depend on (D102, `content_version`).
-    pub(super) content_version: Cell<u64>,
+    /// a filter of it, depend on (`content_version`).
+    pub(super) content_version: Tracked<Cell<u64>>,
     /// Per member (by [`NodeId`]), what its group last accounted for it: see
     /// [`MemberState`] and `member_damage`.
     pub(crate) member_states: RefCell<HashMap<NodeId, MemberState>>,
@@ -246,7 +408,7 @@ pub(crate) struct DamageState {
 pub(crate) struct LifecycleState {
     /// The store of the renderer that last drew or updated this layer
     /// (`SnapshotStore::id`; 0: none yet): the only renderer whose sources
-    /// its reads resolve (D21 review Q10, Q7: never another's by order).
+    /// its reads resolve (never another renderer's, whatever the order).
     pub(super) drawn_by: Cell<usize>,
     /// The frame it last let go of what it no longer uses in (see
     /// [`Node::release_unused`]), and whether its prefiltered levels were
@@ -265,7 +427,7 @@ pub(crate) struct LifecycleState {
     /// morph's crop.
     pub(crate) clips: [RefCell<Option<ClipPolygon>>; 2],
     /// How its own plane is drawn.
-    pub(crate) strategy: Cell<Strategy>,
+    pub(crate) strategy: Tracked<Cell<Strategy>>,
     /// A translation the widget holding the layer carries it by, retained
     /// here rather than drawn through the renderer: a content stack's slide.
     /// It moves the picture, never the layer's hit testing (the holder maps
@@ -277,7 +439,7 @@ pub(crate) struct LifecycleState {
     pub(crate) list: RefCell<Option<crate::DisplayList>>,
     /// Bumped when the list is captured again: tiles older than it are
     /// recorded again.
-    pub(crate) list_version: Cell<u64>,
+    pub(crate) list_version: Tracked<Cell<u64>>,
     /// The list version its texture was last recorded from (`record_list`).
     pub(crate) list_recorded: Cell<Option<u64>>,
 }
@@ -288,13 +450,13 @@ pub(crate) struct Node {
     /// Monotonic, never-reused identity of this node (also its 3D context scope).
     pub(crate) id: NodeId,
     /// The texture of its own plane.
-    pub(crate) own: RefCell<TextureCache>,
+    pub(crate) own: Tracked<RefCell<TextureCache>>,
     /// Its picture, as last written.
-    pub(crate) picture: PictureCell,
+    pub(crate) picture: Tracked<PictureCell>,
     /// Its picture, version and content version as they stood when a frame
     /// first wrote its picture, with that frame (`set_picture`): the layer
     /// as the frame before left it, its textures' picture, which a feedback
-    /// capture at the boundary draws (`as_last_drawn`, D8), as the frame's
+    /// capture at the boundary draws (`as_last_drawn`), as the frame's
     /// own pictures are written (by `update`) before the boundary.
     pub(super) before: RefCell<Option<Before>>,
     /// Its picture as its widget would draw it now, worked out when it was
@@ -304,16 +466,16 @@ pub(crate) struct Node {
     /// drawn is then as current), or when it could not be said.
     pub(crate) walked: PictureCell,
     /// Where it lies in its parent's content.
-    pub(crate) attachment: Cell<Attachment>,
+    pub(crate) attachment: Tracked<Cell<Attachment>>,
     /// Its members, in paint order, as its content was last drawn.
-    pub(crate) members: RefCell<Vec<Rc<Node>>>,
+    pub(crate) members: Tracked<RefCell<Vec<Rc<Node>>>>,
     /// Its members as its content was last drawn, kept when something other
     /// than a draw of its content changed `members` since: a member whose
     /// widget state iced dropped (`State`'s drop: a widget removed, or each
     /// later sibling of a `Stack` whose child was removed, as iced matches
     /// state by position), before the next frame's boundary. That boundary
-    /// takes the source as the frame before completed it (D19), members
-    /// included (`as_last_drawn`, D26); the next draw of its content clears
+    /// takes the source as the frame before completed it, members
+    /// included (`as_last_drawn`); the next draw of its content clears
     /// it (`Node::members_drawn_again`). `None` while `members` are as drawn.
     pub(super) members_drawn: RefCell<Option<Vec<Rc<Node>>>>,
     /// The layer whose member it is.
@@ -365,15 +527,30 @@ impl Drop for Node {
 }
 
 impl Node {
+    /// Holds `own` as its own texture: a change of the scene only when it
+    /// differs from the handle held in what a surface's evidence reads.
+    pub(crate) fn set_own(&self, own: &TextureCache) {
+        let key = |cache: &TextureCache| {
+            (
+                cache.id(),
+                cache.generation(),
+                cache.record_count(),
+                cache.is_invalidated(),
+            )
+        };
+        self.own
+            .set_unless(own.clone(), |held, new| key(held) == key(new));
+    }
+
     pub(crate) fn new(own: TextureCache) -> Rc<Self> {
         Rc::new(Self {
             id: NodeId::fresh(),
-            own: RefCell::new(own),
-            picture: PictureCell::default(),
+            own: Tracked::<RefCell<_>>::new(own),
+            picture: Tracked::default(),
             before: RefCell::new(None),
             walked: PictureCell::default(),
-            attachment: Cell::new(Attachment::default()),
-            members: RefCell::new(Vec::new()),
+            attachment: Tracked::<Cell<Attachment>>::new(Attachment::default()),
+            members: Tracked::<RefCell<_>>::new(Vec::new()),
             members_drawn: RefCell::new(None),
             parent: RefCell::new(Weak::new()),
             pending: Cell::new(false),
@@ -443,24 +620,29 @@ impl Node {
             (Some(mine), Some(regions)) if mine.len() + regions.len() <= 64 => mine.extend(regions),
             _ => *entry = None,
         }
+        // Only a surface drawn in tiles takes what was told
+        // (`member_damage`); for any other the map would hold an entry for
+        // every member that ever changed. Members that left are let go of
+        // whenever it holds more than twice the members it has (amortised).
+        let members = self.members.borrow();
+        if told.len() > 2 * members.len() + 8 {
+            let kept: std::collections::HashSet<NodeId> = members
+                .iter()
+                .map(|member| member.id)
+                .chain(std::iter::once(member.id))
+                .collect();
+            told.retain(|id, _| kept.contains(id));
+        }
     }
 
     /// Bumps the version (and the content version).
     pub(crate) fn changed(&self) {
-        self.damage_state.version.set(
-            self.damage_state
-                .version
-                .get()
-                .checked_add(1)
-                .unwrap_or_else(|| panic!("node version space exhausted")),
-        );
-        self.damage_state.content_version.set(
-            self.damage_state
-                .content_version
-                .get()
-                .checked_add(1)
-                .unwrap_or_else(|| panic!("node content version space exhausted")),
-        );
+        self.damage_state
+            .version
+            .set(self.damage_state.version.get().wrapping_add(1));
+        self.damage_state
+            .content_version
+            .set(self.damage_state.content_version.get().wrapping_add(1));
     }
 
     /// Its surface, to draw into or from.
@@ -633,15 +815,11 @@ impl Node {
         if content_differs {
             self.changed();
         } else if differs {
-            // Only where or how it is composited (D102): a surface or a
+            // Only where or how it is composited: a surface or a
             // context built from it is rebuilt, its own content is as it was.
-            self.damage_state.version.set(
-                self.damage_state
-                    .version
-                    .get()
-                    .checked_add(1)
-                    .unwrap_or_else(|| panic!("node version space exhausted")),
-            );
+            self.damage_state
+                .version
+                .set(self.damage_state.version.get().wrapping_add(1));
         }
         // A widget can outlive its backdrop. Deferred runs and this frame's
         // previous picture keep the old slot through their own lifetimes.
@@ -658,7 +836,7 @@ impl Node {
 
     /// Removes `member` from its members outside a draw of its content (its
     /// widget state dropped), keeping the members as last drawn for the next
-    /// boundary (`members_drawn`, D26).
+    /// boundary (`members_drawn`).
     pub(crate) fn remove_member(&self, member: &Rc<Node>) {
         let mut members = self.members.borrow_mut();
         if !members.iter().any(|kept| Rc::ptr_eq(kept, member)) {
@@ -675,11 +853,12 @@ impl Node {
     /// last drawn before are let go of (`members_drawn`).
     pub(crate) fn members_drawn_again(&self) {
         *self.members_drawn.borrow_mut() = None;
+        self.discovery_state.pass.set(super::fresh_generation());
     }
 }
 
 /// Runs `f` with `source` and every layer under it as the frame before
-/// `frame` left them (D8): each layer whose picture `frame` already wrote
+/// `frame` left them: each layer whose picture `frame` already wrote
 /// (`set_picture`; `update` writes it before the boundary) shows the
 /// picture and version it had before, which its textures were recorded
 /// for, and gets the current ones back after. Without it a feedback
@@ -688,7 +867,7 @@ impl Node {
 /// scale read as one at the other (a quarter of it at 1 → 2). The version
 /// goes with the picture, so anything recorded meanwhile is stamped as of
 /// the picture it was drawn from. Each layer's members are those it was
-/// last drawn with too (`members_drawn`, D26): without them, the boundary
+/// last drawn with too (`members_drawn`): without them, the boundary
 /// after a member's removal from a `Stack` took the source with only the
 /// members before it (iced drops the state of every later child).
 pub(super) fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -> T) -> T {
@@ -706,49 +885,23 @@ pub(super) fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -
 
     impl Drop for RestoreLastDrawn {
         fn drop(&mut self) {
-            let panicking = std::thread::panicking();
             for (node, current, earlier) in self.swapped.drain(..).rev() {
                 node.picture.set(current.picture);
                 node.glass_state.publication.replace(current.publication);
-                // A change made meanwhile is kept. Avoid double-panicking if
-                // already unwinding.
-                let meanwhile = if panicking {
-                    node.damage_state.version.get().saturating_sub(earlier.0)
-                } else {
-                    node.damage_state
-                        .version
-                        .get()
-                        .checked_sub(earlier.0)
-                        .expect("a temporarily restored node version decreased")
-                };
-                node.damage_state.version.set(if panicking {
-                    current.version.saturating_add(meanwhile)
-                } else {
-                    current
-                        .version
-                        .checked_add(meanwhile)
-                        .unwrap_or_else(|| panic!("node version space exhausted"))
-                });
-                let meanwhile = if panicking {
-                    node.damage_state
-                        .content_version
-                        .get()
-                        .saturating_sub(earlier.1)
-                } else {
-                    node.damage_state
-                        .content_version
-                        .get()
-                        .checked_sub(earlier.1)
-                        .expect("a temporarily restored node content version decreased")
-                };
-                node.damage_state.content_version.set(if panicking {
-                    current.content_version.saturating_add(meanwhile)
-                } else {
-                    current
-                        .content_version
-                        .checked_add(meanwhile)
-                        .unwrap_or_else(|| panic!("node content version space exhausted"))
-                });
+                // A change made meanwhile is kept. Versions are compared
+                // for equality only, so they wrap.
+                let meanwhile = node.damage_state.version.get().wrapping_sub(earlier.0);
+                node.damage_state
+                    .version
+                    .set(current.version.wrapping_add(meanwhile));
+                let meanwhile = node
+                    .damage_state
+                    .content_version
+                    .get()
+                    .wrapping_sub(earlier.1);
+                node.damage_state
+                    .content_version
+                    .set(current.content_version.wrapping_add(meanwhile));
             }
             for (node, now) in self.listed.drain(..).rev() {
                 *node.members.borrow_mut() = now;
@@ -762,7 +915,7 @@ pub(super) fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -
     };
     let mut stack = vec![Rc::clone(source)];
     while let Some(node) = stack.pop() {
-        // Its members as last drawn (D26): a member whose widget state was
+        // Its members as last drawn: a member whose widget state was
         // dropped since (by iced's diff, before this boundary) is still one.
         if let Some(drawn) = node.members_drawn.borrow().clone() {
             let now = std::mem::replace(&mut *node.members.borrow_mut(), drawn);
@@ -833,7 +986,8 @@ impl Node {
             if top.next < top.members.len() {
                 let child = Rc::clone(&top.members[top.next]);
                 top.next += 1;
-                let child_own = child.own_total_version();
+                // A member replaced by one of equal version folds apart.
+                let child_own = child.own_total_version() ^ child.id.raw().rotate_left(32);
                 let child_members = child.members.borrow().clone();
                 if child_members.is_empty() {
                     top.acc = top.acc.wrapping_add(child_own).wrapping_mul(31);
@@ -857,8 +1011,9 @@ impl Node {
         root_own
     }
 
-    /// The versions of this node and everything below it, summed: what a
-    /// surface or a context built from them depends on.
+    /// The versions of this node and everything below it, folded with each
+    /// member's identity: what a surface or a context built from them
+    /// depends on. A hint only: the exact witness is `SurfaceEvidence`.
     pub(crate) fn total_version(&self) -> u64 {
         let own = self.own_total_version();
         let members = self.members.borrow().clone();
@@ -876,7 +1031,7 @@ impl Node {
     }
 
     /// What a filter of its picture (its own texture, or its group surface)
-    /// depends on (D102): [`Node::total_version`] less the changes of where
+    /// depends on: [`Node::total_version`] less the changes of where
     /// and how it itself is composited — its members' versions whole, as
     /// where each lies in it is its picture. A picture that reads a named
     /// source through its placement (`reads_placed`) depends on where it
@@ -1165,7 +1320,7 @@ pub(super) enum OutputDemand {
     /// viewport and clip (padded by one texel on each side when transformed or
     /// off-grid so rotated or scaled edges do not suffer sub-pixel edge
     /// attenuation at the clip).
-    Rect(iced_animate::filter::chain::TexelRect),
+    Rect(crate::effect::TexelRect),
 }
 
 /// Maps `viewport` (intersected with `composite.clip`) back into the local
@@ -1176,7 +1331,7 @@ pub(super) fn output_demand(
     source_bounds: Rectangle,
     scale: f32,
 ) -> OutputDemand {
-    use iced_animate::filter::chain::TexelRect;
+    use crate::effect::TexelRect;
 
     let visible = match &composite.clip {
         Some(clip) => match viewport.intersection(&clip.bounds()) {
@@ -1468,7 +1623,7 @@ pub(super) fn filtered_covered(
     let scale = picture.geometry.texture_scale;
     let mut out = Damage::None;
     for region in regions {
-        let grown = picture.effects.filter.extent(region, scale);
+        let grown = crate::effect::extent(&picture.effects.filter, region, scale);
         if let Some(shown) = ClipPolygon::mapped_rect(map.flatten(), grown) {
             let bounds = shown.bounds();
             if ![bounds.x, bounds.y, bounds.width, bounds.height]
@@ -1656,6 +1811,75 @@ mod scene_graph_invariants_tests {
         assert_ne!(root.total_version(), v1);
         assert_ne!(root.picture_version(), p1);
         assert_ne!(root.filtered_version(), f1);
+    }
+
+    fn note(store: &SnapshotStore, cache: &TextureCache, node: &Rc<Node>) {
+        with_store_runtime_mut(store, |runtime| {
+            let _ = runtime.layers.insert(
+                cache.id(),
+                TiledSource {
+                    node: Rc::downgrade(node),
+                    node_id: node.id,
+                    to_device: Homography::IDENTITY,
+                    space: None,
+                    frame: 1,
+                    device_scale: 1.0,
+                },
+            );
+        });
+    }
+
+    /// A layer that leaves the tree is forgotten at its store's next
+    /// boundary (kept until then: a reader that first appears in the same
+    /// rebuild takes it as last drawn): a list whose rows come and go keeps
+    /// no noting per row ever drawn (SCENE-2).
+    #[test]
+    fn a_layer_leaving_the_tree_is_forgotten() {
+        let store = SnapshotStore::new();
+        let caches: Vec<TextureCache> = (0..16).map(|_| TextureCache::new()).collect();
+        for cache in &caches {
+            let node = Node::new(cache.clone());
+            note(&store, cache, &node);
+            crate::node::runtime::left_tree(&node);
+        }
+        // Exact: the boundary lets every one of them go.
+        crate::node::runtime::release_closing(store.id());
+        assert_eq!(glass_registrations(store.id()), 0);
+    }
+
+    /// A layer not drawn in surface tiles never takes what its members
+    /// told; members that came, changed and went leave no entry behind
+    /// past a small multiple of the members it has (SCENE-3).
+    #[test]
+    fn what_departed_members_told_is_let_go() {
+        let parent = Node::new(TextureCache::new());
+        let kept = Node::new(TextureCache::new());
+        parent.members.borrow_mut().push(Rc::clone(&kept));
+        for _ in 0..1000 {
+            let passing = Node::new(TextureCache::new());
+            parent.tell(
+                &passing,
+                Some(vec![Rectangle::new(Point::ORIGIN, Size::UNIT)]),
+            );
+            parent.tell(&kept, None);
+        }
+        let told = parent.damage_state.member_told.borrow();
+        assert!(told.len() <= 2 + 8 + 1, "{} entries", told.len());
+        assert!(told.contains_key(&kept.id));
+    }
+
+    /// A noting whose node was dropped without leaving through `left_tree`
+    /// goes at the next boundary.
+    #[test]
+    fn a_dead_noting_goes_at_the_boundary() {
+        let store = SnapshotStore::new();
+        let cache = TextureCache::new();
+        let node = Node::new(cache.clone());
+        note(&store, &cache, &node);
+        drop(node);
+        assert_eq!(glass_registrations(store.id()), 1);
+        crate::node::runtime::release_closing(store.id());
+        assert_eq!(glass_registrations(store.id()), 0);
     }
 
     #[test]

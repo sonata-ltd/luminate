@@ -136,12 +136,12 @@ impl GpuRecording for iced_wgpu::Renderer {
 
 thread_local! {
     /// Quads drawn or kept with `snap` off while iced's `crisp` feature
-    /// snaps quads (D30): a widget drawing as moving, or by what it drew
+    /// snaps quads: a widget drawing as moving, or by what it drew
     /// before (`iced_animate`'s `Shape` on its first draw). A layer counts
     /// them across a pass over its content (`Layer::settle`).
     pub(crate) static UNSNAPPED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Quads drawn or kept, snapped or not: whether a pass drew any at all
-    /// (`Layer::settle`, D32), as one with its primitives dropped does not.
+    /// (`Layer::settle`), as one with its primitives dropped does not.
     pub(crate) static QUADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -153,26 +153,6 @@ pub enum Backend {
     Wgpu,
     /// Software rendering through `iced_tiny_skia`.
     TinySkia,
-}
-
-impl Backend {
-    /// The intermediate buffer precision this backend uses for CSS filter
-    /// chains: [`IntermediatePrecision::Float16`](iced_animate::filter::IntermediatePrecision::Float16)
-    /// (`Rgba16Float` / `R16Float`) on [`Backend::Wgpu`], and
-    /// [`IntermediatePrecision::Float32`](iced_animate::filter::IntermediatePrecision::Float32)
-    /// on [`Backend::TinySkia`].
-    ///
-    /// Pass the result to
-    /// [`Plan::error_bound_for`](iced_animate::filter::Plan::error_bound_for)
-    /// or [`Plan::meets_budget_for`](iced_animate::filter::Plan::meets_budget_for)
-    /// for the accuracy guarantee on this backend.
-    #[must_use]
-    pub const fn filter_precision(self) -> iced_animate::filter::IntermediatePrecision {
-        match self {
-            Self::Wgpu => iced_animate::filter::IntermediatePrecision::Float16,
-            Self::TinySkia => iced_animate::filter::IntermediatePrecision::Float32,
-        }
-    }
 }
 
 impl fmt::Display for Backend {
@@ -274,7 +254,7 @@ impl TextureRenderer for Renderer {
             return Record::Uncacheable;
         }
         // A texture the open run reads, recorded again: the run is stored
-        // first (D93; see the halves).
+        // first (see the halves).
         let reads = match self {
             Self::Primary(renderer) => {
                 renderer.core.run.reads(cache.id()) || renderer.core.run.stale()
@@ -682,20 +662,6 @@ impl TextureRenderer for Renderer {
 
 #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
 impl crate::record::InternalRenderer for Renderer {
-    fn begin_authored_root(&mut self, scope: crate::TextureCacheId) -> bool {
-        match self {
-            Self::Primary(renderer) => renderer.begin_authored_root(scope),
-            Self::Secondary(renderer) => renderer.begin_authored_root(scope),
-        }
-    }
-
-    fn end_authored_root(&mut self) {
-        match self {
-            Self::Primary(renderer) => renderer.end_authored_root(),
-            Self::Secondary(renderer) => renderer.end_authored_root(),
-        }
-    }
-
     fn draw_frosted_in_viewport(
         &mut self,
         source: &TextureCache,
@@ -1211,7 +1177,7 @@ pub(crate) fn write_texture_bytes(
     renderer.store.write_texture_bytes(cache.id(), bytes)
 }
 
-/// See `testing::times_passes` (D46).
+/// See `testing::times_passes`.
 #[cfg(all(feature = "wgpu", any(test, feature = "internal-testing")))]
 pub(crate) fn times_passes(renderer: &Renderer) -> bool {
     #[cfg(feature = "tiny-skia")]
@@ -1273,7 +1239,7 @@ pub(crate) fn present_to(
             view_formats: &[],
         });
     let viewport = iced_graphics::Viewport::with_physical_size(size, scale_factor);
-    let mut presenter = crate::blend::Presenter::new();
+    let mut presenter = crate::compositor::Presenter::default();
     crate::compositor::present_frame(
         renderer,
         gpu,
@@ -1353,6 +1319,12 @@ fn read_back_inner(
     let mut encoder = gpu
         .device
         .create_command_encoder(&iced_wgpu::wgpu::CommandEncoderDescriptor::default());
+    // The copy leaves the last row's padding unwritten. wgpu 27 zero-fills
+    // such bytes of a read mapping on the CPU without flushing them, so on
+    // non-coherent memory (Intel ANV) a dirty cache line straddling the end
+    // of the data can later be written back over the copied texels. Clearing
+    // the whole buffer on the GPU first leaves no byte for the CPU to fill.
+    encoder.clear_buffer(&buffer, 0, None);
     encoder.copy_texture_to_buffer(
         view.texture().as_image_copy(),
         iced_wgpu::wgpu::TexelCopyBufferInfo {
@@ -1759,7 +1731,7 @@ mod tests {
         assert_eq!(renderer.backend(), Backend::Wgpu);
     }
 
-    /// D15: a source requested by another window can complete while both
+    /// A source requested by another window can complete while both
     /// windows are otherwise idle. A background device poll drives the map
     /// callback and publishes the complete immutable payload without a
     /// second frame or present from either renderer.
@@ -1857,15 +1829,15 @@ mod tests {
         assert!(headless(Some("nonsense")).is_none());
     }
 
-    /// D69 (and D66): under a tile's grid translation at scale 1.25 (whole
+    /// Under a tile's grid translation at scale 1.25 (whole
     /// device pixels, fractional logical origins), iced's scissor for a
     /// primitive (`drawn` under the inherited transformation, times the
-    /// scale, corners rounded) is exactly `device` — `render`'s clip bounds,
-    /// which D66's missing column came through — and its viewport (the
+    /// scale, corners rounded) is exactly `device` — the primitive's clip
+    /// bounds, so no column of it goes missing — and its viewport (the
     /// same, unrounded) is one wgpu accepts: no side past the device's
     /// texture limit, with the target's side AT the limit, one below it,
-    /// and well below it, each axis on its own. Before D69, the quarter-pixel
-    /// overhang made the viewport `limit + ½` at the limit.
+    /// and well below it, each axis on its own. A quarter-pixel overhang
+    /// would make the viewport `limit + ½` at the limit.
     #[cfg(feature = "wgpu")]
     #[test]
     fn a_primitive_viewport_is_valid_and_its_scissor_exact() {
@@ -1944,8 +1916,7 @@ mod tests {
             device,
             Rectangle::new(Point::new(20.0, 0.0), Size::new(160.0, 160.0))
         );
-        // Exactly that, back in the renderer's space (D69 (c): no overhang
-        // since D70).
+        // Exactly that, back in the renderer's space (no overhang).
         assert_eq!(
             drawn,
             Rectangle::new(Point::new(0.0, 0.0), Size::new(80.0, 80.0))
@@ -1968,7 +1939,7 @@ mod tests {
         );
 
         // A target exactly as wide as the limit: a quarter pixel (an eighth
-        // at scale 2) inside it at each end of that axis alone (D69).
+        // at scale 2) inside it at each end of that axis alone.
         let (device, drawn) =
             visible(&inherited, 2.0, flung, clip, target, 44).expect("it covers the target");
         assert_eq!(device.width, 44.0);

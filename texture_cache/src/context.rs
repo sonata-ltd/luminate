@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use iced_animate::transform::Homography;
 use iced_animate::transform::scene::{self, BackfaceVisibility};
 use iced_animate::transform::{Affine, Matrix3d};
-use iced_core::{Point, Rectangle, Size, border};
+use iced_core::{Point, Rectangle, Size};
 
 use crate::glass_graph::RunOp;
 #[cfg(feature = "tiny-skia")]
@@ -19,7 +19,8 @@ use crate::texture_cache::TextureCache;
 
 /// Whether a transform step keeps the local `z = 0` plane in place: every
 /// `(x, y, 0, 1)` maps to `(x', y', 0, 1)`, affine in `x, y`.
-pub(crate) fn is_in_plane_step(step: &[f32; 16]) -> bool {
+pub(crate) fn is_in_plane_step(step: Matrix3d) -> bool {
+    let step = step.to_array_f64();
     let at = |row: usize, col: usize| step[col * 4 + row];
     at(2, 0) == 0.0
         && at(2, 1) == 0.0
@@ -34,7 +35,7 @@ pub(crate) fn is_in_plane_step(step: &[f32; 16]) -> bool {
 pub(crate) fn support_through(start: Matrix3d, steps: &[Matrix3d]) -> Option<Matrix3d> {
     steps
         .iter()
-        .all(|step| is_in_plane_step(&step.to_array()))
+        .all(|step| is_in_plane_step(*step))
         .then_some(start)
 }
 
@@ -77,7 +78,7 @@ pub struct ContextPlane {
     /// Its opacity, `0.0..=1.0`.
     pub opacity: f32,
     /// The box's corners, rounded in the plane's own space.
-    pub corners: border::Radius,
+    pub corners: iced_animate::Corners,
     /// How the texture is reconstructed, as a composite of it would be.
     pub filter: crate::FilterQuality,
     /// The clips of the layers around the plane, in the space the context
@@ -92,7 +93,7 @@ pub struct ContextPlane {
     /// For a bounded mip window of a snapshot: `(origin, full_level_size)` in
     /// the mip level's texel grid.
     pub(crate) mip_window: Option<((u32, u32), Size<u32>)>,
-    /// D83: storage pieces share one centre-selected source, independently
+    /// Storage pieces share one centre-selected source, independently
     /// of their clipped footprints and their paint order.
     pub(crate) sample_family: u64,
     pub(crate) sample_grid: Option<crate::sampling::SourceGrid>,
@@ -101,8 +102,8 @@ pub struct ContextPlane {
     pub(crate) snapshot: Option<crate::snapshot::Sampling>,
     /// A sampling map independent of this plane's coverage transform.
     pub(crate) sample_read: Option<crate::read::ReadMap>,
-    /// Source data retained for D83 although its authored cut has no
-    /// surviving geometry.
+    /// Source data retained, so the other pieces of its family sample it,
+    /// although its authored cut has no surviving geometry.
     pub(crate) sample_only: bool,
     /// The GPU's inverse warp and corner mask.
     pub(crate) warp: Option<crate::warp::SampleWarp>,
@@ -112,7 +113,7 @@ pub struct ContextPlane {
     /// The box a pointer hits, when narrower than `content`.
     pub(crate) hit: Option<Rectangle>,
     /// Source-space radii when filtering has baked the corners into the texture.
-    pub(crate) hit_radii: [f32; 4],
+    pub(crate) hit_radii: crate::geometry::Radii,
     /// Supporting-plane provenance along a 3D context walk.
     pub(crate) support: Option<Matrix3d>,
     /// Nested contexts below flat boundaries, outermost first.
@@ -167,10 +168,13 @@ impl ContextPlane {
     }
 
     /// The rectangle whose projected quad forms the plane's geometry.
-    /// Live genie warps draw across `bounds` (the full warp frame).
+    /// Live genie warps draw across the full warp frame: `bounds`, or for a
+    /// piece of a layer (a tile, a filter chunk) the whole layer's, since
+    /// the warp moves what a piece holds anywhere in the frame; each piece
+    /// keeps the destination pixels whose source texels it owns.
     pub(crate) fn draw_rect(&self) -> Rectangle {
         if self.warp.is_some() {
-            self.bounds
+            self.layer().union(&self.bounds)
         } else {
             self.content
         }
@@ -194,7 +198,7 @@ impl ContextPlane {
             transform,
             backface: BackfaceVisibility::Visible,
             opacity: 1.0,
-            corners: border::Radius::default(),
+            corners: iced_animate::Corners::default(),
             filter: crate::FilterQuality::Bilinear,
             clip: None,
             shape: None,
@@ -209,20 +213,13 @@ impl ContextPlane {
             warp: None,
             piece: None,
             hit: None,
-            hit_radii: [0.; 4],
+            hit_radii: [[0.; 2]; 4],
             support: None,
             nested_order: Vec::new(),
             block: 0,
             op: RunOp::Over,
             glass: None,
         }
-    }
-
-    /// One piece of the plane, already ordered: its convex outline in the
-    /// space the context is drawn into.
-    #[must_use]
-    pub fn piece(&self) -> Option<&[Point]> {
-        self.piece.as_deref()
     }
 
     /// The plane as the scene geometry orders and hit-tests it.
@@ -662,26 +659,19 @@ fn internal_tile_edges(plane: &ContextPlane) -> [bool; 4] {
     ]
 }
 
-/// Projects `rect` through `mat` in `f64`, clipping against the homogeneous
-/// near plane `w >= near_w`, and returns post-projective `[x, y, z]` vertices
-/// together with per-edge tags (`quad_tags` on surviving quad edges and
-/// `Edge::Near` on any near-plane cut).
+/// Projects `rect` through `mat` in `f64`, cut where the scene cuts in front
+/// of the eye ([`clip_near_edges`](iced_animate::transform::clip_near_edges)),
+/// and returns post-projective `[x, y, z]` vertices with per-edge tags:
+/// `quad_tags` on what is left of the quad's edges, `Edge::Near` on the cut.
 fn clip_near_quad_tagged(
     mat: Matrix3d,
     rect: Rectangle,
     quad_tags: [scene::Edge; 4],
 ) -> Option<(Vec<[f64; 3]>, Vec<scene::Edge>)> {
-    let a = mat.to_array();
-    let near_w = crate::sampling::near_w(&a, rect).unwrap_or(1e-6).max(1e-6);
+    let a = mat.to_array_f64();
     let project = |lx: f32, ly: f32| -> [f64; 4] {
-        let x = f64::from(lx);
-        let y = f64::from(ly);
-        [
-            f64::from(a[0]) * x + f64::from(a[4]) * y + f64::from(a[12]),
-            f64::from(a[1]) * x + f64::from(a[5]) * y + f64::from(a[13]),
-            f64::from(a[2]) * x + f64::from(a[6]) * y + f64::from(a[14]),
-            f64::from(a[3]) * x + f64::from(a[7]) * y + f64::from(a[15]),
-        ]
+        let (x, y) = (f64::from(lx), f64::from(ly));
+        [0, 1, 2, 3].map(|row| a[row] * x + a[4 + row] * y + a[12 + row])
     };
     let corners = [
         project(rect.x, rect.y),
@@ -689,54 +679,18 @@ fn clip_near_quad_tagged(
         project(rect.x + rect.width, rect.y + rect.height),
         project(rect.x, rect.y + rect.height),
     ];
-    let mut clipped = Vec::with_capacity(5);
-    let mut tags = Vec::with_capacity(5);
-    for i in 0..4 {
-        let p = corners[i];
-        let q = corners[(i + 1) % 4];
-        let p_in = p[3] >= near_w;
-        let q_in = q[3] >= near_w;
-        let tag = quad_tags[i];
-        if p_in && q_in {
-            clipped.push(p);
-            tags.push(tag);
-        } else if p_in && !q_in {
-            clipped.push(p);
-            tags.push(tag);
-            let denom = p[3] - q[3];
-            if denom.abs() > 1e-18 {
-                let t = ((p[3] - near_w) / denom).clamp(0.0, 1.0);
-                clipped.push([
-                    p[0] + (q[0] - p[0]) * t,
-                    p[1] + (q[1] - p[1]) * t,
-                    p[2] + (q[2] - p[2]) * t,
-                    near_w,
-                ]);
-                tags.push(scene::Edge::Near);
-            }
-        } else if !p_in && q_in {
-            let denom = p[3] - q[3];
-            if denom.abs() > 1e-18 {
-                let t = ((p[3] - near_w) / denom).clamp(0.0, 1.0);
-                clipped.push([
-                    p[0] + (q[0] - p[0]) * t,
-                    p[1] + (q[1] - p[1]) * t,
-                    p[2] + (q[2] - p[2]) * t,
-                    near_w,
-                ]);
-                tags.push(tag);
-            }
-        }
-    }
+    let clipped = iced_animate::transform::clip_near_edges(&corners);
     if clipped.len() < 3 {
         return None;
     }
     let mut out = Vec::with_capacity(clipped.len());
-    for v in clipped {
+    let mut tags = Vec::with_capacity(clipped.len());
+    for (v, edge) in clipped {
         if !(v[0].is_finite() && v[1].is_finite() && v[2].is_finite() && v[3] > 0.0) {
             return None;
         }
         out.push([v[0] / v[3], v[1] / v[3], v[2] / v[3]]);
+        tags.push(edge.map_or(scene::Edge::Near, |i| quad_tags[i]));
     }
     Some((out, tags))
 }
@@ -856,9 +810,9 @@ fn support_depth_with_scale(
     dx: f64,
     dy: f64,
 ) -> Option<(f64, f64)> {
-    let mat = (Matrix3d::from(to_device) * support).to_array();
+    let mat = (Matrix3d::from(to_device) * support).to_array_f64();
     // Solve `(M * [u, v, 0, 1]^T) = w * [dx, dy, z, 1]^T` for `(u, v)`.
-    let m = |row: usize, col: usize| f64::from(mat[col * 4 + row]);
+    let m = |row: usize, col: usize| mat[col * 4 + row];
     // (m00 - dx*m30)*u + (m01 - dx*m31)*v = dx*m33 - m03
     // (m10 - dy*m30)*u + (m11 - dy*m31)*v = dy*m33 - m13
     let a00 = m(0, 0) - dx * m(3, 0);
@@ -894,24 +848,24 @@ fn support_depth_at(support: Matrix3d, to_device: Affine, dx: f64, dy: f64) -> O
     support_depth_with_scale(support, to_device, dx, dy).map(|(z, _)| z)
 }
 
-/// Coplanar tie tolerance for post-projective `f64` depth comparison in
-/// [`LastContext::hit`], matching drawing's `f64`-precision tolerances
-/// (`scene::order` / `Splitter::distance` when `floor == 0.0`, and
-/// `nested_plane_distance` when `floor == 1e-7`).
-fn depth_tie_tolerance(za: f64, scale_a: f64, zb: f64, scale_b: f64, floor: f64) -> f64 {
-    let scale = scale_a.max(scale_b) + (za - zb).abs();
-    (64.0 * f64::EPSILON * scale).max(floor)
+/// `polygon`, in device space, lifted onto `support`'s plane: each vertex
+/// with its post-projective depth. `None` when a vertex has no depth there
+/// (the plane is seen edge on, so the polygon covers no area), rather than
+/// a made-up depth that would sort it against its neighbours.
+fn lift(support: Matrix3d, to_device: Affine, polygon: &[[f64; 2]]) -> Option<Vec<[f64; 3]>> {
+    polygon
+        .iter()
+        .map(|&[x, y]| Some([x, y, support_depth_at(support, to_device, x, y)?]))
+        .collect()
 }
 
-/// Computes `z(x, y)` of `plane`'s supporting plane in post-projective device
-/// space at `(x, y)` in `f64`, or `None` if edge-on/singular.
-pub(crate) fn plane_depth_at(
-    plane: &ContextPlane,
-    to_device: Affine,
-    dx: f64,
-    dy: f64,
-) -> Option<f64> {
-    support_depth_at(plane.support.unwrap_or(plane.transform), to_device, dx, dy)
+/// How close two post-projective depths may be and still count as one in
+/// [`LastContext::hit`]: `f64` rounding on their magnitudes, a little wider
+/// than the ordering's own (`scene::Splitter::distance`), so planes the
+/// drawing finds coplanar are coplanar here too.
+fn depth_tie_tolerance(za: f64, scale_a: f64, zb: f64, scale_b: f64) -> f64 {
+    let scale = scale_a.max(scale_b) + (za - zb).abs();
+    64.0 * f64::EPSILON * scale
 }
 
 /// Projects a plane's 3D quad to post-projective device coordinates `[x, y, z]`.
@@ -920,13 +874,14 @@ fn plane_post_projective_3d(plane: &ContextPlane, to_device: Affine) -> Option<V
         if piece.len() < 3 {
             return None;
         }
-        let mut verts = Vec::with_capacity(piece.len());
-        for &p in piece {
-            let d = to_device.map_point(p);
-            let z = plane_depth_at(plane, to_device, f64::from(d.x), f64::from(d.y)).unwrap_or(0.0);
-            verts.push([f64::from(d.x), f64::from(d.y), z]);
-        }
-        return Some(verts);
+        let device: Vec<[f64; 2]> = piece
+            .iter()
+            .map(|&p| {
+                let d = to_device.map_point(p);
+                [f64::from(d.x), f64::from(d.y)]
+            })
+            .collect();
+        return lift(plane.support.unwrap_or(plane.transform), to_device, &device);
     }
     let rect = plane.draw_rect();
     if !(rect.width > 0.0 && rect.height > 0.0 && crate::geometry::is_finite(rect)) {
@@ -937,73 +892,88 @@ fn plane_post_projective_3d(plane: &ContextPlane, to_device: Affine) -> Option<V
     (clipped.len() >= 3).then_some(clipped)
 }
 
-/// Newell plane equation `(normal, centre)` in post-projective device space,
-/// oriented with `normal[2] >= 0` so `normal · (p - centre) < 0` is strictly
-/// behind (smaller `z`) the plane.
+/// The plane `support` draws its `z = 0` on, mapped by `to_device`, in
+/// post-projective device space: `(normal, centre)`, the normal of unit length
+/// with `normal[2] >= 0`, so `normal · (p - centre) < 0` is behind the plane
+/// (smaller `z`). `centre` is a point of the plane drawn in front of the eye,
+/// the first of `rect`'s centre and corners that is.
+///
+/// Exact in `f64`, with no point projected to find the normal: the image of
+/// `z = 0` is the projective plane through the columns `x`, `y` and `w` of
+/// the matrix, whose dual is their generalised cross product. `None` for a
+/// plane seen edge on, or one wholly behind the eye.
 #[allow(clippy::many_single_char_names)]
-fn marker_plane_equation(marker: &ContextPlane, to_device: Affine) -> Option<([f64; 3], [f64; 3])> {
-    let support = marker.support.unwrap_or(marker.transform);
-    let mat = Matrix3d::from(to_device) * support;
-    // Sample three non-collinear points on local z = 0: origin, +x, +y.
-    let rect = marker.draw_rect();
-    let w = if rect.width > 0.0 { rect.width } else { 1.0 };
-    let h = if rect.height > 0.0 { rect.height } else { 1.0 };
-    let x0 = if rect.x.is_finite() { rect.x } else { 0.0 };
-    let y0 = if rect.y.is_finite() { rect.y } else { 0.0 };
-    let project = |lx: f32, ly: f32| -> Option<[f64; 3]> {
-        let a = mat.to_array();
-        let x =
-            f64::from(a[0]) * f64::from(lx) + f64::from(a[4]) * f64::from(ly) + f64::from(a[12]);
-        let y =
-            f64::from(a[1]) * f64::from(lx) + f64::from(a[5]) * f64::from(ly) + f64::from(a[13]);
-        let z =
-            f64::from(a[2]) * f64::from(lx) + f64::from(a[6]) * f64::from(ly) + f64::from(a[14]);
-        let pw =
-            f64::from(a[3]) * f64::from(lx) + f64::from(a[7]) * f64::from(ly) + f64::from(a[15]);
-        if !(pw.is_finite() && pw > 1e-12) {
-            return None;
-        }
-        Some([x / pw, y / pw, z / pw])
+fn plane_equation(
+    support: Matrix3d,
+    to_device: Affine,
+    rect: Rectangle,
+) -> Option<([f64; 3], [f64; 3])> {
+    let m = (Matrix3d::from(to_device) * support).to_array_f64();
+    let column = |c: usize| [m[c * 4], m[c * 4 + 1], m[c * 4 + 2], m[c * 4 + 3]];
+    let (a, b, c) = (column(0), column(1), column(3));
+    // The 3×3 minor of the 4×3 matrix `[a b c]` without row `skip`.
+    let minor = |skip: usize| {
+        let rows: Vec<usize> = (0..4).filter(|&r| r != skip).collect();
+        let at = |i: usize, v: [f64; 4]| v[rows[i]];
+        at(0, a) * (at(1, b) * at(2, c) - at(2, b) * at(1, c))
+            - at(0, b) * (at(1, a) * at(2, c) - at(2, a) * at(1, c))
+            + at(0, c) * (at(1, a) * at(2, b) - at(2, a) * at(1, b))
     };
-    let p0 = project(x0, y0)
-        .or_else(|| plane_post_projective_3d(marker, to_device).and_then(|v| v.first().copied()))?;
-    let p1 = project(x0 + w, y0)?;
-    let p2 = project(x0, y0 + h)?;
-    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-    let mut n = [
-        e1[1] * e2[2] - e1[2] * e2[1],
-        e1[2] * e2[0] - e1[0] * e2[2],
-        e1[0] * e2[1] - e1[1] * e2[0],
-    ];
-    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    if !(len.is_finite() && len > 0.0) {
+    // `π · (x, y, z, 1) = 0` on the plane.
+    let pi = [minor(0), -minor(1), minor(2), -minor(3)];
+    let length = (pi[0] * pi[0] + pi[1] * pi[1] + pi[2] * pi[2]).sqrt();
+    if !(length.is_finite() && length > 0.0) {
         return None;
     }
-    for c in &mut n {
-        *c /= len;
-    }
-    if n[2] < 0.0 {
-        for c in &mut n {
-            *c = -*c;
-        }
-    }
-    Some((n, p0))
+    let sign = if pi[2] < 0.0 { -1.0 } else { 1.0 };
+    let normal = [pi[0], pi[1], pi[2]].map(|v| sign * v / length);
+    let rect = if crate::geometry::is_finite(rect) {
+        rect
+    } else {
+        Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0))
+    };
+    let centre = [
+        rect.center(),
+        rect.position(),
+        Point::new(rect.x + rect.width, rect.y),
+        Point::new(rect.x, rect.y + rect.height),
+        Point::new(rect.x + rect.width, rect.y + rect.height),
+    ]
+    .into_iter()
+    .find_map(|p| {
+        let (u, v) = (f64::from(p.x), f64::from(p.y));
+        let [x, y, z, w] = [0, 1, 2, 3].map(|r| m[r] * u + m[4 + r] * v + m[12 + r]);
+        let projected = [x / w, y / w, z / w];
+        (w > 0.0 && projected.iter().all(|v| v.is_finite())).then_some(projected)
+    })?;
+    Some((normal, centre))
 }
 
-/// Clips a 3D post-projective convex polygon to the half-space strictly behind
-/// `marker` (`normal · (p - centre) <= tol`, with `normal[2] >= 0`).
-/// Returns `None` if wholly in front, or `Some(clipped_2d, edge_tags)` where
-/// the cut along the marker plane is tagged `Edge::Original`.
+/// The plane equation of `marker`'s supporting plane: see [`plane_equation`].
+fn marker_plane_equation(marker: &ContextPlane, to_device: Affine) -> Option<([f64; 3], [f64; 3])> {
+    plane_equation(
+        marker.support.unwrap_or(marker.transform),
+        to_device,
+        marker.draw_rect(),
+    )
+}
+
+/// Clips a 3D post-projective convex polygon, its edges tagged `tags`, to the
+/// half-space strictly behind `marker` (`normal · (p - centre) <= tol`, with
+/// `normal[2] >= 0`). Returns `None` if wholly in front, or
+/// `Some(clipped_2d, edge_tags)`: kept edges keep their tags (a BSP split
+/// stays crisp), and only the new cut along the marker's plane is tagged
+/// `Edge::Original`.
 #[allow(clippy::many_single_char_names)]
 fn clip_behind_marker_3d(
     verts: &[[f64; 3]],
+    tags: &[scene::Edge],
     normal: [f64; 3],
     centre: [f64; 3],
     allow_coplanar: bool,
 ) -> Option<(Vec<[f64; 2]>, Vec<scene::Edge>)> {
     let n = verts.len();
-    if n < 3 {
+    if n < 3 || tags.len() != n {
         return None;
     }
     let dist = |p: [f64; 3]| -> (f64, f64) {
@@ -1019,14 +989,10 @@ fn clip_behind_marker_3d(
     let ds: Vec<(f64, f64)> = verts.iter().map(|&p| dist(p)).collect();
     let any_behind = ds.iter().any(|&(d, tol)| d < -tol);
     let any_front = ds.iter().any(|&(d, tol)| d > tol);
+    let whole = || (verts.iter().map(|v| [v[0], v[1]]).collect(), tags.to_vec());
     if !any_behind && !any_front {
         // Coplanar with marker.
-        return allow_coplanar.then(|| {
-            (
-                verts.iter().map(|v| [v[0], v[1]]).collect(),
-                vec![scene::Edge::Original; n],
-            )
-        });
+        return allow_coplanar.then(whole);
     }
     if !any_behind {
         // Wholly in front of marker.
@@ -1034,10 +1000,7 @@ fn clip_behind_marker_3d(
     }
     if !any_front {
         // Wholly behind marker.
-        return Some((
-            verts.iter().map(|v| [v[0], v[1]]).collect(),
-            vec![scene::Edge::Original; n],
-        ));
+        return Some(whole());
     }
     // Spanning: clip to `d <= 0`.
     let mut out_poly = Vec::with_capacity(n + 1);
@@ -1050,13 +1013,24 @@ fn clip_behind_marker_3d(
         let (db, tb) = ds[j];
         if da <= ta {
             out_poly.push([a[0], a[1]]);
-            out_tags.push(scene::Edge::Original);
+            // From a vertex on the marker's plane towards the front, the
+            // outline runs along the new cut.
+            out_tags.push(if da >= -ta && db > tb {
+                scene::Edge::Original
+            } else {
+                tags[i]
+            });
         }
         if (da > ta && db < -tb) || (da < -ta && db > tb) {
             let t = (da / (da - db)).clamp(0.0, 1.0);
             let cut = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
             out_poly.push(cut);
-            out_tags.push(scene::Edge::Original);
+            // Entering the back: the rest of edge `i`. Leaving it: the cut.
+            out_tags.push(if da > ta {
+                tags[i]
+            } else {
+                scene::Edge::Original
+            });
         }
     }
     (out_poly.len() >= 3).then_some((out_poly, out_tags))
@@ -1095,7 +1069,14 @@ pub(crate) fn can_be_behind(
     let Some(verts) = plane_post_projective_3d(cand, to_device) else {
         return false;
     };
-    clip_behind_marker_3d(&verts, normal, centre, cand_painting < ref_painting).is_some()
+    clip_behind_marker_3d(
+        &verts,
+        &vec![scene::Edge::Original; verts.len()],
+        normal,
+        centre,
+        cand_painting < ref_painting,
+    )
+    .is_some()
 }
 
 /// Builds back-to-front convex [`DeviceFragment`]s for `planes` mapped through
@@ -1117,6 +1098,8 @@ pub(crate) fn build_fragments(
     let marker_block = marker.map(|m| planes[m].block);
     let marker_paint = marker.map(|m| painting_order.map_or(m, |p| p[m]));
     let marker_eq = marker.and_then(|m| marker_plane_equation(&planes[m], to_device));
+    // One budget for all the cutting this context does in a frame.
+    let mut budget = scene::Budget::default();
 
     // Precompute device-space clip half-planes per plane.
     let mut clips: Vec<Option<Vec<[f64; 3]>>> = Vec::with_capacity(planes.len());
@@ -1178,8 +1161,13 @@ pub(crate) fn build_fragments(
                     let allow_cop =
                         painting_order.map_or(i, |p| p[i]) < marker_paint.unwrap_or(usize::MAX);
                     if let Some(verts) = plane_post_projective_3d(&planes[i], to_device)
-                        && let Some((poly, tags)) =
-                            clip_behind_marker_3d(&verts, normal, centre, allow_cop)
+                        && let Some((poly, tags)) = clip_behind_marker_3d(
+                            &verts,
+                            &vec![scene::Edge::Original; verts.len()],
+                            normal,
+                            centre,
+                            allow_cop,
+                        )
                         && let Some(frag) =
                             DeviceFragment::from_polygon(i, poly, tags, clips[i].as_deref())
                     {
@@ -1203,33 +1191,15 @@ pub(crate) fn build_fragments(
             continue;
         }
 
-        // Check if multiple planes in this block share an explicit D110
-        // `support` matrix (coplanar in the outer context by construction,
-        // even when `f32` transform rounding differs by ~1e-6).
-        let has_shared_support = (0..group.len()).any(|a| {
-            planes[group[a]].support.is_some()
-                && ((a + 1)..group.len())
-                    .any(|b| planes[group[b]].support == planes[group[a]].support)
-        });
+        // Planes sharing a `support` matrix lie in one plane of the outer
+        // context by construction: one class each, found by hashing.
+        let (support_classes, distinct_supports) = support_classes(planes, group);
+        let has_shared_support = support_classes.iter().flatten().count() > distinct_supports;
 
         let mut block_frags = Vec::with_capacity(group.len());
         if has_shared_support {
-            // Assign equivalence class IDs to identical `Some(support)` matrices.
-            let mut support_classes: Vec<Option<usize>> = Vec::with_capacity(group.len());
-            let mut distinct_supports: Vec<Matrix3d> = Vec::new();
-            for &i in group {
-                let cls = planes[i].support.map(|sup| {
-                    if let Some(pos) = distinct_supports.iter().position(|s| *s == sup) {
-                        pos
-                    } else {
-                        distinct_supports.push(sup);
-                        distinct_supports.len() - 1
-                    }
-                });
-                support_classes.push(cls);
-            }
             let single_coplanar_class =
-                distinct_supports.len() == 1 && support_classes.iter().all(Option::is_some);
+                distinct_supports == 1 && support_classes.iter().all(Option::is_some);
 
             let mut items = Vec::with_capacity(group.len());
             for (slot, &i) in group.iter().enumerate() {
@@ -1243,14 +1213,12 @@ pub(crate) fn build_fragments(
                 if in_marker_block && let Some((normal, centre)) = marker_eq {
                     let allow_cop =
                         painting_order.map_or(i, |po| po[i]) < marker_paint.unwrap_or(usize::MAX);
-                    let verts: Vec<[f64; 3]> = poly
-                        .iter()
-                        .map(|&[x, y]| {
-                            let z = plane_depth_at(p, to_device, x, y).unwrap_or(0.0);
-                            [x, y, z]
-                        })
-                        .collect();
-                    let Some((bp, bt)) = clip_behind_marker_3d(&verts, normal, centre, allow_cop)
+                    let Some(verts) = lift(p.support.unwrap_or(p.transform), to_device, &poly)
+                    else {
+                        continue;
+                    };
+                    let Some((bp, bt)) =
+                        clip_behind_marker_3d(&verts, &tags, normal, centre, allow_cop)
                     else {
                         continue;
                     };
@@ -1265,18 +1233,13 @@ pub(crate) fn build_fragments(
                     }
                 } else {
                     let sup = p.support.unwrap_or(p.transform);
-                    let eq = support_plane_equation(sup, to_device, p.draw_rect());
-                    let verts: Vec<[f64; 3]> = poly
-                        .iter()
-                        .map(|&[x, y]| {
-                            let z = support_depth_at(sup, to_device, x, y).unwrap_or(0.0);
-                            [x, y, z]
-                        })
-                        .collect();
+                    let eq = plane_equation(sup, to_device, p.draw_rect());
+                    let Some(verts) = lift(sup, to_device, &poly) else {
+                        continue;
+                    };
                     items.push(NestedItem {
                         plane: i,
                         order: slot,
-                        poly,
                         verts,
                         tags,
                         eq,
@@ -1285,12 +1248,10 @@ pub(crate) fn build_fragments(
                 }
             }
             if !single_coplanar_class {
-                let mut ordered = Vec::with_capacity(items.len());
-                bsp_nested_order(items, &mut ordered);
-                for item in ordered {
+                for item in order_nested(items, &mut budget) {
                     if let Some(df) = DeviceFragment::from_polygon(
                         item.plane,
-                        item.poly,
+                        item.polygon(),
                         item.tags,
                         clips[item.plane].as_deref(),
                     ) {
@@ -1318,45 +1279,31 @@ pub(crate) fn build_fragments(
             if scene_planes.is_empty() {
                 continue;
             }
-            let ordered = scene::order(&scene_planes, 1.0);
+            // In `f64` throughout: a corner the eye's plane cuts can lie far
+            // off screen, where `f32` would move it.
+            let ordered = scene::order_deep(&scene_planes, 1.0, &mut budget);
             block_frags.reserve(ordered.len());
             for frag in ordered {
                 let plane_idx = original_idx[frag.plane];
-                let poly: Vec<[f64; 2]> = frag
-                    .polygon
-                    .iter()
-                    .map(|p| [f64::from(p.x), f64::from(p.y)])
-                    .collect();
+                let poly: Vec<[f64; 2]> = frag.vertices.iter().map(|&[x, y, _]| [x, y]).collect();
                 let mut tags = frag.edges;
                 mark_internal_tile_splits(&planes[plane_idx], to_device, &poly, &mut tags);
                 if in_marker_block && let Some((normal, centre)) = marker_eq {
                     let allow_cop = painting_order.map_or(plane_idx, |p| p[plane_idx])
                         < marker_paint.unwrap_or(usize::MAX);
-                    let verts: Vec<[f64; 3]> = poly
-                        .iter()
-                        .map(|&[x, y]| {
-                            let z =
-                                plane_depth_at(&planes[plane_idx], to_device, x, y).unwrap_or(0.0);
-                            [x, y, z]
-                        })
-                        .collect();
-                    if let Some((behind_poly, mut behind_tags)) =
-                        clip_behind_marker_3d(&verts, normal, centre, allow_cop)
-                    {
-                        mark_internal_tile_splits(
-                            &planes[plane_idx],
-                            to_device,
-                            &behind_poly,
-                            &mut behind_tags,
-                        );
-                        if let Some(df) = DeviceFragment::from_polygon(
+                    let own = &planes[plane_idx];
+                    if let Some(verts) =
+                        lift(own.support.unwrap_or(own.transform), to_device, &poly)
+                        && let Some((behind_poly, behind_tags)) =
+                            clip_behind_marker_3d(&verts, &tags, normal, centre, allow_cop)
+                        && let Some(df) = DeviceFragment::from_polygon(
                             plane_idx,
                             behind_poly,
                             behind_tags,
                             clips[plane_idx].as_deref(),
-                        ) {
-                            block_frags.push(df);
-                        }
+                        )
+                    {
+                        block_frags.push(df);
                     }
                 } else if let Some(df) =
                     DeviceFragment::from_polygon(plane_idx, poly, tags, clips[plane_idx].as_deref())
@@ -1369,675 +1316,183 @@ pub(crate) fn build_fragments(
             .iter()
             .any(|f| !planes[f.plane].nested_order.is_empty())
         {
-            reorder_nested(&mut block_frags, planes, to_device, 0);
+            reorder_nested(&mut block_frags, planes, to_device, 0, &mut budget);
         }
         fragments.extend(block_frags);
     }
-
+    weld_shared_edges(&mut fragments);
     fragments
 }
 
-/// Computes a post-projective plane equation `(normal, centre)` with
-/// `normal[2] >= 0` for `support` mapped by `to_device`, using `rect` for
-/// three well-conditioned sample points.
-#[allow(clippy::many_single_char_names)]
-fn support_plane_equation(
-    support: Matrix3d,
-    to_device: Affine,
-    rect: Rectangle,
-) -> Option<([f64; 3], [f64; 3])> {
-    let mat = (Matrix3d::from(to_device) * support).to_array();
-    let w = if rect.width > 0.0 { rect.width } else { 1.0 };
-    let h = if rect.height > 0.0 { rect.height } else { 1.0 };
-    let x0 = if rect.x.is_finite() { rect.x } else { 0.0 };
-    let y0 = if rect.y.is_finite() { rect.y } else { 0.0 };
-    let project = |lx: f32, ly: f32| -> Option<[f64; 3]> {
-        let x = f64::from(mat[0]) * f64::from(lx)
-            + f64::from(mat[4]) * f64::from(ly)
-            + f64::from(mat[12]);
-        let y = f64::from(mat[1]) * f64::from(lx)
-            + f64::from(mat[5]) * f64::from(ly)
-            + f64::from(mat[13]);
-        let z = f64::from(mat[2]) * f64::from(lx)
-            + f64::from(mat[6]) * f64::from(ly)
-            + f64::from(mat[14]);
-        let pw = f64::from(mat[3]) * f64::from(lx)
-            + f64::from(mat[7]) * f64::from(ly)
-            + f64::from(mat[15]);
-        if !(pw.is_finite() && pw > 1e-12) {
-            return None;
-        }
-        Some([x / pw, y / pw, z / pw])
-    };
-    let p0 = project(x0, y0)?;
-    let p1 = project(x0 + w, y0)?;
-    let p2 = project(x0, y0 + h)?;
-    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-    let mut n = [
-        e1[1] * e2[2] - e1[2] * e2[1],
-        e1[2] * e2[0] - e1[0] * e2[2],
-        e1[0] * e2[1] - e1[1] * e2[0],
-    ];
-    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-    if !(len.is_finite() && len > 0.0) {
-        return None;
-    }
-    for c in &mut n {
-        *c /= len;
-    }
-    if n[2] < 0.0 {
-        for c in &mut n {
-            *c = -*c;
+/// Where two fragments meet along a whole edge — the faces of a cube, the
+/// halves of a fold, two abutting planes — each would ramp its own coverage
+/// across it, and at a fractional position the background shows through,
+/// up to a quarter at the middle of a pixel. Their shared edge is drawn as
+/// a cut within one plane is: each pixel to one side only (`Split`, by the
+/// top-left rule), its two half-planes exact negations of each other.
+///
+/// An edge is shared when the other fragment runs it the other way (lies
+/// on its other side) between the same ends, to within 1/4096 px; those
+/// ends are then made one exact point. A plane that only partly meets
+/// another along an edge (a T-junction) keeps its ramp there.
+fn weld_shared_edges(fragments: &mut [DeviceFragment]) {
+    type Key = (i64, i64);
+    const SNAP: f64 = 4096.0;
+    let key = |p: [f64; 2]| ((p[0] * SNAP).round() as i64, (p[1] * SNAP).round() as i64);
+    let mut open: std::collections::HashMap<(Key, Key), (usize, usize)> =
+        std::collections::HashMap::new();
+    let mut welds = Vec::new();
+    for (this, fragment) in fragments.iter().enumerate() {
+        let count = fragment.polygon.len();
+        for edge in 0..count {
+            if fragment.edge_tags[edge] != scene::Edge::Original {
+                continue;
+            }
+            let start = key(fragment.polygon[edge]);
+            let end = key(fragment.polygon[(edge + 1) % count]);
+            if start == end {
+                continue;
+            }
+            match open.remove(&(end, start)) {
+                Some((other, other_edge)) if other != this => {
+                    welds.push((this, edge, other, other_edge));
+                }
+                Some(same) => {
+                    open.insert((end, start), same);
+                }
+                None => {
+                    open.insert((start, end), (this, edge));
+                }
+            }
         }
     }
-    Some((n, p0))
+    if welds.is_empty() {
+        return;
+    }
+    // One exact point for each welded end, whichever fragment named it
+    // first, in every fragment that has it (the cuts meeting there too).
+    let mut points: std::collections::HashMap<Key, [f64; 2]> = std::collections::HashMap::new();
+    let mut touched = vec![false; fragments.len()];
+    for &(this, edge, other, other_edge) in &welds {
+        for (fragment, edge) in [(this, edge), (other, other_edge)] {
+            let count = fragments[fragment].polygon.len();
+            for vertex in [edge, (edge + 1) % count] {
+                let at = fragments[fragment].polygon[vertex];
+                points.entry(key(at)).or_insert(at);
+            }
+            fragments[fragment].edge_tags[edge] = scene::Edge::Split;
+            touched[fragment] = true;
+        }
+    }
+    for (fragment, touched) in fragments.iter_mut().zip(&mut touched) {
+        for vertex in &mut fragment.polygon {
+            if let Some(&point) = points.get(&key(*vertex))
+                && point != *vertex
+            {
+                *vertex = point;
+                *touched = true;
+            }
+        }
+    }
+    for (fragment, touched) in fragments.iter_mut().zip(touched) {
+        if !touched {
+            continue;
+        }
+        if let Some(welded) = DeviceFragment::from_polygon(
+            fragment.plane,
+            fragment.polygon.clone(),
+            fragment.edge_tags.clone(),
+            None,
+        ) {
+            *fragment = welded;
+        }
+    }
 }
 
-/// Maximum evenly spaced candidate splitters evaluated per nested `BSP` node.
-const MAX_NESTED_SPLITTER_CANDIDATES: usize = 12;
+/// The class of each plane of `group` by its `support` matrix (equal
+/// matrices, one class), and how many classes there are.
+fn support_classes(planes: &[ContextPlane], group: &[usize]) -> (Vec<Option<usize>>, usize) {
+    let mut seen = std::collections::HashMap::new();
+    let classes = group
+        .iter()
+        .map(|&i| {
+            let key = planes[i].support?.to_array_f64().map(support_key);
+            let next = seen.len();
+            Some(*seen.entry(key).or_insert(next))
+        })
+        .collect();
+    (classes, seen.len())
+}
+
+/// A matrix entry as a hash key: equal values, equal keys (`0.0` and
+/// `-0.0` alike).
+fn support_key(value: f64) -> u64 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
 
 type NestedPlaneEq = ([f64; 3], [f64; 3]);
 
+/// A device fragment ordered by [`scene::order_pieces`] against its
+/// neighbours in a plane known exactly: its support's, or a nested
+/// context's.
 struct NestedItem {
     plane: usize,
     order: usize,
-    poly: Vec<[f64; 2]>,
     verts: Vec<[f64; 3]>,
     tags: Vec<scene::Edge>,
     eq: Option<NestedPlaneEq>,
     support_class: Option<usize>,
 }
 
-fn nested_plane_distance(p: [f64; 3], normal: [f64; 3], centre: [f64; 3]) -> (f64, f64) {
-    let mut d = 0.0;
-    let mut scale = 0.0;
-    for k in 0..3 {
-        let away = p[k] - centre[k];
-        d += normal[k] * away;
-        scale += normal[k].abs() * (p[k].abs() + centre[k].abs() + away.abs());
-    }
-    (d, (16.0 * f64::EPSILON * scale).max(1e-7))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NestedSide {
-    Coplanar,
-    Front,
-    Back,
-    Spanning,
-}
-
-fn classify_nested_side(
-    item: &NestedItem,
-    pivot_class: Option<usize>,
-    normal: [f64; 3],
-    centre: [f64; 3],
-) -> NestedSide {
-    if pivot_class.is_some() && item.support_class == pivot_class {
-        return NestedSide::Coplanar;
-    }
-    if item.verts.len() < 3 {
-        return NestedSide::Coplanar;
-    }
-    let (mut any_front, mut any_back) = (false, false);
-    for &p in &item.verts {
-        let (d, tol) = nested_plane_distance(p, normal, centre);
-        any_front |= d > tol;
-        any_back |= d < -tol;
-        if any_front && any_back {
-            return NestedSide::Spanning;
-        }
-    }
-    match (any_front, any_back) {
-        (false, false) => NestedSide::Coplanar,
-        (true, false) => NestedSide::Front,
-        (false, true) => NestedSide::Back,
-        (true, true) => NestedSide::Spanning,
+impl NestedItem {
+    fn polygon(&self) -> Vec<[f64; 2]> {
+        self.verts.iter().map(|&[x, y, _]| [x, y]).collect()
     }
 }
 
-enum NestedPartition {
-    Coplanar(NestedItem),
-    Front(NestedItem),
-    Back(NestedItem),
-    Spanning(NestedItem, NestedItem),
-}
+impl scene::Piece for NestedItem {
+    fn vertices(&self) -> &[[f64; 3]] {
+        &self.verts
+    }
 
-fn classify_nested_item(
-    item: NestedItem,
-    pivot_class: Option<usize>,
-    normal: [f64; 3],
-    centre: [f64; 3],
-) -> NestedPartition {
-    match classify_nested_side(&item, pivot_class, normal, centre) {
-        NestedSide::Coplanar => NestedPartition::Coplanar(item),
-        NestedSide::Front => NestedPartition::Front(item),
-        NestedSide::Back => NestedPartition::Back(item),
-        NestedSide::Spanning => match split_nested_item(&item, normal, centre) {
-            (Some(b), Some(f)) => NestedPartition::Spanning(b, f),
-            (Some(b), None) => NestedPartition::Back(b),
-            (None, Some(f)) => NestedPartition::Front(f),
-            (None, None) => NestedPartition::Coplanar(item),
-        },
+    fn edges(&self) -> &[scene::Edge] {
+        &self.tags
     }
-}
 
-#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
-fn split_nested_item(
-    item: &NestedItem,
-    normal: [f64; 3],
-    centre: [f64; 3],
-) -> (Option<NestedItem>, Option<NestedItem>) {
-    let n = item.verts.len();
-    if n < 3 {
-        return (None, None);
-    }
-    let ds: Vec<(f64, f64)> = item
-        .verts
-        .iter()
-        .map(|&p| nested_plane_distance(p, normal, centre))
-        .collect();
-    let any_back = ds.iter().any(|&(d, tol)| d < -tol);
-    let any_front = ds.iter().any(|&(d, tol)| d > tol);
-    if !any_back && !any_front {
-        return (None, None);
-    }
-    if !any_front {
-        return (
-            Some(NestedItem {
-                plane: item.plane,
-                order: item.order,
-                poly: item.poly.clone(),
-                verts: item.verts.clone(),
-                tags: item.tags.clone(),
-                eq: item.eq,
-                support_class: item.support_class,
-            }),
-            None,
-        );
-    }
-    if !any_back {
-        return (
-            None,
-            Some(NestedItem {
-                plane: item.plane,
-                order: item.order,
-                poly: item.poly.clone(),
-                verts: item.verts.clone(),
-                tags: item.tags.clone(),
-                eq: item.eq,
-                support_class: item.support_class,
-            }),
-        );
-    }
-    let (mut bp, mut bv, mut bt) = (
-        Vec::with_capacity(n + 1),
-        Vec::with_capacity(n + 1),
-        Vec::with_capacity(n + 1),
-    );
-    let (mut fp, mut fv, mut ft) = (
-        Vec::with_capacity(n + 1),
-        Vec::with_capacity(n + 1),
-        Vec::with_capacity(n + 1),
-    );
-    for i in 0..n {
-        let j = (i + 1) % n;
-        let a = item.verts[i];
-        let b = item.verts[j];
-        let (da, ta) = ds[i];
-        let (db, tb) = ds[j];
-        let a_back = da <= ta;
-        let a_front = da >= -ta;
-        let a_on = a_back && a_front;
-        if a_back {
-            bp.push(item.poly[i]);
-            bv.push(a);
-            bt.push(if a_on && db > tb {
-                scene::Edge::Split
-            } else {
-                item.tags[i]
-            });
-        }
-        if a_front {
-            fp.push(item.poly[i]);
-            fv.push(a);
-            ft.push(if a_on && db < -tb {
-                scene::Edge::Split
-            } else {
-                item.tags[i]
-            });
-        }
-        if (da > ta && db < -tb) || (da < -ta && db > tb) {
-            let t = (da / (da - db)).clamp(0.0, 1.0);
-            let cut3 = [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-            ];
-            let cut2 = [cut3[0], cut3[1]];
-            if da < -ta {
-                bp.push(cut2);
-                bv.push(cut3);
-                bt.push(scene::Edge::Split);
-                fp.push(cut2);
-                fv.push(cut3);
-                ft.push(item.tags[i]);
-            } else {
-                fp.push(cut2);
-                fv.push(cut3);
-                ft.push(scene::Edge::Split);
-                bp.push(cut2);
-                bv.push(cut3);
-                bt.push(item.tags[i]);
-            }
-        }
-    }
-    let back = (bp.len() >= 3).then_some(NestedItem {
-        plane: item.plane,
-        order: item.order,
-        poly: bp,
-        verts: bv,
-        tags: bt,
-        eq: item.eq,
-        support_class: item.support_class,
-    });
-    let front = (fp.len() >= 3).then_some(NestedItem {
-        plane: item.plane,
-        order: item.order,
-        poly: fp,
-        verts: fv,
-        tags: ft,
-        eq: item.eq,
-        support_class: item.support_class,
-    });
-    (back, front)
-}
-
-#[derive(Debug, Clone, Copy)]
-struct NestedAabb2d {
-    min_x: f64,
-    max_x: f64,
-    min_y: f64,
-    max_y: f64,
-}
-
-impl NestedAabb2d {
-    fn of(item: &NestedItem) -> Self {
-        let mut min_x = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for &[x, y] in &item.poly {
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
-        }
+    fn cut(&self, verts: Vec<[f64; 3]>, tags: Vec<scene::Edge>) -> Self {
         Self {
-            min_x,
-            max_x,
-            min_y,
-            max_y,
+            plane: self.plane,
+            order: self.order,
+            verts,
+            tags,
+            eq: self.eq,
+            support_class: self.support_class,
         }
     }
 
-    fn is_non_empty(&self) -> bool {
-        self.min_x <= self.max_x && self.min_y <= self.max_y
+    fn painting_order(&self) -> usize {
+        self.order
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
-        self.min_x < other.max_x
-            && other.min_x < self.max_x
-            && self.min_y < other.max_y
-            && other.min_y < self.max_y
+    /// The exact plane only: a piece without one (a sliver seen edge on)
+    /// cuts nothing, and is ordered with its neighbours.
+    fn plane(&self) -> Option<scene::Splitter> {
+        self.eq
+            .map(|(normal, centre)| scene::Splitter { normal, centre })
     }
 
-    fn contains(&self, other: &Self) -> bool {
-        self.is_non_empty()
-            && other.is_non_empty()
-            && self.min_x <= other.min_x
-            && self.max_x >= other.max_x
-            && self.min_y <= other.min_y
-            && self.max_y >= other.max_y
+    fn coplanar_class(&self) -> Option<usize> {
+        self.support_class
     }
 }
 
-struct NestedDisjointSet {
-    parent: Vec<usize>,
-    size: Vec<usize>,
-}
-
-impl NestedDisjointSet {
-    fn new(n: usize) -> Self {
-        Self {
-            parent: (0..n).collect(),
-            size: vec![1; n],
-        }
+/// `items` back to front, in painting order where coplanar: their position
+/// in `items` is that order.
+fn order_nested(mut items: Vec<NestedItem>, budget: &mut scene::Budget) -> Vec<NestedItem> {
+    for (index, item) in items.iter_mut().enumerate() {
+        item.order = index;
     }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let (mut ra, mut rb) = (self.find(a), self.find(b));
-        if ra == rb {
-            return;
-        }
-        if self.size[ra] < self.size[rb] {
-            std::mem::swap(&mut ra, &mut rb);
-        }
-        self.parent[rb] = ra;
-        self.size[ra] += self.size[rb];
-    }
-}
-
-/// Partitions `items` into connected components by 2D screen-space `AABB`
-/// overlap, ordering components by their earliest input index and preserving
-/// painting order within each component. Disjoint screen regions can never
-/// occlude or split each other.
-fn nested_connected_components(items: Vec<NestedItem>) -> Vec<Vec<NestedItem>> {
-    let n = items.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    if n == 1 {
-        return vec![items];
-    }
-    let aabbs: Vec<NestedAabb2d> = items.iter().map(NestedAabb2d::of).collect();
-    let mut by_x: Vec<usize> = (0..n).collect();
-    by_x.sort_unstable_by(|&a, &b| {
-        aabbs[a]
-            .min_x
-            .total_cmp(&aabbs[b].min_x)
-            .then_with(|| aabbs[b].max_x.total_cmp(&aabbs[a].max_x))
-    });
-    let mut dsu = NestedDisjointSet::new(n);
-    let mut active: Vec<(usize, NestedAabb2d)> = Vec::new();
-    for i in by_x {
-        let aabb = aabbs[i];
-        active.retain(|(_, b)| b.max_x > aabb.min_x);
-        let mut covered = false;
-        for &(j, b) in &active {
-            if b.contains(&aabb) {
-                dsu.union(i, j);
-                covered = true;
-                break;
-            }
-            if b.overlaps(&aabb) {
-                dsu.union(i, j);
-            }
-        }
-        if !covered {
-            active.push((i, aabb));
-        }
-    }
-    let mut slot = vec![usize::MAX; n];
-    let mut components: Vec<Vec<NestedItem>> = Vec::new();
-    for (i, item) in items.into_iter().enumerate() {
-        let root = dsu.find(i);
-        let comp = if slot[root] == usize::MAX {
-            let idx = components.len();
-            slot[root] = idx;
-            components.push(Vec::new());
-            idx
-        } else {
-            slot[root]
-        };
-        components[comp].push(item);
-    }
-    components
-}
-
-/// Chooses a splitter from a bounded evenly spaced sample (always testing the
-/// middle element first) minimising split count and breaking ties by balance
-/// `|front - back|`. Returns `(pivot, eq, split_count)`.
-fn select_nested_splitter(items: &[NestedItem]) -> Option<(usize, NestedPlaneEq, usize)> {
-    let m = items.len();
-    let mid = (m - 1) / 2;
-    let mut candidates = [0_usize; MAX_NESTED_SPLITTER_CANDIDATES];
-    let mut count = 0;
-    let mut add = |idx: usize| {
-        if count < candidates.len() && !candidates[..count].contains(&idx) {
-            candidates[count] = idx;
-            count += 1;
-        }
-    };
-    add(mid);
-    if m <= MAX_NESTED_SPLITTER_CANDIDATES {
-        for i in 0..m {
-            add(i);
-        }
-    } else {
-        let samples = MAX_NESTED_SPLITTER_CANDIDATES - 1;
-        for s in 0..samples {
-            let idx = s * (m - 1) / (samples - 1);
-            add(idx);
-        }
-    }
-
-    let good_balance = (m / 8).max(1);
-    let mut best: Option<(usize, NestedPlaneEq, usize, usize)> = None;
-    for &idx in &candidates[..count] {
-        let Some(eq @ (normal, centre)) = items[idx].eq else {
-            continue;
-        };
-        let pivot_class = items[idx].support_class;
-        let (mut splits, mut front, mut back) = (0_usize, 0_usize, 0_usize);
-        let mut aborted = false;
-        for (i, item) in items.iter().enumerate() {
-            if i == idx {
-                continue;
-            }
-            match classify_nested_side(item, pivot_class, normal, centre) {
-                NestedSide::Coplanar => {}
-                NestedSide::Front => front += 1,
-                NestedSide::Back => back += 1,
-                NestedSide::Spanning => {
-                    splits += 1;
-                    front += 1;
-                    back += 1;
-                    if best.is_some_and(|(_, _, best_splits, _)| splits > best_splits) {
-                        aborted = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if aborted {
-            continue;
-        }
-        let imbalance = front.abs_diff(back);
-        if best.is_none_or(|(_, _, best_splits, best_imbalance)| {
-            (splits, imbalance) < (best_splits, best_imbalance)
-        }) {
-            best = Some((idx, eq, splits, imbalance));
-            if splits == 0 && imbalance <= good_balance {
-                break;
-            }
-        }
-    }
-
-    if let Some((pivot, eq, splits, _)) = best {
-        return Some((pivot, eq, splits));
-    }
-
-    // Fallback when none of the sampled candidates had a usable plane equation.
-    for (idx, item) in items.iter().enumerate() {
-        if let Some(eq @ (normal, centre)) = item.eq {
-            let pivot_class = item.support_class;
-            let splits = items
-                .iter()
-                .enumerate()
-                .filter(|&(i, other)| {
-                    i != idx
-                        && classify_nested_side(other, pivot_class, normal, centre)
-                            == NestedSide::Spanning
-                })
-                .count();
-            return Some((idx, eq, splits));
-        }
-    }
-    None
-}
-
-fn nested_centroid_z(item: &NestedItem) -> f64 {
-    let n = item.verts.len();
-    if n == 0 {
-        return f64::NEG_INFINITY;
-    }
-    item.verts.iter().map(|v| v[2]).sum::<f64>() / n as f64
-}
-
-fn centroid_depth_sort_nested(items: &mut Vec<NestedItem>) {
-    let mut keys: Vec<f64> = items.iter().map(nested_centroid_z).collect();
-    // Items sharing an explicit `Some(support_class)` are coplanar by
-    // construction; assign them a shared class depth so painting order
-    // (`order`) always breaks ties within the class without reordering
-    // coplanar siblings on a tilted plane.
-    if items.iter().any(|item| item.support_class.is_some()) {
-        let mut class_stats: std::collections::HashMap<usize, (f64, usize)> =
-            std::collections::HashMap::new();
-        for (item, &z) in items.iter().zip(&keys) {
-            if let Some(cls) = item.support_class {
-                let entry = class_stats.entry(cls).or_insert((0.0, 0));
-                entry.0 += z;
-                entry.1 += 1;
-            }
-        }
-        for (item, key) in items.iter().zip(&mut keys) {
-            if let Some(cls) = item.support_class
-                && let Some(&(sum, count)) = class_stats.get(&cls)
-                && count > 1
-            {
-                *key = sum / count as f64;
-            }
-        }
-    }
-    let mut indices: Vec<usize> = (0..items.len()).collect();
-    indices.sort_by(|&a, &b| {
-        keys[a]
-            .total_cmp(&keys[b])
-            .then_with(|| items[a].order.cmp(&items[b].order))
-    });
-    let mut slots: Vec<Option<NestedItem>> = items.drain(..).map(Some).collect();
-    for idx in indices {
-        if let Some(item) = slots[idx].take() {
-            items.push(item);
-        }
-    }
-}
-
-/// Orders `items` back-to-front using an iterative, balanced, split-minimising
-/// `BSP` traversal over each 2D-overlapping connected component, preserving
-/// coplanar support-class equivalence and input painting order, and falling
-/// back to ascending post-projective centroid `z` (with painting-order
-/// tie-breaking) if [`scene::MAX_FRAGMENTS`] is exceeded.
-fn bsp_nested_order(items: Vec<NestedItem>, out: &mut Vec<NestedItem>) {
-    bsp_nested_order_with_budget(items, scene::MAX_FRAGMENTS, out);
-}
-
-fn bsp_nested_order_with_budget(
-    mut items: Vec<NestedItem>,
-    max_fragments: usize,
-    out: &mut Vec<NestedItem>,
-) {
-    enum Work {
-        Partition(Vec<NestedItem>),
-        Emit(Vec<NestedItem>),
-    }
-
-    if items.len() <= 1 {
-        out.extend(items);
-        return;
-    }
-    for (idx, item) in items.iter_mut().enumerate() {
-        item.order = idx;
-    }
-    let mut total_fragments = items.len();
-    let components = nested_connected_components(items);
-    let mut budget_hit = false;
-
-    for component in components {
-        if component.len() <= 1 {
-            out.extend(component);
-            continue;
-        }
-        let mut pending = vec![Work::Partition(component)];
-        while let Some(work) = pending.pop() {
-            let mut batch = match work {
-                Work::Partition(batch) => batch,
-                Work::Emit(batch) => {
-                    out.extend(batch);
-                    continue;
-                }
-            };
-            if batch.len() <= 1 {
-                out.extend(batch);
-                continue;
-            }
-            if budget_hit {
-                centroid_depth_sort_nested(&mut batch);
-                out.extend(batch);
-                continue;
-            }
-            let Some((pivot, (normal, centre), expected_splits)) = select_nested_splitter(&batch)
-            else {
-                // No item in `batch` has a usable 3D plane equation (for
-                // example, coplanar near-clipped siblings on a tilted support
-                // plane); preserve their exact painting order.
-                out.extend(batch);
-                continue;
-            };
-            if expected_splits > 0
-                && total_fragments.saturating_add(expected_splits) > max_fragments
-            {
-                budget_hit = true;
-                log::warn!(
-                    "3D nested BSP fragment budget ({max_fragments}) reached; \
-                     falling back to centroid depth sort for remaining planes"
-                );
-                centroid_depth_sort_nested(&mut batch);
-                out.extend(batch);
-                continue;
-            }
-            let pivot_class = batch[pivot].support_class;
-            let (mut far, mut same, mut near) = (Vec::new(), Vec::new(), Vec::new());
-            let (front, back) = if normal[2] >= 0.0 {
-                (&mut near, &mut far)
-            } else {
-                (&mut far, &mut near)
-            };
-            for (i, item) in batch.into_iter().enumerate() {
-                if i == pivot {
-                    same.push(item);
-                    continue;
-                }
-                match classify_nested_item(item, pivot_class, normal, centre) {
-                    NestedPartition::Coplanar(it) => same.push(it),
-                    NestedPartition::Front(it) => front.push(it),
-                    NestedPartition::Back(it) => back.push(it),
-                    NestedPartition::Spanning(b, f) => {
-                        total_fragments += 1;
-                        back.push(b);
-                        front.push(f);
-                    }
-                }
-            }
-            if !near.is_empty() {
-                pending.push(Work::Partition(near));
-            }
-            pending.push(Work::Emit(same));
-            if !far.is_empty() {
-                pending.push(Work::Partition(far));
-            }
-        }
-    }
+    scene::order_pieces(items, budget)
 }
 
 /// Re-orders contiguous runs of coplanar fragments that share a nested 3D
@@ -2049,6 +1504,7 @@ fn reorder_nested(
     planes: &[ContextPlane],
     to_device: Affine,
     level: usize,
+    budget: &mut scene::Budget,
 ) {
     if frags.len() < 2 {
         return;
@@ -2078,38 +1534,31 @@ fn reorder_nested(
         let items: Vec<NestedItem> = run
             .iter()
             .enumerate()
-            .map(|(order, f)| {
+            .filter_map(|(order, f)| {
                 let p = &planes[f.plane];
                 let (_, nested_mat) = p.nested_order[level];
-                let eq = support_plane_equation(nested_mat, to_device, p.draw_rect());
-                let verts: Vec<[f64; 3]> = f
-                    .polygon
-                    .iter()
-                    .map(|&[x, y]| {
-                        let z = support_depth_at(nested_mat, to_device, x, y).unwrap_or(0.0);
-                        [x, y, z]
-                    })
-                    .collect();
-                NestedItem {
+                let eq = plane_equation(nested_mat, to_device, p.draw_rect());
+                let verts = lift(nested_mat, to_device, &f.polygon)?;
+                Some(NestedItem {
                     plane: f.plane,
                     order,
-                    poly: f.polygon.clone(),
                     verts,
                     tags: f.edge_tags.clone(),
                     eq,
                     support_class: None,
-                }
+                })
             })
             .collect();
-        let mut ordered = Vec::with_capacity(items.len());
-        bsp_nested_order(items, &mut ordered);
+        let ordered = order_nested(items, budget);
         let mut sub_out = Vec::with_capacity(ordered.len());
         for item in ordered {
-            if let Some(df) = DeviceFragment::from_polygon(item.plane, item.poly, item.tags, None) {
+            if let Some(df) =
+                DeviceFragment::from_polygon(item.plane, item.polygon(), item.tags, None)
+            {
                 sub_out.push(df);
             }
         }
-        reorder_nested(&mut sub_out, planes, to_device, level + 1);
+        reorder_nested(&mut sub_out, planes, to_device, level + 1, budget);
         out.extend(sub_out);
     }
     *frags = out;
@@ -2134,16 +1583,9 @@ pub(crate) struct Prepared {
     reads: std::cell::RefCell<Vec<Option<SampleRead>>>,
 }
 
-#[cfg(any(feature = "tiny-skia", test))]
-pub(crate) fn prepare(
-    planes: &[ContextPlane],
-    to_device: Affine,
-    _scale: f32,
-    clip: Rectangle,
-) -> Option<Prepared> {
-    prepare_with_options(planes, to_device, clip, None, None)
-}
-
+/// Orders `planes` (in `painting_order` when given; `marker` names the
+/// glass marker plane, if any) and prepares the fragments that land in
+/// `clip`, in device pixels, for CPU rasterisation. `None` when nothing does.
 #[cfg(any(feature = "tiny-skia", test))]
 pub(crate) fn prepare_with_options(
     planes: &[ContextPlane],
@@ -2214,19 +1656,23 @@ pub(crate) fn sample_at(
     py: i32,
 ) -> [f64; 4] {
     use crate::resample::Kernel;
-    let mut reads = prepared.reads.borrow_mut();
-    for (i, texture) in textures.iter().enumerate() {
-        if let Some(texture) = texture
-            && reads[i]
-                .as_ref()
-                .is_none_or(|(size, _)| *size != texture.size)
+    // Each plane's read is made the first time a pixel needs it (and again
+    // only if its texture changes size), so a pixel costs the planes it
+    // reads, not every plane.
+    let read = |i: usize| {
+        let texture = textures[i].as_ref()?;
+        let mut reads = prepared.reads.borrow_mut();
+        if reads[i]
+            .as_ref()
+            .is_none_or(|(size, _)| *size != texture.size)
         {
             reads[i] = Some((
                 texture.size,
                 crate::sampling::WindowRead::new(&planes[i], prepared.to_device, texture.size),
             ));
         }
-    }
+        reads[i].and_then(|(_, read)| read)
+    };
     let pixel = (i64::from(px), i64::from(py));
     let plane = &planes[index];
     let point = || {
@@ -2234,11 +1680,11 @@ pub(crate) fn sample_at(
             index,
             pixel,
             |i| planes[i].sample_family,
-            |i| reads[i].and_then(|(_, read)| read),
+            read,
             planes.len(),
         )?;
         let texels = textures[owner].as_ref()?;
-        let read = reads[owner]?.1?;
+        let read = read(owner)?;
         let (x, y) = read.point(pixel, plane.filter == crate::FilterQuality::Snap)?;
         let value = texels.sample_domain(
             Kernel::for_filter(plane.filter),
@@ -2266,8 +1712,8 @@ pub(crate) fn sample_at(
 #[cfg(feature = "tiny-skia")]
 fn corner_coverage(plane: &ContextPlane, from_device: Option<Homography>, cx: f32, cy: f32) -> f32 {
     let shape = plane.shape();
-    let radii = crate::geometry::clamp_radii(shape.size(), plane.corners.into());
-    if radii == [0.0; 4] {
+    let radii = crate::geometry::clamp_corners(shape.size(), plane.corners.radii());
+    if !crate::geometry::rounds(radii) {
         return 1.0;
     }
     let Some(from_device) = from_device else {
@@ -2278,7 +1724,7 @@ fn corner_coverage(plane: &ContextPlane, from_device: Option<Homography>, cx: f3
         return 0.0;
     };
     let jacobian = crate::geometry::jacobian(from_device, device);
-    crate::geometry::rounded_coverage(
+    crate::geometry::rounded_coverage_corners(
         Point::new(local.x - shape.x, local.y - shape.y),
         shape.size(),
         radii,
@@ -2398,15 +1844,14 @@ pub(crate) fn rasterise(
 
 /// Premultiplied encoded RGBA8 compositing of `prepared` directly into `rgba`
 /// (in-place, sized `size` at global device origin `grid`), supporting both
-/// ordinary `Over`/`Replace` planes and grouped glass (`GroupMode`) with
-/// optional authored-scope `outside` / `under` overlays.
+/// ordinary `Over`/`Replace` planes and grouped glass (`GroupMode`).
 #[cfg(feature = "tiny-skia")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::cast_possible_wrap
 )]
-pub(crate) fn composite_over_rgba(
+pub(crate) fn composite_over(
     prepared: &Prepared,
     planes: &[ContextPlane],
     groups: &[Option<Group>],
@@ -2414,8 +1859,6 @@ pub(crate) fn composite_over_rgba(
     rgba: &mut [u8],
     size: Size<u32>,
     grid: (i32, i32),
-    outside: Option<&[u8]>,
-    under: Option<&[u8]>,
 ) {
     let width = size.width as usize;
     let height = size.height as usize;
@@ -2433,19 +1876,17 @@ pub(crate) fn composite_over_rgba(
     let rw = (rx1 - rx0) as usize;
     let rh = (ry1 - ry0) as usize;
     let mut accum = vec![[0.0_f64; 4]; rw * rh];
-    if under.is_none() {
-        for py in ry0..ry1 {
-            let src_row = (py - grid.1) as usize * width;
-            let dst_row = (py - ry0) as usize * rw;
-            for px in rx0..rx1 {
-                let at = (src_row + (px - grid.0) as usize) * 4;
-                accum[dst_row + (px - rx0) as usize] = [
-                    f64::from(rgba[at]) / 255.0,
-                    f64::from(rgba[at + 1]) / 255.0,
-                    f64::from(rgba[at + 2]) / 255.0,
-                    f64::from(rgba[at + 3]) / 255.0,
-                ];
-            }
+    for py in ry0..ry1 {
+        let src_row = (py - grid.1) as usize * width;
+        let dst_row = (py - ry0) as usize * rw;
+        for px in rx0..rx1 {
+            let at = (src_row + (px - grid.0) as usize) * 4;
+            accum[dst_row + (px - rx0) as usize] = [
+                f64::from(rgba[at]) / 255.0,
+                f64::from(rgba[at + 1]) / 255.0,
+                f64::from(rgba[at + 2]) / 255.0,
+                f64::from(rgba[at + 3]) / 255.0,
+            ];
         }
     }
 
@@ -2491,7 +1932,6 @@ pub(crate) fn composite_over_rgba(
             for py in by0..by1 {
                 let cy = f64::from(py) + 0.5;
                 let dst_row = (py - ry0) as usize * rw;
-                let grid_row = (py - grid.1) as usize * width;
                 for px in bx0..bx1 {
                     let cx = f64::from(px) + 0.5;
                     let mut r_cov = 0.0_f64;
@@ -2568,23 +2008,7 @@ pub(crate) fn composite_over_rgba(
                         }
                     };
                     let keep = 1.0 - opacity * coverage;
-                    let source: [f64; 4] = if let Some(out_bytes) = outside
-                        && matches!(
-                            group.mode,
-                            GroupMode::BackdropPicture | GroupMode::FilteredGroup
-                        ) {
-                        let at = (grid_row + (px - grid.0) as usize) * 4;
-                        let out_px = [
-                            f64::from(out_bytes[at]) / 255.0,
-                            f64::from(out_bytes[at + 1]) / 255.0,
-                            f64::from(out_bytes[at + 2]) / 255.0,
-                            f64::from(out_bytes[at + 3]) / 255.0,
-                        ];
-                        let gap = (coverage - value[3]).max(0.0) * opacity;
-                        std::array::from_fn(|c| value[c] * opacity + gap * out_px[c])
-                    } else {
-                        value.map(|v| v * opacity)
-                    };
+                    let source = value.map(|v| v * opacity);
                     let dst = &mut accum[dst_row + (px - rx0) as usize];
                     for c in 0..4 {
                         dst[c] = source[c] + keep * dst[c];
@@ -2639,19 +2063,13 @@ pub(crate) fn composite_over_rgba(
         }
     }
 
-    // Apply optional scope-opening underlay (`out = accum + (1 - accum.a) * under`) and store.
+    // Store, rounding once.
     for py in ry0..ry1 {
         let dst_row = (py - ry0) as usize * rw;
         let grid_row = (py - grid.1) as usize * width;
         for px in rx0..rx1 {
-            let mut value = accum[dst_row + (px - rx0) as usize];
+            let value = accum[dst_row + (px - rx0) as usize];
             let at = (grid_row + (px - grid.0) as usize) * 4;
-            if let Some(under_bytes) = under {
-                let keep = (1.0 - value[3]).max(0.0);
-                for c in 0..4 {
-                    value[c] += keep * (f64::from(under_bytes[at + c]) / 255.0);
-                }
-            }
             let a = (value[3].clamp(0.0, 1.0) * 255.0 + 0.5)
                 .floor()
                 .clamp(0.0, 255.0) as u8;
@@ -2677,7 +2095,7 @@ pub(crate) fn composite_pixel_rgba(
     py: i32,
 ) -> [u8; 4] {
     let mut out = [0_u8; 4];
-    composite_over_rgba(
+    composite_over(
         prepared,
         planes,
         groups,
@@ -2685,8 +2103,6 @@ pub(crate) fn composite_pixel_rgba(
         &mut out,
         Size::new(1, 1),
         (px, py),
-        None,
-        None,
     );
     out
 }
@@ -2755,12 +2171,12 @@ pub(crate) struct HitPlane {
     pub(crate) content: Rectangle,
     pub(crate) transform: Matrix3d,
     pub(crate) backface: BackfaceVisibility,
-    pub(crate) corners: border::Radius,
+    pub(crate) corners: iced_animate::Corners,
     pub(crate) clip: Option<crate::clip::ClipPolygon>,
     pub(crate) shape: Option<Rectangle>,
     pub(crate) warp: Option<crate::warp::SampleWarp>,
     pub(crate) hit: Option<Rectangle>,
-    pub(crate) hit_radii: [f32; 4],
+    pub(crate) hit_radii: crate::geometry::Radii,
     pub(crate) support: Option<Matrix3d>,
     pub(crate) nested_order: Vec<(u64, Matrix3d)>,
     pub(crate) block: u32,
@@ -2814,10 +2230,10 @@ impl HitPlane {
         if !bounds.contains(point) {
             return false;
         }
-        if self.hit_radii == [0.; 4] {
+        if !crate::geometry::rounds(self.hit_radii) {
             return true;
         }
-        crate::geometry::point_in_rounded_rect(point, bounds, self.hit_radii)
+        crate::geometry::point_in_corners(point, bounds, self.hit_radii)
     }
 }
 
@@ -2828,8 +2244,41 @@ impl HitPlane {
 pub(crate) struct LastContext {
     scale: f32,
     planes: Vec<HitPlane>,
-    shared_support_blocks: std::collections::HashSet<u32>,
     captures: std::collections::HashMap<crate::TextureCacheId, CapturePlane>,
+    /// The pieces the planes were drawn in, back to front, when ordering
+    /// them ran out of its [`scene::Budget`] (`None` when it did not):
+    /// worked out at the first hit test after an update.
+    drawn: std::cell::OnceCell<Option<Vec<DrawnPiece>>>,
+    /// The ordering's budget, [`scene::MAX_FRAGMENTS`] unless a test lowers it.
+    budget: Option<usize>,
+}
+
+/// A piece of a hit plane as the context draws it: the plane's index and
+/// its outline in the context's own space.
+#[derive(Debug)]
+struct DrawnPiece {
+    plane: usize,
+    outline: Vec<[f64; 2]>,
+}
+
+impl DrawnPiece {
+    /// Whether `point` lies in the (convex) outline, edges included.
+    fn contains(&self, point: Point) -> bool {
+        let (px, py) = (f64::from(point.x), f64::from(point.y));
+        let n = self.outline.len();
+        if n < 3 {
+            return false;
+        }
+        let (mut positive, mut negative) = (false, false);
+        for i in 0..n {
+            let [ax, ay] = self.outline[i];
+            let [bx, by] = self.outline[(i + 1) % n];
+            let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+            positive |= cross > 0.0;
+            negative |= cross < 0.0;
+        }
+        !(positive && negative)
+    }
 }
 
 impl LastContext {
@@ -2839,29 +2288,51 @@ impl LastContext {
         planes: Vec<HitPlane>,
         captures: std::collections::HashMap<crate::TextureCacheId, CapturePlane>,
     ) {
-        let mut seen_supports: std::collections::HashSet<(u32, [u32; 16])> =
-            std::collections::HashSet::new();
-        let mut shared_support_blocks = std::collections::HashSet::new();
-        for plane in &planes {
-            if !plane.as_scene_plane().is_shown() {
-                continue;
-            }
-            let Some(sup) = plane.support else {
-                continue;
-            };
-            let arr = sup.to_array();
-            if arr.iter().any(|v| v.is_nan()) {
-                continue;
-            }
-            let key = arr.map(|v| if v == 0.0 { 0_u32 } else { v.to_bits() });
-            if !seen_supports.insert((plane.block, key)) {
-                shared_support_blocks.insert(plane.block);
-            }
-        }
         self.scale = scale;
         self.planes = planes;
-        self.shared_support_blocks = shared_support_blocks;
         self.captures = captures;
+        self.drawn = std::cell::OnceCell::new();
+    }
+
+    /// The planes' pieces in the order the context draws them, if ordering
+    /// them ran out of its budget: then crossing pieces are drawn by depth
+    /// alone (see [`scene::Budget`]), and a hit must follow that order, not
+    /// the exact depth at the point. Ordered as [`build_fragments`] orders
+    /// them: by block, each block's planes split by [`scene::order_deep`]
+    /// under one budget shared by the whole context.
+    fn drawn(&self, scale: f32) -> Option<&[DrawnPiece]> {
+        self.drawn
+            .get_or_init(|| {
+                let mut budget = self
+                    .budget
+                    .map_or_else(scene::Budget::default, scene::Budget::new);
+                let mut order: Vec<usize> = (0..self.planes.len())
+                    .filter(|&i| self.planes[i].as_scene_plane().is_shown())
+                    .collect();
+                order.sort_by_key(|&i| (self.planes[i].block, i));
+                let mut pieces = Vec::new();
+                for block in order.chunk_by(|&a, &b| self.planes[a].block == self.planes[b].block) {
+                    let planes: Vec<scene::Plane> = block
+                        .iter()
+                        .map(|&i| self.planes[i].as_scene_plane())
+                        .collect();
+                    for fragment in scene::order_deep(&planes, scale, &mut budget) {
+                        pieces.push(DrawnPiece {
+                            plane: block[fragment.plane],
+                            outline: fragment.vertices.iter().map(|&[x, y, _]| [x, y]).collect(),
+                        });
+                    }
+                }
+                budget.is_exceeded().then_some(pieces)
+            })
+            .as_deref()
+    }
+
+    /// Lowers the ordering's budget, as a context past it would be.
+    #[cfg(test)]
+    fn with_budget(&mut self, pieces: usize) {
+        self.budget = Some(pieces);
+        self.drawn = std::cell::OnceCell::new();
     }
 
     #[cfg(test)]
@@ -2899,6 +2370,16 @@ impl LastContext {
         } else {
             1.0
         };
+        // Past the ordering's budget, the last piece drawn at the point is
+        // what shows there: its rank decides between planes of one block.
+        let drawn = self.drawn(scale);
+        let rank = |plane: usize| {
+            drawn.and_then(|pieces| {
+                pieces
+                    .iter()
+                    .rposition(|piece| piece.plane == plane && piece.contains(point))
+            })
+        };
         let mut best: Option<(usize, Point, u32, f64, f64)> = None;
         for (i, plane) in self.planes.iter().enumerate() {
             let scene_plane = plane.as_scene_plane();
@@ -2919,10 +2400,8 @@ impl LastContext {
             // Verify the point is in front of the near plane in `f64`.
             let near = crate::sampling::near_w(&plane.transform.to_array(), plane.draw_rect())
                 .unwrap_or(0.0);
-            let m = plane.transform.to_array();
-            let w = f64::from(m[3]) * f64::from(local.x)
-                + f64::from(m[7]) * f64::from(local.y)
-                + f64::from(m[15]);
+            let m = plane.transform.to_array_f64();
+            let w = m[3] * f64::from(local.x) + m[7] * f64::from(local.y) + m[15];
             if !(w.is_finite() && w > near) {
                 continue;
             }
@@ -2931,8 +2410,10 @@ impl LastContext {
             }
             // Check rounded corners on `shape()`.
             let shape = plane.shape();
-            let radii = crate::geometry::clamp_radii(shape.size(), plane.corners.into());
-            if radii != [0.0; 4] && !crate::geometry::point_in_rounded_rect(local, shape, radii) {
+            let radii = crate::geometry::clamp_corners(shape.size(), plane.corners.radii());
+            if crate::geometry::rounds(radii)
+                && !crate::geometry::point_in_corners(local, shape, radii)
+            {
                 continue;
             }
             // Undo genie warp (applying destination-space rounded corners when
@@ -2960,17 +2441,12 @@ impl LastContext {
                     match plane.block.cmp(&best_block) {
                         Ordering::Greater => true,
                         Ordering::Less => false,
+                        Ordering::Equal if drawn.is_some() => rank(i) > rank(best_i),
                         Ordering::Equal => {
                             let best_plane = &self.planes[best_i];
                             let same_support =
                                 plane.support.is_some() && plane.support == best_plane.support;
-                            let outer_floor = if self.shared_support_blocks.contains(&plane.block) {
-                                1e-7
-                            } else {
-                                0.0
-                            };
-                            let tol =
-                                depth_tie_tolerance(z, z_scale, best_z, best_scale, outer_floor);
+                            let tol = depth_tie_tolerance(z, z_scale, best_z, best_scale);
                             if !same_support && z > best_z + tol {
                                 true
                             } else if !same_support && z < best_z - tol {
@@ -3002,8 +2478,7 @@ impl LastContext {
                                             f64::from(point.y),
                                         ),
                                     ) {
-                                        let ntol =
-                                            depth_tie_tolerance(za, scale_a, zb, scale_b, 1e-7);
+                                        let ntol = depth_tie_tolerance(za, scale_a, zb, scale_b);
                                         if za > zb + ntol {
                                             decided = Some(true);
                                             break;
@@ -3050,6 +2525,19 @@ mod tests {
     use super::*;
     use iced_core::Degrees;
 
+    /// A polygon on a plane seen edge on has no depth to sort by: `lift` says
+    /// so rather than putting it at depth 0 among its neighbours.
+    #[test]
+    fn a_polygon_on_an_edge_on_plane_has_no_depth() {
+        let square = [[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]];
+        let edge_on = Matrix3d::with_scale(0.0, 1.0, 1.0);
+        assert_eq!(lift(edge_on, Affine::IDENTITY, &square), None);
+        // Exact (CPU arithmetic): a plane at z = 5 lifts every corner to 5.
+        let flat = Matrix3d::with_translation(0.0, 0.0, 5.0);
+        let lifted = lift(flat, Affine::IDENTITY, &square).expect("a facing plane has depth");
+        assert!(lifted.iter().all(|v| v[2] == 5.0), "{lifted:?}");
+    }
+
     #[test]
     fn intersecting_planes_produce_seamless_bsp_fragments_and_hit_front_half() {
         let a = TextureCache::new();
@@ -3086,12 +2574,120 @@ mod tests {
         );
     }
 
+    /// Two planes meeting along an edge at a fractional position (a fold
+    /// through the middle of column 40) are welded there: every pixel along
+    /// the edge is covered once, wholly, by one of them, not each half by
+    /// its own ramp (a quarter of the background through). Exact (CPU).
+    #[test]
+    fn abutting_planes_share_their_edge_without_a_seam() {
+        let left = Rectangle::new(Point::new(0.0, 0.0), Size::new(40.5, 50.0));
+        let right = Rectangle::new(Point::new(0.0, 0.0), Size::new(59.5, 50.0));
+        let to_right = Matrix3d::with_translation(40.5, 0.0, 0.0);
+        let planes = [
+            ContextPlane::new(TextureCache::new(), left, left, Matrix3d::IDENTITY),
+            ContextPlane::new(TextureCache::new(), right, right, to_right),
+        ];
+        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        assert_eq!(frags.len(), 2);
+        for frag in &frags {
+            assert_eq!(
+                frag.edges.iter().filter(|e| e.split).count(),
+                1,
+                "the shared edge only: {:?}",
+                frag.edge_tags
+            );
+        }
+        for y in 0..50 {
+            let cy = f64::from(y) + 0.5;
+            for x in 38..43 {
+                let cx = f64::from(x) + 0.5;
+                let total: f64 = frags.iter().map(|f| f.edge_coverage(cx, cy)).sum();
+                assert_eq!(total, 1.0, "({x}, {y}): covered {total}");
+            }
+        }
+    }
+
+    /// Past the ordering's budget the crossing planes are drawn whole, by
+    /// depth alone (their centres tie, so in painting order: `b` over all
+    /// of `a`), and the hit follows what is drawn: `b` on both sides.
+    #[test]
+    fn a_hit_past_the_budget_follows_the_drawing_order() {
+        let a = TextureCache::new();
+        let b = TextureCache::new();
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let around = |deg: f32| {
+            Matrix3d::with_translation(50.0, 50.0, 0.0)
+                * Matrix3d::with_rotation_y(Degrees(deg))
+                * Matrix3d::with_translation(-50.0, -50.0, 0.0)
+        };
+        let planes = [
+            ContextPlane::new(a.clone(), rect, rect, around(45.0)),
+            ContextPlane::new(b.clone(), rect, rect, around(-45.0)),
+        ];
+        let scene_planes = planes.each_ref().map(ContextPlane::as_scene_plane);
+        let mut budget = scene::Budget::new(0);
+        let drawn = scene::order_deep(&scene_planes, 1.0, &mut budget);
+        assert!(budget.is_exceeded());
+        assert_eq!(
+            drawn.iter().map(|f| f.plane).collect::<Vec<_>>(),
+            [0, 1],
+            "drawn whole, b last"
+        );
+        let mut last = LastContext::default();
+        last.update(1.0, &planes, &[a.id(), b.id()]);
+        let exact = [25.0, 75.0].map(|x| last.hit(Point::new(x, 50.0)).expect("hit").0);
+        assert_ne!(exact[0], exact[1], "within budget: the front-most plane");
+        last.with_budget(0);
+        for x in [25.0, 75.0] {
+            let hit = last.hit(Point::new(x, 50.0)).expect("hit");
+            assert_eq!(hit.0, b.id(), "at x = {x}: the plane drawn last");
+        }
+    }
+
+    #[test]
+    fn the_cut_behind_a_marker_keeps_the_split_edges() {
+        // A glass pane's backdrop is the part of the context behind it: the
+        // BSP pieces of two crossing planes wholly behind the marker must
+        // keep their crisp split ownership, or every split line shows a seam.
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let around = |deg: f32| {
+            Matrix3d::with_translation(50.0, 50.0, 0.0)
+                * Matrix3d::with_rotation_y(Degrees(deg))
+                * Matrix3d::with_translation(-50.0, -50.0, 0.0)
+        };
+        let glass = Rectangle::new(Point::new(-50.0, -50.0), Size::new(200.0, 200.0));
+        let planes = [
+            ContextPlane::new(TextureCache::new(), rect, rect, around(45.0)),
+            ContextPlane::new(TextureCache::new(), rect, rect, around(-45.0)),
+            ContextPlane::new(
+                TextureCache::new(),
+                glass,
+                glass,
+                Matrix3d::with_translation(0.0, 0.0, 400.0),
+            ),
+        ];
+        let splits = |frags: &[DeviceFragment]| {
+            frags
+                .iter()
+                .flat_map(|f| f.edges.iter().filter(|e| e.split))
+                .count()
+        };
+        let whole = build_fragments(&planes[..2], Affine::IDENTITY, None, None);
+        let behind = build_fragments(&planes, Affine::IDENTITY, None, Some(2));
+        assert!(splits(&whole) > 0, "crossing planes must split");
+        assert_eq!(
+            splits(&behind),
+            splits(&whole),
+            "the marker cut must not re-tag split edges as anti-aliased"
+        );
+    }
+
     #[test]
     fn hit_test_respects_rounded_corners_and_clips() {
         let a = TextureCache::new();
         let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
         let mut plane = ContextPlane::new(a.clone(), rect, rect, Matrix3d::IDENTITY);
-        plane.corners = border::Radius::from(30.0);
+        plane.corners = 30.0.into();
         let mut last = LastContext::default();
         last.update(1.0, &[plane], &[a.id()]);
         // Corner (2, 2) is outside radius-30 arc.
@@ -3108,7 +2704,7 @@ mod tests {
         let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
         let mut planes = Vec::with_capacity(71);
         // Two planes sharing `support = Some(Matrix3d::IDENTITY)` at Z = 0
-        // trigger `has_shared_support && !single_coplanar_class` -> `bsp_nested_order`.
+        // trigger `has_shared_support && !single_coplanar_class` -> the nested ordering.
         for _ in 0..2 {
             let mut p = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
             p.support = Some(Matrix3d::IDENTITY);
@@ -3264,6 +2860,32 @@ mod tests {
         assert_eq!(frags[last_cross + 2].plane, front_far);
     }
 
+    /// Two planes sharing a support at `z = 0` and 69 parallel planes in
+    /// front: the nearest (declared before the one just behind it) is drawn
+    /// last (exact: plane indices).
+    #[test]
+    fn a_deep_stack_with_a_shared_support_orders_by_depth() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(40.0, 40.0));
+        let mut planes = Vec::new();
+        for _ in 0..2 {
+            let mut p = ContextPlane::new(TextureCache::new(), rect, rect, Matrix3d::IDENTITY);
+            p.support = Some(Matrix3d::IDENTITY);
+            planes.push(p);
+        }
+        for z in (1..=68).chain([70, 69]) {
+            planes.push(ContextPlane::new(
+                TextureCache::new(),
+                rect,
+                rect,
+                Matrix3d::with_translation(0.0, 0.0, z as f32),
+            ));
+        }
+        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
+        assert_eq!(order.len(), 72, "{order:?}");
+        assert_eq!(order[71], 70, "z = 70 is drawn last: {order:?}");
+    }
+
     #[test]
     fn nested_order_deep_scope_orders_past_depth_64() {
         let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(60.0, 60.0));
@@ -3303,7 +2925,6 @@ mod tests {
         let make_plane = |plane: usize, z_left: f64, z_right: f64, normal: [f64; 3]| NestedItem {
             plane,
             order: 0,
-            poly: vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]],
             verts: vec![
                 [0.0, 0.0, z_left],
                 [10.0, 0.0, z_right],
@@ -3316,15 +2937,16 @@ mod tests {
         };
         let s = std::f64::consts::FRAC_1_SQRT_2;
         // Mutually intersecting tilted planes so `expected_splits > 0` for every candidate,
-        // triggering fallback immediately when `max_fragments == items.len()`.
+        // triggering the fallback at once under a budget of no cuts.
         let items = vec![
             make_plane(0, 20.0, 40.0, [-s, 0.0, s]), // centroid z = 30, order 0
             make_plane(1, 0.0, 20.0, [-s, 0.0, s]),  // centroid z = 10, order 1
             make_plane(2, 20.0, 0.0, [s, 0.0, s]),   // centroid z = 10, order 2
             make_plane(3, 40.0, 20.0, [s, 0.0, s]),  // centroid z = 30, order 3
         ];
-        let mut ordered = Vec::new();
-        bsp_nested_order_with_budget(items, 4, &mut ordered);
+        let mut budget = scene::Budget::new(0);
+        let ordered = order_nested(items, &mut budget);
+        assert!(budget.is_exceeded());
         let planes: Vec<usize> = ordered.iter().map(|it| it.plane).collect();
         // Centroid z = 10 pair (1 before 2 by painting order), then centroid z = 30 pair (0 before 3).
         assert_eq!(planes, vec![1, 2, 0, 3]);
@@ -3371,7 +2993,7 @@ mod tests {
                 let mut ids = Vec::new();
                 if with_shared {
                     // Add two background shared-support planes at a far rear depth so
-                    // the block takes the `has_shared_support` / `bsp_nested_order` path.
+                    // the block takes the `has_shared_support` / nested ordering path.
                     let bg = Matrix3d::with_translation(0.0, 0.0, front_z.min(rear_z) - 10.0);
                     for _ in 0..2 {
                         let c = TextureCache::new();
@@ -3487,7 +3109,7 @@ mod tests {
         front_plane.warp = Some(SampleWarp {
             warp: Warp::Genie(genie),
             content: bounds,
-            corners: border::Radius::from(40.0),
+            corners: 40.0.into(),
             reader: None,
         });
         let back_plane = ContextPlane::new(back.clone(), bounds, bounds, Matrix3d::IDENTITY);
@@ -3522,11 +3144,11 @@ mod tests {
             Matrix3d::with_translation(0.0, 0.0, 10.0),
         );
         filtered_front.hit = Some(bounds);
-        filtered_front.hit_radii = [40.0; 4];
+        filtered_front.hit_radii = [[40.0; 2]; 4];
         filtered_front.warp = Some(SampleWarp {
             warp: Warp::Genie(genie),
             content: bounds,
-            corners: border::Radius::default(),
+            corners: iced_animate::Corners::default(),
             reader: None,
         });
         let back_plane2 = ContextPlane::new(back.clone(), bounds, bounds, Matrix3d::IDENTITY);

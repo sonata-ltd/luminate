@@ -14,7 +14,7 @@ use super::{ArcLength, PathData, Placement, Pose};
 /// track through [`Anim::map`](crate::Anim::map):
 ///
 /// ```ignore
-/// let lap = m.play(key!(), Curve::ease(Easing::Linear, secs(4)), 0.0, 1.0);
+/// let lap = m.play(key!(), Curve::ease(TimingFunction::Linear, secs(4)), 0.0, 1.0);
 /// let orbit = Arc::new(MotionPath::new(ORBIT.clone()));
 /// let dot = cached(cache, content).translate(lap.map({
 ///     let orbit = Arc::clone(&orbit);

@@ -44,6 +44,8 @@ svgtypes = { workspace = true, optional = true }
 iced = { workspace = true, features = ["tiny-skia", "wgpu", "thread-pool", "x11", "wayland", "canvas"] }
 iced_test.workspace = true
 luminate_examples_support = { workspace = true, features = ["stock-renderer"] }
+# The integration tests drive the engine with `testing`'s frame clock.
+iced_animate = { path = ".", features = ["testing"] }
 
 [features]
 # `PathData::parse`: SVG path data (`d`) into cubics.
@@ -64,6 +66,9 @@ tiny-skia = ["dep:iced_tiny_skia", "dep:iced_renderer", "iced_renderer/tiny-skia
 # An iced application already enables these through `iced`.
 x11 = ["iced_tiny_skia?/x11"]
 wayland = ["iced_tiny_skia?/wayland"]
+# `iced_animate::testing`: a deterministic frame clock and declaration
+# instants for tests of widgets built on this crate.
+testing = []
 
 [package.metadata.docs.rs]
 all-features = true

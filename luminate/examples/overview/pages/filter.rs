@@ -5,7 +5,6 @@
 use crate::{hero::Hero, iso::scenes_flat};
 use iced_luminate::animate::filter::{DropShadow, Filter, FilterList};
 use iced_luminate::animate::values::Length as CssLength;
-use iced_luminate::descriptor::Button;
 use iced_luminate::iced::{Color, Degrees, Length, Vector};
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::texture::effect::{Backdrop, BackdropEdge};
@@ -91,8 +90,7 @@ impl Page for FilterPage {
             layer(card("filter: saturate invert, sprung"))
                 .border_radius(12.0)
                 .filter(animated),
-            self.luminate
-                .button(Button::new("Toggle").on_press(Message::Toggle)),
+            self.luminate.button("Toggle").on_press(Message::Toggle),
         ]
         .spacing(16);
         // A pane over stripes with a backdrop filter.
@@ -147,8 +145,7 @@ impl Page for FilterPage {
                         "Edges: mirrored (CSS)"
                     })
                     .width(260),
-                    self.luminate
-                        .button(Button::new("Switch").on_press(Message::Edge)),
+                    self.luminate.button("Switch").on_press(Message::Edge),
                 ]
                 .spacing(16),
                 sample("Glass with a chain", glass),

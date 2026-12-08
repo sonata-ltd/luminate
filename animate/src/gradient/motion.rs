@@ -6,14 +6,14 @@
 //! the engine animates any structured value: every number of its explicit
 //! form (§7.4) is a leaf with its own spring or ease. Two gradients that §7.4
 //! interpolates — the same function, the same number of stops unless both
-//! repeat, the same interpolation method (D2) — *correspond*, and the leaves
+//! repeat, the same interpolation method — *correspond*, and the leaves
 //! of one retarget to the other's, keeping their velocity. Repeating
 //! gradients correspond whatever their stop counts: both lists are indexed
 //! through their common cycle (the lcm of the counts), materialised as
 //! leaves. Gradients that do not correspond cross-fade (§7.1): each is a
 //! *term* of the value, weighted by a spring leaf of its own, the old terms'
 //! weights going to 0 and the new one's rising from 0. A pair that fails
-//! only §7.4's third constraint (a mix of lengths and percentages, D4)
+//! only §7.4's third constraint (a mix of lengths and percentages)
 //! switches abruptly, once, on a monotonic timeline (R4.8).
 //!
 //! What a handle reads is a [`GradientMix`]: the terms and their weights.
@@ -27,6 +27,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use iced_core::{Degrees, Size};
 
@@ -40,9 +41,10 @@ use super::{
 };
 use crate::color::{ColorSpace, HueMethod, Interpolation, PolarSpace, RectangularSpace, StopColor};
 use crate::structured::{
-    ColorAnimation, ColorPlan, Discrete, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color,
-    color_of, instant, leaf_space, plan_color, plan_settled_color, rest_leaves, timeline,
+    ColorAnimation, ColorPlan, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color, color_of,
+    instant, leaf_space, plan_color, plan_settled_color, rest_leaves, timeline,
 };
+use crate::timing::TimingFunction;
 use crate::values::{LengthPercentage, Offset};
 use crate::{Anim, Curve, Motion, MotionKey, Target};
 
@@ -269,8 +271,6 @@ pub struct GradientAnimation {
     pub reference: Option<Size>,
     /// The space stop colours move through.
     pub stops: ColorAnimation,
-    /// How a discrete change (§7.4's abrupt switch) is timed.
-    pub discrete: Discrete,
 }
 
 impl Target for Gradient {
@@ -308,7 +308,7 @@ pub(crate) struct Animated {
 // ---- the explicit form (§7.4) ----------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
-enum Geometry {
+pub(super) enum Geometry {
     /// An angle, and whether it came from a `to <side>` keyword.
     Linear {
         angle: f32,
@@ -327,18 +327,18 @@ enum Geometry {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum RadialSize {
+pub(super) enum RadialSize {
     Radii(LengthPercentage, LengthPercentage, bool),
     /// A size that needs the box to be lengths, and no box.
     Fixed(Ending),
 }
 
-/// Which gradients correspond (§7.4, D2): what must be equal.
+/// Which gradients correspond (§7.4): what must be equal.
 #[derive(Debug, Clone, PartialEq)]
-struct Family {
+pub(super) struct Family {
     kind: u8,
-    repeating: bool,
-    method: (ColorSpace, HueMethod),
+    pub(super) repeating: bool,
+    pub(super) method: (ColorSpace, HueMethod),
     /// The stop count, for a non-repeating gradient.
     count: Option<usize>,
     /// A keyword kept as a keyword: equal on both ends, or no
@@ -353,18 +353,18 @@ enum Fixed {
 }
 
 #[derive(Debug, Clone)]
-struct Explicit {
+pub(super) struct Explicit {
     prefix: Option<PrefixForm>,
-    family: Family,
-    geometry: Geometry,
-    colors: Vec<StopColor>,
-    /// Empty for D4: these positions are always read as authored.
-    positions: Vec<LengthPercentage>,
+    pub(super) family: Family,
+    pub(super) geometry: Geometry,
+    pub(super) colors: Vec<StopColor>,
+    /// Empty for a list mixing lengths and percentages: these positions are always read as authored.
+    pub(super) positions: Vec<LengthPercentage>,
     /// One per interval: the hint, or the interval's midpoint.
-    hints: Vec<LengthPercentage>,
-    authored_hints: Vec<bool>,
-    /// (some position px-only, some %-only, some both): D4.
-    units: (bool, bool, bool),
+    pub(super) hints: Vec<LengthPercentage>,
+    pub(super) authored_hints: Vec<bool>,
+    /// (some position px-only, some %-only, some both).
+    pub(super) units: (bool, bool, bool),
 }
 
 fn family_of(gradient: &Gradient, geometry: &Geometry, count: usize) -> Family {
@@ -398,7 +398,7 @@ struct PrefixForm {
     values: Arc<PrefixValues>,
 }
 
-/// Stop colours, stop positions, hints, and D4's units
+/// Stop colours, stop positions, hints, and units
 /// (px-only, %-only, both).
 type ExplicitStops = (
     Vec<StopColor>,
@@ -411,7 +411,7 @@ type ExplicitStops = (
 
 /// The explicit stop list (§7.4): every position filled as the fix-up
 /// spaces omitted ones between their authored neighbours, and a hint per
-/// interval (its midpoint where none is authored); with D4's units.
+/// interval (its midpoint where none is authored); with units.
 fn explicit_stops(gradient: &Gradient) -> ExplicitStops {
     let mut positions: Vec<Option<LengthPercentage>> = Vec::new();
     let mut colors = Vec::new();
@@ -420,7 +420,7 @@ fn explicit_stops(gradient: &Gradient) -> ExplicitStops {
     for item in gradient.items() {
         match item {
             Item::Stop { color, at } => {
-                if let Some(LineOffset(at)) = at {
+                if let Some(LineOffset { length: at, .. }) = at {
                     match (at.has_length(), at.has_percentage()) {
                         (true, true) => units.2 = true,
                         (true, false) => units.0 = true,
@@ -431,10 +431,10 @@ fn explicit_stops(gradient: &Gradient) -> ExplicitStops {
                 if !positions.is_empty() {
                     authored_hints.resize(positions.len(), None);
                 }
-                positions.push(at.as_ref().map(|at| at.0.clone()));
+                positions.push(at.as_ref().map(|at| at.length.clone()));
                 colors.push(*color);
             }
-            Item::Hint(LineOffset(at)) => {
+            Item::Hint(LineOffset { length: at, .. }) => {
                 if !positions.is_empty() {
                     authored_hints.resize(positions.len() - 1, None);
                     authored_hints.push(Some(at.clone()));
@@ -549,9 +549,7 @@ fn fix_up_positions(
             let intervals = (index - start + 1) as f32;
             for (j, slot) in positions[start..index].iter_mut().enumerate() {
                 let share = (j + 1) as f32 / intervals;
-                *slot = Some(crate::transform::Interpolate::interpolate(
-                    &from, &to, share,
-                ));
+                *slot = Some(super::interpolate::lerp_lp(&from, &to, share));
             }
         }
     }
@@ -565,7 +563,7 @@ fn fix_up_positions(
         .enumerate()
         .map(|(i, hint)| {
             hint.unwrap_or_else(|| {
-                crate::transform::Interpolate::interpolate(&positions[i], &positions[i + 1], 0.5)
+                super::interpolate::lerp_lp(&positions[i], &positions[i + 1], 0.5)
             })
         })
         .collect();
@@ -621,7 +619,7 @@ fn valid_reference(reference: Option<Size>) -> Option<Size> {
     })
 }
 
-fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
+pub(super) fn explicit(gradient: &Gradient, reference: Option<Size>) -> Explicit {
     let reference = valid_reference(reference);
     let (colors, positions, hints, authored, prefix, units) = explicit_stops(gradient);
     let geometry = match gradient.shape() {
@@ -695,15 +693,15 @@ fn radial_size(shape: &RadialShape, reference: Option<Size>) -> RadialSize {
     }
 }
 
-/// §7.4's third constraint, over both lists (D4): a position with both a
+/// §7.4's third constraint, over both lists: a position with both a
 /// length and a percentage, or lengths on one and percentages on another.
-fn mixes_units(a: (bool, bool, bool), b: (bool, bool, bool)) -> bool {
+pub(super) fn mixes_units(a: (bool, bool, bool), b: (bool, bool, bool)) -> bool {
     let px = a.0 || b.0;
     let pct = a.1 || b.1;
     a.2 || b.2 || (px && pct)
 }
 
-fn gcd(a: usize, b: usize) -> usize {
+pub(super) fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
@@ -722,7 +720,7 @@ type StopList = (Vec<LengthPercentage>, Vec<LengthPercentage>);
 /// it shifts, past `f32` (each formed in `f64` and rounded once, so only
 /// a value itself past `f32` counts). A period past `f32` draws as not
 /// repeating (`resolve`), and such a cycle has no copies to show.
-fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
+pub(super) fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
     let n = form.colors.len();
     if n == 0 || count == n {
         return Some((form.positions.clone(), form.hints.clone()));
@@ -747,7 +745,7 @@ fn cycle(form: &Explicit, count: usize) -> Option<StopList> {
             if i + 1 < n {
                 shifted(&form.hints[i], (k / n) as f32)
             } else {
-                crate::transform::Interpolate::interpolate(&stops[k], &stops[k + 1], 0.5)
+                super::interpolate::lerp_lp(&stops[k], &stops[k + 1], 0.5)
             }
         })
         .collect();
@@ -835,11 +833,34 @@ enum SizeState {
     Fixed(Ending),
 }
 
+/// Holds the exact pre-delay stop colour while a positive curve delay runs
+/// before a carried missing component becomes visible.
+#[derive(Debug, Clone, Copy)]
+struct PendingColorDelay {
+    before: StopColor,
+    gate: Leaf,
+}
+
+/// A one-shot gate curve that holds `0.0` during `delay` and flips to `1.0`
+/// the instant `delay` elapses.
+fn delay_gate_curve(delay: Duration) -> Curve {
+    Curve::ease(TimingFunction::STEP_START, Duration::ZERO).delayed(delay)
+}
+
 #[derive(Debug, Clone)]
 struct StopColorState {
     color: [Leaf; 4],
     space: LeafSpace,
     missing: [bool; 4],
+    pending_delay: Option<PendingColorDelay>,
+}
+
+/// A stop's planned colour retarget, together with its pre-delay colour when
+/// carrying forward a missing component must wait for a positive curve delay.
+#[derive(Debug, Clone, Copy)]
+struct PlannedStopColor {
+    plan: ColorPlan,
+    delay_before: Option<StopColor>,
 }
 
 /// An authored hint on its way to an implicit midpoint still needs an
@@ -984,6 +1005,7 @@ impl Live {
                 color: values.map(|v| leaves.rest(v)),
                 space,
                 missing,
+                pending_delay: None,
             })
             .collect();
         Some(Self {
@@ -1042,10 +1064,11 @@ impl Live {
             return;
         }
         for (stop, color) in self.stops.iter_mut().zip(&authored) {
-            if !stop
-                .color
-                .iter()
-                .all(|&leaf| leaves.rests_at_declaration(leaf))
+            if stop.pending_delay.is_some()
+                || !stop
+                    .color
+                    .iter()
+                    .all(|&leaf| leaves.rests_at_declaration(leaf))
             {
                 continue;
             }
@@ -1071,6 +1094,14 @@ impl Live {
     /// exactly 0) go, as a length animated alone prunes them: geometry,
     /// stop positions and hints alike.
     fn prune_expressions(&mut self, leaves: &mut Leaves<'_>) {
+        for stop in &mut self.stops {
+            if let Some(delay) = stop.pending_delay
+                && leaves.rests_at(delay.gate, 1.0)
+            {
+                leaves.release(delay.gate);
+                stop.pending_delay = None;
+            }
+        }
         self.refresh_settled_stops(leaves);
         let prune = |state: &mut LpState, leaves: &mut Leaves<'_>| {
             <LengthPercentage as Structure>::prune(state, leaves);
@@ -1142,6 +1173,9 @@ impl Live {
         }
         for stop in &self.stops {
             out.extend(stop.color);
+            if let Some(delay) = stop.pending_delay {
+                out.push(delay.gate);
+            }
         }
         for hint in &self.hints {
             lp(hint, &mut out);
@@ -1152,7 +1186,7 @@ impl Live {
         out
     }
 
-    /// Whether `form` corresponds (§7.4, D2), and is reachable from here.
+    /// Whether `form` corresponds (§7.4), and is reachable from here.
     fn corresponds(&self, form: &Explicit) -> bool {
         let (a, b) = (&self.family, &form.family);
         if a.kind != b.kind
@@ -1238,7 +1272,7 @@ impl Live {
                 self.copy(&self.hints[i], (k / n) as f32, &period, &mut made, leaves)
             } else {
                 // A newly authored hint or a boundary between two periods.
-                let mid = crate::transform::Interpolate::interpolate(
+                let mid = super::interpolate::lerp_lp(
                     &now(leaves, &positions[k]),
                     &now(leaves, &positions[k + 1]),
                     0.5,
@@ -1266,6 +1300,7 @@ impl Live {
         // Each copy's colour: its own leaves, moving as its source's.
         for k in n..count {
             let mut stop = self.stops[k % n].clone();
+            stop.pending_delay = None;
             stop.color = stop.color.map(|leaf| {
                 let (value, velocity, target) = (
                     leaves.value(leaf),
@@ -1407,39 +1442,106 @@ impl Live {
     }
 
     /// Plans every stop's colour retarget across `count` stops, refreshing any
-    /// stop that rests on its authored colour in a stale leaf space.
+    /// stop that rests on its authored colour in a stale leaf space and
+    /// preserving any still-gated pre-delay colour.
     fn plan_stop_colors(
         &self,
         colors: &[StopColor],
         count: usize,
         leaves: &Leaves<'_>,
-    ) -> Option<Vec<ColorPlan>> {
+    ) -> Option<Vec<PlannedStopColor>> {
         let n = self.stops.len();
         let authored = self.authored_colors();
+        let delayed = !leaves.curve().delay().hold().is_zero();
         let mut plans = Vec::with_capacity(count);
         for (k, color) in colors.iter().cycle().take(count).enumerate() {
             let source = &self.stops[k % n];
-            let settled_authored = (!authored.is_empty()
-                && source
-                    .color
-                    .iter()
-                    .all(|&leaf| leaves.rests_at_declaration(leaf)))
-            .then(|| authored[k % authored.len()]);
-            let plan = if let Some(settled) = settled_authored {
-                plan_settled_color(&settled, color, self.options.stops)?
+            let gated_before = source
+                .pending_delay
+                .filter(|delay| leaves.value(delay.gate) < 0.5)
+                .map(|delay| delay.before);
+            let settled_authored = gated_before.or_else(|| {
+                (!authored.is_empty()
+                    && source
+                        .color
+                        .iter()
+                        .all(|&leaf| leaves.rests_at_declaration(leaf)))
+                .then(|| authored[k % authored.len()])
+            });
+            let (plan, before) = if let Some(settled) = settled_authored {
+                (
+                    plan_settled_color(&settled, color, self.options.stops)?,
+                    settled,
+                )
             } else {
-                plan_color(
+                let plan = plan_color(
                     &source.color,
                     source.space,
                     source.missing,
                     color,
                     self.options.stops,
                     leaves,
-                )?
+                )?;
+                let before = color_of(
+                    source.space,
+                    source.color.map(|leaf| leaves.value(leaf)),
+                    source.missing,
+                );
+                (plan, before)
             };
-            plans.push(plan);
+            let delay_before = (delayed && plan.fills_visible_missing()).then_some(before);
+            plans.push(PlannedStopColor { plan, delay_before });
         }
         Some(plans)
+    }
+
+    fn collect_delay_gates(&self, out: &mut Vec<Leaf>) {
+        for stop in &self.stops {
+            if let Some(delay) = stop.pending_delay {
+                out.push(delay.gate);
+            }
+        }
+    }
+
+    fn apply_stop_colors(&mut self, plans: Vec<PlannedStopColor>, leaves: &mut Leaves<'_>) {
+        let delay = leaves.curve().delay().hold();
+        for (stop, planned) in self.stops.iter_mut().zip(plans) {
+            if let Some(old) = stop.pending_delay.take() {
+                leaves.release(old.gate);
+            }
+            apply_color(
+                &stop.color,
+                &mut stop.space,
+                &mut stop.missing,
+                planned.plan,
+                leaves,
+            );
+            if let Some(before) = planned.delay_before {
+                stop.pending_delay = Some(PendingColorDelay {
+                    before,
+                    gate: leaves.enter_with(&delay_gate_curve(delay), 0.0, 1.0),
+                });
+            }
+        }
+    }
+
+    fn restart_delay_gates(&mut self, leaves: &mut Leaves<'_>) {
+        let delay = leaves.curve().delay().hold();
+        for stop in &mut self.stops {
+            let Some(pending) = stop.pending_delay else {
+                continue;
+            };
+            let still_gated = leaves.value(pending.gate) < 0.5;
+            leaves.release(pending.gate);
+            if still_gated && !delay.is_zero() {
+                stop.pending_delay = Some(PendingColorDelay {
+                    before: pending.before,
+                    gate: leaves.enter_with(&delay_gate_curve(delay), 0.0, 1.0),
+                });
+            } else {
+                stop.pending_delay = None;
+            }
+        }
     }
 
     /// Points the leaves at `form` (which corresponds). `false`, nothing
@@ -1532,15 +1634,7 @@ impl Live {
         for (at, to) in self.positions.iter_mut().zip(&positions) {
             to.retarget(at, leaves);
         }
-        for (stop, plan) in self.stops.iter_mut().zip(plans) {
-            apply_color(
-                &stop.color,
-                &mut stop.space,
-                &mut stop.missing,
-                plan,
-                leaves,
-            );
-        }
+        self.apply_stop_colors(plans, leaves);
         for (hint, to) in self.hints.iter_mut().zip(&hints) {
             to.retarget(hint, leaves);
         }
@@ -1665,7 +1759,11 @@ impl Live {
         let authored = self.authored_colors();
         let aligned = authored.len() == self.stops.len();
         let color = |i: usize, stop: &StopColorState| {
-            if aligned && at_declaration(&stop.color) {
+            if let Some(delay) = stop.pending_delay
+                && reader.at(delay.gate) < 0.5
+            {
+                delay.before
+            } else if aligned && at_declaration(&stop.color) {
                 authored[i]
             } else {
                 color_of(
@@ -1705,11 +1803,11 @@ impl Live {
             let lp = self.placement_reader(reader);
             for (i, stop) in self.stops.iter().enumerate() {
                 if i > 0 && self.hint_items[i - 1] != HintItem::Implicit {
-                    items.push(Item::Hint(LineOffset(lp(&self.hints[i - 1]))));
+                    items.push(Item::Hint(LineOffset::from(lp(&self.hints[i - 1]))));
                 }
                 items.push(Item::Stop {
                     color: color(i, stop),
-                    at: Some(LineOffset(lp(&self.positions[i]))),
+                    at: Some(LineOffset::from(lp(&self.positions[i]))),
                 });
             }
         }
@@ -1725,7 +1823,7 @@ impl Live {
 }
 
 /// The interpolation method that uses `space` and `hue`.
-fn interpolation_of(space: ColorSpace, hue: HueMethod) -> Interpolation {
+pub(super) fn interpolation_of(space: ColorSpace, hue: HueMethod) -> Interpolation {
     match space {
         ColorSpace::Lch => Interpolation::Polar(PolarSpace::Lch, hue),
         ColorSpace::Oklch => Interpolation::Polar(PolarSpace::Oklch, hue),
@@ -1831,23 +1929,29 @@ impl Structure for Animated {
     }
 
     fn timelines(state: &MixState) -> Vec<Leaf> {
-        state
-            .terms
-            .iter()
-            .filter_map(|term| match &term.body {
-                Body::Switch(switch) => Some(switch.timeline),
-                _ => None,
-            })
-            .collect()
+        let mut out = Vec::new();
+        for term in &state.terms {
+            match &term.body {
+                Body::Live(live) => live.collect_delay_gates(&mut out),
+                Body::Switch(switch) => {
+                    out.push(switch.timeline);
+                    switch.next.collect_delay_gates(&mut out);
+                }
+                Body::Snapshot(_) | Body::Whole(_) => {}
+            }
+        }
+        out
     }
 
     /// A pending switch's timeline comes from the curve: a new curve starts
     /// a new one, from what is shown (R4.8's retarget mid-timeline).
     fn restart_timelines(state: &mut MixState, leaves: &mut Leaves<'_>) {
         for term in &mut state.terms {
-            // One that has switched already shows its next state for good.
+            // One that has permanently switched already shows its next state for good.
             if let Body::Switch(switch) = &term.body
-                && switch.switched(leaves.value(switch.timeline), leaves.clock)
+                && (leaves.rests_at(switch.timeline, 1.0)
+                    || (switch.at.is_some()
+                        && switch.switched(leaves.value(switch.timeline), leaves.clock)))
             {
                 let Body::Switch(switch) =
                     std::mem::replace(&mut term.body, Body::Snapshot(Snapshot::placeholder()))
@@ -1856,15 +1960,18 @@ impl Structure for Animated {
                 };
                 leaves.release(switch.timeline);
                 term.body = Body::Live(switch.next);
-                continue;
             }
-            if let Body::Switch(switch) = &mut term.body {
-                let (curve, threshold, after) =
-                    timeline(leaves.curve(), &switch.next.options.discrete);
-                leaves.release(switch.timeline);
-                switch.timeline = leaves.enter_with(&curve, 0.0, 1.0);
-                switch.threshold = threshold;
-                switch.at = instant(leaves.clock, after);
+            match &mut term.body {
+                Body::Live(live) => live.restart_delay_gates(leaves),
+                Body::Switch(switch) => {
+                    let (curve, threshold, after) = timeline(leaves.curve());
+                    leaves.release(switch.timeline);
+                    switch.timeline = leaves.enter_with(&curve, 0.0, 1.0);
+                    switch.threshold = threshold;
+                    switch.at = instant(leaves.clock, after);
+                    switch.next.restart_delay_gates(leaves);
+                }
+                Body::Snapshot(_) | Body::Whole(_) => {}
             }
         }
     }
@@ -2040,7 +2147,7 @@ fn retarget_body(
                     // Not representable leaf by leaf: a cross-fade.
                     return (Body::Live(live), false);
                 };
-                let (curve, threshold, after) = timeline(leaves.curve(), &target.options.discrete);
+                let (curve, threshold, after) = timeline(leaves.curve());
                 let at = instant(leaves.clock, after);
                 let timeline = leaves.enter_with(&curve, 0.0, 1.0);
                 live.release(leaves);
@@ -2328,8 +2435,7 @@ fn color_samples(g: &Gradient) -> ColorSamples {
                     (i as f32 + 0.5) * size.width / 16.0,
                     (((i * 7) % 16) as f32 + 0.5) * size.height / 16.0,
                 ];
-                let field = resolved.field();
-                *pixel = resolved.sample(field.t_at(field.relative(p)));
+                *pixel = resolved.sample_at(p.map(f64::from), super::Encoding::Linear);
             }
         }
     }

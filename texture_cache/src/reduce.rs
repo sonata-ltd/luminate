@@ -16,18 +16,13 @@
 //! 16-bit linear values (`LINEAR`), the un-premultiply a rounded integer
 //! division, the average a sum, and the encode a search of the table for
 //! the byte whose linear value, premultiplied, is nearest the average.
-//! `shader/reduce.wgsl` has the same byte path, step for step, for a plain
-//! unorm texture (`the_gpu_halves_byte_for_byte_as_the_cpu`).
 //!
 //! On wgpu every cache is [`CACHE_FORMAT`](crate::CACHE_FORMAT), sRGB-typed,
-//! holding `encode(c · a)` (gamma-correct linear colour, the only colour
-//! contract since D60): the GPU pass recovers each texel's stored bytes from
-//! the hardware's decode and averages them exactly as `blend.wgsl`'s
-//! `blend_resolve` does (alpha half up; each colour its linear mean, stored
-//! as the nearest byte valid at that alpha, D85), written so the target
-//! stores those very bytes (D101; `blend::Tables::resolve` is its CPU
-//! mirror). The two backends' caches hold different encodings, so they
-//! cannot agree bit for bit; each is exact within its own backend.
+//! holding `encode(c · a)` (gamma-correct linear colour): `reduce_gpu.rs`
+//! halves it with a hardware box filter in linear light (the loads decode,
+//! the store encodes). The two backends' caches hold different encodings,
+//! so they cannot agree bit for bit; each is deterministic on its own
+//! backend.
 
 /// A 2×2 halving of premultiplied, sRGB-encoded texels: the four texels'
 /// linear-light, premultiplied average. Texels are `[c, c, c, alpha]` in
@@ -86,6 +81,7 @@ fn nearest(table: &[u32; 256], scale: u32, target: u32) -> u32 {
 }
 
 /// `linear(b)` for every sRGB-encoded byte `b`, in units of 1/65535.
+#[cfg(any(feature = "tiny-skia", test))]
 pub(crate) fn linear() -> &'static [u32; 256] {
     static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {

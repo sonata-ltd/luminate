@@ -68,7 +68,7 @@ pub enum FilterQuality {
 
 impl FilterQuality {
     /// The kernel selector handed to the composite and context shaders: 0
-    /// Catmull-Rom, 1 one bilinear tap, 2 the nearest texel (D45, D54).
+    /// Catmull-Rom, 1 one bilinear tap, 2 the nearest texel.
     #[cfg(feature = "wgpu")]
     pub(crate) fn shader_mode(self) -> f32 {
         match self {
@@ -79,7 +79,7 @@ impl FilterQuality {
     }
 
     /// What a composite reads with when this tier was picked automatically
-    /// rather than asked for (D54): the automatic `Snap` snaps the geometry
+    /// rather than asked for: the automatic `Snap` snaps the geometry
     /// but keeps its bilinear reads; every other tier reads as itself.
     #[must_use]
     pub(crate) fn automatic_reads(self) -> Self {
@@ -151,10 +151,35 @@ pub fn set_filter_quality(quality: impl Into<Option<FilterQuality>>) {
     OVERRIDE.store(tag, Ordering::Relaxed);
 }
 
-/// The app-wide override set by [`set_filter_quality`], if any.
+/// The app-wide override set by [`set_filter_quality`], if any (on this
+/// thread, a scope of `testing::with_filter_quality` wins over it).
 #[must_use]
 pub fn filter_quality() -> Option<FilterQuality> {
+    let scoped = SCOPED.with(std::cell::Cell::get);
+    if scoped != UNSET {
+        return FilterQuality::from_tag(scoped);
+    }
     FilterQuality::from_tag(OVERRIDE.load(Ordering::Relaxed))
+}
+
+thread_local! {
+    /// A test's override on its own thread, so that tests running side by
+    /// side in one process do not see each other's.
+    static SCOPED: std::cell::Cell<u8> = const { std::cell::Cell::new(UNSET) };
+}
+
+/// Runs `body` with `quality` forced on this thread only, then restores
+/// what was forced before (also when `body` unwinds).
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn with_scoped<R>(quality: FilterQuality, body: impl FnOnce() -> R) -> R {
+    struct Restore(u8);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED.with(|scoped| scoped.set(self.0));
+        }
+    }
+    let _restore = Restore(SCOPED.with(|scoped| scoped.replace(quality.tag())));
+    body()
 }
 
 /// The tier `device_type` gets when no override is set. The only place that
@@ -171,6 +196,17 @@ pub(crate) fn auto(device_type: wgpu::DeviceType) -> FilterQuality {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scoped_quality_stays_on_its_thread() {
+        with_scoped(FilterQuality::Snap, || {
+            assert_eq!(filter_quality(), Some(FilterQuality::Snap));
+            let other = std::thread::spawn(filter_quality).join().unwrap();
+            // No test in this binary sets the process-wide override.
+            assert_eq!(other, None);
+        });
+        assert_eq!(filter_quality(), None);
+    }
 
     #[test]
     fn each_tier_takes_its_own_shader_path() {

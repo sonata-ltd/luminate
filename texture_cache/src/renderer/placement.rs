@@ -29,7 +29,7 @@ pub(super) struct Placed {
     pub(super) w_limit: f32,
     /// The map from the texture's layout space to device pixels, composed
     /// in `f64` from the same `f32` maps: what the read object is built
-    /// from (`read::ReadMap`, D44 R2, D52.3).
+    /// from (`read::ReadMap`).
     pub(super) to_device: crate::read::Map64,
 }
 
@@ -127,10 +127,8 @@ impl Placed {
             // primitive over the exact rectangle never rasterises that pixel,
             // whose centre lies outside it. Under a pixel-aligned map the
             // extra ring ramps to zero coverage and changes nothing.
-            let device = to_device.bounds_of(bounds).expand(1.0);
-
-            let finite = to_root.is_finite() && crate::geometry::is_finite(device);
-            return finite.then_some(Self {
+            let device = to_device.map_bounds(bounds)?.expand(1.0);
+            return to_root.is_finite().then_some(Self {
                 to_root: to_root.into(),
                 to_local: to_local.into(),
                 device,
@@ -145,9 +143,8 @@ impl Placed {
         // The part of the quad in front of the eye; a cut at the eye's plane
         // reaches very far out, and the clip is applied before anything is
         // sized from this.
-        let device = to_device.bounds_of(bounds).expand(1.0);
-        let finite = to_root.is_finite() && crate::geometry::is_finite(device);
-        finite.then_some(Self {
+        let device = to_device.map_bounds(bounds)?.expand(1.0);
+        to_root.is_finite().then_some(Self {
             to_root,
             to_local,
             device,
@@ -207,10 +204,7 @@ pub(super) fn visible(
 ) -> Option<(Rectangle, Rectangle)> {
     let to_device =
         Affine::with_scale(scale_factor, scale_factor) * Affine::from(inherited.current());
-    let clip = to_device.bounds_of(clip);
-    if !crate::geometry::is_finite(clip) {
-        return None;
-    }
+    let clip = to_device.map_bounds(clip)?;
     // On whole device pixels: the rasteriser snaps a primitive's corners to
     // its sub-pixel grid (1/256 px on the adapters measured), so a primitive
     // with a fractional corner is drawn up to 1/512 px from where its
@@ -219,19 +213,17 @@ pub(super) fn visible(
     // at points up to 1/256 px apart. A Catmull-Rom of a one-pixel pattern
     // turns that into 2 of 255. Whole pixels snap to themselves.
     let device = whole_pixels(device.intersection(&clip)?.intersection(&shown)?);
-    // iced sets the scissor to `drawn · scale` with its corners ROUNDED
-    // (exactly `device`: what `render` gets as its clip bounds) and the
-    // VIEWPORT to it unrounded. No luminate primitive draws under that
-    // viewport any more (D70: every one draws in `render`, its own pass), so
-    // D66's quarter-pixel overhang — which kept an adapter that truncates a
-    // fractional viewport edge from dropping a column of a draw in iced's
-    // pass — is gone (D69 (c)). wgpu still validates the viewport: see
+    // iced sets the scissor to `drawn · scale` with its corners rounded
+    // (exactly `device`: what the primitive gets as its clip bounds) and the
+    // viewport to it unrounded. wgpu validates the viewport: see
     // `viewport_safe`.
-    let drawn = to_device.inverse()?.bounds_of(viewport_safe(device, limit));
-    crate::geometry::is_finite(drawn).then_some((device, drawn))
+    let drawn = to_device
+        .inverse()?
+        .map_bounds(viewport_safe(device, limit))?;
+    Some((device, drawn))
 }
 
-/// D69: `device` (whole device pixels, within a target, so no side past
+/// `device` (whole device pixels, within a target, so no side past
 /// `limit`, the device's `max_texture_dimension_2d`) as the rectangle a
 /// primitive's bounds are handed to iced over. iced sets the pass's
 /// viewport to the bounds times the scale, unrounded, which wgpu refuses
@@ -239,9 +231,8 @@ pub(super) fn visible(
 /// can land a few ulps long, so an axis whose side reaches the limit is
 /// handed a quarter pixel inside it at each end (each axis on its own).
 /// Every corner stays within a quarter pixel of `device`'s, so iced's
-/// rounded scissor — `render`'s clip bounds — is still exactly `device`;
-/// what the primitive draws never depends on the viewport (it draws in
-/// `render`, D70).
+/// rounded scissor — the primitive's clip bounds — is still exactly
+/// `device`.
 #[cfg(feature = "wgpu")]
 pub(super) fn viewport_safe(device: Rectangle, limit: u32) -> Rectangle {
     let limit = limit as f32;
@@ -270,7 +261,6 @@ pub(super) fn grouped_glass_elements(
     picture_version: u64,
     post_filter: Option<crate::record::GroupedGlassFilter>,
     root: crate::TextureCacheId,
-    authored_scope: Option<crate::TextureCacheId>,
     backdrop: &crate::glass_graph::GlassBackdrop,
     source: &TextureCache,
     picture: &TextureCache,
@@ -305,7 +295,7 @@ pub(super) fn grouped_glass_elements(
         let mut local = composite.clone();
         local.transform = Transform::IDENTITY;
         local.opacity = 1.0;
-        local.corners = iced_core::border::Radius::default();
+        local.corners = iced_animate::Corners::ZERO;
         local.warp = crate::warp::Warp::None;
         local.clip = None;
         local.viewport_clip = false;
@@ -330,7 +320,7 @@ pub(super) fn grouped_glass_elements(
 
         let mut output = final_composite.clone();
         output.opacity = 1.0;
-        output.corners = iced_core::border::Radius::default();
+        output.corners = iced_animate::Corners::ZERO;
         let warped = output.warp.is_live();
         let shared_multipart = filter.parts.len() > 1;
         let output_bounds = filter
@@ -456,7 +446,6 @@ pub(super) fn grouped_glass_elements(
         crate::glass_graph::GlassPlane {
             identity,
             root,
-            authored_scope,
             backdrop: backdrop.clone(),
             reader: Box::new(reader),
             source: source.clone(),
@@ -490,7 +479,7 @@ pub(super) fn grouped_glass_elements(
                     if post_filter.is_some() {
                         // C already contains the authored corners; G spill
                         // is not cut to them again at the final store.
-                        outer.corners = iced_core::border::Radius::default();
+                        outer.corners = iced_animate::Corners::ZERO;
                     }
                     crate::glass_graph::planes_of(
                         picture,
@@ -629,7 +618,11 @@ pub(super) fn snapshot_blur_support(
     let scale = source.filter_scale;
     let reach = crate::effect::FrostPlan::resolve(frost, scale)?.reach() as f32 / scale;
     let unit = Rectangle::with_size(Size::new(1.0, 1.0));
-    let support = source.to_target.to_affine()?.bounds_of(unit).expand(reach);
+    let support = source
+        .to_target
+        .to_affine()?
+        .map_bounds(unit)?
+        .expand(reach);
     let input = support.expand(reach);
     let size = Size::new(
         (input.width * scale).ceil() as u32,
@@ -637,7 +630,7 @@ pub(super) fn snapshot_blur_support(
     );
     let texels = u64::from(size.width) * u64::from(size.height);
     (texels <= crate::glass_graph::NAMED_F_BYTE_LIMIT / 4
-        && transform.to_affine()?.bounds_of(pane).is_within(&support)
+        && transform.to_affine()?.map_bounds(pane)?.is_within(&support)
         && renderer.fits(size))
     .then_some(support)
 }
@@ -682,7 +675,6 @@ pub(super) fn frosted_live_element(
     plane.glass = Some(crate::glass_graph::GlassPlane {
         identity,
         root,
-        authored_scope: None,
         backdrop: crate::glass_graph::GlassBackdrop::Named(source),
         reader,
         source: cache,
@@ -746,7 +738,6 @@ pub(super) fn frosted_snapshot_elements(
             plane.glass = Some(crate::glass_graph::GlassPlane {
                 identity: input.identity,
                 root,
-                authored_scope: None,
                 backdrop: crate::glass_graph::GlassBackdrop::Named(source),
                 reader,
                 source: cache,

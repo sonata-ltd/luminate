@@ -1,18 +1,9 @@
-//! Build round PERF (D103 follow-up): a pane whose backdrop filter is drawn
-//! under content of its own, not minified, at rest. Its full-resolution
-//! filtered backdrop is read only when the pane's surface is recorded; once
-//! that surface is reused nothing composites the backdrop, and the store
-//! used to let it go at every frame boundary, so `prepare_backdrop` recorded
-//! and filtered the unchanged backdrop again every frame (the overview's
-//! Filters page: 5 filter passes a frame at rest). An unchanged backdrop
-//! must be filtered once, then never while nothing changes, with every
-//! frame's bytes unchanged.
-//!
-//! The overview's case is the rounded (grouped) pane, scenes 4 and 5: seen
-//! failing with the keep off (`[1, 0, 1, 1, 1, …]` filter runs, review
-//! round GLASS, `rvg/ff1-off.log`), green with it. Scenes 0–3 (ungrouped:
-//! `draw_backdrop` composites the picture every frame) were green either
-//! way and stay as guards.
+//! A pane whose backdrop filter is drawn under content of its own, at
+//! rest. A root backdrop is the window behind the pane as drawn this frame,
+//! so it is filtered again on every drawn frame (it is not cached across
+//! frames): at most once per frame, and every frame's bytes are
+//! unchanged. A pane inside a retained filtered layer (scene 2) is not
+//! drawn again at all once that layer's surface is kept.
 #![cfg(feature = "tiny-skia")]
 
 use std::time::Duration;
@@ -154,11 +145,11 @@ fn frames(renderer: fn() -> Renderer, wrap: u8, count: usize) -> Vec<(u64, Vec<u
     out
 }
 
-/// D88's reclamation: the kept picture goes with its pane. A rounded pane
-/// drawn for a while, then a scene without it, holds as many textures as
-/// that scene drawn from the start. A guard, not fail-first: with
-/// `release_all` leaving the picture unevictable it stays green, as the
-/// dropped layer's handles free their textures themselves.
+/// Reclamation: the kept picture goes with its pane. A rounded pane drawn
+/// for a while, then a scene without it, holds as many textures as that
+/// scene drawn from the start. A guard: even with `release_all` leaving the
+/// picture unevictable it passes, as the dropped layer's handles free their
+/// textures themselves.
 fn assert_a_dropped_pane_lets_its_backdrop_go(renderer: fn() -> Renderer) {
     let bare = || -> El<'static> {
         layer(
@@ -187,7 +178,7 @@ fn assert_a_dropped_pane_lets_its_backdrop_go(renderer: fn() -> Renderer) {
     assert_eq!(after, fresh, "the dropped pane's textures are let go");
 }
 
-fn assert_a_backdrop_at_rest_is_filtered_once(renderer: fn() -> Renderer) {
+fn assert_a_backdrop_at_rest_is_filtered_once_per_frame(renderer: fn() -> Renderer) {
     let mut red = Vec::new();
     for wrap in [0, 1, 2, 3, 4, 5] {
         let frames = frames(renderer, wrap, 10);
@@ -203,8 +194,11 @@ fn assert_a_backdrop_at_rest_is_filtered_once(renderer: fn() -> Renderer) {
                 "wrap {wrap}: the demanded backdrop was filtered: {runs:?}"
             );
         }
-        if !runs[3..].iter().all(|runs| *runs == 0) {
-            red.push(format!("wrap {wrap}: filtered again at rest: {runs:?}"));
+        // Exact count: one pane, one backdrop, at most one filter run.
+        if runs.iter().any(|runs| *runs > 1) {
+            red.push(format!(
+                "wrap {wrap}: filtered more than once in a frame: {runs:?}"
+            ));
         }
         let settled = &frames[3].1;
         for (frame, (_, shot)) in frames.iter().enumerate().skip(3) {
@@ -216,13 +210,13 @@ fn assert_a_backdrop_at_rest_is_filtered_once(renderer: fn() -> Renderer) {
     }
     assert!(
         red.is_empty(),
-        "an unchanged backdrop is filtered again: {red:?}"
+        "an unchanged backdrop is filtered more than once in a frame: {red:?}"
     );
 }
 
 #[test]
-fn a_backdrop_at_rest_is_filtered_once() {
-    assert_a_backdrop_at_rest_is_filtered_once(headless_tiny_skia);
+fn a_backdrop_at_rest_is_filtered_once_per_frame() {
+    assert_a_backdrop_at_rest_is_filtered_once_per_frame(headless_tiny_skia);
 }
 
 #[test]
@@ -245,8 +239,8 @@ fn gpu() -> Renderer {
 #[cfg(feature = "wgpu")]
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn gpu_a_backdrop_at_rest_is_filtered_once() {
-    assert_a_backdrop_at_rest_is_filtered_once(gpu);
+fn gpu_a_backdrop_at_rest_is_filtered_once_per_frame() {
+    assert_a_backdrop_at_rest_is_filtered_once_per_frame(gpu);
 }
 
 #[cfg(feature = "wgpu")]

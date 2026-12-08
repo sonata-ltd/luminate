@@ -1,17 +1,23 @@
-//! Simple tabs widget
+//! A segmented tab bar with an animated selection backing.
+//!
+//! The bar is focusable: a click or a focus operation focuses it, and while
+//! focused, Left/Right select the neighbouring tab and Home/End the first
+//! and last one (each through `on_select`).
 
 use iced::{
-    Border, Color, Event, Length, Padding, Rectangle, Shadow, Size, Vector,
+    Border, Color, Event, Length, Padding, Pixels, Rectangle, Shadow, Size, Vector,
     advanced::{
         Layout, Widget, layout, mouse, overlay,
         renderer::{self, Quad},
-        widget::{Tree, tree},
+        widget::{Id, Tree, operation::Focusable, tree},
     },
     border::Radius,
+    keyboard::{self, key::Named},
     touch,
 };
 use iced_animate::{Anim, Motion, MotionKey, curves::QUICK};
 
+use crate::widget::sanitize::non_negative;
 use crate::widget::tabs::separator::SeparatorState;
 
 mod separator;
@@ -29,23 +35,25 @@ pub struct Style {
     pub backing_shadow: Shadow,
     /// Colour of the line between two inactive neighbours.
     pub separator: Color,
+    /// Outline of the bar while it has keyboard focus.
+    pub focus_ring: Color,
 }
 
-catalog!(|theme| {
-    let palette = theme.extended_palette();
+/// Computes the [`Style`].
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme) -> Style + 'a>;
 
-    Style {
-        background: palette.background.weak.color,
-        border_color: palette.background.strong.color,
-        backing: palette.background.base.color,
-        backing_shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, 0.15),
-            offset: Vector::ZERO,
-            blur_radius: 4.0,
-        },
-        separator: palette.background.strong.color,
-    }
-});
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class.
+    fn style(&self, class: &Self::Class<'_>) -> Style;
+}
 
 const DEFAULT_PADDING: f32 = 4.0;
 const DEFAULT_SPACING: f32 = 5.0;
@@ -58,8 +66,13 @@ const SEPARATOR_WIDTH: f32 = 1.0;
 /// How far a separator stops short of the bar's top and bottom edges.
 const SEPARATOR_INSET: f32 = 7.0;
 
-/// Tab struct
-pub struct Tabs<'a, Message, Theme = iced::Theme, Renderer = crate::Renderer>
+/// A segmented tab bar: the children side by side, the one at
+/// [`active`](Tabs::active) on a backing that glides between tabs.
+///
+/// Indices are the caller's: every child pushed is a tab, so
+/// [`on_select`](Tabs::on_select) and [`active`](Tabs::active) count the same
+/// children the application handed in.
+pub struct Tabs<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
 where
     Theme: Catalog,
 {
@@ -73,6 +86,7 @@ where
     spacing: f32,
     radius: f32,
     backing_radius: f32,
+    id: Option<Id>,
     class: Theme::Class<'a>,
 }
 
@@ -107,6 +121,32 @@ struct State {
     backing_target_width: Option<f32>,
 
     separators: Vec<SeparatorState>,
+
+    focus: Focus,
+}
+
+/// Keyboard focus of the bar; the ring shows only while the keyboard drives
+/// it (after a focus operation or a key press), not after a click.
+#[derive(Debug, Default)]
+struct Focus {
+    focused: bool,
+    keyboard: bool,
+}
+
+impl Focusable for Focus {
+    fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn focus(&mut self) {
+        self.focused = true;
+        self.keyboard = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.focused = false;
+        self.keyboard = false;
+    }
 }
 
 impl State {
@@ -122,6 +162,8 @@ impl State {
             backing_target_width: None,
 
             separators: Vec::new(),
+
+            focus: Focus::default(),
         }
     }
 
@@ -203,21 +245,21 @@ where
             spacing: DEFAULT_SPACING,
             radius: DEFAULT_RADIUS,
             backing_radius: DEFAULT_BACKING_RADIUS,
+            id: None,
             class: Theme::default(),
         }
         .extend(children)
     }
 
-    /// Adds a tab. A tab whose size hint is void is dropped.
+    /// Adds a tab. Every child is a tab, even an empty one, so indices stay
+    /// the caller's.
     #[must_use]
     pub fn push(mut self, child: impl Into<iced::Element<'a, Message, Theme, Renderer>>) -> Self {
         let child = child.into();
         let size = child.as_widget().size_hint();
 
-        if !size.is_void() {
-            self.height = self.height.enclose(size.height);
-            self.children.push(child);
-        }
+        self.height = self.height.enclose(size.height);
+        self.children.push(child);
 
         self
     }
@@ -231,12 +273,24 @@ where
         children.into_iter().fold(self, Self::push)
     }
 
-    /// Selects the tab at index `i`, clamped to the last tab added so far:
-    /// call it after the tabs are in.
+    /// Selects the tab at index `i` (clamped to the last tab when the bar is
+    /// laid out, so it may be called before or after the tabs are pushed).
     #[must_use]
     pub fn active(mut self, i: usize) -> Self {
-        self.active_index = i.min(self.children.len().saturating_sub(1));
+        self.active_index = i;
         self
+    }
+
+    /// Sets the id, for focus operations.
+    #[must_use]
+    pub fn id(mut self, id: impl Into<Id>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// The selected index, clamped to the tabs there are.
+    fn active_index(&self) -> usize {
+        self.active_index.min(self.children.len().saturating_sub(1))
     }
 
     /// The message produced when a tab is pressed, given its index.
@@ -264,29 +318,29 @@ where
     /// Padding between the bar's edge and the tabs; also the inset of the
     /// selection backing (default 4).
     #[must_use]
-    pub fn padding(mut self, padding: f32) -> Self {
-        self.padding = padding;
+    pub fn padding(mut self, padding: impl Into<Pixels>) -> Self {
+        self.padding = non_negative(padding.into().0);
         self
     }
 
     /// Gap between neighbouring tabs (default 5).
     #[must_use]
-    pub fn spacing(mut self, spacing: f32) -> Self {
-        self.spacing = spacing;
+    pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
+        self.spacing = non_negative(spacing.into().0);
         self
     }
 
     /// Corner radius of the bar (default 8).
     #[must_use]
-    pub fn radius(mut self, radius: f32) -> Self {
-        self.radius = radius;
+    pub fn radius(mut self, radius: impl Into<Pixels>) -> Self {
+        self.radius = non_negative(radius.into().0);
         self
     }
 
     /// Corner radius of the selection backing (default 5).
     #[must_use]
-    pub fn backing_radius(mut self, radius: f32) -> Self {
-        self.backing_radius = radius;
+    pub fn backing_radius(mut self, radius: impl Into<Pixels>) -> Self {
+        self.backing_radius = non_negative(radius.into().0);
         self
     }
 
@@ -362,7 +416,9 @@ where
         renderer: &Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
-        operation.container(None, layout.bounds());
+        let state = tree.state.downcast_mut::<State>();
+        operation.focusable(self.id.as_ref(), layout.bounds(), &mut state.focus);
+        operation.container(self.id.as_ref(), layout.bounds());
         operation.traverse(&mut |operation| {
             for ((child, tree), layout) in self
                 .children
@@ -400,11 +456,54 @@ where
                 | Event::Touch(touch::Event::FingerPressed { .. })
         );
 
+        if is_press {
+            let state = tree.state.downcast_mut::<State>();
+            let inside = cursor.is_over(layout.bounds());
+            if state.focus.focused != inside || state.focus.keyboard {
+                state.focus.focused = inside;
+                state.focus.keyboard = false;
+                shell.request_redraw();
+            }
+        }
+
         if is_press && let Some(on_select) = &self.on_select {
             for (index, child_layout) in layout.children().enumerate() {
                 if cursor.is_over(child_layout.bounds()) {
                     shell.capture_event();
                     shell.publish(on_select(index));
+                }
+            }
+        }
+
+        if let Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) = event
+            && !shell.is_event_captured()
+            && tree.state.downcast_ref::<State>().focus.focused
+            && let Some(on_select) = &self.on_select
+            && let keyboard::Key::Named(named) = key
+            && !modifiers.command()
+            && !modifiers.alt()
+        {
+            let last = self.children.len().saturating_sub(1);
+            let active = self.active_index();
+            let target = match named {
+                Named::ArrowLeft => Some(active.saturating_sub(1)),
+                Named::ArrowRight => Some((active + 1).min(last)),
+                Named::Home => Some(0),
+                Named::End => Some(last),
+                _ => None,
+            };
+
+            if let Some(target) = target
+                && !self.children.is_empty()
+            {
+                let state = tree.state.downcast_mut::<State>();
+                if !state.focus.keyboard {
+                    state.focus.keyboard = true;
+                    shell.request_redraw();
+                }
+                shell.capture_event();
+                if target != active {
+                    shell.publish(on_select(target));
                 }
             }
         }
@@ -454,7 +553,9 @@ where
             height: node.size().height,
         };
 
-        if let Some(active_layout) = node.children().get(self.active_index) {
+        let active_index = self.active_index();
+
+        if let Some(active_layout) = node.children().get(active_index) {
             let tab = active_layout.bounds();
 
             let (position, width) = Self::backing_geometry(bounds, tab);
@@ -467,7 +568,7 @@ where
         tree.state.downcast_mut::<State>().sync_separators(
             self.motion.as_ref(),
             self.children.len(),
-            self.active_index,
+            active_index,
         );
 
         node
@@ -506,10 +607,18 @@ where
         renderer.fill_quad(
             Quad {
                 bounds: background,
-                border: Border {
-                    color: colors.border_color,
-                    width: 1.0,
-                    radius: Radius::from(self.radius),
+                border: if state.focus.focused && state.focus.keyboard {
+                    Border {
+                        color: colors.focus_ring,
+                        width: 2.0,
+                        radius: Radius::from(self.radius),
+                    }
+                } else {
+                    Border {
+                        color: colors.border_color,
+                        width: 1.0,
+                        radius: Radius::from(self.radius),
+                    }
                 },
                 snap: false,
                 ..Default::default()
@@ -670,7 +779,7 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq)]
     struct Select(usize);
 
-    fn bar() -> iced::Element<'static, Select, iced::Theme, crate::Renderer> {
+    fn bar() -> iced::Element<'static, Select, crate::Theme, crate::Renderer> {
         tabs([text("One").into(), text("Two").into()])
             .on_select(Select)
             .into()
@@ -706,5 +815,69 @@ mod tests {
             position: at,
         })]);
         assert_eq!(ui.into_messages().collect::<Vec<_>>(), vec![Select(1)]);
+    }
+
+    /// An empty child is still a tab: the indices are the caller's.
+    #[test]
+    fn an_empty_tab_keeps_the_indices_of_the_others() {
+        let bar = || -> iced::Element<'static, Select, crate::Theme, crate::Renderer> {
+            tabs([
+                iced::widget::Space::new().width(0).height(0).into(),
+                text("One").into(),
+            ])
+            .on_select(Select)
+            .into()
+        };
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(300.0, 60.0), bar());
+        let at = ui
+            .find("One")
+            .expect("the tab is laid out")
+            .bounds()
+            .center();
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(300.0, 60.0), bar());
+        ui.point_at(at);
+        let _ = ui.simulate(iced_test::simulator::click());
+        assert_eq!(ui.into_messages().collect::<Vec<_>>(), vec![Select(1)]);
+    }
+
+    /// Once focused, the arrows, Home and End move the selection.
+    #[test]
+    fn the_keyboard_moves_the_selection_of_a_focused_bar() {
+        let at = centre_of(0);
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(300.0, 60.0), bar());
+        ui.point_at(at);
+        let _ = ui.simulate(iced_test::simulator::click());
+        let _ = ui.tap_key(keyboard::Key::Named(keyboard::key::Named::ArrowRight));
+        let _ = ui.tap_key(keyboard::Key::Named(keyboard::key::Named::Home));
+        let _ = ui.tap_key(keyboard::Key::Named(keyboard::key::Named::End));
+        // The bar is not told the new selection (the application owns it),
+        // so each key moves from tab 0, and Home (already there) publishes
+        // nothing.
+        assert_eq!(
+            ui.into_messages().collect::<Vec<_>>(),
+            vec![Select(0), Select(1), Select(1)]
+        );
+    }
+
+    /// An unfocused bar leaves the keys to the rest of the window.
+    #[test]
+    fn an_unfocused_bar_ignores_the_keyboard() {
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(300.0, 60.0), bar());
+        let _ = ui.tap_key(keyboard::Key::Named(keyboard::key::Named::ArrowRight));
+        assert_eq!(ui.into_messages().collect::<Vec<_>>(), Vec::<Select>::new());
+    }
+
+    /// Metrics that are not finite or are negative are taken as zero.
+    #[test]
+    fn metrics_are_sanitised() {
+        let bar: Tabs<'_, Select> = Tabs::new()
+            .padding(f32::NAN)
+            .spacing(-4.0)
+            .radius(f32::INFINITY)
+            .backing_radius(-1.0);
+        assert_eq!(
+            (bar.padding, bar.spacing, bar.radius, bar.backing_radius),
+            (0.0, 0.0, 0.0, 0.0)
+        );
     }
 }

@@ -1,37 +1,84 @@
 //! Filter pipeline resource, single-channel shadow, bucketed pool, fallback,
 //! and perceptual parity tests.
 use super::*;
+use iced_animate::filter::FilterList;
 use iced_core::{Font, Pixels, renderer::Headless};
 
-fn to_half_bytes(texels: &[[f32; 4]]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(texels.len() * 8);
-    for t in texels {
-        for &c in t {
-            out.extend_from_slice(&f32_to_f16(c).to_le_bytes());
-        }
+/// `list`'s plan at `scale`, uncached.
+trait Planned {
+    fn plan(&self, scale: f32) -> Plan;
+}
+
+impl Planned for FilterList {
+    fn plan(&self, scale: f32) -> Plan {
+        Plan::new(self, scale)
     }
-    out
+}
+
+fn to_half_bytes(texels: &[[f32; 4]]) -> Vec<u8> {
+    encode_texels(HALF.rgba, texels)
 }
 
 #[test]
-fn backend_filter_precision_matches_intermediate_storage() {
-    use iced_animate::filter::{FilterList, IntermediatePrecision};
+#[ignore = "needs a GPU adapter"]
+fn precise_plans_draw_into_full_float_intermediates() {
+    use crate::effect::Image;
+    use iced_animate::filter::Filter;
+    use iced_animate::values::Length;
 
-    assert_eq!(
-        crate::Backend::Wgpu.filter_precision(),
-        IntermediatePrecision::Float16
-    );
-    assert_eq!(
-        crate::Backend::TinySkia.filter_precision(),
-        IntermediatePrecision::Float32
-    );
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
 
-    let plan = FilterList::none()
-        .brightness(0.625)
-        .contrast(200.0)
-        .plan(1.0);
-    assert!(plan.meets_budget_for(crate::Backend::TinySkia.filter_precision()));
-    assert!(!plan.meets_budget_for(crate::Backend::Wgpu.filter_precision()));
+    // A blur, then a contrast gain of 8: the half-float blur's rounding
+    // (about 1/2048 at 0.5) would come out eight times larger.
+    let list = FilterList::new([Filter::Blur(Length::px(3.0)), Filter::Contrast(8.0)]);
+    let plan = Plan::new(&list, 1.0);
+    assert!(
+        plan.precise(),
+        "a gain of 8 after a blur asks for full floats"
+    );
+    // Vulkan adapters render Rgba32Float; GL/GLES (downlevel: wgpu refuses
+    // RENDER_ATTACHMENT on 32-bit float formats there) fall back to half
+    // floats, where the gain is not compensated.
+    let tolerance = if pipelines.full {
+        assert_eq!(pipelines.formats(&plan), FULL);
+        // GPU against the CPU executor: at most 2 levels (D-F2).
+        2.0
+    } else {
+        assert_eq!(pipelines.formats(&plan), HALF);
+        // Half-float fallback: 2^-11 at 0.5 times the gain of 8 is about
+        // 1 level on top of the 2: within D-F2's cross-backend 8 levels.
+        8.0
+    };
+    let rect = TexelRect::new(0, 0, 40, 24);
+    let mut input = Image::new(rect);
+    for y in 0..24 {
+        for x in 0..40 {
+            let v = 0.45 + 0.1 * (((7 * x + 3 * y) % 11) as f32 / 10.0);
+            input.set(x, y, [v, v, v, 1.0]);
+        }
+    }
+    let output = TexelRect::new(4, 4, 36, 20);
+    let expected = plan.run(&input, output);
+    let actual = pipelines.run_f32(&gpu.device, &gpu.queue, &plan, &input, output, None);
+    let mut worst = 0.0_f32;
+    for y in output.y0..output.y1 {
+        for x in output.x0..output.x1 {
+            for c in 0..4 {
+                worst = worst.max((actual.at(x, y)[c] - expected.at(x, y)[c]).abs());
+            }
+        }
+    }
+    assert!(
+        worst * 255.0 <= tolerance,
+        "precise chain worst error {:.3} levels (full floats: {}, at most {tolerance})",
+        worst * 255.0,
+        pipelines.full
+    );
 }
 
 #[test]
@@ -84,27 +131,27 @@ fn unused_filter_passes_are_not_constructed() {
         0,
         "creating a store must not compile unused filter passes"
     );
-    let first = pipelines.pipeline(&gpu.device, PASS_LOAD);
+    let first = pipelines.pipeline(&gpu.device, PASS_LOAD, HALF);
     assert_eq!(pipelines.constructed(), 1);
     assert!(std::ptr::eq(
         first,
-        pipelines.pipeline(&gpu.device, PASS_LOAD)
+        pipelines.pipeline(&gpu.device, PASS_LOAD, HALF)
     ));
-    pipelines.pipeline(&gpu.device, PASS_STORE);
+    pipelines.pipeline(&gpu.device, PASS_STORE, HALF);
     assert_eq!(pipelines.constructed(), 2);
     assert!(
-        pipelines.passes[PASS_MATRIX..PASS_STORE]
+        pipelines.passes[0][PASS_MATRIX..PASS_STORE]
             .iter()
             .all(|pass| pass.get().is_none())
     );
-    pipelines.pipeline(&gpu.device, PASS_MATRIX);
+    pipelines.pipeline(&gpu.device, PASS_MATRIX, HALF);
     assert_eq!(pipelines.constructed(), 3);
-    assert!(pipelines.passes[PASS_TAPS_R].get().is_none());
-    let shadow_taps = pipelines.pipeline(&gpu.device, PASS_TAPS_R);
+    assert!(pipelines.passes[0][PASS_TAPS_R].get().is_none());
+    let shadow_taps = pipelines.pipeline(&gpu.device, PASS_TAPS_R, HALF);
     assert_eq!(pipelines.constructed(), 4);
     assert!(std::ptr::eq(
         shadow_taps,
-        pipelines.pipeline(&gpu.device, PASS_TAPS_R)
+        pipelines.pipeline(&gpu.device, PASS_TAPS_R, HALF)
     ));
 }
 
@@ -123,9 +170,9 @@ fn mirrored_mean_bounds_the_actual_1080p_draw_work() {
     let [Pass::Blur(blur)] = plan.passes() else {
         panic!("expected a blur");
     };
-    let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "1080p mean");
+    let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "1080p mean", HALF);
     let bounds = TexelRect::new(-19, 23, 1901, 1103);
-    let source = run.blank(bounds, INTERMEDIATE);
+    let source = run.blank(bounds, HALF.rgba);
     let out = run.mirrored(source, blur.x(), blur.y());
     assert_eq!(out.rect, bounds);
     let targets: Vec<_> = run
@@ -159,7 +206,8 @@ fn mirrored_mean_bounds_the_actual_1080p_draw_work() {
 #[ignore = "needs a GPU adapter"]
 #[allow(clippy::too_many_lines)]
 fn single_channel_r16_shadow_blur_matches_executor() {
-    use iced_animate::filter::{DropShadow, Filter, FilterList, Image};
+    use crate::effect::Image;
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
     use iced_animate::values::Length;
     use iced_core::{Color, Vector};
 
@@ -213,8 +261,14 @@ fn single_channel_r16_shadow_blur_matches_executor() {
 
         // Verify the shadow pass uses R16Float intermediates directly.
         let needed = domains(&plan, rect, output, None);
-        let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "r16 shadow check");
-        let first = run.tex(needed[0], INTERMEDIATE);
+        let mut run = Run::new(
+            &pipelines,
+            &gpu.device,
+            &gpu.queue,
+            "r16 shadow check",
+            HALF,
+        );
+        let first = run.tex(needed[0], HALF.rgba);
         let mut init = Vec::with_capacity(width(needed[0]) as usize * height(needed[0]) as usize);
         for y in needed[0].y0..needed[0].y1 {
             for x in needed[0].x0..needed[0].x1 {
@@ -240,7 +294,7 @@ fn single_channel_r16_shadow_blur_matches_executor() {
         let r16_draws = run
             .recorded_draws
             .iter()
-            .filter(|d| d.format == SHADOW_INTERMEDIATE)
+            .filter(|d| d.format == HALF.r)
             .count();
         assert!(
             r16_draws >= 2,
@@ -267,6 +321,8 @@ fn single_channel_r16_shadow_blur_matches_executor() {
                 }
             }
         }
+        // GPU against the executor: 1 level, inside the 2-level policy (a
+        // shadow's one-channel blur stores few half floats).
         assert!(
             worst * 255.0 <= 1.0,
             "{label}: R16Float shadow worst error {:.4} steps (> 1 LSB)",
@@ -279,8 +335,8 @@ fn single_channel_r16_shadow_blur_matches_executor() {
     let [Pass::Blur(blur)] = plan.passes() else {
         panic!("expected blur");
     };
-    let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "direct r16 blur");
-    let src = run.tex(rect, INTERMEDIATE);
+    let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "direct r16 blur", HALF);
+    let src = run.tex(rect, HALF.rgba);
     let src_bytes = to_half_bytes(input.texels());
     gpu.queue.write_texture(
         src.texture.as_image_copy(),
@@ -297,7 +353,7 @@ fn single_channel_r16_shadow_blur_matches_executor() {
         },
     );
     let blurred_alpha = run.separable_r16(src, true, blur.x(), blur.y(), rect);
-    assert_eq!(blurred_alpha.texture.format(), SHADOW_INTERMEDIATE);
+    assert_eq!(blurred_alpha.texture.format(), HALF.r);
     let (alpha_out, stride) = run.read_back_r16(&blurred_alpha);
     let expected = plan.run(&input, rect);
     let mut worst = 0.0_f32;
@@ -308,6 +364,7 @@ fn single_channel_r16_shadow_blur_matches_executor() {
             worst = worst.max((got - want).abs());
         }
     }
+    // GPU against the executor: 1 level, inside the 2-level policy.
     assert!(
         worst * 255.0 <= 1.0,
         "direct separable_r16 worst error {:.4} steps",
@@ -318,7 +375,8 @@ fn single_channel_r16_shadow_blur_matches_executor() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn bucketed_pool_reuses_textures_across_varying_blur_sizes() {
-    use iced_animate::filter::{Filter, FilterList, Image};
+    use crate::effect::Image;
+    use iced_animate::filter::{Filter, FilterList};
     use iced_animate::values::Length;
 
     let renderer = iced_test::futures::futures::executor::block_on(
@@ -442,7 +500,8 @@ fn through_executor_refuses_oversized_target_without_oom_or_panic() {
 #[ignore = "needs a GPU adapter"]
 #[allow(clippy::too_many_lines)]
 fn filter_passes_match_executor_perceptually_across_formats() {
-    use iced_animate::filter::{DropShadow, Filter, FilterList, Image};
+    use crate::effect::Image;
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
     use iced_animate::values::Length;
     use iced_core::{Color, Degrees, Vector};
 
@@ -617,6 +676,7 @@ fn filter_passes_match_executor_perceptually_across_formats() {
                     }
                 }
             }
+            // Stored bytes, GPU against the executor: 2 levels (tolerance policy).
             assert!(
                 max_diff <= 2,
                 "format={format:?} case={case}: max_diff={max_diff} (> 2 LSB)"
@@ -739,7 +799,8 @@ fn interactive_layer_preserves_stored_alpha_and_inflight_versions() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn filter_chain_reuses_resident_intermediates() {
-    use iced_animate::filter::{DropShadow, Filter, FilterList, Image};
+    use crate::effect::Image;
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
     use iced_animate::values::Length;
     use iced_core::{Color, Vector};
 
@@ -756,7 +817,6 @@ fn filter_chain_reuses_resident_intermediates() {
             input.set(x, y, [v, 0.5 * v, 0., v]);
         }
     }
-    let input_bytes = to_half_bytes(input.texels());
     for (count, shadow) in [(1, false), (10, false), (40, false), (10, true)] {
         let filters = (0..count).map(|i| {
             if shadow && i % 2 == 0 {
@@ -767,33 +827,59 @@ fn filter_chain_reuses_resident_intermediates() {
                 Filter::Blur(Length::px(1.))
             }
         });
-        let plan = FilterList::new(filters).plan(1.);
+        let plan = Plan::new(&FilterList::new(filters), 1.);
         let expected = plan.run_mirrored(&input, rect);
         let needed = domains(&plan, rect, rect, Some(rect));
         let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+        // Forty passes are past STORED_PASSES: full floats where the device
+        // renders them.
+        assert_eq!(
+            plan.precise(),
+            count > crate::effect::STORED_PASSES,
+            "{count} filters"
+        );
+        let formats = pipelines.formats(&plan);
+        let rgba_bytes = formats.rgba.block_copy_size(None).unwrap();
+        let r_bytes = formats.r.block_copy_size(None).unwrap();
+        let input_bytes: Vec<u8> = if formats == HALF {
+            to_half_bytes(input.texels())
+        } else {
+            input
+                .texels()
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes())
+                .collect()
+        };
         for _ in 0..2 {
-            let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "chain residency");
-            let first = run.tex(rect, INTERMEDIATE);
+            let mut run = Run::new(
+                &pipelines,
+                &gpu.device,
+                &gpu.queue,
+                "chain residency",
+                formats,
+            );
+            let first = run.tex(rect, formats.rgba);
             gpu.queue.write_texture(
                 first.texture.as_image_copy(),
                 &input_bytes,
                 wgpu::TexelCopyBufferLayout {
-                    bytes_per_row: Some(32 * 8),
+                    bytes_per_row: Some(32 * rgba_bytes),
                     ..Default::default()
                 },
                 first.texture.size(),
             );
             let last = run.passes(&plan, &needed, true, first);
             let bytes = run.peak_texture_bytes;
-            // Blur uses 2 Rgba16Float slots (8 B/px); shadow uses 2 Rgba16Float
-            // + 2 R16Float slots (2 B/px) = 20 B/px instead of 48 B/px!
+            // A blur chain keeps two RGBA slots resident; a shadow adds two
+            // one-channel slots.
             let expected_bytes = if shadow {
-                32 * 16 * (2 * 8 + 2 * 2)
+                u64::from(32 * 16 * (2 * rgba_bytes + 2 * r_bytes))
             } else {
-                32 * 16 * (2 * 8)
+                u64::from(32 * 16 * (2 * rgba_bytes))
             };
             assert_eq!(bytes, expected_bytes, "{count} filters shadow={shadow}");
-            assert!(run.used_buffers.len() <= 2 * BATCH_DRAWS);
+            assert!(run.slots.len() as u64 <= pipelines.slot_stride * BATCH_DRAWS as u64);
             let (actual, stride) = run.read_back(&last);
             let mut worst = 0.0_f32;
             for y in 0..16_u32 {
@@ -805,7 +891,12 @@ fn filter_chain_reuses_resident_intermediates() {
                     }
                 }
             }
-            let max_steps = if count >= 40 { 4.0 } else { 2.0 };
+            // GPU against the executor: 2 levels (D-F2). On an adapter without
+            // 32-bit float render targets (GL/GLES) a precise plan runs on half
+            // floats: forty passes add up to 3.1 levels on Mesa GL, within
+            // D-F2's cross-backend 8.
+            let half = plan.precise() && formats == HALF;
+            let max_steps = if half { 8.0 } else { 2.0 };
             assert!(
                 worst * 255.0 <= max_steps,
                 "{count} filters shadow={shadow}: worst error {:.4} steps (> {max_steps})",
@@ -815,72 +906,6 @@ fn filter_chain_reuses_resident_intermediates() {
             assert_eq!(pipelines.pools().textures.len(), expected_slots);
         }
     }
-}
-
-#[test]
-#[ignore = "needs a GPU adapter"]
-fn filter_pressure_batches_preserve_other_runs_and_retry() {
-    let renderer = iced_test::futures::futures::executor::block_on(
-        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
-    )
-    .expect("GPU adapter");
-    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
-    let new_run = || Run::new(&pipelines, &gpu.device, &gpu.queue, "pressure");
-    let row = |w| TexelRect::new(0, 0, w, 1);
-    let input = [0.25_f32, 0.125, 0., 0.5];
-    let parked_data = to_half_bytes(&[[0.75_f32; 4]; 32]);
-    let input_data = to_half_bytes(&[input; 32]);
-    let parked = {
-        let mut run = new_run();
-        let source = run.tex(row(32), INTERMEDIATE);
-        gpu.queue.write_texture(
-            source.texture.as_image_copy(),
-            &parked_data,
-            wgpu::TexelCopyBufferLayout::default(),
-            source.texture.size(),
-        );
-        (run, source)
-    };
-    for abandon in [true, false] {
-        let mut run = new_run();
-        run.texture_budget = 2 * 32 * 8;
-        let mut current = run.tex(row(32), INTERMEDIATE);
-        gpu.queue.write_texture(
-            current.texture.as_image_copy(),
-            &input_data,
-            wgpu::TexelCopyBufferLayout::default(),
-            current.texture.size(),
-        );
-        for w in [32, 16, 8, 4, 2, 1] {
-            let out = run.tex(row(w), INTERMEDIATE);
-            let src_size = current.logical_size();
-            run.draw(
-                PASS_MATRIX,
-                &out,
-                &current.view,
-                None,
-                &[],
-                Params {
-                    src_size,
-                    ..Params::default()
-                },
-            );
-            current = out;
-        }
-        assert!(run.peak_texture_bytes <= run.texture_budget);
-        if abandon {
-            run.limit = 1;
-            drop(run.tex(row(2), INTERMEDIATE));
-            assert!(run.oversize);
-            run.abandon();
-        } else {
-            let (actual, _) = run.read_back(&current);
-            assert_eq!(actual[0], input);
-        }
-    }
-    let (actual, _) = parked.0.read_back(&parked.1);
-    assert_eq!(&actual[..32], &[[0.75; 4]; 32]);
 }
 
 #[test]

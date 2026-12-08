@@ -5,16 +5,6 @@ use crate::context_gpu::{FrozenSources, RetainedOptions, RootPrefix};
 use crate::glass_graph::{ReaderFailure, ResolveError, Tile};
 use iced_wgpu::wgpu;
 
-fn trace_gpu_prefix() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LUMINATE_TRACE_GPU_PREFIX").is_some())
-}
-
-fn trace_feedback_source() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LUMINATE_TRACE_FEEDBACK_SOURCE").is_some())
-}
-
 #[path = "empty_reader.rs"]
 mod empty_reader;
 
@@ -26,7 +16,6 @@ pub(super) struct DeferredGlass {
     grid: [i32; 2],
     frozen: FrozenSources,
     named_keys: crate::glass_graph::gpu::named_cache::Keys,
-    authored_scope: Option<crate::glass_graph::AuthoredRunScope>,
 }
 
 type ResolvedPicture = (crate::TextureCacheId, crate::glass_graph::gpu::Picture, u64);
@@ -286,11 +275,105 @@ impl GlassRender<'_> {
 }
 
 impl WgpuRenderer {
-    pub(super) fn enqueue_gpu_glass_in_scope(
+    /// Resolves the pooled mip window of every minified named snapshot
+    /// read in `run` (`NamedSource::mip`), over the device region the
+    /// named backdrop draws, as the software path does at evaluation: the
+    /// deferred GPU evaluation has no renderer to reduce mips with.
+    fn resolve_named_mips(&mut self, run: &mut crate::glass_graph::Run, to_device: Affine) {
+        let mut regions: Vec<(crate::TextureCacheId, Tile)> = Vec::new();
+        let mut reads = Vec::new();
+        for (index, element) in run.elements.iter().enumerate() {
+            let Some(glass) = &element.plane.glass else {
+                continue;
+            };
+            let crate::glass_graph::GlassBackdrop::Named(named) = &glass.backdrop else {
+                continue;
+            };
+            if named.snapshot.is_none() {
+                continue;
+            }
+            let Some(plan) = crate::effect::FrostPlan::resolve(&glass.frost, named.filter_scale)
+            else {
+                continue;
+            };
+            let Ok(pieces) =
+                crate::glass_graph::reader_piece_regions(run, &[index], to_device, Some(&plan))
+            else {
+                continue;
+            };
+            for (_, region) in pieces {
+                match regions.iter_mut().find(|(id, _)| *id == glass.identity) {
+                    Some((_, union)) => *union = union.union(region),
+                    None => regions.push((glass.identity, region)),
+                }
+            }
+            reads.push((index, glass.identity));
+        }
+        for (index, identity) in reads {
+            let Some(region) = regions
+                .iter()
+                .find(|(id, _)| *id == identity)
+                .map(|(_, region)| *region)
+            else {
+                continue;
+            };
+            let Some(crate::glass_graph::GlassBackdrop::Named(named)) = run.elements[index]
+                .plane
+                .glass
+                .as_ref()
+                .map(|glass| &glass.backdrop)
+            else {
+                continue;
+            };
+            let Some(sampling) = named.snapshot.clone() else {
+                continue;
+            };
+            let Ok(plane) = crate::glass_graph::named_source_plane(named) else {
+                continue;
+            };
+            let Some(read) = crate::sampling::WindowRead::new(&plane, to_device, named.size) else {
+                continue;
+            };
+            let device = Rectangle::new(
+                iced_core::Point::new(region.x0 as f32, region.y0 as f32),
+                Size::new(
+                    region.x0.abs_diff(region.x1) as f32,
+                    region.y0.abs_diff(region.y1) as f32,
+                ),
+            );
+            let centre = (
+                f32::midpoint(region.x0 as f32, region.x1 as f32),
+                f32::midpoint(region.y0 as f32, region.y1 as f32),
+            );
+            let Some((mip, bounds)) = sampling.resolve_mip_window(
+                self,
+                &read.read,
+                read.domain,
+                read.grid,
+                device,
+                centre,
+                plane.layer(),
+            ) else {
+                continue;
+            };
+            if let Some(glass) = run.elements[index].plane.glass.as_mut()
+                && let crate::glass_graph::GlassBackdrop::Named(named) = &mut glass.backdrop
+            {
+                named.mip = Some(crate::glass_graph::NamedMip {
+                    cache: mip.cache,
+                    size: mip.size,
+                    bounds,
+                    origin: mip.origin,
+                    level_size: mip.level_size,
+                });
+            }
+        }
+    }
+
+    pub(super) fn enqueue_gpu_glass(
         &mut self,
         mut run: crate::glass_graph::Run,
         to_device: Affine,
-        authored_scope: Option<crate::glass_graph::AuthoredRunScope>,
     ) {
         empty_reader::lower(&mut run);
         if run.elements.is_empty() {
@@ -298,10 +381,11 @@ impl WgpuRenderer {
         }
         let Some(shown) = self
             .shown_device()
-            .and_then(|shown| to_device.bounds_of(run.clip).intersection(&shown))
+            .and_then(|shown| to_device.map_bounds(run.clip)?.intersection(&shown))
         else {
             return;
         };
+        self.resolve_named_mips(&mut run, to_device);
         let named_keys =
             crate::glass_graph::gpu::named_cache::Keys::new(&self.store, &run, to_device);
         let mut frozen = FrozenSources::default();
@@ -321,6 +405,7 @@ impl WgpuRenderer {
                 }
                 if let crate::glass_graph::GlassBackdrop::Named(read) = &glass.backdrop {
                     caches.push(read.cache.clone());
+                    caches.extend(read.mip.as_ref().map(|mip| mip.cache.clone()));
                     frozen.scales.insert(glass.source.id(), read.source_scale);
                 } else if let crate::glass_graph::GlassBackdrop::Prepared(published)
                 | crate::glass_graph::GlassBackdrop::NamedPrepared(published) =
@@ -351,21 +436,11 @@ impl WgpuRenderer {
             grid: [self.core.grid.x as i32, self.core.grid.y as i32],
             frozen,
             named_keys,
-            authored_scope,
         });
     }
 }
 
-pub(super) enum ScopeDraw<'a, 'frame> {
-    Opening(&'a mut super::gpu_segments::ScopeHistory<'frame>),
-    Continued(&'a RootPrefix),
-}
-
 impl DeferredGlass {
-    pub(super) fn scope(&self) -> Option<crate::glass_graph::AuthoredRunScope> {
-        self.authored_scope.filter(|_| self.needs_root_prefix())
-    }
-
     pub(super) fn grid(&self) -> [i32; 2] {
         self.grid
     }
@@ -385,74 +460,15 @@ impl DeferredGlass {
         target: &wgpu::TextureView,
         background: iced_core::Color,
     ) {
-        if !trace_gpu_prefix() {
-            return;
-        }
-        let roots: Vec<_> = self
-            .run
-            .elements
-            .iter()
-            .enumerate()
-            .filter_map(|(i, element)| {
-                let glass = element.plane.glass.as_ref()?;
-                matches!(glass.backdrop, crate::glass_graph::GlassBackdrop::Root).then_some((
-                    i,
-                    glass.identity,
-                    glass.picture.is_some(),
-                    glass.post_filter.is_some(),
-                    element.plane.sample_only,
-                    glass.reader.bounds,
-                    glass.reader.content,
-                    glass.reader.transform,
-                    glass.reader.clip.clone(),
-                ))
-            })
-            .collect();
-        for (index, element) in self.run.elements.iter().enumerate() {
-            let plane = &element.plane;
-            eprintln!(
-                "GPU prefix operand segment={ordinal} index={index} block={} glass={} source_only={} source={:?} frozen_cache={:?} frozen_size={:?} bounds={:?} content={:?} transform={:?} clip={:?} family={} window={:?} sample_grid={:?} owned={:?} support={:?}",
-                element.block,
-                plane.glass.is_some(),
-                plane.sample_only,
-                plane.source_evidence,
-                plane.cache.id(),
-                self.frozen
-                    .views
-                    .get(&plane.cache.id())
-                    .map(|(_, size)| size),
-                plane.bounds,
-                plane.content,
-                plane.transform,
-                plane.clip,
-                plane.sample_family,
-                plane.window,
-                plane.sample_grid,
-                plane.sample_owned,
-                plane.support,
-            );
-        }
-        let ordinary = self
-            .run
-            .elements
-            .iter()
-            .filter(|element| element.plane.glass.is_none())
-            .count();
-        let source_only = self
-            .run
-            .elements
-            .iter()
-            .filter(|element| element.plane.sample_only)
-            .count();
-        eprintln!(
-            "GPU prefix glass segment={ordinal} root={:?} prefix_is_clear={prefix_is_clear} target_size={:?} target_format={:?} background={background:?} grid={:?} run_clip={:?} shown={:?} to_device={:?} ordinary={ordinary} source_only={source_only} roots={roots:?}",
+        log::trace!(
+            target: "iced_texture_cache::glass",
+            "GPU glass segment {ordinal}: root={:?} elements={} prefix_is_clear={prefix_is_clear} \
+             target={:?} background={background:?} grid={:?} shown={:?}",
             self.run.root.id(),
+            self.run.elements.len(),
             target.texture().size(),
-            target.texture().format(),
             self.grid,
-            self.run.clip,
             self.shown,
-            self.to_device,
         );
     }
 
@@ -581,8 +597,36 @@ impl DeferredGlass {
         store: &std::sync::Arc<WgpuCacheStore>,
         cache: &mut crate::glass_graph::RunCache<crate::glass_graph::gpu::Picture>,
         frame: u64,
-        prefix: &RootPrefix,
+        target: &wgpu::TextureView,
+        prefix: &mut Option<RootPrefix>,
+        clear: [f32; 4],
     ) -> Result<(Tile, ExpandedGlass), ReaderFailure> {
+        let size = Size::new(target.texture().width(), target.texture().height());
+        let whole = Tile::from_grid(self.grid, size)?;
+        let scene =
+            crate::glass_graph::gpu::prepare_scene(&self.run, self.to_device, whole, &self.frozen)?;
+        // Copy only the part of the target the root backdrops read.
+        if let Some(needed) = crate::glass_graph::root_input_region(&self.run, &scene)
+            .and_then(|needed| needed.intersect(whole))
+        {
+            let covered = prefix.as_ref().is_some_and(|held| {
+                Tile::from_grid(held.grid, held.size)
+                    .is_ok_and(|held| held.intersect(needed) == Some(needed))
+            });
+            if !covered {
+                let _span = crate::timing::cpu_span("GPU DeferredGlass capture prefix");
+                *prefix = Some(RootPrefix::capture_window(
+                    store.gpu(),
+                    target,
+                    self.grid,
+                    [needed.x0.abs_diff(whole.x0), needed.y0.abs_diff(whole.y0)],
+                    Size::new(needed.x0.abs_diff(needed.x1), needed.y0.abs_diff(needed.y1)),
+                ));
+            }
+        }
+        if let Some(prefix) = prefix.as_mut() {
+            prefix.clear = clear;
+        }
         let pictures = {
             let _span = crate::timing::cpu_span("GPU DeferredGlass evaluate run");
             crate::glass_graph::gpu::evaluate_run_with_named_keys(
@@ -590,26 +634,16 @@ impl DeferredGlass {
                 cache,
                 frame,
                 &self.run,
+                &scene,
                 self.to_device,
-                prefix,
+                prefix.as_ref(),
                 &self.frozen,
                 &self.named_keys,
-            )
-            .inspect_err(|failure| {
-                if trace_feedback_source() {
-                    let error = failure.error;
-                    eprintln!(
-                        "GPU graph admission error={error} root={:?} shown={:?} final_region={:?} prefix_size={:?} prefix_grid={:?}",
-                        self.run.root.id(), self.shown, self.output_region(prefix.size),
-                        prefix.size, prefix.grid,
-                    );
-                }
-            })?
+            )?
         };
-        // As on software, publication commits only after every graph root
-        // has evaluated. The registered cache retains the exact GPU F view;
-        // there is no readback or intermediate byte store.
-        let region = self.output_region(prefix.size);
+        // Publication commits only after every backdrop of the run has
+        // evaluated. The registered cache holds the GPU view itself.
+        let region = self.output_region(size);
         let expanded = if region.x1 > region.x0 && region.y1 > region.y0 {
             GlassRender {
                 deferred: self,
@@ -623,25 +657,9 @@ impl DeferredGlass {
         Ok((region, expanded))
     }
 
-    fn admitted_frame(
-        &self,
-        store: &std::sync::Arc<WgpuCacheStore>,
-        cache: &mut crate::glass_graph::RunCache<crate::glass_graph::gpu::Picture>,
-        frame: u64,
-        prefix: &RootPrefix,
-    ) -> Result<Option<(Tile, ExpandedGlass)>, ResolveError> {
-        admit_run_with(&self.run, |elements| {
-            let candidate = if elements.len() == self.run.elements.len() {
-                std::borrow::Cow::Borrowed(self)
-            } else {
-                let mut cloned = self.clone();
-                cloned.run.elements = elements.to_vec();
-                std::borrow::Cow::Owned(cloned)
-            };
-            candidate.prepare_frame(store, cache, frame, prefix)
-        })
-    }
-
+    /// Evaluates and draws the run over `target`. `retained_prefix` is a
+    /// copy of the whole target when the caller already holds one. `clear`
+    /// is the colour `target` was cleared to (see `RetainedOptions::clear`).
     pub(super) fn render(
         &self,
         store: &std::sync::Arc<WgpuCacheStore>,
@@ -649,18 +667,11 @@ impl DeferredGlass {
         frame: u64,
         target: &wgpu::TextureView,
         retained_prefix: Option<RootPrefix>,
-        scope_history: Option<ScopeDraw<'_, '_>>,
+        clear: iced_core::Color,
     ) -> Result<(), ResolveError> {
         let _render_span = crate::timing::cpu_span("GPU DeferredGlass render total");
-        let mut prefix = {
-            let _span = crate::timing::cpu_span("GPU DeferredGlass capture prefix");
-            retained_prefix.unwrap_or_else(|| RootPrefix::capture(store.gpu(), target, self.grid))
-        };
-        if prefix.history.is_none() {
-            prefix.authored_scope = self
-                .authored_scope
-                .and_then(crate::glass_graph::AuthoredRunScope::first);
-        }
+        let clear = iced_graphics::color::pack(clear).components();
+        let mut prefix = retained_prefix;
         let Some((
             region,
             ExpandedGlass {
@@ -668,7 +679,17 @@ impl DeferredGlass {
                 roles,
                 samples,
             },
-        )) = self.admitted_frame(store, cache, frame, &prefix)?
+        )) = admit_run_with(&self.run, |elements| {
+            let candidate = match elements {
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(self),
+                std::borrow::Cow::Owned(elements) => {
+                    let mut cloned = self.clone();
+                    cloned.run.elements.clone_from(elements);
+                    std::borrow::Cow::Owned(cloned)
+                }
+            };
+            candidate.prepare_frame(store, cache, frame, target, &mut prefix, clear)
+        })?
         else {
             return Ok(());
         };
@@ -679,51 +700,6 @@ impl DeferredGlass {
         let ops: Vec<_> = planes.iter().map(|p| p.op).collect();
         let groups: Vec<_> = roles.iter().map(|role| role.group).collect();
         let _span = crate::timing::cpu_span("GPU DeferredGlass render retained");
-        let first_scope = prefix.authored_scope.is_some() && prefix.history.is_none();
-        if let Some(ScopeDraw::Opening(companion)) = scope_history {
-            crate::context_gpu::render_retained_planes(
-                store.gpu(),
-                &RetainedOptions {
-                    planes: &planes,
-                    to_device: self.to_device,
-                    painting_order: Some(&painting),
-                    marker: None,
-                    ops: &ops,
-                    groups: &groups,
-                    shaded: &samples,
-                    first_scope,
-                    clear_target: false,
-                    underlay: None,
-                    region,
-                    grid: self.grid,
-                },
-                target,
-            );
-            let (seed_target, clear_target) = companion.seed_target();
-            crate::context_gpu::render_retained_planes(
-                store.gpu(),
-                &RetainedOptions {
-                    planes: &planes,
-                    to_device: self.to_device,
-                    painting_order: Some(&painting),
-                    marker: None,
-                    ops: &ops,
-                    groups: &groups,
-                    shaded: &samples,
-                    first_scope: false,
-                    clear_target,
-                    underlay: None,
-                    region,
-                    grid: self.grid,
-                },
-                seed_target,
-            );
-            return Ok(());
-        }
-        let underlay = match scope_history {
-            Some(ScopeDraw::Continued(opening)) => Some(opening.view.whole().render().as_ref()),
-            _ => None,
-        };
         crate::context_gpu::render_retained_planes(
             store.gpu(),
             &RetainedOptions {
@@ -734,9 +710,8 @@ impl DeferredGlass {
                 ops: &ops,
                 groups: &groups,
                 shaded: &samples,
-                first_scope,
                 clear_target: false,
-                underlay,
+                clear,
                 region,
                 grid: self.grid,
             },
@@ -746,13 +721,18 @@ impl DeferredGlass {
     }
 }
 
+/// Prepares a run, degrading a pane whose backdrop fails instead of dropping
+/// it: its backdrop becomes transparent, so its own content still draws.
+/// Only a pane that fails again is left out. A failure that names no pane
+/// fails the run.
 fn admit_run_with<T>(
     run: &crate::glass_graph::Run,
-    mut attempt: impl FnMut(&[crate::glass_graph::RunElement]) -> Result<T, ReaderFailure>,
+    mut attempt: impl FnMut(
+        &std::borrow::Cow<'_, [crate::glass_graph::RunElement]>,
+    ) -> Result<T, ReaderFailure>,
 ) -> Result<Option<T>, ResolveError> {
-    // Each failed attempt finishes before either target receives pixels.
-    // Rebuild dependencies and group ranks against the surviving run.
     let mut elements = std::borrow::Cow::Borrowed(run.elements.as_slice());
+    let mut degraded = Vec::new();
     loop {
         match attempt(&elements) {
             Ok(frame) => return Ok(Some(frame)),
@@ -760,21 +740,36 @@ fn admit_run_with<T>(
                 identity: failed,
                 error,
             }) => {
-                log::error!("GPU glass run preparation failed for {failed:?}: {error}");
                 let Some(failed_id) = failed else {
+                    log::error!("GPU glass run not drawn: {error}");
                     return Err(error);
                 };
                 let owned = elements.to_mut();
                 let count = owned.len();
-                owned.retain(|element| {
-                    element
-                        .plane
-                        .glass
-                        .as_ref()
-                        .is_none_or(|glass| glass.identity != failed_id)
-                });
-                if count == owned.len() {
-                    return Err(error);
+                if degraded.contains(&failed_id) {
+                    log::error!("glass pane {failed_id:?} not drawn: {error}");
+                    owned.retain(|element| {
+                        element
+                            .plane
+                            .glass
+                            .as_ref()
+                            .is_none_or(|glass| glass.identity != failed_id)
+                    });
+                    if count == owned.len() {
+                        return Err(error);
+                    }
+                } else {
+                    log::warn!(
+                        "glass pane {failed_id:?} drawn without its backdrop filter: {error}"
+                    );
+                    degraded.push(failed_id);
+                    for element in owned.iter_mut() {
+                        if let Some(glass) = element.plane.glass.as_mut()
+                            && glass.identity == failed_id
+                        {
+                            glass.backdrop = crate::glass_graph::GlassBackdrop::NamedTransparent;
+                        }
+                    }
                 }
                 if owned.is_empty() {
                     return Ok(None);
@@ -790,7 +785,7 @@ mod tests {
     use crate::glass_graph::{GlassBackdrop, GlassPlane, Run, RunElement, RunOp};
     use iced_animate::filter::FilterList;
     use iced_animate::transform::Matrix3d;
-    use iced_core::{Point, border};
+    use iced_core::Point;
 
     fn dummy_glass_element(
         root: crate::TextureCacheId,
@@ -804,7 +799,6 @@ mod tests {
         plane.glass = Some(GlassPlane {
             identity,
             root,
-            authored_scope: None,
             backdrop: GlassBackdrop::Root,
             reader: Box::new(plane.clone()),
             source,
@@ -814,7 +808,7 @@ mod tests {
             publication: None,
             frost: crate::Frost {
                 radius: 4.0,
-                corners: border::Radius::default(),
+                corners: iced_animate::Corners::ZERO,
                 filter: FilterList::none(),
             },
             mirror: false,
@@ -853,7 +847,8 @@ mod tests {
     }
 
     #[test]
-    fn admitted_frame_drops_only_attributed_failing_pane() {
+    fn a_failing_pane_is_degraded_before_it_is_dropped() {
+        use crate::glass_graph::GlassBackdrop;
         let root = crate::TextureCache::new();
         let id_a = crate::TextureCache::new().id();
         let id_b = crate::TextureCache::new().id();
@@ -865,18 +860,31 @@ mod tests {
             ],
             clip: Rectangle::new(Point::ORIGIN, Size::new(32.0, 32.0)),
         };
-        let surviving = admit_run_with(&run, |elements| {
-            if elements
+        let panes = |elements: &[RunElement]| {
+            elements
                 .iter()
-                .any(|e| e.plane.glass.as_ref().is_some_and(|g| g.identity == id_a))
-            {
+                .filter_map(|e| {
+                    let glass = e.plane.glass.as_ref()?;
+                    Some((glass.identity, glass.backdrop == GlassBackdrop::Root))
+                })
+                .collect::<Vec<_>>()
+        };
+        // A fails only with its root backdrop: it is kept, drawn over a
+        // transparent backdrop, and B is untouched.
+        let degraded = admit_run_with(&run, |elements| {
+            if panes(elements).contains(&(id_a, true)) {
                 return Err(ResolveError::InvalidFilter.for_reader(id_a));
             }
-            Ok(elements
-                .iter()
-                .filter_map(|e| e.plane.glass.as_ref().map(|g| g.identity))
-                .collect::<Vec<_>>())
+            Ok(panes(elements))
         });
-        assert_eq!(surviving, Ok(Some(vec![id_b])));
+        assert_eq!(degraded, Ok(Some(vec![(id_a, false), (id_b, true)])));
+        // A fails whatever its backdrop: only then is it left out.
+        let dropped = admit_run_with(&run, |elements| {
+            if panes(elements).iter().any(|&(id, _)| id == id_a) {
+                return Err(ResolveError::InvalidFilter.for_reader(id_a));
+            }
+            Ok(panes(elements))
+        });
+        assert_eq!(dropped, Ok(Some(vec![(id_b, true)])));
     }
 }

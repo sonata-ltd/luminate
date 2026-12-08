@@ -23,8 +23,22 @@ fn sim(root: Element<'_, Msg>) -> Simulator<'_, Msg, Theme, Renderer> {
     Simulator::with_size(Settings::default(), Size::new(500.0, 600.0), root)
 }
 
+thread_local! {
+    static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// A redraw 16 ms after the previous one, on a synthetic per-thread clock:
+/// glides advance by the event's instant, so no test waits on the wall
+/// clock and none depends on how the scheduler spaces its frames.
 fn frame() -> Event {
-    Event::Window(window::Event::RedrawRequested(Instant::now()))
+    let now = NOW.with(|now| {
+        let next = now
+            .get()
+            .map_or_else(Instant::now, |at| at + Duration::from_millis(16));
+        now.set(Some(next));
+        next
+    });
+    Event::Window(window::Event::RedrawRequested(now))
 }
 
 fn options(n: usize) -> Vec<String> {
@@ -43,7 +57,6 @@ fn open(ui: &mut Simulator<'_, Msg, Theme, Renderer>) {
 
 fn frames_until(ui: &mut Simulator<'_, Msg, Theme, Renderer>, label: &str) -> bool {
     for _ in 0..240 {
-        std::thread::sleep(Duration::from_millis(8));
         let _ = ui.simulate([frame()]);
         if ui.find(label).is_ok() {
             return true;
@@ -362,13 +375,12 @@ fn a_disabled_dropdown_does_not_open() {
 fn the_kit_wrapper_keeps_the_menu_working() {
     let kit = Luminate::with_theme(Theme::LIGHT);
     let options = options(5);
-    let view = kit.dropdown(
-        dropdown(&options, None::<&String>, Msg::Select)
-            .label("City")
-            .hint("Where the trip starts")
-            .error(Some("Not selected")),
-    );
-    let mut ui = sim(view);
+    let view = kit
+        .dropdown(&options, None::<&String>, Msg::Select)
+        .label("City")
+        .hint("Where the trip starts")
+        .error(Some("Not selected"));
+    let mut ui = sim(view.into());
 
     assert!(ui.find("City").is_ok());
     assert!(ui.find("Where the trip starts").is_ok());
@@ -478,7 +490,6 @@ fn a_touch_drag_scrolls_the_menu_and_a_tap_picks() {
             position,
         });
         for _ in 0..30 {
-            std::thread::sleep(Duration::from_millis(8));
             let _ = ui.simulate([frame()]);
         }
     }
@@ -1114,5 +1125,52 @@ fn page_down_and_page_up_step_by_clamped_visible_menu_height() {
         ui.into_messages().collect::<Vec<_>>(),
         vec![Msg::Select("Option 17".into())],
         "PageUp in a 100 px window must step back by the clamped visible page (2), not max_height (13)"
+    );
+}
+
+#[test]
+fn tab_closes_a_menu_without_search() {
+    let options = options(5);
+    let view = dropdown(&options, None::<&String>, Msg::Select).on_close(Msg::Closed);
+    let mut ui = sim(page(view));
+
+    open(&mut ui);
+    assert!(ui.find("Option 1").is_ok(), "the menu is open");
+    let _ = ui.tap_key(Key::Named(Named::Tab));
+    let _ = ui.simulate([frame()]);
+
+    assert!(ui.find("Option 1").is_err(), "Tab leaves the menu");
+    assert_eq!(ui.into_messages().collect::<Vec<_>>(), vec![Msg::Closed]);
+}
+
+#[test]
+fn home_and_end_belong_to_the_search_field_of_a_searchable_menu() {
+    let options = options(10_000);
+    let view = dropdown(&options, None::<&String>, Msg::Select).search("Option", Msg::Search);
+    let mut ui = sim(page(view));
+
+    open(&mut ui);
+    let _ = ui.tap_key(Key::Named(Named::End));
+    // Exact: the highlight either jumped to the last option or it did not.
+    assert!(
+        !frames_until(&mut ui, "Option 9999"),
+        "End moves the caret in the query, not the menu's highlight"
+    );
+}
+
+#[test]
+fn a_disabled_searchable_dropdown_ignores_typing() {
+    let options = options(5);
+    let view = dropdown(&options, None::<&String>, Msg::Select)
+        .on_select_maybe(None::<fn(String) -> Msg>)
+        .search("", Msg::Search);
+    let mut ui = sim(page(view));
+
+    open(&mut ui);
+    let _ = ui.typewrite("abc");
+    assert_eq!(
+        ui.into_messages().collect::<Vec<_>>(),
+        Vec::<Msg>::new(),
+        "a disabled field publishes no query"
     );
 }

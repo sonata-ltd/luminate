@@ -216,7 +216,14 @@ impl Spring {
         // Shifted by the change alone: rebuilt from the rounded absolute
         // position, the offset would lose the precision it exists to keep,
         // and a target restated every frame would stall the spring again.
-        self.offset += f64::from(self.target) - f64::from(target);
+        // The position `old + offset` is split exactly into `hi + lo`
+        // (Knuth's two-sum) before the new target comes off it, so a huge
+        // old target does not round away a small new one.
+        let old = f64::from(self.target);
+        let hi = old + self.offset;
+        let back = hi - self.offset;
+        let lo = (old - back) + (self.offset - (hi - back));
+        self.offset = (hi - f64::from(target)) + lo;
         self.target = target;
         self.span = self.peak_excursion();
     }
@@ -460,6 +467,22 @@ mod tests {
             s.position(),
             s.velocity()
         );
+    }
+
+    /// A spring at rest on a target near `f32`'s edge, retargeted close to
+    /// home, starts from where it is: the old target's size must not swallow
+    /// the new one in the offset's rounding.
+    #[test]
+    fn retargeting_away_from_a_huge_target_keeps_the_position() {
+        let params = SpringParams::new(0.3, Duration::from_millis(330));
+        let mut spring = Spring::new(params, 0.0);
+        spring.set_target(1e19);
+        let at = spring.position();
+        spring.set_target(52.316_704);
+        // Exact: the position is read back unchanged, and a move of 52 is
+        // still to make.
+        assert_eq!(spring.position(), at);
+        assert!(!spring.is_settled());
     }
 
     #[test]

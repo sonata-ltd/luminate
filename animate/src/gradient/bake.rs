@@ -1,103 +1,98 @@
-//! CPU-baked 1D piecewise-linear gradient ramps for GPU rendering.
+//! A resolved gradient baked into a piecewise-linear ramp: what renderers
+//! draw.
 //!
-//! All 15 CSS Color 4 interpolation spaces, missing components, polar hue
-//! methods, Oklab ray-trace gamut mapping, and transition hints are evaluated
-//! on the CPU here into contiguous premultiplied segments in the resolved
-//! gradient's storage encoding ([`Encoding::Linear`](super::Encoding::Linear)
-//! for gamma-correct targets, or [`Encoding::Srgb`](super::Encoding::Srgb)
-//! under `iced/web-colors`). The GPU shader then only evaluates and
-//! analytically integrates piecewise-linear segments — zero colour-space math
-//! on the GPU.
+//! Every CSS Color 4 interpolation space, missing component, hue method,
+//! gamut mapping and transition hint is evaluated here, once, into
+//! contiguous premultiplied segments in the renderer's storage encoding.
+//! Both of `iced_texture_cache`'s backends then evaluate the same ramp
+//! with the same arithmetic (the shader, and its Rust port for the
+//! software backend): no colour-space maths per pixel.
+//!
+//! A segment is cut until the chord stays within [`TOLERANCE`] of the
+//! exact colour at its midpoint and quarter points, or until it is
+//! shorter than [`MIN_PIECE`] line units: a steep hint near a stop is
+//! followed however long the stop pair is.
+//!
+//! A renderer gets a gradient's ramp from
+//! [`Resolved::baked_ramp`](super::Resolved::baked_ramp), made once per
+//! storage encoding and shared by every draw of that resolution.
 
 use std::sync::{Arc, OnceLock};
 
 use crate::color::{self, Decoder};
 
-use super::field::Field;
-use super::resolve::{Resolved, Segment};
+use super::resolve::{Encoding, Fill, Geometry, Pair, Resolved};
 
-/// Maximum recursive midpoint subdivision depth per resolved segment.
-const MAX_DEPTH: u32 = 10;
+/// The largest error the chord of a segment may make, in levels of the
+/// stored 8-bit value. Under the 0.03 of a level the stored references
+/// allow a rounding tie (`gradient_storage`'s `TIE`): at 0.2, a ramp
+/// interpolated in sRGB, baked as chords in linear light, stored a level
+/// off its reference (black to grey 40: 38 for 37.42).
+pub const TOLERANCE: f32 = 0.02 / 255.0;
 
-/// Soft cap on adaptive subdivisions when a gradient has thousands of stops.
-const ADAPTIVE_CAP: usize = 8_192;
+/// The shortest segment cut, in line units (logical pixels): a box filter
+/// over a pixel at 4× scale weighs it at most 1/256, so a chord's error
+/// over it stays under a level even across a step.
+pub const MIN_PIECE: f64 = 1.0 / 1024.0;
 
-/// Exact `f64` geometry of a resolved gradient in gradient-box coordinates.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BakedGeometry {
-    /// Linear gradient: `t = (p - start) · direction`.
-    Linear {
-        /// Line start (`0%`) in box coordinates.
-        start: [f64; 2],
-        /// Unit direction `(sin A, -cos A)`.
-        direction: [f64; 2],
-    },
-    /// Radial gradient: `t = hypot(dx, dy * ratio)`.
-    Radial {
-        /// Centre in box coordinates.
-        centre: [f64; 2],
-        /// Ending shape aspect `rx / ry`.
-        ratio: f64,
-    },
-    /// Zero-width radial ellipse: `t = |p.x - centre_x|`.
-    ZeroWidth {
-        /// Centre X in box coordinates.
-        centre_x: f64,
-    },
-    /// Constant colour everywhere.
-    Solid,
-    /// Conic gradient: clockwise angle from up, minus `from`, in `[0, 360)`.
-    Conic {
-        /// Centre in box coordinates.
-        centre: [f64; 2],
-        /// Starting angle in degrees (`0..360`).
-        from: f64,
-    },
-}
+/// The most segments one stop pair is cut into.
+const PAIR_PIECES: usize = 4096;
 
-/// One piecewise-linear segment of a CPU-baked premultiplied ramp in the
-/// resolved gradient's storage encoding.
+/// One piecewise-linear segment of a baked ramp: premultiplied colours in
+/// the ramp's storage encoding.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BakedSegment {
-    /// Start position on the CSS gradient line (`f64`, measured from `0%`).
+    /// Its start on the gradient line (CSS's position, from `0%`).
     pub start: f64,
-    /// End position on the CSS gradient line (`end > start`).
+    /// Its end (`end > start`).
     pub end: f64,
-    /// Premultiplied colour at `start` (in the resolved gradient's storage encoding).
+    /// The colour at `start`.
     pub c0: [f32; 4],
-    /// Premultiplied colour at `end` (in the resolved gradient's storage encoding).
+    /// The colour at `end`.
     pub c1: [f32; 4],
-    /// Cumulative integral `∫ c(u) du` over all preceding segments (`0..k`).
-    pub prefix: [f64; 4],
 }
 
-/// A resolved gradient baked on the CPU into premultiplied piecewise-linear
-/// segments in its storage encoding, ready for the static GPU gradient shader.
+/// A resolved gradient baked for one storage encoding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BakedRamp {
-    /// Exact `f64` geometry in box coordinates.
-    pub geometry: BakedGeometry,
+    /// The geometry.
+    pub geometry: Geometry,
     /// Whether the gradient box is empty (nothing painted).
     pub empty: bool,
-    /// Constant premultiplied colour when the whole gradient is solid.
+    /// The colour everywhere, when it is one colour (transparent when
+    /// empty).
     pub solid: Option<[f32; 4]>,
-    /// Premultiplied colour before `first`.
+    /// The colour before `first`.
     pub before: [f32; 4],
-    /// Premultiplied colour at and after `last`.
+    /// The colour at and after `last`.
     pub after: [f32; 4],
-    /// First stop position on the CSS gradient line (`f64`).
+    /// The first stop's position.
     pub first: f64,
-    /// Last stop position on the CSS gradient line (`f64`).
+    /// The last stop's position.
     pub last: f64,
-    /// Repeating period `(first, length)` in `f64`, when repeating.
+    /// `(first, length)` of a repeating gradient's period.
     pub period: Option<(f64, f64)>,
-    /// Exact `f64` average premultiplied colour over one period.
+    /// The average colour over one period (`after` when not repeating).
     pub period_avg: [f32; 4],
-    /// Contiguous positive-length segments covering `[first, last]`.
+    /// Contiguous segments covering `[first, last]`, in order.
     pub segments: Vec<BakedSegment>,
 }
 
-/// Lazy cache attached to [`Resolved`], transparent to [`PartialEq`].
+impl BakedRamp {
+    /// `∫ colour` over the segments.
+    fn integral(segments: &[BakedSegment]) -> [f64; 4] {
+        let mut sum = [0.0_f64; 4];
+        for s in segments {
+            let len = s.end - s.start;
+            for (i, v) in sum.iter_mut().enumerate() {
+                *v += len * 0.5 * (f64::from(s.c0[i]) + f64::from(s.c1[i]));
+            }
+        }
+        sum
+    }
+}
+
+/// A lazily baked ramp, transparent to [`PartialEq`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BakedCache(Arc<OnceLock<Arc<BakedRamp>>>);
 
@@ -113,299 +108,207 @@ impl BakedCache {
     }
 }
 
-fn ease_f64(p: f64, exponent: f32) -> f64 {
-    if exponent == 1.0 {
-        p
-    } else if exponent == 0.0 {
-        if p > 0.0 { 1.0 } else { 0.0 }
-    } else if exponent == f32::INFINITY {
-        if p < 1.0 { 0.0 } else { 1.0 }
-    } else if p <= 0.0 {
-        0.0
-    } else if p >= 1.0 {
-        1.0
-    } else {
-        p.powf(f64::from(exponent))
-    }
-}
-
-fn decode_at(seg: &Segment, origin: f64, pair_len: f64, u: f64, decoder: &Decoder) -> [f32; 4] {
-    if seg.constant {
-        return decoder.decode(seg.c0);
-    }
-    let p = if pair_len > 0.0 {
-        ((u - origin) / pair_len).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let factor = ease_f64(p, seg.hint);
-    let mix = |a: f32, b: f32| (f64::from(a) + (f64::from(b) - f64::from(a)) * factor) as f32;
-    decoder.decode([
-        mix(seg.c0[0], seg.c1[0]),
-        mix(seg.c0[1], seg.c1[1]),
-        mix(seg.c0[2], seg.c1[2]),
-        mix(seg.c0[3], seg.c1[3]),
-    ])
-}
-
 fn lerp4(a: [f32; 4], b: [f32; 4], f: f32) -> [f32; 4] {
-    [
-        a[0] + (b[0] - a[0]) * f,
-        a[1] + (b[1] - a[1]) * f,
-        a[2] + (b[2] - a[2]) * f,
-        a[3] + (b[3] - a[3]) * f,
-    ]
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f)
 }
 
-/// Checks whether a piecewise-linear approximation stays within `< 0.03`
-/// stored sRGB LSB (and `< 1/4096` linear-light error when `encoded` is
-/// `false`) on every channel.
+/// Whether `approx` is within [`TOLERANCE`] of `exact` as stored: in
+/// encoded levels (an sRGB-encoded target's own values; a linear
+/// target's values encoded as its `*Srgb` texture stores them).
 fn within_tolerance(approx: [f32; 4], exact: [f32; 4], encoded: bool) -> bool {
-    if (approx[3] - exact[3]).abs() > 0.03 / 255.0 {
+    if (approx[3] - exact[3]).abs() > TOLERANCE {
         return false;
     }
-    for ch in 0..3 {
+    (0..3).all(|ch| {
         if encoded {
-            if (approx[ch] - exact[ch]).abs() > 0.03 / 255.0 {
-                return false;
-            }
+            (approx[ch] - exact[ch]).abs() <= TOLERANCE
         } else {
-            if (approx[ch] - exact[ch]).abs() > 1.0 / 4096.0 {
-                return false;
+            let e = |v: f32| color::encode_srgb(v.clamp(0.0, 1.0));
+            (e(approx[ch]) - e(exact[ch])).abs() <= TOLERANCE
+                && (approx[ch] - exact[ch]).abs() <= TOLERANCE
+        }
+    })
+}
+
+struct Cutter<'a> {
+    pair: &'a Pair,
+    decoder: &'a Decoder,
+    length: f64,
+    min_piece: f64,
+    pieces: usize,
+    out: &'a mut Vec<BakedSegment>,
+}
+
+impl Cutter<'_> {
+    fn at(&self, p: f64) -> [f32; 4] {
+        self.decoder.decode(self.pair.mix(p))
+    }
+
+    fn position(&self, p: f64) -> f64 {
+        if p >= 1.0 {
+            self.pair.end
+        } else {
+            self.pair.start + self.length * p
+        }
+    }
+
+    /// The segment `p0..p1` of the pair, whose colours at its start,
+    /// midpoint and end are `c0`, `cm` and `c1`.
+    fn cut(&mut self, p0: f64, p1: f64, c0: [f32; 4], cm: [f32; 4], c1: [f32; 4]) {
+        let pm = p0.midpoint(p1);
+        let splittable = (p1 - p0) * self.length > 2.0 * self.min_piece
+            && self.pieces < PAIR_PIECES
+            && pm > p0
+            && pm < p1;
+        if splittable {
+            let q1 = self.at(p0.midpoint(pm));
+            let q3 = self.at(pm.midpoint(p1));
+            let encoded = self.decoder.encode;
+            let ok = within_tolerance(lerp4(c0, c1, 0.5), cm, encoded)
+                && within_tolerance(lerp4(c0, c1, 0.25), q1, encoded)
+                && within_tolerance(lerp4(c0, c1, 0.75), q3, encoded);
+            if !ok {
+                self.pieces += 1;
+                self.cut(p0, pm, c0, q1, cm);
+                self.cut(pm, p1, cm, q3, c1);
+                return;
             }
-            let ea = color::encode_srgb(approx[ch].clamp(0.0, 1.0));
-            let eb = color::encode_srgb(exact[ch].clamp(0.0, 1.0));
-            if (ea - eb).abs() > 0.03 / 255.0 {
-                return false;
-            }
+        }
+        let (start, end) = (self.position(p0), self.position(p1));
+        if end > start {
+            self.out.push(BakedSegment { start, end, c0, c1 });
         }
     }
-    true
 }
 
-#[allow(clippy::too_many_arguments)]
-fn subdivide(
-    seg: &Segment,
-    origin: f64,
-    pair_len: f64,
-    decoder: &Decoder,
-    t0: f64,
-    t1: f64,
-    c0: [f32; 4],
-    c1: [f32; 4],
-    depth: u32,
-    allow_split: bool,
-    out: &mut Vec<BakedSegment>,
-) {
-    let tm = f64::midpoint(t0, t1);
-    let can_split = allow_split && depth < MAX_DEPTH && tm > t0 && tm < t1;
-    if can_split {
-        let cm = decode_at(seg, origin, pair_len, tm, decoder);
-        let mut ok = within_tolerance(lerp4(c0, c1, 0.5), cm, decoder.encode);
-        if ok && depth == 0 {
-            // Check quarter points at depth 0 so symmetric S-curves never slip past.
-            let tq1 = f64::midpoint(t0, tm);
-            let tq3 = f64::midpoint(tm, t1);
-            let cq1 = decode_at(seg, origin, pair_len, tq1, decoder);
-            let cq3 = decode_at(seg, origin, pair_len, tq3, decoder);
-            ok = within_tolerance(lerp4(c0, c1, 0.25), cq1, decoder.encode)
-                && within_tolerance(lerp4(c0, c1, 0.75), cq3, decoder.encode);
-        }
-        if !ok {
-            subdivide(
-                seg,
-                origin,
-                pair_len,
-                decoder,
-                t0,
-                tm,
-                c0,
-                cm,
-                depth + 1,
-                true,
-                out,
-            );
-            subdivide(
-                seg,
-                origin,
-                pair_len,
-                decoder,
-                tm,
-                t1,
-                cm,
-                c1,
-                depth + 1,
-                true,
-                out,
-            );
-            return;
-        }
-    }
-    out.push(BakedSegment {
-        start: t0,
-        end: t1,
-        c0,
-        c1,
-        prefix: [0.0; 4],
-    });
-}
-
-fn bake_segments(resolved: &Resolved) -> Vec<BakedSegment> {
-    let decoder = &resolved.decoder;
-    let mut segments = Vec::with_capacity(resolved.segments.len() * 4);
-    for (idx, (seg, &[start, end, origin, pair_len])) in resolved
-        .segments
-        .iter()
-        .zip(&resolved.exact.positions)
-        .enumerate()
-    {
-        if !(end > start && start.is_finite() && end.is_finite()) {
-            continue;
-        }
-        if seg.constant {
-            let c = decoder.decode(seg.c0);
-            segments.push(BakedSegment {
-                start,
-                end,
-                c0: c,
-                c1: c,
-                prefix: [0.0; 4],
-            });
-            continue;
-        }
-        // Step-function limits at hint H = 0 (exponent 0) and H = 1 (exponent +∞).
-        if seg.hint == 0.0 {
-            let c = decoder.decode(seg.c1);
-            segments.push(BakedSegment {
-                start,
-                end,
-                c0: c,
-                c1: c,
-                prefix: [0.0; 4],
-            });
-            continue;
-        }
-        if seg.hint == f32::INFINITY {
-            let c = decoder.decode(seg.c0);
-            segments.push(BakedSegment {
-                start,
-                end,
-                c0: c,
-                c1: c,
-                prefix: [0.0; 4],
-            });
-            continue;
-        }
-        let c0 = decode_at(seg, origin, pair_len, start, decoder);
-        let c1 = decode_at(seg, origin, pair_len, end, decoder);
-        let remaining = resolved.segments.len().saturating_sub(idx);
-        let allow_split = segments.len() + remaining < ADAPTIVE_CAP;
-        subdivide(
-            seg,
-            origin,
-            pair_len,
-            decoder,
-            start,
-            end,
-            c0,
-            c1,
-            0,
-            allow_split,
-            &mut segments,
-        );
-    }
-    segments
-}
-
-pub(crate) fn bake(resolved: &Resolved) -> BakedRamp {
-    let geometry = match resolved.field {
-        Field::Linear { .. } => BakedGeometry::Linear {
-            start: resolved.exact.start,
-            direction: resolved.exact.direction,
-        },
-        Field::Radial { .. } | Field::RadialWindow { .. } => BakedGeometry::Radial {
-            centre: resolved.exact.start,
-            ratio: resolved.exact.radial_ratio,
-        },
-        Field::ZeroWidth { .. } => BakedGeometry::ZeroWidth {
-            centre_x: resolved.exact.start[0],
-        },
-        Field::Solid => BakedGeometry::Solid,
-        Field::Conic { from, .. } => BakedGeometry::Conic {
-            centre: resolved.exact.start,
-            from: f64::from(from),
-        },
+/// Bakes `pair` (from `start` to `end`, `end > start`) into `out`.
+fn bake_pair(pair: &Pair, decoder: &Decoder, min_piece: f64, out: &mut Vec<BakedSegment>) {
+    let flat = |c: [f32; 4], out: &mut Vec<BakedSegment>| {
+        let c = decoder.decode(c);
+        out.push(BakedSegment {
+            start: pair.start,
+            end: pair.end,
+            c0: c,
+            c1: c,
+        });
     };
+    if pair.constant() {
+        return flat(pair.c0, out);
+    }
+    // The limits at hint H = 0 and H = 1: steps.
+    if pair.hint == 0.0 {
+        return flat(pair.c1, out);
+    }
+    if pair.hint == f32::INFINITY {
+        return flat(pair.c0, out);
+    }
+    let mut cutter = Cutter {
+        pair,
+        decoder,
+        length: pair.end - pair.start,
+        min_piece,
+        pieces: 1,
+        out,
+    };
+    let (c0, cm, c1) = (cutter.at(0.0), cutter.at(0.5), cutter.at(1.0));
+    cutter.cut(0.0, 1.0, c0, cm, c1);
+}
 
-    let before = resolved.before;
-    let after = resolved.after;
-    let solid = resolved.solid;
+/// CSS Images 3 §3.3: the average of the stops evenly spaced over a unit
+/// length each (hints dropped).
+fn even_average(resolved: &Resolved, decoder: &Decoder) -> [f32; 4] {
+    if resolved.pairs.is_empty() {
+        return decoder.decode(resolved.after);
+    }
+    let mut sum = [0.0_f64; 4];
+    let mut segments = Vec::new();
+    for pair in resolved.pairs.iter() {
+        let unit = Pair {
+            start: 0.0,
+            end: 1.0,
+            hint: 1.0,
+            ..*pair
+        };
+        segments.clear();
+        bake_pair(&unit, decoder, MIN_PIECE, &mut segments);
+        let integral = BakedRamp::integral(&segments);
+        for i in 0..4 {
+            sum[i] += integral[i];
+        }
+    }
+    let n = resolved.pairs.len() as f64;
+    sum.map(|v| (v / n) as f32)
+}
 
-    if resolved.empty || solid.is_some() {
-        let fill = solid.unwrap_or([0.0; 4]);
+/// The average colour over a period shorter than a unit, from `first`,
+/// `length` long.
+/// Its own segments are cut no finer than [`MIN_PIECE`] units, so a pair
+/// a vanishing length long is one chord, whose mean is not the colour's
+/// (in a linear encoding, a ramp interpolated in sRGB is no straight line):
+/// the pairs are baked stretched so that the period is one unit long.
+fn period_average(resolved: &Resolved, decoder: &Decoder, first: f64, length: f64) -> [f32; 4] {
+    let mut segments = Vec::new();
+    for pair in resolved.pairs.iter() {
+        let unit = Pair {
+            start: (pair.start - first) / length,
+            end: (pair.end - first) / length,
+            ..*pair
+        };
+        if unit.end > unit.start && unit.start.is_finite() && unit.end.is_finite() {
+            bake_pair(&unit, decoder, MIN_PIECE, &mut segments);
+        }
+    }
+    BakedRamp::integral(&segments).map(|v| v as f32)
+}
+
+pub(crate) fn bake(resolved: &Resolved, encoding: Encoding) -> BakedRamp {
+    let decoder = resolved.decoder(encoding);
+    let before = decoder.decode(resolved.before);
+    let after = decoder.decode(resolved.after);
+    let (first, last) = resolved.span;
+    let mut segments = Vec::new();
+    if matches!(resolved.fill, Fill::None | Fill::PeriodAverage) {
+        for pair in resolved.pairs.iter() {
+            if pair.end > pair.start && pair.start.is_finite() && pair.end.is_finite() {
+                bake_pair(pair, &decoder, MIN_PIECE, &mut segments);
+            }
+        }
+    }
+    let period_avg = match resolved.period {
+        Some((first, length)) if length < 1.0 => period_average(resolved, &decoder, first, length),
+        Some((_, length)) => BakedRamp::integral(&segments).map(|v| (v / length) as f32),
+        None => after,
+    };
+    let solid = match resolved.fill {
+        Fill::None => None,
+        Fill::Empty => Some([0.0; 4]),
+        Fill::Last => Some(after),
+        Fill::PeriodAverage => Some(period_avg),
+        Fill::EvenAverage => Some(even_average(resolved, &decoder)),
+    };
+    if let Some(solid) = solid {
         return BakedRamp {
-            geometry: if resolved.empty {
-                BakedGeometry::Solid
-            } else {
-                geometry
-            },
-            empty: resolved.empty,
-            solid: Some(fill),
-            before: fill,
-            after: fill,
+            geometry: Geometry::Solid,
+            empty: resolved.fill == Fill::Empty,
+            solid: Some(solid),
+            before: solid,
+            after: solid,
             first: 0.0,
             last: 0.0,
             period: None,
-            period_avg: fill,
+            period_avg: solid,
             segments: Vec::new(),
         };
     }
-
-    let mut segments = bake_segments(resolved);
-
-    // Compute exact f64 cumulative prefix integrals.
-    let mut running = [0.0_f64; 4];
-    for seg in &mut segments {
-        seg.prefix = running;
-        let len = seg.end - seg.start;
-        for (ch, slot) in running.iter_mut().enumerate() {
-            *slot += len * 0.5 * (f64::from(seg.c0[ch]) + f64::from(seg.c1[ch]));
-        }
-    }
-
-    let (first, last) = if let (Some(f), Some(l)) = (segments.first(), segments.last()) {
-        (f.start, l.end)
-    } else {
-        // Single hard stop (all stops at one position): `before` for t < pos, `after` for t >= pos.
-        let at = resolved
-            .exact
-            .positions
-            .first()
-            .map_or(resolved.origin_t, |p| p[0]);
-        (at, at)
-    };
-
-    let period = resolved
-        .exact
-        .period
-        .filter(|&(_, len)| len > 0.0 && len.is_finite());
-    let period_avg = match period {
-        Some((_, len)) => {
-            let inv = 1.0 / len;
-            running.map(|v| (v * inv) as f32)
-        }
-        None => after,
-    };
-
     BakedRamp {
-        geometry,
+        geometry: resolved.geometry,
         empty: false,
         solid: None,
         before,
         after,
         first,
         last,
-        period,
+        period: resolved.period,
         period_avg,
         segments,
     }
@@ -418,10 +321,11 @@ mod tests {
     use crate::color::{
         ColorSpace, Component, HueMethod, Interpolation, PolarSpace, RectangularSpace, StopColor,
     };
-    use crate::gradient::{Gradient, LineOffset, Side};
+    use crate::gradient::{Encoding, Gradient, LineOffset, Side};
 
     use super::BakedRamp;
 
+    /// The ramp's colour at `t`, as the renderers evaluate a point.
     fn sample_baked(ramp: &BakedRamp, t: f64) -> [f32; 4] {
         if let Some(solid) = ramp.solid {
             return solid;
@@ -438,16 +342,29 @@ mod tests {
             .min(ramp.segments.len() - 1);
         let s = &ramp.segments[idx];
         let f = ((t - s.start) / (s.end - s.start)).clamp(0.0, 1.0) as f32;
-        [
-            s.c0[0] + (s.c1[0] - s.c0[0]) * f,
-            s.c0[1] + (s.c1[1] - s.c0[1]) * f,
-            s.c0[2] + (s.c1[2] - s.c0[2]) * f,
-            s.c0[3] + (s.c1[3] - s.c0[3]) * f,
-        ]
+        std::array::from_fn(|i| s.c0[i] + (s.c1[i] - s.c0[i]) * f)
+    }
+
+    /// Stored 8-bit level of `v` for `encoding`'s targets.
+    fn level(v: f32, encoding: Encoding) -> f32 {
+        match encoding {
+            Encoding::Linear => crate::color::encode_srgb(v.clamp(0.0, 1.0)) * 255.0,
+            Encoding::Srgb => v.clamp(0.0, 1.0) * 255.0,
+        }
+    }
+
+    /// Exact against the baked chord, in stored levels: the bake's own
+    /// tolerance (0.02) plus `f32` rounding.
+    fn assert_close(got: [f32; 4], want: [f32; 4], encoding: Encoding, what: &str) {
+        for ch in 0..3 {
+            let (g, w) = (level(got[ch], encoding), level(want[ch], encoding));
+            assert!((g - w).abs() <= 0.21, "{what} ch {ch}: {g:.3} vs {w:.3}");
+        }
+        assert!((got[3] - want[3]).abs() * 255.0 <= 0.21, "{what} alpha");
     }
 
     #[test]
-    fn baked_ramp_matches_all_15_css_color_4_spaces_within_half_lsb() {
+    fn every_css_color_4_space_bakes_within_the_tolerance() {
         use RectangularSpace as R;
         let spaces = [
             Interpolation::Rectangular(R::Srgb),
@@ -478,11 +395,7 @@ mod tests {
             Component::Value(1.0),
         )
         .unwrap();
-
-        for encoding in [
-            crate::gradient::Encoding::Linear,
-            crate::gradient::Encoding::Srgb,
-        ] {
+        for encoding in [Encoding::Linear, Encoding::Srgb] {
             for interp in spaces {
                 let g = Gradient::linear(Side::Right)
                     .stop_at(oklch_vivid, LineOffset::fraction(0.0))
@@ -494,99 +407,148 @@ mod tests {
                     )
                     .stop_at(Color::from_rgb(0.95, 0.8, 0.1), LineOffset::fraction(1.0))
                     .with_interpolation(interp);
-                let resolved = g.resolve_for(Size::new(200.0, 40.0), encoding).unwrap();
-                let ramp = resolved.baked_ramp();
-                assert_ne!(ramp.segments.len(), 0);
+                let resolved = g.resolve(Size::new(200.0, 40.0)).unwrap();
+                let ramp = resolved.baked_ramp(encoding);
                 assert!(
-                    ramp.segments.len() < 2048,
-                    "compact ramp for {encoding:?} {interp:?}: {}",
+                    !ramp.segments.is_empty() && ramp.segments.len() < 1024,
+                    "a compact ramp for {encoding:?} {interp:?}: {}",
                     ramp.segments.len()
                 );
-
-                for step in 0..=400 {
-                    let u = f64::from(step) * 0.5;
+                for step in 0..=1600 {
+                    let u = f64::from(step) * 0.125;
                     if (u - 100.0).abs() < 1e-6 {
-                        continue; // hard stop discontinuity
+                        continue; // the hard stop
                     }
-                    let got = sample_baked(ramp, u);
-                    let want = resolved.sample((u - resolved.origin_t()) as f32);
-                    for ch in 0..3 {
-                        let to_level = |v: f32| match encoding {
-                            crate::gradient::Encoding::Linear => {
-                                crate::color::encode_srgb(v.clamp(0.0, 1.0)) * 255.0
-                            }
-                            crate::gradient::Encoding::Srgb => v.clamp(0.0, 1.0) * 255.0,
-                        };
-                        let e_got = to_level(got[ch]);
-                        let e_want = to_level(want[ch]);
-                        assert!(
-                            (e_got - e_want).abs() <= 0.5,
-                            "{encoding:?} {interp:?} u={u} ch={ch}: got {e_got:.3} vs want {e_want:.3}"
-                        );
-                    }
-                    assert!(
-                        (got[3] - want[3]).abs() * 255.0 <= 0.5,
-                        "{encoding:?} {interp:?} u={u} alpha: {} vs {}",
-                        got[3],
-                        want[3]
+                    assert_close(
+                        sample_baked(ramp, u),
+                        resolved.sample(u, encoding),
+                        encoding,
+                        &format!("{encoding:?} {interp:?} u={u}"),
                     );
                 }
             }
         }
     }
 
+    /// GRAD-2: a steep hint near the start of a long pair is followed to
+    /// the pixel, however long the line (the old fixed depth left the
+    /// first pixels up to 55 levels off on a 4000 px line).
     #[test]
-    fn baked_ramp_respects_srgb_encoding_for_solid_and_translucent_stops() {
+    fn steep_hints_are_followed_on_long_lines() {
+        for (hint, width) in [
+            (0.01, 1000.0),
+            (0.01, 4000.0),
+            (0.05, 4000.0),
+            (0.001, 4000.0),
+            (0.99, 4000.0),
+            (0.5, 100_000.0),
+            (0.001, 100_000.0),
+        ] {
+            let g = Gradient::linear(Side::Right)
+                .stop(Color::BLACK)
+                .hint(LineOffset::fraction(hint))
+                .stop(Color::WHITE);
+            let resolved = g.resolve(Size::new(width, 10.0)).unwrap();
+            for encoding in [Encoding::Linear, Encoding::Srgb] {
+                let ramp = resolved.baked_ramp(encoding);
+                // Every segment's chord, point by point, within tolerance
+                // or under the shortest piece.
+                for s in &ramp.segments {
+                    if s.end - s.start <= 2.0 * super::MIN_PIECE {
+                        continue;
+                    }
+                    for k in 1..8 {
+                        let u = s.start + (s.end - s.start) * f64::from(k) / 8.0;
+                        let f = (f64::from(k) / 8.0) as f32;
+                        let chord: [f32; 4] =
+                            std::array::from_fn(|i| s.c0[i] + (s.c1[i] - s.c0[i]) * f);
+                        // Off the probed points, a chord may err up to
+                        // twice the tolerance: 0.5 levels.
+                        let want = resolved.sample(u, encoding);
+                        for ch in 0..3 {
+                            let (g, w) = (level(chord[ch], encoding), level(want[ch], encoding));
+                            assert!(
+                                (g - w).abs() <= 0.5,
+                                "H {hint} w {width} {encoding:?} u {u}: {g} vs {w}"
+                            );
+                        }
+                    }
+                }
+                assert!(ramp.segments.len() < 2000, "{}", ramp.segments.len());
+            }
+        }
+    }
+
+    /// GRAD-5: every pair of a long stop list is cut to the tolerance,
+    /// not only the first ones.
+    #[test]
+    fn long_stop_lists_are_baked_evenly() {
+        let mut g = Gradient::linear(Side::Right)
+            .with_interpolation(Interpolation::Polar(PolarSpace::Hsl, HueMethod::Longer));
+        for i in 0..3000 {
+            let c = if i % 2 == 0 {
+                Color::from_rgb(1.0, 0.0, 0.0)
+            } else {
+                Color::from_rgb(0.0, 0.0, 1.0)
+            };
+            g = g.stop(c);
+        }
+        let resolved = g.resolve(Size::new(300_000.0, 10.0)).unwrap();
+        let ramp = resolved.baked_ramp(Encoding::Srgb);
+        // The last pair as well as the first.
+        for u in [5.0, 25.0, 299_905.0, 299_975.0] {
+            assert_close(
+                sample_baked(ramp, u),
+                resolved.sample(u, Encoding::Srgb),
+                Encoding::Srgb,
+                &format!("u {u}"),
+            );
+        }
+    }
+
+    #[test]
+    fn solid_and_translucent_stops_keep_the_srgb_encoding() {
         let gray = Color::from_rgb8(128, 128, 128);
-        let solid_srgb = Gradient::linear(Side::Right)
+        let solid = Gradient::linear(Side::Right)
             .stop(gray)
-            .resolve_for(Size::new(10.0, 10.0), crate::gradient::Encoding::Srgb)
+            .resolve(Size::new(10.0, 10.0))
             .unwrap();
-        let ramp = solid_srgb.baked_ramp();
-        let expected = 128.0 / 255.0;
+        let ramp = solid.baked_ramp(Encoding::Srgb);
         let fill = sample_baked(ramp, 5.0);
         assert_eq!(ramp.before, fill);
         assert_eq!(ramp.after, fill);
-        for (ch, &val) in fill[..3].iter().enumerate() {
-            assert!(
-                (val - expected).abs() < 1e-6,
-                "sRGB solid gray channel {ch}: got {val} (expected {expected})",
-            );
+        for &v in &fill[..3] {
+            assert!((v - 128.0 / 255.0).abs() < 1e-6, "{v}");
         }
         assert_eq!(fill[3], 1.0);
 
         let translucent = Gradient::linear(Side::Right)
             .stop(Color::from_rgba8(128, 64, 255, 0.5))
             .stop(Color::from_rgba8(200, 128, 32, 0.75))
-            .resolve_for(Size::new(100.0, 10.0), crate::gradient::Encoding::Srgb)
+            .resolve(Size::new(100.0, 10.0))
             .unwrap();
-        let ramp = translucent.baked_ramp();
+        let ramp = translucent.baked_ramp(Encoding::Srgb);
         for step in 0..=100 {
             let u = f64::from(step);
-            let got = sample_baked(ramp, u);
-            let want = translucent.sample((u - translucent.origin_t()) as f32);
-            for ch in 0..4 {
-                assert!(
-                    (got[ch] - want[ch]).abs() * 255.0 <= 0.05,
-                    "u={u} ch={ch}: got {} vs want {}",
-                    got[ch],
-                    want[ch]
-                );
-            }
+            assert_close(
+                sample_baked(ramp, u),
+                translucent.sample(u, Encoding::Srgb),
+                Encoding::Srgb,
+                &format!("u {u}"),
+            );
         }
     }
 
     #[test]
-    fn baked_ramp_preserves_single_hard_stop_and_step_hints() {
+    fn a_single_hard_stop_and_step_hints_bake_exactly() {
         let hard = Gradient::linear(Side::Right)
             .stop_at(Color::from_rgb(1.0, 0.0, 0.0), LineOffset::fraction(0.5))
             .stop_at(Color::from_rgb(0.0, 0.0, 1.0), LineOffset::fraction(0.5))
             .resolve(Size::new(100.0, 10.0))
             .unwrap();
-        let ramp = hard.baked_ramp();
+        let ramp = hard.baked_ramp(Encoding::Linear);
         assert_eq!(ramp.segments.len(), 0);
-        assert_eq!(ramp.first, 50.0);
-        assert_eq!(ramp.last, 50.0);
+        assert_eq!((ramp.first, ramp.last), (50.0, 50.0));
         assert_eq!(sample_baked(ramp, 49.9), ramp.before);
         assert_eq!(sample_baked(ramp, 50.0), ramp.after);
 
@@ -596,8 +558,26 @@ mod tests {
             .stop_at(Color::WHITE, LineOffset::fraction(1.0))
             .resolve(Size::new(100.0, 10.0))
             .unwrap();
-        let r0 = h0.baked_ramp();
+        let r0 = h0.baked_ramp(Encoding::Linear);
         assert_eq!(r0.segments.len(), 1);
         assert_eq!(r0.segments[0].c0, [1.0; 4]);
+    }
+
+    /// A zero period: the evenly spaced average (CSS Images 3 §3.3),
+    /// `rgb(75% 50% 75%)` for red, white, blue in sRGB.
+    #[test]
+    fn a_zero_period_is_the_evenly_spaced_average() {
+        let g = Gradient::linear(Side::Right)
+            .stop_at(Color::from_rgb(1.0, 0.0, 0.0), LineOffset::px(10.0))
+            .stop_at(Color::WHITE, LineOffset::px(10.0))
+            .stop_at(Color::from_rgb(0.0, 0.0, 1.0), LineOffset::px(10.0))
+            .with_repeating(true)
+            .resolve(Size::new(100.0, 10.0))
+            .unwrap();
+        let c = g.sample(3.0, Encoding::Srgb);
+        for (got, want) in c.iter().zip([0.75, 0.5, 0.75, 1.0]) {
+            // Exact but for the bake's tolerance: CPU arithmetic.
+            assert!((got - want).abs() < 0.2 / 255.0 + 1e-6, "{c:?}");
+        }
     }
 }

@@ -7,8 +7,8 @@
 //! draw, through no clip and outside the quad's damage, and maps text damage
 //! with the previous item's transformation (see `tape` and `soft_present`).
 //! Each case below fails with the mechanism switched off
-//! (`testing::stock_software_frames(true)`, or `LUMINATE_STOCK_SOFTWARE=1`
-//! for the whole run): that is iced's own behaviour.
+//! (`testing::stock_software_frames(true)`): that is iced's own
+//! behaviour.
 //!
 //! Every frame goes through the crate's software [`Renderer`]
 //! (`testing::headless_tiny_skia`) and the software compositor's present

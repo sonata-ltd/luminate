@@ -78,9 +78,9 @@ pub(crate) fn coverage(planes: &[(f64, f64, f64)], x: u32, y: u32) -> f64 {
         .product()
 }
 
-/// The EXACT area of device pixel `(x, y)` that `polygon` covers (D77, the
-/// composition runs' coverage; finish pass RUNSON): the pixel square cut by
-/// the polygon (Sutherland–Hodgman), measured by the shoelace, in `f64`.
+/// The exact area of device pixel `(x, y)` that `polygon` covers: the
+/// pixel square cut by the polygon (Sutherland–Hodgman), measured by the
+/// shoelace, in `f64`.
 pub(crate) fn area(polygon: &[(f64, f64)], x: u32, y: u32) -> f64 {
     let (x0, y0) = (f64::from(x), f64::from(y));
     let square = [

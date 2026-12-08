@@ -2,9 +2,9 @@
 
 use std::ops::Mul;
 
-use iced_core::{Point, Rectangle, Size};
+use iced_core::{Point, Rectangle};
 
-use super::affine::{Affine, SINGULAR};
+use super::affine::{Affine, enclosing};
 use super::matrix3d::determinant3;
 
 /// How close to the eye's plane a vertex may come before the part of a box
@@ -144,10 +144,9 @@ impl Homography {
 
     /// The map that undoes this one: a point's preimage, with `W > 0`
     /// exactly when that preimage lies in front of the eye. `None` when the
-    /// map collapses the plane (a determinant below [`Affine`]'s threshold,
-    /// measured with the `W` row scaled to at most one in size, so any
-    /// positive multiple of the map is judged alike), or its inverse cannot
-    /// be held in `f32`.
+    /// map collapses the plane (a determinant of exactly zero), a value is
+    /// not finite, or its inverse cannot be held in `f32`, as
+    /// [`Affine::inverse`].
     ///
     /// The inverse is the true one, not merely one up to scale: `H⁻¹·(x, y,
     /// 1)` is `(u, v, 1) / W(u, v)`, so the sign of its `W` says on which
@@ -158,13 +157,7 @@ impl Homography {
             return None;
         }
         let det = self.wide_determinant();
-        // Measured on the map scaled so its `w` row is at most one in size:
-        // a homogeneous matrix and any positive multiple of it are one map,
-        // and an affine one (`w` row `(0, 0, 1)`) is tested exactly as
-        // `Affine::inverse` tests it.
-        let h = self.wide();
-        let size = h[6].abs().max(h[7].abs()).max(h[8].abs());
-        if det.is_nan() || size == 0.0 || det.abs() < f64::from(SINGULAR) * size.powi(3) {
+        if det == 0.0 || !det.is_finite() {
             return None;
         }
         let h = self.wide();
@@ -229,36 +222,11 @@ impl Homography {
     }
 
     /// The smallest axis-aligned rectangle containing the part of `rect` in
-    /// front of the eye, mapped. Every field is NaN when nothing is in front
-    /// or a vertex lands somewhere non-finite, as [`Affine::bounds_of`]
-    /// reports an overflow; callers check.
+    /// front of the eye, mapped; `None` when nothing is in front or a vertex
+    /// lands somewhere non-finite.
     #[must_use]
-    pub fn bounds_of(self, rect: Rectangle) -> Rectangle {
-        let nan = Rectangle::new(
-            Point::new(f32::NAN, f32::NAN),
-            Size::new(f32::NAN, f32::NAN),
-        );
-        let polygon = self.clip_quad(rect);
-        let Some(first) = polygon.first().copied() else {
-            return nan;
-        };
-        if polygon
-            .iter()
-            .any(|p| !(p.x.is_finite() && p.y.is_finite()))
-        {
-            return nan;
-        }
-        let (mut min, mut max) = (first, first);
-        for p in &polygon[1..] {
-            min = Point::new(min.x.min(p.x), min.y.min(p.y));
-            max = Point::new(max.x.max(p.x), max.y.max(p.y));
-        }
-        let bounds = Rectangle::new(min, Size::new(max.x - min.x, max.y - min.y));
-        if bounds.width.is_finite() && bounds.height.is_finite() {
-            bounds
-        } else {
-            nan
-        }
+    pub fn map_bounds(self, rect: Rectangle) -> Option<Rectangle> {
+        enclosing(&self.clip_quad(rect))
     }
 
     /// Which point of `local` lies under `point`, in the space this map
@@ -279,7 +247,7 @@ impl Homography {
 
     /// Whether `point`, in the space this map draws into, shows a point of
     /// the plane `rect` lies in that is in front of the cut at the eye's
-    /// plane [`clip_quad`](Self::clip_quad), [`bounds_of`](Self::bounds_of)
+    /// plane [`clip_quad`](Self::clip_quad), [`map_bounds`](Self::map_bounds)
     /// and [`to_local`](Self::to_local) make for `rect`: whose `w` reaches
     /// [`near_cut`](Self::near_cut). The one near-plane condition; a point
     /// that fails it is neither drawn nor hit.
@@ -299,7 +267,7 @@ impl Homography {
 
     /// The `w` a point of `rect` must reach to be drawn or hit: the cut in
     /// front of the eye that [`clip_quad`](Self::clip_quad),
-    /// [`bounds_of`](Self::bounds_of) and [`to_local`](Self::to_local) all
+    /// [`map_bounds`](Self::map_bounds) and [`to_local`](Self::to_local) all
     /// make, a millionth of the largest positive `w` among the corners.
     /// Positive infinity when no corner is in front of the eye.
     ///
@@ -438,18 +406,37 @@ impl Homography {
 impl Mul for Homography {
     type Output = Self;
 
-    /// The product in `f64`: `rhs` applies first, then `self`.
+    /// The product in `f64`, rounded once to `f32`: `rhs` applies first,
+    /// then `self`.
+    ///
+    /// A chain of products whose `w` row drifts far from unit size (past
+    /// 2^±32) is brought back by a power of two, in `f64` before the
+    /// rounding: every positive multiple is the same map, and a power of
+    /// two scales exactly, so the rounded product is the same map rounded
+    /// the same way, only nearer one. Inside that range the product is left
+    /// as it is: drawing and hit testing both build their maps through this
+    /// product and compare `w` against the same near plane, so they must
+    /// see the same numbers (a unit normalisation here made them disagree
+    /// at the near cut they share; see
+    /// `drawing_and_hit_testing_share_the_near_cut` in `transform3d.rs`).
     fn mul(self, rhs: Self) -> Self {
+        /// How far the `w` row may drift from unit size before a product
+        /// is brought back: 2^32 either way.
+        const DRIFT: f64 = 4_294_967_296.0;
         let (a, b) = (self.wide(), rhs.wide());
-        let mut out = [0.0_f32; 9];
+        let mut out = [0.0_f64; 9];
         for row in 0..3 {
             for column in 0..3 {
-                out[row * 3 + column] = (0..3)
-                    .map(|k| a[row * 3 + k] * b[k * 3 + column])
-                    .sum::<f64>() as f32;
+                out[row * 3 + column] = (0..3).map(|k| a[row * 3 + k] * b[k * 3 + column]).sum();
             }
         }
-        Self::new(out)
+        let size = out[6].abs().max(out[7].abs()).max(out[8].abs());
+        if size.is_finite() && size > 0.0 && !(1.0 / DRIFT..=DRIFT).contains(&size) {
+            // 2^-k with k the exponent of `size`: exact in `f64`.
+            let scale = 2.0_f64.powi(-(size.log2().round() as i32));
+            out = out.map(|v| v * scale);
+        }
+        Self::new(out.map(|v| v as f32))
     }
 }
 
@@ -464,9 +451,13 @@ impl Mul for Homography {
 /// `w = near`: interpolating `w` itself from a far endpoint, deep behind
 /// the eye, would cancel it to zero and send the vertex to infinity.
 ///
-/// Returns the vertices in order, each with whether the edge from it to the
-/// next is the cut.
-fn clip_near_with<const N: usize>(polygon: &[[f64; N]], mut push: impl FnMut([f64; N], bool)) {
+/// Hands on the vertices in order, each with the edge of `polygon` the edge
+/// from it to the next runs along (`Some(i)`: from vertex `i` to the next),
+/// or `None` for the cut.
+fn clip_near_with<const N: usize>(
+    polygon: &[[f64; N]],
+    mut push: impl FnMut([f64; N], Option<usize>),
+) {
     let w = N - 1;
     let near = near_w(polygon.iter().map(|p| p[w]));
     if !near.is_finite() {
@@ -476,7 +467,7 @@ fn clip_near_with<const N: usize>(polygon: &[[f64; N]], mut push: impl FnMut([f6
         let next = polygon[(i + 1) % polygon.len()];
         let (inside, next_inside) = (current[w] >= near, next[w] >= near);
         if inside {
-            push(*current, false);
+            push(*current, Some(i));
         }
         if inside != next_inside {
             let (nearer, farther) = if (current[w] - near).abs() <= (next[w] - near).abs() {
@@ -492,14 +483,27 @@ fn clip_near_with<const N: usize>(polygon: &[[f64; N]], mut push: impl FnMut([f6
             cut[w] = near;
             // Leaving, the edge from here runs along the cut; entering, it
             // is the rest of the edge being entered.
-            push(cut, inside);
+            push(cut, (!inside).then_some(i));
         }
     }
 }
 
+/// The part of a convex polygon of homogeneous points (the last coordinate
+/// of each is its `w`) in front of the eye: the one near cut the scene's
+/// ordering, clips, bounds and hit test all share, cut before any division.
+/// Each vertex comes with the edge of `polygon` the edge from it to the next
+/// runs along (`Some(i)`: from vertex `i` to the next), or `None` for the
+/// cut. Empty when nothing is in front.
+#[must_use]
+pub fn clip_near_edges<const N: usize>(polygon: &[[f64; N]]) -> Vec<([f64; N], Option<usize>)> {
+    let mut out = Vec::with_capacity(polygon.len() + 1);
+    clip_near_with(polygon, |v, edge| out.push((v, edge)));
+    out
+}
+
 pub(super) fn clip_near<const N: usize>(polygon: &[[f64; N]]) -> Vec<([f64; N], bool)> {
     let mut out = Vec::with_capacity(polygon.len() + 1);
-    clip_near_with(polygon, |v, cut| out.push((v, cut)));
+    clip_near_with(polygon, |v, edge| out.push((v, edge.is_none())));
     out
 }
 
@@ -510,8 +514,8 @@ pub(super) fn clip_near_quad<const N: usize>(
 ) -> ([([f64; N], bool); 8], usize) {
     let mut out = [([0.0; N], false); 8];
     let mut len = 0;
-    clip_near_with(corners, |v, cut| {
-        out[len] = (v, cut);
+    clip_near_with(corners, |v, edge| {
+        out[len] = (v, edge.is_none());
         len += 1;
     });
     (out, len)
@@ -553,10 +557,36 @@ pub(super) fn near_w(ws: impl Iterator<Item = f64>) -> f64 {
 mod tests {
     use super::*;
     use crate::transform::Matrix3d;
-    use iced_core::Degrees;
+    use iced_core::{Degrees, Size};
 
+    /// A product of maps each scaled far below one is the map itself, not
+    /// zero: products are normalised in `f64` (exact: a scaled identity).
     fn square(size: f32) -> Rectangle {
         Rectangle::new(Point::new(-size / 2.0, -size / 2.0), Size::new(size, size))
+    }
+
+    /// A chain whose `w` row drifts far from unit size is brought back by
+    /// a power of two (exact: the same map); one inside the range is left
+    /// bit for bit as the plain product.
+    #[test]
+    fn a_drifting_product_is_brought_back_exactly() {
+        let tiny = Homography::new([1e-14, 0.0, 0.0, 0.0, 1e-14, 0.0, 0.0, 0.0, 1e-14]);
+        let tilted = Homography::new([1.0, 0.2, 3.0, -0.1, 1.0, 2.0, 0.001, 0.002, 1.0]);
+        let product = tiny * tilted;
+        let w = product.to_array();
+        let size = w[6].abs().max(w[7].abs()).max(w[8].abs());
+        assert!(
+            (2.0_f32.powi(-32)..=2.0_f32.powi(32)).contains(&size),
+            "w row size {size}"
+        );
+        let p = Point::new(12.0, -30.0);
+        let (got, want) = (product.map_point(p).unwrap(), tilted.map_point(p).unwrap());
+        // f32 products: a few ulps apart at most.
+        assert!((got.x - want.x).abs() < 1e-4 && (got.y - want.y).abs() < 1e-4);
+        // Inside the range: exactly the plain product.
+        let near = Homography::new([3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 3.0]) * tilted;
+        let plain = tilted.to_array().map(|v| (f64::from(v) * 3.0) as f32);
+        assert_eq!(near.to_array(), plain);
     }
 
     #[test]
@@ -602,7 +632,7 @@ mod tests {
         }
     }
 
-    /// Review 2, finding 5: far from the origin, large terms of the maps
+    /// Far from the origin, large terms of the maps
     /// cancel; the bound must cover their rounding — the affine map's
     /// coefficients narrowed to `f32` and evaluated there — not only the
     /// size of the result.
@@ -650,7 +680,7 @@ mod tests {
         }
     }
 
-    /// Review 3, finding 4: corners behind the eye must not raise the cut
+    /// Corners behind the eye must not raise the cut
     /// above everything in front of it. A box whose visible sliver is close
     /// to the eye's plane keeps it; what hits is what is drawn.
     #[test]
@@ -665,11 +695,11 @@ mod tests {
         assert!(h.hits(rect, point));
         let polygon = h.clip_quad(rect);
         assert!(polygon.len() >= 3, "the visible part is kept: {polygon:?}");
-        let bounds = h.bounds_of(rect);
-        assert!(bounds.x.is_finite() && bounds.contains(point), "{bounds:?}");
+        let bounds = h.map_bounds(rect).expect("in front");
+        assert!(bounds.contains(point), "{bounds:?}");
     }
 
-    /// Review 4, finding 2: the intersection with the cut must keep its
+    /// The intersection with the cut must keep its
     /// `w` — exactly the cut's — however far behind the eye the other end
     /// of the edge is.
     #[test]
@@ -684,8 +714,8 @@ mod tests {
             polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()),
             "{polygon:?}"
         );
-        let bounds = h.bounds_of(rect);
-        assert!(bounds.x.is_finite() && bounds.contains(point), "{bounds:?}");
+        let bounds = h.map_bounds(rect).expect("in front");
+        assert!(bounds.contains(point), "{bounds:?}");
     }
 
     #[test]
@@ -749,7 +779,7 @@ mod tests {
             Matrix3d::with_perspective(Some(50.0)) * Matrix3d::with_translation(0.0, 0.0, 100.0);
         let h = m.flatten();
         assert_eq!(h.clip_quad(square(100.0)), Vec::<Point>::new());
-        assert!(h.bounds_of(square(100.0)).x.is_nan());
+        assert_eq!(h.map_bounds(square(100.0)), None);
         assert!(!h.hits(square(100.0), Point::new(0.0, 0.0)));
     }
 
@@ -850,7 +880,7 @@ mod tests {
         let h = Homography::new([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.01, 0.0, 1.0]);
         let rect_with_nan_width = Rectangle::new(Point::new(0.0, 0.0), Size::new(f32::NAN, 10.0));
         assert_eq!(h.clip_quad(rect_with_nan_width), Vec::<Point>::new());
-        assert!(h.bounds_of(rect_with_nan_width).x.is_nan());
+        assert_eq!(h.map_bounds(rect_with_nan_width), None);
         assert!(!h.hits(rect_with_nan_width, Point::ORIGIN));
 
         // A homography with NaN in its W row also rejects cleanly.

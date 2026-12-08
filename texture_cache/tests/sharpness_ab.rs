@@ -1,12 +1,14 @@
 //! Controlled A/B: is the cached composite as sharp as drawing in place?
 //!
-//! D90: a resting `LayoutOnly` composite is held to the canonical exact
-//! blend of its own cached texels, its cached coverage to the in-place
-//! draw's (placement and anti-aliasing, independently of the cache), and to
-//! equality with the in-place draw where both do the same operation (empty
-//! and opaque pixels). Pixel identity everywhere is not asserted: in place,
-//! iced blends anti-aliased text by its hardware blend; Layer, luminate's
-//! exact blend composites it (D70); the difference is printed.
+//! A resting `LayoutOnly` composite is held to source-over of its own
+//! cached texels within 2 levels (tolerance policy, GPU against `f64`),
+//! its cached coverage to the in-place draw's (placement and
+//! anti-aliasing, independently of the cache), and to equality with the
+//! in-place draw where both do the same operation (empty and opaque
+//! pixels). Translucent edges blend in a different order in place (text
+//! straight onto the target) than through the cache (text into the cache,
+//! the cache onto the target), so they are not compared; the difference is
+//! printed.
 #![cfg(feature = "wgpu")]
 
 use iced_core::Renderer as _;
@@ -75,7 +77,7 @@ fn frame_shot(
         .expect("drawn for its target")
 }
 
-/// D105, traced: "the first headless frame at a new scale draws no text"
+/// Traced: "the first headless frame at a new scale draws no text"
 /// was the frame check (`finish_frame`), not text. A renderer reset (not
 /// begun) draws at the scale it last ended a frame at; captured at another
 /// scale, the frame is NOT captured — `Headless::screenshot` answers with
@@ -129,11 +131,11 @@ fn a_frame_drawn_at_another_scale_is_not_captured() {
     }
 }
 
-/// D104 through the widget: a resting `Cached` layer (`LayoutOnly`, at a
+/// Through the widget: a resting `Cached` layer (`LayoutOnly`, at a
 /// fractional layout place) at device scales whose 2-logical-pixel bleed is
 /// whole device pixels and at ones where it is not (1.25, 1.75, 2.25).
-/// Every device pixel of the frame is the canonical blend over white of
-/// the recorded texel at the same place, the texture's first texel at
+/// Every device pixel of the frame is source-over white (within 2 levels)
+/// of the recorded texel at the same place, the texture's first texel at
 /// `round(at · scale) − ceil(2 · scale)` (the content's origin snapped, the
 /// bleed made whole texels): a whole-texel copy, nothing resampled. With
 /// the bleed in logical pixels (2.5 device pixels at 1.25) the texture lay
@@ -146,7 +148,6 @@ fn a_resting_cached_widget_is_a_whole_texel_copy_at_every_scale() {
     use iced::widget::container;
     use iced_test::runtime::user_interface::{self, UserInterface};
     use iced_texture_cache::Layer;
-    let canonical = Canonical::new();
     let logical = Size::new(CANVAS.width as f32, CANVAS.height as f32);
     let mut failures = Vec::new();
     for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25] {
@@ -225,8 +226,8 @@ fn a_resting_cached_widget_is_a_whole_texel_copy_at_every_scale() {
                 inked += usize::from(t[3] != 0);
                 let i = ((y * canvas.width + x) * 4) as usize;
                 let got = [shot[i], shot[i + 1], shot[i + 2], shot[i + 3]];
-                let want = canonical.over_white(t);
-                if got != want {
+                let want = over_white(t);
+                if !near(got, want) {
                     wrong.push((x, y, got, want));
                 }
             }
@@ -239,7 +240,7 @@ fn a_resting_cached_widget_is_a_whole_texel_copy_at_every_scale() {
         assert!(inked > 200, "{scale}: the text drew nothing");
         if !wrong.is_empty() {
             failures.push(format!(
-                "{scale}: {} pixels are not the canonical blend of the texel under them \
+                "{scale}: {} pixels are more than 2 levels off source-over of the texel under them \
                  (texture at {origin:?}); first {:?}",
                 wrong.len(),
                 &wrong[..wrong.len().min(4)]
@@ -280,45 +281,40 @@ fn decode(e: f64) -> f64 {
     }
 }
 
-/// D90's compositing reference: the canonical exact blend (`blend.wgsl`'s
-/// specification, written again here from it) of one stored cache texel
-/// over an opaque white destination. Fixed point 2^24 units of linear
-/// light: a colour byte's decode rounded to nearest; the alpha as the GPU
-/// reads a unorm byte (`f32` `A/255`), to fixed point half up; the colour
-/// held to the alpha (a premultiplied colour); `colour + white·(1 − α)`;
-/// stored as the nearest encoded byte, ties up (the bytes whose bucket
-/// midpoint `ceil(decode((k + ½)/255)·2^24)` lies at or below it). The
-/// result's alpha is 255, so D85's cap never binds.
-struct Canonical {
-    linear: [u32; 256],
-    midpoint: [u32; 255],
-}
-
-impl Canonical {
-    fn new() -> Self {
-        const ONE: f64 = 16_777_216.0;
-        Self {
-            linear: std::array::from_fn(|k| (decode(k as f64 / 255.0) * ONE).round() as u32),
-            midpoint: std::array::from_fn(|k| {
-                (decode((k as f64 + 0.5) / 255.0) * ONE).ceil() as u32
-            }),
-        }
-    }
-
-    fn over_white(&self, texel: [u8; 4]) -> [u8; 4] {
-        let alpha = f32::from(texel[3]) / 255.0;
-        let s = (alpha * 16_777_216.0 + 0.5).floor() as u32;
-        let mut out = [255; 4];
-        for i in 0..3 {
-            let colour = self.linear[usize::from(texel[i])].min(s);
-            let v = colour + ((1 << 24) - s);
-            out[i] = self.midpoint.iter().filter(|&&m| m <= v).count() as u8;
-        }
-        out
+/// The sRGB encode, linear `0..=1` to encoded.
+fn encode(l: f64) -> f64 {
+    if l <= 0.003_130_8 {
+        l * 12.92
+    } else {
+        1.055 * l.powf(1.0 / 2.4) - 0.055
     }
 }
 
-/// One D90 case: the label at a fractional layout position `at`, at device
+/// The compositing reference: source-over in linear light of one stored
+/// cache texel (sRGB-encoded premultiplied colour, linear alpha) over an
+/// opaque white destination, stored as the nearest encoded byte, in `f64`.
+/// The hardware blend is held to it within [`LEVELS`].
+fn over_white(texel: [u8; 4]) -> [u8; 4] {
+    let alpha = f64::from(texel[3]) / 255.0;
+    let mut out = [255; 4];
+    for i in 0..3 {
+        let colour = decode(f64::from(texel[i]) / 255.0);
+        out[i] = (encode((colour + 1.0 - alpha).clamp(0.0, 1.0)) * 255.0).round() as u8;
+    }
+    out
+}
+
+/// GPU output against the `f64` model: 2 levels (tolerance policy: the
+/// driver's decode, `f32` blend and encode each are a fraction of a level
+/// off `f64`). A texture half a pixel off moves glyph edges by far more.
+const LEVELS: u8 = 2;
+
+/// Whether `got` lies within [`LEVELS`] of `want` in every channel.
+fn near(got: [u8; 4], want: [u8; 4]) -> bool {
+    got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= LEVELS)
+}
+
+/// One case: the label at a fractional layout position `at`, at device
 /// scale `scale`.
 struct Case {
     at: Point,
@@ -328,8 +324,8 @@ struct Case {
 /// What one case found (for the report and the assertions).
 #[derive(Debug, Default)]
 struct Findings {
-    /// Pixels the composite stored otherwise than the canonical blend of
-    /// the cached texels over white (D90 compositing correctness: must be
+    /// Pixels the composite stored more than 2 levels off source-over of
+    /// the cached texels over white (compositing correctness: must be
     /// none).
     composite_wrong: Vec<(u32, u32, [u8; 4], [u8; 4])>,
     /// Pixels whose cached coverage no coverage of the direct draw can
@@ -339,7 +335,7 @@ struct Findings {
     /// opaque, or empty) and still differ (must be none).
     equivalent_wrong: Vec<(u32, u32, [u8; 4], [u8; 4])>,
     /// Diagnostic only: translucent pixels where the direct draw (iced's
-    /// hardware blend) and the cached composite (the exact blend) differ,
+    /// hardware blend) and the cached composite (two blends) differ,
     /// and the largest difference.
     translucent_differing: usize,
     worst: u8,
@@ -368,7 +364,6 @@ fn cached_coverage(a: u8) -> (f64, f64) {
 #[allow(clippy::too_many_lines)] // one case's draws and comparisons, in order
 fn run_case(
     renderer: &mut Renderer,
-    canonical: &Canonical,
     case: &Case,
 ) -> Result<Vec<(FilterQuality, Findings)>, String> {
     let Case { at, scale } = *case;
@@ -383,7 +378,7 @@ fn run_case(
     );
 
     // (1) Drawn in place at the raw fractional position. Each frame is
-    // begun for its target (D105: a frame drawn at the renderer's last scale
+    // begun for its target (a frame drawn at the renderer's last scale
     // and captured at another is not captured, `screenshot` answering with
     // no bytes; `a_frame_drawn_at_another_scale_is_not_captured`).
     let direct = frame_shot(renderer, canvas, scale, |r| draw_text(r, at));
@@ -403,7 +398,7 @@ fn run_case(
 
     // (3) Through the cache, the way `Cached` does it with `LayoutOnly`
     // (`geometry::composite_geometry`): content lands `inset` in (`BLEED`
-    // logical pixels made whole texels, D104), the texture is composited at
+    // logical pixels made whole texels), the texture is composited at
     // the snapped layout origin minus `inset`.
     let inset = (BLEED * scale).ceil() / scale;
     let content = Rectangle::new(at, Size::new(240.0, 40.0));
@@ -510,10 +505,10 @@ fn run_case(
                     direct_snapped[i + 3],
                 ];
                 let t = texel(x, y).unwrap_or([0; 4]);
-                // Compositing correctness: the canonical blend of the
+                // Compositing correctness: source-over (within 2 levels) of the
                 // cached texel over white (white where there is none).
-                let want = canonical.over_white(t);
-                if got != want {
+                let want = over_white(t);
+                if !near(got, want) {
                     found.composite_wrong.push((x, y, got, want));
                 }
                 // Sharpness: one coverage explains both stores (black over
@@ -553,12 +548,12 @@ fn run_case(
     Ok(results)
 }
 
-/// D90: a resting `LayoutOnly` composite of iced text, at fractional layout
+/// A resting `LayoutOnly` composite of iced text, at fractional layout
 /// positions and device scales, against the same text drawn in place at
 /// the snapped position.
 ///
 /// - Compositing correctness: every pixel of the cached composite is the
-///   canonical exact blend (an independent fixed-point model) of the
+///   source-over (an independent `f64` model, within 2 levels) of the
 ///   ACTUAL cached texels over the white background, read back.
 /// - Sharpness, independently of the cache: every cached texel's coverage
 ///   and the direct draw's pixel at the same device position are stores of
@@ -567,10 +562,9 @@ fn run_case(
 ///   the composite lands its texels on whole device pixels.
 /// - Equality where the paths do the same operation: empty texels and
 ///   opaque glyph interiors equal the direct draw.
-/// - Diagnostic only: translucent edge pixels differ where iced's hardware
-///   blend (in place) and luminate's exact blend (cached) round apart (D70);
-///   the counts are printed. Intel's 131 such pixels at scale 1 (D90) stay
-///   covered by the three assertions above.
+/// - Diagnostic only: translucent edge pixels differ where one blend (in
+///   place) and two (text into the cache, the cache onto the target)
+///   round apart; the counts are printed.
 ///
 /// Fail-first (probes, removed): a cache recorded one device pixel or half
 /// a pixel off passes the compositing check (it blesses the cache) and
@@ -594,7 +588,7 @@ fn a_resting_cached_composite_is_as_sharp_as_drawing_in_place() {
     ]);
 }
 
-/// D90 and D104 at a device scale where `Cached`'s `BLEED` (2 logical
+/// At a device scale where `Cached`'s `BLEED` (2 logical
 /// pixels) is not a whole number of device pixels: with the bleed in
 /// logical pixels the resting texture lay half a device pixel off the grid
 /// at 1.25 and was resampled (5 100 channels from the in-place draw, worst
@@ -610,10 +604,9 @@ fn a_resting_cached_composite_is_as_sharp_as_drawing_in_place_at_1_25() {
 
 fn sharp_at(cases: &[Case]) {
     let mut renderer = headless_wgpu();
-    let canonical = Canonical::new();
     let mut failures = Vec::new();
     for case in cases {
-        let found = match run_case(&mut renderer, &canonical, case) {
+        let found = match run_case(&mut renderer, case) {
             Ok(found) => found,
             Err(message) => {
                 failures.push(message);
@@ -624,7 +617,7 @@ fn sharp_at(cases: &[Case]) {
             let scale = case.scale;
             if !found.composite_wrong.is_empty() {
                 failures.push(format!(
-                    "{scale} {filter:?}: {} pixels are not the canonical blend of the cached \
+                    "{scale} {filter:?}: {} pixels are more than 2 levels off source-over of the cached \
                      texels; first {:?}",
                     found.composite_wrong.len(),
                     &found.composite_wrong[..found.composite_wrong.len().min(4)]

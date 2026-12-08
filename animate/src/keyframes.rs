@@ -1,0 +1,183 @@
+//! Keyframe lists: a value sampled at a progress (CSS `@keyframes`).
+
+use std::sync::Arc;
+
+use crate::interpolate::{Interpolate, InterpolateContext};
+use crate::timing::TimingFunction;
+
+/// One keyframe: a value at an offset of the way through, and the timing
+/// function of the interval that starts here (CSS
+/// `animation-timing-function` inside a keyframe).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keyframe<T> {
+    /// Where the keyframe sits, `0.0..=1.0`.
+    pub offset: f32,
+    /// The value there.
+    pub value: T,
+    /// How the interval from this keyframe to the next is eased.
+    pub timing: TimingFunction,
+}
+
+impl<T> Keyframe<T> {
+    /// `value` at `offset`, eased linearly to the next keyframe.
+    #[must_use]
+    pub fn new(offset: f32, value: T) -> Self {
+        Self {
+            offset,
+            value,
+            timing: TimingFunction::Linear,
+        }
+    }
+
+    /// The same keyframe, its interval eased by `timing`.
+    #[must_use]
+    pub fn eased(mut self, timing: TimingFunction) -> Self {
+        self.timing = timing;
+        self
+    }
+}
+
+/// A keyframe list, sampled at a progress: the pure half of a CSS
+/// animation. Cheap to clone (shared).
+///
+/// The engine plays one over time ([`Motion::animate`](crate::Motion::animate));
+/// a host drives one by a progress of its own
+/// ([`Anim::driven`](crate::Anim::driven)).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Keyframes<T> {
+    frames: Arc<[Keyframe<T>]>,
+}
+
+impl<T: Interpolate> Keyframes<T> {
+    /// A list from `frames`, in any order.
+    ///
+    /// Offsets are clamped to `0..=1` (a `NaN` one counts as `0`) and
+    /// sorted, keyframes at one offset keeping their order. A list with no
+    /// keyframe at `0` (or `1`) holds its first (last) value there: a CSS
+    /// host supplies the underlying value as an explicit keyframe instead.
+    ///
+    /// # Panics
+    ///
+    /// When `frames` is empty.
+    #[must_use]
+    pub fn new(frames: impl IntoIterator<Item = Keyframe<T>>) -> Self {
+        let mut frames: Vec<_> = frames
+            .into_iter()
+            .map(|mut frame| {
+                frame.offset = if frame.offset.is_nan() {
+                    0.0
+                } else {
+                    frame.offset.clamp(0.0, 1.0)
+                };
+                frame
+            })
+            .collect();
+        assert!(!frames.is_empty(), "a keyframe list needs a keyframe");
+        frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+        if frames[0].offset > 0.0 {
+            let first = Keyframe::new(0.0, frames[0].value.clone());
+            frames.insert(0, first);
+        }
+        if let Some(last) = frames.last()
+            && last.offset < 1.0
+        {
+            let end = Keyframe::new(1.0, last.value.clone());
+            frames.push(end);
+        }
+        Self {
+            frames: frames.into(),
+        }
+    }
+
+    /// From `from` to `to`, linearly.
+    #[must_use]
+    pub fn between(from: T, to: T) -> Self {
+        Self::new([Keyframe::new(0.0, from), Keyframe::new(1.0, to)])
+    }
+
+    /// The keyframes, sorted.
+    #[must_use]
+    pub fn frames(&self) -> &[Keyframe<T>] {
+        &self.frames
+    }
+
+    /// The value at `progress`, with CSS's default context. See
+    /// [`sample`](Self::sample).
+    #[must_use]
+    pub fn at(&self, progress: f32) -> T {
+        self.sample(progress, false, &InterpolateContext::DEFAULT)
+    }
+
+    /// The value at `progress` (Web Animations' keyframe effect value):
+    /// the interval holding it, its own progress eased by its starting
+    /// keyframe's timing function, the two keyframes interpolated by that.
+    ///
+    /// `before` is CSS's before flag for step timing functions (set when
+    /// the progress is moving backwards). Outside `0..=1` the first or last
+    /// interval extrapolates.
+    #[must_use]
+    pub fn sample(&self, progress: f32, before: bool, cx: &InterpolateContext) -> T {
+        let frames = &self.frames;
+        if frames.len() == 1 {
+            return frames[0].value.clone();
+        }
+        let progress = if progress.is_nan() { 0.0 } else { progress };
+        // The interval: the last keyframe at or before `progress` that has
+        // a keyframe after it (the first interval below 0).
+        let start = if progress < 0.0 {
+            0
+        } else {
+            frames[..frames.len() - 1]
+                .iter()
+                .rposition(|frame| frame.offset <= progress)
+                .unwrap_or(0)
+        };
+        let (a, b) = (&frames[start], &frames[start + 1]);
+        if progress >= 1.0 && progress == b.offset {
+            return b.value.clone();
+        }
+        let span = b.offset - a.offset;
+        if span <= 0.0 {
+            return b.value.clone();
+        }
+        let local = (progress - a.offset) / span;
+        let eased = a.timing.value(local, before);
+        if eased.is_nan() {
+            return a.value.clone();
+        }
+        a.value.interpolate(&b.value, eased, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Keyframe, Keyframes};
+    use crate::timing::TimingFunction;
+
+    #[test]
+    fn a_list_samples_its_intervals() {
+        let frames = Keyframes::new([
+            Keyframe::new(1.0, 10.0_f32),
+            Keyframe::new(0.0, 0.0),
+            Keyframe::new(0.5, 100.0).eased(TimingFunction::STEP_END),
+        ]);
+        // Exact: linear and step arithmetic on representable numbers.
+        assert_eq!(frames.at(0.0), 0.0);
+        assert_eq!(frames.at(0.25), 50.0);
+        assert_eq!(frames.at(0.5), 100.0);
+        assert_eq!(frames.at(0.75), 100.0, "step-end holds the interval");
+        assert_eq!(frames.at(1.0), 10.0);
+        assert_eq!(frames.at(-0.25), -50.0, "extrapolates the first interval");
+    }
+
+    #[test]
+    fn missing_ends_hold_the_nearest_keyframe() {
+        let frames = Keyframes::new([Keyframe::new(0.5, 4.0_f32)]);
+        assert_eq!(frames.at(0.0), 4.0);
+        assert_eq!(frames.at(1.0), 4.0);
+        let frames = Keyframes::new([Keyframe::new(0.25, 0.0_f32), Keyframe::new(0.75, 1.0)]);
+        assert_eq!(frames.at(0.1), 0.0);
+        assert_eq!(frames.at(0.5), 0.5);
+        assert_eq!(frames.at(0.9), 1.0);
+    }
+}

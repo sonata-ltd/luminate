@@ -184,7 +184,10 @@ fn pixel(shot: &[u8], x: usize, y: usize) -> [u8; 3] {
     [shot[at], shot[at + 1], shot[at + 2]]
 }
 
-fn is(colour: [u8; 3], want: Color) -> bool {
+/// Which object shows at a pixel: a categorical check (each channel within
+/// 40 levels), wide enough for AA and filtering. Never used to check a
+/// blend, which needs a 2-level comparison.
+fn shows(colour: [u8; 3], want: Color) -> bool {
     let want = [want.r, want.g, want.b].map(|c| (c * 255.0).round() as u8);
     colour.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 40)
 }
@@ -299,15 +302,6 @@ fn assert_an_eligible_path_draws_nothing_out_of_view(renderer: fn() -> Renderer)
     // Live: the content kept as a display list, captured for what is in
     // view. Three rows touch the 100 px in view (grown by its margin).
     let (_, culled, full) = compare("live", renderer, 4, &|_| tall(true, None), &no_events);
-    eprintln!(
-        "CULLING live: first frame culled {} text draws, full {}; at rest {:?}",
-        culled[0].counts.text_draws,
-        full[0].counts.text_draws,
-        culled[1..]
-            .iter()
-            .map(|w| w.counts.text_draws)
-            .collect::<Vec<_>>()
-    );
     assert!(culled[0].counts.text_draws <= 4, "live: {:?}", culled[0]);
     assert!(full[0].counts.text_draws >= 40, "live, full: {:?}", full[0]);
     assert!(culled[0].counts.culled_passes >= 1, "live: {:?}", culled[0]);
@@ -323,12 +317,6 @@ fn assert_an_eligible_path_draws_nothing_out_of_view(renderer: fn() -> Renderer)
     force_tiles(true);
     let (_, culled, full) = compare("tiled", renderer, 4, &|_| tall(false, None), &no_events);
     force_tiles(false);
-    eprintln!(
-        "CULLING tiled: first frame culled {} canvases, full {}; at rest {:?}",
-        culled[0].canvases,
-        full[0].canvases,
-        culled[1..].iter().map(|w| w.canvases).collect::<Vec<_>>()
-    );
     let membership = full[0].canvases - culled[0].canvases;
     assert!(
         membership >= 37,
@@ -362,13 +350,12 @@ fn assert_an_offscreen_member_moved_into_view_is_drawn(renderer: fn() -> Rendere
             &no_events,
         );
         let shown = pixel(&shots[0], 30, 25);
-        assert!(is(shown, ORANGE), "row {at}: the member shows {shown:?}");
+        assert!(shows(shown, ORANGE), "row {at}: the member shows {shown:?}");
         assert_eq!(culled[0].counts.fallbacks, 0);
         costs.push((at, culled[0].counts.text_draws, full[0].counts.text_draws));
     }
     // The way to a member far from where it shows widens the pass by every
     // row between: the cost approaches a full traversal's.
-    eprintln!("CULLING far member (row, text draws culled, text draws full): {costs:?}");
     assert!(costs[0].1 < costs[2].1, "{costs:?}");
     assert!(costs[2].1 * 10 >= costs[2].2 * 8, "{costs:?}");
 }
@@ -721,10 +708,6 @@ fn panel_list() -> El<'static> {
 fn assert_custom_widgets_work_without_boilerplate(renderer: fn() -> Renderer) {
     set_up();
     let (_, culled, full) = compare("custom panel", renderer, 3, &|_| panel_list(), &no_events);
-    eprintln!(
-        "CULLING custom panel: culled {} text draws, full {}",
-        culled[0].counts.text_draws, full[0].counts.text_draws
-    );
     assert!(
         culled[0].counts.culled_passes >= 1 && culled[0].counts.fallbacks == 0,
         "{:?}",
@@ -756,7 +739,7 @@ fn assert_changes_are_found_again(renderer: fn() -> Renderer) {
         &no_events,
     );
     assert!(
-        is(pixel(&shots[3], 30, 70), ORANGE),
+        shows(pixel(&shots[3], 30, 70), ORANGE),
         "layout: {:?}",
         pixel(&shots[3], 30, 70)
     );
@@ -773,8 +756,11 @@ fn assert_changes_are_found_again(renderer: fn() -> Renderer) {
         },
         &no_events,
     );
-    assert!(is(pixel(&shots[2], 30, 25), ORANGE), "structure: joins");
-    assert!(!is(pixel(&shots[3], 30, 25), ORANGE), "structure: leaves");
+    assert!(shows(pixel(&shots[2], 30, 25), ORANGE), "structure: joins");
+    assert!(
+        !shows(pixel(&shots[3], 30, 25), ORANGE),
+        "structure: leaves"
+    );
     // Scroll: the wheel brings row 10 (the member) into view.
     let cursor = mouse::Cursor::Available(Point::new(50.0, 50.0));
     let (shots, culled, _) = compare(
@@ -796,7 +782,7 @@ fn assert_changes_are_found_again(renderer: fn() -> Renderer) {
         },
     );
     assert!(
-        is(pixel(&shots[3], 30, 25), ORANGE),
+        shows(pixel(&shots[3], 30, 25), ORANGE),
         "scroll: {:?}",
         pixel(&shots[3], 30, 25)
     );
@@ -831,7 +817,7 @@ fn assert_changes_are_found_again(renderer: fn() -> Renderer) {
     });
     // Row 7 (blue) at 350–400 now shows at 50–100.
     assert!(
-        is(pixel(&shots[3], 20, 75), BLUE),
+        shows(pixel(&shots[3], 20, 75), BLUE),
         "outer scroll: {:?}",
         pixel(&shots[3], 20, 75)
     );
@@ -951,7 +937,7 @@ fn assert_refresh_layout(renderer: fn() -> Renderer) {
         false,
     );
     assert!(
-        is(pixel(&shots[5], 20, 60), ORANGE),
+        shows(pixel(&shots[5], 20, 60), ORANGE),
         "layout: {:?}",
         pixel(&shots[5], 20, 60)
     );
@@ -1011,7 +997,7 @@ fn assert_refresh_outer_scroll(renderer: fn() -> Renderer) {
         true,
     );
     assert!(
-        is(pixel(&shots[5], 20, 75), BLUE),
+        shows(pixel(&shots[5], 20, 75), BLUE),
         "outer scroll: {:?}",
         pixel(&shots[5], 20, 75)
     );
@@ -1046,7 +1032,7 @@ fn assert_refresh_coverage(renderer: fn() -> Renderer) {
         false,
     );
     assert!(
-        is(pixel(&shots[5], 20, 75), BLUE),
+        shows(pixel(&shots[5], 20, 75), BLUE),
         "coverage: {:?}",
         pixel(&shots[5], 20, 75)
     );
@@ -1209,126 +1195,9 @@ fn list_with_released(cache: TextureCache, glass: bool, reference: bool) -> El<'
     iced::widget::row![pane, layer(list).auto_invalidate(reference)].into()
 }
 
-/// Opt-in diagnostic owners only; byte materialization is deferred until the
-/// sequence ends or an existing pixel assertion is about to report a failure.
-#[derive(Default)]
-struct CullingTrace {
-    frames: Vec<PublicationFrame>,
-}
-
 struct PublicationFrame {
-    frame: usize,
     actual: Option<iced_texture_cache::testing::HeldSnapshotVersion>,
     reference: Option<iced_texture_cache::testing::HeldSnapshotVersion>,
-}
-
-impl CullingTrace {
-    fn capture(
-        &mut self,
-        frame: usize,
-        actual: (&Renderer, &TextureCache),
-        reference: (&Renderer, &TextureCache),
-        shots: (&[u8], &[u8]),
-    ) {
-        use iced_texture_cache::testing::{hold_snapshot_version, snapshot_version};
-        if std::env::var_os("LUMINATE_TRACE_CULLING_PUBLICATION").is_none() {
-            return;
-        }
-        eprintln!(
-            "culling frame={frame} raw={:?} versions={:?} screen_diff={} bounds={:?} first={:?}",
-            (
-                holds_texture(actual.0, actual.1.id()),
-                holds_texture(reference.0, reference.1.id())
-            ),
-            (
-                snapshot_version(actual.0, actual.1),
-                snapshot_version(reference.0, reference.1)
-            ),
-            differing(shots.0, shots.1),
-            where_differing(shots.0, shots.1),
-            shots
-                .0
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(shots.1.as_chunks::<4>().0)
-                .enumerate()
-                .find(|(_, (a, b))| a != b)
-                .map(|(index, (a, b))| (index % 200, index / 200, *a, *b)),
-        );
-        self.frames.push(PublicationFrame {
-            frame,
-            actual: hold_snapshot_version(actual.0, actual.1),
-            reference: hold_snapshot_version(reference.0, reference.1),
-        });
-    }
-
-    fn dump(&self, actual: &mut Renderer, reference: &mut Renderer) {
-        use iced_texture_cache::testing::{
-            held_snapshot_geometry_equal, held_snapshot_level_bytes, held_snapshot_level0_layout,
-        };
-        let mut previous_actual = None;
-        let mut previous_reference = None;
-        for (
-            index,
-            PublicationFrame {
-                frame,
-                actual: a,
-                reference: b,
-            },
-        ) in self.frames.iter().enumerate()
-        {
-            let a_bytes = a
-                .as_ref()
-                .and_then(|held| held_snapshot_level_bytes(actual, held, 0));
-            let b_bytes = b
-                .as_ref()
-                .and_then(|held| held_snapshot_level_bytes(reference, held, 0));
-            let pair_geometry = a
-                .as_ref()
-                .zip(b.as_ref())
-                .map(|(a, b)| held_snapshot_geometry_equal(a, b));
-            let prior_geometry = index.checked_sub(1).map(|previous| {
-                let PublicationFrame {
-                    actual: previous_a,
-                    reference: previous_b,
-                    ..
-                } = &self.frames[previous];
-                (
-                    a.as_ref()
-                        .zip(previous_a.as_ref())
-                        .map(|(a, previous)| held_snapshot_geometry_equal(a, previous)),
-                    b.as_ref()
-                        .zip(previous_b.as_ref())
-                        .map(|(b, previous)| held_snapshot_geometry_equal(b, previous)),
-                )
-            });
-            eprintln!(
-                "culling native frame={frame} sizes={:?} exact_pair={:?} exact_prior={:?} geometry_pair={pair_geometry:?} geometry_prior={prior_geometry:?} layouts={:?}",
-                (
-                    a_bytes.as_ref().map(|(size, _)| size),
-                    b_bytes.as_ref().map(|(size, _)| size)
-                ),
-                a_bytes.as_ref().zip(b_bytes.as_ref()).map(|(a, b)| a == b),
-                (
-                    a_bytes
-                        .as_ref()
-                        .zip(previous_actual.as_ref())
-                        .map(|(a, p)| a == p),
-                    b_bytes
-                        .as_ref()
-                        .zip(previous_reference.as_ref())
-                        .map(|(b, p)| b == p)
-                ),
-                (
-                    a.as_ref().map(held_snapshot_level0_layout),
-                    b.as_ref().map(held_snapshot_level0_layout)
-                ),
-            );
-            previous_actual = a_bytes;
-            previous_reference = b_bytes;
-        }
-    }
 }
 
 /// Frames of `scene` (built around a cache) with `events`, each compared
@@ -1360,7 +1229,6 @@ fn held_after_each_frame_with_native_lifetime(
     let mut fresh = Window::new(renderer());
     let cursor = mouse::Cursor::Available(Point::new(100.0, 50.0));
     let mut held = Vec::new();
-    let mut trace = CullingTrace::default();
     for frame in 0..frames {
         let events = events(frame);
         reset_discovery_counts();
@@ -1369,27 +1237,16 @@ fn held_after_each_frame_with_native_lifetime(
         cull_members(false);
         let reference = fresh.frame_with(scene(kept_in_full.clone(), frame, true), &events, cursor);
         cull_members(true);
-        trace.capture(
-            frame,
-            (&window.renderer, cache),
-            (&fresh.renderer, &kept_in_full),
-            (&shot, &reference),
-        );
-        if differing(&shot, &reference) != 0 {
-            trace.dump(&mut window.renderer, &mut fresh.renderer);
-        }
         assert_eq!(differing(&shot, &reference), 0, "frame {frame}: {work:?}");
         assert_eq!(work.fallbacks, 0, "frame {frame}: {work:?}");
         held.push(holds_texture(&window.renderer, cache.id()));
         if require_native_lifetime {
             native.push(PublicationFrame {
-                frame,
                 actual: hold_snapshot_version(&window.renderer, cache),
                 reference: hold_snapshot_version(&fresh.renderer, &kept_in_full),
             });
         }
     }
-    trace.dump(&mut window.renderer, &mut fresh.renderer);
     if require_native_lifetime {
         assert_native_survives_raw_drop(&native, &mut window.renderer, &mut fresh.renderer);
     }
@@ -1791,7 +1648,6 @@ fn tiled_reader_lifetime(renderer: fn() -> Renderer, fixed_mapping: bool) {
     let mut panes = Vec::new();
     let mut work = Vec::new();
     let mut derived = Vec::new();
-    let mut trace = CullingTrace::default();
     for frame in 0..11 {
         let glass = !(5..7).contains(&frame);
         let events = match frame {
@@ -1816,15 +1672,6 @@ fn tiled_reader_lifetime(renderer: fn() -> Renderer, fixed_mapping: bool) {
             cursor,
         );
         cull_members(true);
-        trace.capture(
-            frame,
-            (&window.renderer, &cache),
-            (&fresh.renderer, &kept_in_full),
-            (&shot, &reference),
-        );
-        if differing(&shot, &reference) != 0 {
-            trace.dump(&mut window.renderer, &mut fresh.renderer);
-        }
         assert_eq!(
             differing(&shot, &reference),
             0,
@@ -1839,7 +1686,6 @@ fn tiled_reader_lifetime(renderer: fn() -> Renderer, fixed_mapping: bool) {
             .collect();
         panes.push(pane);
     }
-    trace.dump(&mut window.renderer, &mut fresh.renderer);
     force_tiles(false);
 
     // No test owner kept the old publication alive through the idle interval.
@@ -1961,7 +1807,7 @@ fn assert_a_scrolled_member_keeps_its_full_clip(renderer: fn() -> Renderer) {
     // it joined, shows: layout y 120, on screen 70.
     let shown = pixel(&shots[4], 20, 70);
     assert!(
-        is(shown, ORANGE),
+        shows(shown, ORANGE),
         "the member below the old view: {shown:?}"
     );
     assert!(
@@ -2133,9 +1979,9 @@ fn assert_returning_reader_sees_repaint_completed_during_idle(renderer: fn() -> 
         );
         let shot = window.frame(iced::widget::row![pane, list].into());
         match frame {
-            1 => assert!(is(pixel(&shot, 15, 15), RED)),
-            6 => assert!(is(pixel(&shot, 15, 15), BLUE), "first read after idle"),
-            7 => assert!(is(pixel(&shot, 15, 15), GREEN)),
+            1 => assert!(shows(pixel(&shot, 15, 15), RED)),
+            6 => assert!(shows(pixel(&shot, 15, 15), BLUE), "first read after idle"),
+            7 => assert!(shows(pixel(&shot, 15, 15), GREEN)),
             _ => {}
         }
     }

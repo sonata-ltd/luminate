@@ -241,12 +241,12 @@ pub fn noise(x: i32, y: i32, channel: i32) -> f32 {
 /// from the dither, such a pixel is 255 on both; dithered, it stored 254
 /// at random — a level of every channel over a light background, two
 /// apart from the other backend where the colour's own dither also
-/// differed (review round 8, the llvmpipe difference of 2). A pixel truly
+/// differed (llvmpipe against a GPU, a difference of 2). A pixel truly
 /// that close to opaque loses at most `2⁻¹²·255` (0.06) of a level of
 /// alpha on average. The shader takes the same.
 pub const OPAQUE: f32 = 1.0 - 1.0 / 4_096.0;
 
-/// How the target stores the colour [`quantise`] is given (D68: dithering
+/// How the target stores the colour [`quantise`] is given (dithering
 /// and quantisation happen in the STORED encoding).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Storage {
@@ -274,7 +274,7 @@ pub fn srgb_decoded() -> &'static [f32; 256] {
 /// The largest colour level `k` of an [`Storage::Srgb`] target whose
 /// linear value `decode(k/255)` is at most alpha level `qa`'s `qa/255`, for
 /// every `qa`: a premultiplied colour never exceeds its alpha in the space
-/// the target blends in. D85's one definition,
+/// the target blends in. The one definition,
 /// [`premultiplied::srgb_cap`](crate::premultiplied::srgb_cap), shared by
 /// every arithmetic store.
 #[must_use]
@@ -341,7 +341,7 @@ pub fn quantise(color: [f32; 4], dither: Option<[f32; 4]>, storage: Storage) -> 
 mod tests {
     use super::*;
 
-    /// Review round 5, finding 2's class: any `i32` texel reads the noise
+    /// Any `i32` texel reads the noise
     /// at its phase in the 64-texel period, never overflowing.
     #[test]
     fn noise_is_periodic_over_every_i32() {
@@ -403,7 +403,7 @@ mod tests {
             quantise([0.5, 0.25, 0.0, 1.0], None, Storage::Srgb),
             [188, 137, 0, 255]
         );
-        // D68: a linear value of half a linear step, 0.00196, is level 6.4
+        // Dithered in the stored encoding: a linear value of half a linear step, 0.00196, is level 6.4
         // encoded: stored 6 (as computed it would be 0 or 1, i.e. 0 or
         // 13 once a target encodes it).
         assert_eq!(

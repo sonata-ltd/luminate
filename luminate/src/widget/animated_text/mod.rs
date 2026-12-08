@@ -142,7 +142,8 @@
 //! track that has settled on one of the nine named weights — measures as the
 //! stock text widget does.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 use iced::advanced::graphics::text as raw_text;
 use iced::advanced::text::{Alignment, Fragment, IntoFragment, Paragraph, Wrapping, paragraph};
@@ -312,7 +313,7 @@ impl AnimatedTextRenderer for iced::Renderer {}
 ///
 /// See the [module documentation](self) for what it is for and what it costs.
 #[allow(missing_debug_implementations)]
-pub struct AnimatedText<'a, Theme = iced::Theme, Renderer = crate::Renderer>
+pub struct AnimatedText<'a, Theme = crate::Theme, Renderer = crate::Renderer>
 where
     Theme: Catalog,
     Renderer: text::Renderer,
@@ -469,7 +470,7 @@ where
     /// size of a device pixel is the renderer's own where it knows it, the
     /// kit's does. It does nothing for
     /// a [`SizeLayout::Scaled`] line, whose box does not move, nor for a line
-    /// given a height of its own. See `iced_animate::widget::Sized::pixel_snap`
+    /// given a height of its own. See `iced_animate::widget::Sizer::pixel_snap`
     /// for the same on any box, and `iced_animate::scale_factor` for where
     /// the size of a device pixel comes from.
     #[must_use]
@@ -685,10 +686,7 @@ where
         let rest = state.rest;
         let rest_height = state.rest_height.unwrap_or(f32::NAN);
         let snaps = self.snaps();
-        let inner = state
-            .inner
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
+        let inner = state.inner.get_mut();
 
         layout::sized(limits, self.width, self.height, |limits| {
             let bounds = limits.max();
@@ -986,7 +984,8 @@ fn weight_of(style: TextStyle) -> f32 {
 /// two the last `layout` chose.
 #[derive(Debug, Default)]
 struct State<P: Paragraph> {
-    inner: Mutex<Inner>,
+    /// Borrowed mutably from `draw`, which only has `&Tree`.
+    inner: RefCell<Inner>,
     /// The stock paragraph, used while the weight is not moving.
     paragraph: paragraph::Plain<P>,
     /// The path the last `layout` took, which `draw` follows.
@@ -1084,11 +1083,7 @@ where
             }
 
             // At rest: the textures of the last transition are done with.
-            state
-                .inner
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .transition = None;
+            state.inner.get_mut().transition = None;
         }
 
         if !moving {
@@ -1131,10 +1126,7 @@ where
         let mut measured = Size::ZERO;
 
         let node = {
-            let inner = state
-                .inner
-                .get_mut()
-                .unwrap_or_else(PoisonError::into_inner);
+            let inner = state.inner.get_mut();
 
             layout::sized(limits, self.width, self.height, |limits| {
                 let bounds = limits.max();
@@ -1205,7 +1197,7 @@ where
         let appearance = Style { color: Some(faded) };
 
         if state.path == Path::Composited {
-            let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut inner = state.inner.borrow_mut();
             // `layout` takes this path only on a renderer that composites.
             let (Some(transition), Some(renderer)) =
                 (inner.transition.as_mut(), renderer.textures())
@@ -1239,7 +1231,7 @@ where
         }
 
         let weight = self.shaped_weight(Moment::Paint, state.weight_step);
-        let inner = &mut *state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let inner = &mut *state.inner.borrow_mut();
 
         // The same bounds `layout` shaped inside, so that a `Live` line is
         // shaped once a frame rather than once here and once there.
@@ -1287,7 +1279,7 @@ mod tests {
     use super::*;
     use crate::theme::typography::TextSize;
 
-    type Label = AnimatedText<'static, iced::Theme, crate::Renderer>;
+    type Label = AnimatedText<'static, crate::Theme, crate::Renderer>;
 
     const STYLE: TextStyle = TextStyle::text(TextSize::Sm, Weight::Medium);
 
@@ -1309,7 +1301,7 @@ mod tests {
     fn lay(label: &mut Label, tree: &mut Tree, renderer: &crate::Renderer) -> Size {
         let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0));
 
-        Widget::<(), iced::Theme, crate::Renderer>::layout(label, tree, renderer, &limits).size()
+        Widget::<(), crate::Theme, crate::Renderer>::layout(label, tree, renderer, &limits).size()
     }
 
     fn state_of(tree: &Tree) -> &State<<crate::Renderer as text::Renderer>::Paragraph> {
@@ -1337,7 +1329,7 @@ mod tests {
             motion.to(weight_key, QUICK, 400.0),
         );
         let mut first = label(&resting.0, &resting.1);
-        let mut tree = Tree::new(&first as &dyn Widget<(), iced::Theme, crate::Renderer>);
+        let mut tree = Tree::new(&first as &dyn Widget<(), crate::Theme, crate::Renderer>);
         let _ = lay(&mut first, &mut tree, &renderer);
         let at_rest = state_of(&tree).em_width;
         assert!(at_rest > 0.0, "the line was measured at rest");
@@ -1390,7 +1382,7 @@ mod tests {
 
             let resting = motion.to(key, QUICK, 20.0);
             let mut first = label(&resting);
-            let mut tree = Tree::new(&first as &dyn Widget<(), iced::Theme, crate::Renderer>);
+            let mut tree = Tree::new(&first as &dyn Widget<(), crate::Theme, crate::Renderer>);
             let rest = lay(&mut first, &mut tree, &renderer).height;
             assert_eq!(rest, 30.0);
 

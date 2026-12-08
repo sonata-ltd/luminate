@@ -502,7 +502,7 @@ fn minified_failures(renderer: fn() -> Renderer) -> Vec<String> {
     failures
 }
 
-// ---- review round 8: a group in one texture or in tiles --------------------
+// ---- a group in one texture or in tiles --------------------
 
 /// A group (half opacity) holding [`bars`] of `unit` units and a member that
 /// paints nothing, laid out after them and moved `(across, down)` by its
@@ -613,7 +613,7 @@ fn one_texture_or_tiles_failures(
     failures
 }
 
-// ---- review round 6: gradient boxes reaching far, stops far along ----------
+// ---- gradient boxes reaching far, stops far along ----------
 
 /// The near edge a gradient's detail is at.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -648,14 +648,26 @@ fn lp(v: f32) -> LengthPercentage {
 /// One-pixel black and white stripes, then a few colours, repeating:
 /// detail at every pixel of the near edge.
 fn stripes_and_colours(g: Gradient) -> Gradient {
-    g.stop_at(Color::BLACK, LineOffset::amount(0.0))
-        .stop_at(Color::BLACK, LineOffset::amount(1.0))
-        .stop_at(Color::WHITE, LineOffset::amount(1.0))
-        .stop_at(Color::WHITE, LineOffset::amount(2.0))
-        .stop_at(Color::from_rgb(1.0, 0.0, 0.0), LineOffset::amount(2.0))
-        .stop_at(Color::from_rgb(0.0, 0.0, 1.0), LineOffset::amount(7.0))
-        .stop_at(Color::from_rgb(0.0, 0.8, 0.2), LineOffset::amount(7.0))
-        .stop_at(Color::from_rgb(0.9, 0.9, 0.1), LineOffset::amount(12.0))
+    g.stop_at(Color::BLACK, LineOffset::from(LengthPercentage::px(0.0)))
+        .stop_at(Color::BLACK, LineOffset::from(LengthPercentage::px(1.0)))
+        .stop_at(Color::WHITE, LineOffset::from(LengthPercentage::px(1.0)))
+        .stop_at(Color::WHITE, LineOffset::from(LengthPercentage::px(2.0)))
+        .stop_at(
+            Color::from_rgb(1.0, 0.0, 0.0),
+            LineOffset::from(LengthPercentage::px(2.0)),
+        )
+        .stop_at(
+            Color::from_rgb(0.0, 0.0, 1.0),
+            LineOffset::from(LengthPercentage::px(7.0)),
+        )
+        .stop_at(
+            Color::from_rgb(0.0, 0.8, 0.2),
+            LineOffset::from(LengthPercentage::px(7.0)),
+        )
+        .stop_at(
+            Color::from_rgb(0.9, 0.9, 0.1),
+            LineOffset::from(LengthPercentage::px(12.0)),
+        )
         .with_repeating(true)
 }
 
@@ -663,7 +675,10 @@ fn stripes_and_colours(g: Gradient) -> Gradient {
 /// every box width drawn (powers of two from 2 048): the stripes at a box's
 /// right edge are in the same phase in every one.
 fn stripes_and_colours_16(g: Gradient) -> Gradient {
-    stripes_and_colours(g).stop_at(Color::from_rgb(0.3, 0.1, 0.5), LineOffset::amount(16.0))
+    stripes_and_colours(g).stop_at(
+        Color::from_rgb(0.3, 0.1, 0.5),
+        LineOffset::from(LengthPercentage::px(16.0)),
+    )
 }
 
 fn far_gradients() -> Vec<FarGradient> {
@@ -853,7 +868,7 @@ fn offset_stops_scene(stops: &[(Color, Option<f32>)], offset: f32, scale: f32) -
     let mut g = Gradient::linear(Side::Right);
     for &(colour, at) in stops {
         g = match at {
-            Some(at) => g.stop_at(colour, LineOffset::amount(offset + at)),
+            Some(at) => g.stop_at(colour, LineOffset::from(LengthPercentage::px(offset + at))),
             None => g.stop(colour),
         };
     }
@@ -944,7 +959,7 @@ fn assert_stops_far_along_the_line_keep_their_colours(renderer: fn() -> Renderer
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-// ---- review round 8: a distant stop costs nearby stops no precision --------
+// ---- a distant stop costs nearby stops no precision --------
 
 const RED: Color = Color::from_rgb(1.0, 0.0, 0.0);
 const BLUE: Color = Color::from_rgb(0.0, 0.0, 1.0);
@@ -954,7 +969,7 @@ const YELLOW: Color = Color::from_rgb(0.9, 0.9, 0.1);
 const PURPLE: Color = Color::from_rgb(0.4, 0.1, 0.6);
 
 fn at(v: f32) -> LineOffset {
-    LineOffset::amount(v)
+    LineOffset::from(LengthPercentage::px(v))
 }
 
 /// The stops near the view: blue at `lead`, green 100 after it (the
@@ -1211,7 +1226,6 @@ fn assert_scrolling_keeps_the_pixels_it_shows(renderer: fn() -> Renderer) {
             }
         }
     }
-    eprintln!("scrolling: worst difference {worst} levels");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -1222,10 +1236,7 @@ fn clipped(renderer: &mut Renderer, g: &Gradient, scroll: f32, visible: Rectangl
     use iced_texture_cache::GradientRenderer as _;
     let shape = Rectangle::new(iced::Point::new(0.0, 10.0), Size::new(120.0, 40.0));
     let gradient_box = Rectangle::new(iced::Point::new(-scroll, 10.0), Size::new(4000.0, 40.0));
-    let resolved = std::sync::Arc::new(
-        g.resolve_for(gradient_box.size(), renderer.gradient_encoding())
-            .expect("valid"),
-    );
+    let resolved = std::sync::Arc::new(g.resolve(gradient_box.size()).expect("valid"));
     let paint = iced_texture_cache::GradientPaint::new(resolved, shape)
         .with_gradient_box(gradient_box)
         .with_dither(false)
@@ -1286,7 +1297,6 @@ fn assert_clip_changes_keep_the_pixels_they_show(renderer: fn() -> Renderer) {
             }
         }
     }
-    eprintln!("clip changes: worst difference {worst} levels");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -1370,6 +1380,25 @@ macro_rules! on_both {
             #[test]
             #[ignore = "needs a GPU adapter"]
             fn both_backends_draw_distant_stops_alike() {
+                // Every pixel here is a ramp box-filtered over the pixel,
+                // and each backend filters in its own storage space
+                // (tiny-skia sRGB-encoded values, wgpu linear light), so
+                // they part by design where a ramp is steep near black (a
+                // green-to-yellow ramp's first pixel: 13.45 encoded, 14.6
+                // in linear light). Tolerance: D-F2's cross-backend 8
+                // levels on filtered pixels; a misplaced distant stop is
+                // off by far more (a stop 1 px off moves this ramp 27).
+                let differences = |a: &[u8], b: &[u8]| {
+                    let mut count = 0;
+                    let mut first = None;
+                    for (i, (p, q)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+                        if p.iter().zip(q).any(|(x, y)| x.abs_diff(*y) > 8) {
+                            count += 1;
+                            first.get_or_insert((i, [p[0], p[1], p[2]], [q[0], q[1], q[2]]));
+                        }
+                    }
+                    (count, first)
+                };
                 let mut failures = Vec::new();
                 for distant in [-1e9_f32, -3e9, 1e9, -1e18] {
                     for detailed in [false, true] {

@@ -1,6 +1,6 @@
-//! D84: a reader's backdrop over a source placed off the device lattice, read
-//! as glass and in the pane's grid, against an independent `f64` model of
-//! D44's canonical order.
+//! A reader's backdrop over a source placed off the device lattice, read as
+//! glass and in the pane's grid, against an independent `f64` model of the
+//! canonical order (resample into the reader's lattice, store, then filter).
 //!
 //! The source: two opaque halves, `A` | `B`, 20 × 32 logical px each, laid
 //! out at `(32, 20)` in a window at scale 1.25 (device 40, 25) and moved
@@ -8,23 +8,23 @@
 //! the device's (x 40.5). The reader, `invert(1)` over
 //! `Backdrop::of(source)` (`Surrounding`), lies over it.
 //!
-//! Since D56 glass takes the canonical order itself: the unrouted run is
-//! glass, green on every backend (it was red on wgpu, 109 steps, D84).
+//! Glass takes the canonical order itself: the unrouted run is glass, and
+//! it holds on every backend.
 //!
-//! The canonical order (D44 points 1–4, D56): sample the source into the
+//! The canonical order: sample the source into the
 //! reader's device lattice with the reader's kernel, store 8 bits once, then
 //! filter there. With a bilinear reader every device column samples the
 //! source half-way between two texel centres (the phase is ½), so the one
 //! column that straddles the halves' edge holds `A` and `B` averaged in the
-//! backend's space (wgpu: linear light, D62), stored, then inverted
+//! backend's space (wgpu: linear light), stored, then inverted
 //! (`invert(1)` is `255 − P` on the filter's working values, which for an
-//! opaque texel are its stored bytes on both backends, D64). Every other
+//! opaque texel are its stored bytes on both backends). Every other
 //! column reads one colour: `255 − A` or `255 − B` exactly.
 //!
 //! Glass filtered first and resampled after: on wgpu that averages the
 //! INVERTED texels in linear light, which `invert` (affine in encoded
-//! values) does not commute with: 109 steps off at a 240 | 0 red step
-//! (D84). On tiny-skia both work on encoded values, so the orders agree.
+//! values) does not commute with: 109 steps off at a 240 | 0 red step.
+//! On tiny-skia both work on encoded values, so the orders agree.
 //!
 //! Each path must hold that model, byte for byte (either byte around an
 //! exact value at the one stored resample), and the two paths must agree.
@@ -64,10 +64,9 @@ const WINDOW: (f32, f32) = (120.0, 80.0);
 const SCALE: f32 = 1.25;
 /// The layout place, on whole device pixels at 1.25 (40, 25): a cached
 /// layer's layout origin is snapped to whole device pixels
-/// (`PixelSnap::LayoutOnly`, D87), so the half texel comes from a
-/// transform, [`PHASE`] (build round GLASS: the layout place 30 used to
-/// land at 37.5 and now snaps to whole pixels, which left no straddling
-/// column and turned the GPU model red on both paths).
+/// (`PixelSnap::LayoutOnly`), so the half texel comes from a transform,
+/// [`PHASE`]: a fractional layout place would snap to whole pixels and
+/// leave no straddling column.
 const AT: (f32, f32) = (32.0, 20.0);
 /// 0.4 logical px: half a device pixel at 1.25, across only.
 const PHASE: f32 = 0.4;
@@ -120,7 +119,8 @@ fn scene(source: &TextureCache, (a, b): ([u8; 3], [u8; 3]), quality: FilterQuali
         .into()
 }
 
-/// Three frames (the first reads nothing, D19), the last read back.
+/// Three frames (the first reads nothing: the source's snapshot is not yet
+/// published), the last read back.
 fn shot(renderer: fn() -> Renderer, pair: ([u8; 3], [u8; 3]), quality: FilterQuality) -> Vec<u8> {
     frames(renderer, pair, quality, 3, false).0
 }
@@ -278,7 +278,10 @@ fn assert_canonical_order_holds(renderer: fn() -> Renderer, quality: FilterQuali
         let row: Vec<_> = (60..=70)
             .map(|x| format!("{x}:{:?}", &glass[(45 * width + x) * 4..][..3]))
             .collect();
-        println!("D84 {pair:?} {quality:?} glass, row 45: {}", row.join(" "));
+        println!(
+            "canonical order {pair:?} {quality:?} glass, row 45: {}",
+            row.join(" ")
+        );
         failures.extend(check(&glass, space, pair, &format!("{pair:?} glass")));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -297,7 +300,7 @@ fn measure_routing(renderer: fn() -> Renderer, label: &str) {
     for change in [false, true] {
         let (_, time) = frames(renderer, pair, FilterQuality::Bilinear, FRAMES, change);
         println!(
-            "D91 {label}: {} source: {:.3} ms per frame ({} frames, screenshot \
+            "glass frame time {label}: {} source: {:.3} ms per frame ({} frames, screenshot \
              read back each)",
             if change { "changing" } else { "still" },
             time.as_secs_f64() * 1e3 / (FRAMES - 3) as f64,

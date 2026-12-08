@@ -5,9 +5,10 @@
 //! the same draft as the outer one. Mouse back/forward navigation is left to
 //! the outer router.
 
-use iced_luminate::descriptor::{Axis, Button, ButtonHierarchy, Sidebar};
 use iced_luminate::iced::{Length, Padding, Subscription};
+use iced_luminate::kit::ButtonHierarchy;
 use iced_luminate::router::{Action, Page, Registry, RouteMessage};
+use iced_luminate::widget::collapsible_bar::Axis;
 use iced_luminate::widget::{container, row, text};
 use iced_luminate::{Element, Luminate, Renderer, Router, Theme};
 
@@ -58,7 +59,7 @@ impl Page for NestedSidebar {
         match message {
             Message::Navigate(index) => {
                 if let Err(error) = self.router.navigate_index(index) {
-                    eprintln!("nested sidebar: {error}");
+                    log::warn!("nested sidebar: {error}");
                 }
                 Action::none()
             }
@@ -81,16 +82,16 @@ impl Page for NestedSidebar {
                 .into(),
         ];
         items.extend(self.router.pages().map(|page| {
-            luminate.button(
-                Button::new(page.name)
-                    .width(Length::Fill)
-                    .hierarchy(if page.is_current {
-                        ButtonHierarchy::Secondary
-                    } else {
-                        ButtonHierarchy::Tertiary
-                    })
-                    .on_press(Message::Navigate(page.index)),
-            )
+            luminate
+                .button(page.name)
+                .width(Length::Fill)
+                .hierarchy(if page.is_current {
+                    ButtonHierarchy::Secondary
+                } else {
+                    ButtonHierarchy::Tertiary
+                })
+                .on_press(Message::Navigate(page.index))
+                .into()
         }));
 
         let content: Element<'_, Message> = match self.router.view() {
@@ -104,13 +105,12 @@ impl Page for NestedSidebar {
             "Nested sidebar",
             "A sidebar inside a sidebar",
             row![
-                luminate.sidebar(
-                    Sidebar::new(items)
-                        .width(200)
-                        .height(Length::Fill)
-                        .axis(Axis::Vertical)
-                        .show_toggle(true)
-                ),
+                luminate
+                    .sidebar(items)
+                    .width(200)
+                    .height(Length::Fill)
+                    .axis(Axis::Vertical)
+                    .show_toggle(true),
                 container(content).padding(15),
             ],
         )

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use iced_core::Renderer as _;
 use iced_core::renderer::{Headless, Quad};
 use iced_core::{Color, Font, Pixels, Rectangle, Size};
-use iced_texture_cache::iced_animate::gradient::{Encoding, Gradient, LineOffset, Side};
+use iced_texture_cache::iced_animate::gradient::{Gradient, LineOffset, Side};
 use iced_texture_cache::iced_animate::transform::Matrix3d;
 use iced_texture_cache::testing::{GpuTiming, gpu_timestamps, take_gpu_timings, times_passes};
 use iced_texture_cache::{
@@ -44,6 +44,10 @@ fn headless(timestamps: bool) -> Renderer {
     gpu_timestamps(false);
     renderer.expect("a GPU adapter is available")
 }
+
+/// Timing pairs are process-global (`take_gpu_timings` takes every
+/// test's): the tests that read them run one at a time.
+static TIMINGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn whole() -> Rectangle {
     Rectangle::with_size(Size::new(W as f32, H as f32))
@@ -133,12 +137,12 @@ fn gradients(n: usize) -> Frame<'static> {
         let rect = whole();
         for (i, colour) in colours.iter().take(n).enumerate() {
             let g = Gradient::linear(Side::Right)
-                .stop_at(*colour, LineOffset::amount(0.0))
+                .stop_at(*colour, LineOffset::px(0.0))
                 .stop_at(
                     Color::from_rgba(0.1, 0.2, (i as f32) / 8.0, 0.8),
-                    LineOffset::amount(1.0),
+                    LineOffset::px(1.0),
                 );
-            let resolved = Arc::new(g.resolve_for(rect.size(), Encoding::Linear).expect("valid"));
+            let resolved = Arc::new(g.resolve(rect.size()).expect("valid"));
             let paint = GradientPaint::new(resolved, rect)
                 .with_gradient_box(rect)
                 .with_dither(false);
@@ -340,6 +344,9 @@ fn measure(
 #[test]
 #[ignore = "a measurement; needs a GPU adapter"]
 fn measure_workloads() {
+    let _timings = TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut plain = headless(false);
     let mut timed = headless(true);
     assert!(!times_passes(&plain), "no timestamps without the hook");
@@ -398,11 +405,18 @@ fn measure_workloads() {
     }
 }
 
-/// D46: with the hook, a frame's composite, 3D-context and gradient passes
-/// come back timed (positive GPU times); without it, none.
+/// With the hook, the passes the crate records itself (the filter
+/// executor's, here a glass's blur) come back timed, asynchronously and
+/// positive; without it, none. Composites, 3D contexts and gradients are
+/// primitives drawn inside iced's own render pass, which stock iced creates
+/// without `timestamp_writes`: they are not timed, and a frame of only them
+/// yields no timings.
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn timed_passes_come_back_asynchronously() {
+    let _timings = TIMINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut timed = headless(true);
     if !times_passes(&timed) {
         println!("the adapter has no timestamp queries: nothing to check");
@@ -419,22 +433,23 @@ fn timed_passes_come_back_asynchronously() {
     };
     frame(&mut timed);
     let timings = drain();
-    let count = |pass: &str| timings.iter().filter(|t| t.pass == pass).count();
-    assert_eq!(count("composite"), 2, "{timings:?}");
-    // D71 phase 3: a context is its two stages (one band here).
-    assert_eq!(count("context samples"), 1, "{timings:?}");
-    assert_eq!(count("context compose"), 1, "{timings:?}");
-    assert_eq!(count("gradient"), 1, "{timings:?}");
-    assert!(timings.iter().all(|t| t.nanoseconds > 0.0), "{timings:?}");
-
-    // A first frame of glass runs its filter.
-    let mut glass = glass(false);
-    timed.reset(whole());
-    glass(&mut timed);
-    let _ = Headless::screenshot(&mut timed, Size::new(W, H), 1.0, Color::WHITE);
-    let timings = drain();
     assert!(
-        timings.iter().any(|t| t.pass == "filter"),
+        timings.is_empty(),
+        "passes inside iced's render pass are not timed: {timings:?}"
+    );
+
+    // The glass's first frames run its filter (the pane reads its source
+    // once that is published, a frame after it is first recorded).
+    let mut glass = glass(false);
+    let mut timings = Vec::new();
+    for _ in 0..3 {
+        timed.reset(whole());
+        glass(&mut timed);
+        let _ = Headless::screenshot(&mut timed, Size::new(W, H), 1.0, Color::WHITE);
+        timings.extend(drain());
+    }
+    assert!(
+        timings.iter().any(|t| t.pass.starts_with("filter ")),
         "the glass's filter passes are timed: {timings:?}"
     );
     assert!(timings.iter().all(|t| t.nanoseconds > 0.0), "{timings:?}");

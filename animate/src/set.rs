@@ -17,9 +17,9 @@
 //! motion_set! {
 //!     /// Geometry of one progress row.
 //!     pub struct ItemStyle -> ItemStyleAnim {
-//!         name_size: f32,
-//!         item_pad: Padding,
-//!         bar_height: f32,
+//!         pub name_size: f32,
+//!         pub item_pad: Padding,
+//!         pub bar_height: f32,
 //!     }
 //! }
 //!
@@ -71,6 +71,12 @@ pub trait MotionSet: Clone + 'static {
 /// The twin is named explicitly rather than derived, so the generated type is
 /// greppable and the macro needs no identifier-concatenation dependency.
 ///
+/// Each field keeps the visibility written on it, in the set and its twin.
+/// A field may name its [`Target::Options`](crate::Target::Options) after
+/// `=>` (a [`TransformList`](crate::transform::TransformList)'s reference
+/// box, a [`Gradient`](crate::gradient::Gradient)'s colour animation);
+/// without, the defaults apply, as for [`Motion::to`].
+///
 /// ```
 /// use iced::Padding;
 /// use iced_animate::motion_set;
@@ -79,9 +85,9 @@ pub trait MotionSet: Clone + 'static {
 ///     /// Geometry of one progress row.
 ///     pub struct ItemStyle -> ItemStyleAnim {
 ///         /// Text size of the name.
-///         name_size: f32,
+///         pub name_size: f32,
 ///         /// Padding around the row.
-///         item_pad: Padding,
+///         pub item_pad: Padding,
 ///     }
 /// }
 /// ```
@@ -97,12 +103,18 @@ pub trait MotionSet: Clone + 'static {
 /// [`Anim`]: crate::Anim
 #[macro_export]
 macro_rules! motion_set {
+    (@options) => {
+        ::core::default::Default::default()
+    };
+    (@options $options:expr) => {
+        $options
+    };
     (
         $(#[$meta:meta])*
         $vis:vis struct $name:ident -> $animated:ident {
             $(
                 $(#[$field_meta:meta])*
-                $field:ident : $ty:ty
+                $field_vis:vis $field:ident : $ty:ty $(=> $options:expr)?
             ),* $(,)?
         }
     ) => {
@@ -111,7 +123,7 @@ macro_rules! motion_set {
         $vis struct $name {
             $(
                 $(#[$field_meta])*
-                pub $field: $ty,
+                $field_vis $field: $ty,
             )*
         }
 
@@ -123,7 +135,7 @@ macro_rules! motion_set {
         $vis struct $animated {
             $(
                 $(#[$field_meta])*
-                pub $field: $crate::Anim<<$ty as $crate::Target>::Output>,
+                $field_vis $field: $crate::Anim<<$ty as $crate::Target>::Output>,
             )*
         }
 
@@ -146,7 +158,7 @@ macro_rules! motion_set {
             ) -> Self::Animated {
                 $animated {
                     $(
-                        $field: motion.to(
+                        $field: motion.to_with(
                             key.salted(const {
                                 $crate::__private::site_hash(
                                     ::core::stringify!($field),
@@ -156,6 +168,7 @@ macro_rules! motion_set {
                             }),
                             curve,
                             self.$field,
+                            $crate::motion_set!(@options $($options)?),
                         ),
                     )*
                 }
@@ -259,6 +272,52 @@ mod tests {
         assert_eq!(m.track_count(), 4);
     }
 
+    mod scoped {
+        crate::motion_set! {
+            /// Fields keep their written visibility, and may carry options.
+            pub(super) struct Scoped -> ScopedAnim {
+                pub(super) shown: f32,
+                pub(super) transform: crate::transform::TransformList
+                    => Some(iced::Size::new(100.0, 50.0)),
+                hidden: f32,
+            }
+        }
+
+        impl Scoped {
+            pub(super) fn new(transform: crate::transform::TransformList) -> Self {
+                Self {
+                    shown: 1.0,
+                    transform,
+                    hidden: 2.0,
+                }
+            }
+        }
+
+        impl ScopedAnim {
+            /// A private field stays private: read through the type.
+            pub(super) fn hidden(&self) -> f32 {
+                self.hidden.get()
+            }
+        }
+    }
+
+    #[test]
+    fn a_set_field_carries_its_options() {
+        use crate::transform::TransformList;
+        use crate::values::LengthPercentage;
+
+        // Compiles: the options expression is typed as the field's
+        // `Target::Options`, and `pub(super)` fields read from here.
+        let m = Motion::new();
+        let pct = |p| TransformList::new().translate_x(LengthPercentage::fraction(p));
+        let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(1));
+        let s = m.to_set(key!("scoped"), curve.clone(), scoped::Scoped::new(pct(0.0)));
+        assert_eq!(s.shown.get(), 1.0);
+        let _ = s.transform;
+        assert_eq!(s.hidden(), 2.0);
+        let _ = m.to_set(key!("scoped"), curve, scoped::Scoped::new(pct(1.0)));
+    }
+
     crate::motion_set! {
         struct MixedStyle -> AnimatedMixedStyle {
             opacity: f32,
@@ -287,7 +346,7 @@ mod tests {
         let mut clock = FrameClock::new(&m);
         let key = key!();
         let curve = crate::Curve::ease(
-            iced::animation::Easing::Linear,
+            crate::TimingFunction::Linear,
             std::time::Duration::from_millis(100),
         );
 

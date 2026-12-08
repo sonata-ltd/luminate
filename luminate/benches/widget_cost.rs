@@ -2,7 +2,7 @@
 //!
 //! The kit builds its widgets by wrapping an `iced` one: a button is a
 //! [`MultiBorder`] around `iced::widget::button`, and picks up an
-//! [`InteractionOverride`] and a `container` when the descriptor asks for
+//! [`InteractionOverride`] and a `container` when the builder asks for
 //! them; an input is an [`ErrorBubble`] around a `MultiBorder` around
 //! `iced::widget::text_input`. Every one of those is a boxed `Element` the
 //! runtime walks four times a frame, so the question this answers is what a
@@ -31,9 +31,9 @@
 //! takes the column and the two captions an [`Input`] grows when it is given
 //! a label or a hint, and adds them one at a time.
 //!
-//! [`Input`]: iced_luminate::descriptor::Input
+//! [`Input`]: iced_luminate::kit::Input
 //!
-//! Each ladder is checked against the descriptor API: `luminate button`,
+//! Each ladder is checked against the kit API: `luminate button`,
 //! `luminate input` and `… through the API` build the same thing the public
 //! way and should land on the rung with the same parts. That they do is what
 //! says the ladder is measuring the real widget rather than a lookalike.
@@ -53,7 +53,7 @@ use iced::advanced::renderer::Headless;
 use iced::advanced::widget::{Tree, tree};
 use iced::widget::{Column, button, container, text, text_input};
 use iced::{Length, Point, Size, mouse};
-use iced_luminate::descriptor::{Button, ButtonContent, ButtonHierarchy, ButtonSize, Input};
+use iced_luminate::kit::{ButtonContent, ButtonHierarchy, ButtonSize};
 use iced_luminate::theme::typography::styled_text;
 use iced_luminate::theme::{ButtonClass, InputClass, TextClass, Theme};
 use iced_luminate::widget::interaction_override::interaction_override;
@@ -111,14 +111,14 @@ fn main() {
         container(interaction_override(ringed(kit))).into()
     });
 
-    header("button — through the public descriptor API");
+    header("button — through the public kit API");
     bench.run("luminate button", &kit, |kit| {
-        kit.button(Button::new(LABEL).on_press(()))
+        kit.button(LABEL).on_press(()).into()
     });
     bench.run("… default_interaction", &kit, |kit| {
-        kit.button(Button::new(LABEL).on_press(()).force_default_interaction())
+        kit.button(LABEL).on_press(()).default_interaction().into()
     });
-    bench.run("… disabled", &kit, |kit| kit.button(Button::new(LABEL)));
+    bench.run("… disabled", &kit, |kit| kit.button(LABEL).into());
 
     header("input — the same inner text_input under the kit's two wrappers");
     bench.run("iced text_input", &kit, |_| inner_input());
@@ -129,20 +129,19 @@ fn main() {
         field(kit, Focus::Custom(Box::new(text_input_focused)))
     });
     bench.run("luminate input", &kit, |kit| {
-        kit.input(Input::new("Placeholder", "value").on_input(|_| ()))
+        kit.input("Placeholder", "value").on_input(|_| ()).into()
     });
     bench.run("… error", &kit, |kit| {
-        kit.input(
-            Input::new("Placeholder", "value")
-                .on_input(|_| ())
-                .error(Some("Something went wrong")),
-        )
+        kit.input("Placeholder", "value")
+            .on_input(|_| ())
+            .error(Some("Something went wrong"))
+            .into()
     });
 
     header("label and hint — the column and the two captions, one at a time");
     bench.run("iced text", &kit, |_| text("Label").into());
     bench.run("luminate input", &kit, |kit| {
-        kit.input(Input::new("Placeholder", "value").on_input(|_| ()))
+        kit.input("Placeholder", "value").on_input(|_| ()).into()
     });
     bench.run("+ column", &kit, |kit| input_column(kit, None, None));
     bench.run("+ label", &kit, |kit| {
@@ -163,12 +162,11 @@ fn main() {
         )
     });
     bench.run("… through the API", &kit, |kit| {
-        kit.input(
-            Input::new("Placeholder", "value")
-                .on_input(|_| ())
-                .label("Label")
-                .hint("Hint"),
-        )
+        kit.input("Placeholder", "value")
+            .on_input(|_| ())
+            .label("Label")
+            .hint("Hint")
+            .into()
     });
 
     #[cfg(feature = "canvas")]
@@ -374,7 +372,7 @@ fn input_column(
     below: Option<Element<'static, Message>>,
 ) -> Element<'static, Message> {
     let tokens = kit.theme().input;
-    let field = kit.input(Input::new("Placeholder", "value").on_input(|_| ()));
+    let field = kit.input("Placeholder", "value").on_input(|_| ());
 
     let mut column = Column::new().width(Length::Fill);
 

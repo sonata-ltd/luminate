@@ -11,7 +11,7 @@
 //!   identity, is removed: an identity draws nothing (dropping it is
 //!   exact), so repeated retargets never grow the state.
 //! - **Discrete.** Lists that do not correspond switch abruptly, once, from
-//!   what is shown to the target, timed by [`Discrete`] (item 3's R4.8):
+//!   what is shown to the target (CSS's 50% rule):
 //!   under an ease at progress ½ (CSS), under a spring at the middle of a
 //!   monotonic timeline as long as the spring's perceptual duration.
 //!   Retargeting back to what is shown cancels the switch; retargeting to a
@@ -19,12 +19,12 @@
 //! - **Clamping.** Leaves are never clamped, so a spring may overshoot; what
 //!   a handle reads holds used values (negatives at 0, the four "UAs must
 //!   clamp" amounts at 1, colours in range), and a value is settled only
-//!   when every leaf is (R4.10). A target's amounts over 1 clamp before it
-//!   is animated to (F8).
+//!   when every leaf is. A target's amounts over 1 clamp before it
+//!   is animated to.
 //! - **Colours.** A drop shadow's colour moves premultiplied through
 //!   [`FilterAnimation::shadow_colors`]: by default CSS `<color>`
 //!   interpolation's space, gamma-encoded sRGB for the legacy colours an
-//!   `iced::Color` is (R4.7's rules, shared with gradient stops).
+//!   `iced::Color` is (the rules gradient stops share).
 //! - **Hues** in degrees are never normalised: `hue-rotate(10deg)` to
 //!   `hue-rotate(1turn)` passes 185°.
 //! - **Exact rest.** A function that reaches its declared target shows it
@@ -38,8 +38,8 @@ use crate::color::{self, ColorSpace, StopColor};
 use crate::engine::Target;
 use crate::key::MotionKey;
 use crate::structured::{
-    ColorAnimation, Discrete, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color, components,
-    instant, leaf_space, plan_color, plan_settled_color, premultiply, timeline, unpremultiply,
+    ColorAnimation, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color, components, instant,
+    leaf_space, plan_color, plan_settled_color, premultiply, timeline, unpremultiply,
 };
 use crate::track::Curve;
 use crate::values::Length;
@@ -52,9 +52,6 @@ pub struct FilterAnimation {
     /// `<color>` interpolation's (gamma-encoded sRGB, premultiplied, for
     /// the legacy colours `iced::Color` holds).
     pub shadow_colors: ColorAnimation,
-    /// How a change between lists that do not correspond — §14.1's
-    /// discrete case — is timed.
-    pub discrete: Discrete,
 }
 
 impl Target for FilterList {
@@ -328,7 +325,7 @@ fn rest_color(
 /// A colour's leaves as the colour they show: in sRGB, clamped there for
 /// sRGB leaves (a spring's overshoot), gamut-mapped (CSS Color 4 §13) from
 /// any other space.
-fn read_color(space: LeafSpace, values: [f32; 4]) -> Color {
+pub(super) fn read_color(space: LeafSpace, values: [f32; 4]) -> Color {
     let (c, alpha) = unpremultiply(space.space, values);
     let alpha = alpha.clamp(0.0, 1.0) as f32;
     let rgb = if space.space == ColorSpace::Srgb {
@@ -536,7 +533,7 @@ fn switch(
 ) -> Switch {
     let shown = live.read(&Now(leaves));
     let next = Live::rest(list, options, leaves);
-    let (curve, threshold, after) = timeline(leaves.curve(), &options.discrete);
+    let (curve, threshold, after) = timeline(leaves.curve());
     let at = instant(leaves.clock, after);
     let timeline = leaves.enter_with(&curve, 0.0, 1.0);
     Switch {
@@ -601,19 +598,21 @@ impl Structure for Animated {
     }
 
     /// A pending switch's timeline comes from the curve: a new curve starts
-    /// a new one (R4.8's retarget mid-timeline); one that has switched shows
-    /// its next state for good.
+    /// a new one; one that has permanently
+    /// settled on its next state shows it for good.
     fn restart_timelines(state: &mut ListState, leaves: &mut Leaves<'_>) {
         let Body::Switch(pending) = &mut state.body else {
             return;
         };
-        let switched = pending.switched(leaves.value(pending.timeline), leaves.clock);
+        let settled_next = leaves.rests_at(pending.timeline, 1.0)
+            || (pending.at.is_some()
+                && pending.switched(leaves.value(pending.timeline), leaves.clock));
         leaves.release(pending.timeline);
-        if switched {
+        if settled_next {
             state.body = Body::Live(pending.next.clone());
             return;
         }
-        let (curve, threshold, after) = timeline(leaves.curve(), &pending.next.options.discrete);
+        let (curve, threshold, after) = timeline(leaves.curve());
         pending.timeline = leaves.enter_with(&curve, 0.0, 1.0);
         pending.threshold = threshold;
         pending.at = instant(leaves.clock, after);

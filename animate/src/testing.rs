@@ -16,6 +16,14 @@ pub const FRAME: Duration = Duration::from_micros(16_667);
 /// How many frames [`FrameClock::run_until_settled`] tries before giving up.
 const MAX_FRAMES: usize = 10_000;
 
+/// Stamps `motion`'s declarations with `at` instead of the instant they
+/// are made (`None`: the real instant again), so a test that drives the
+/// engine with synthetic instants decides when its declarations happen.
+/// [`FrameClock`] does this for you.
+pub fn declare_at(motion: &Motion, at: Option<Instant>) {
+    motion.declare_at(at);
+}
+
 /// Makes [`scale_factor`](crate::scale_factor) return `scale_factor` on
 /// this thread until the guard is dropped, whatever renderers set
 /// process-wide meanwhile — so that a test laying out at one factor is not
@@ -84,15 +92,12 @@ pub(crate) fn note_path_mesh_projection() {
 ///
 /// The engine derives its delta from the timestamps it is handed, so a helper
 /// that restarted from `Instant::now()` on each call would feed it timestamps
-/// older than its last tick, and a zero delta advances nothing. The first
-/// tick of a fresh engine only starts its clock; the second is the first real
-/// frame.
+/// older than its last tick, and a zero delta advances nothing.
 ///
-/// The same holds after any stretch in which nothing moved: an application
-/// draws no frames while at rest, so the engine restarts its clock rather
-/// than charge that stretch to whatever starts next. A test that retargets a
-/// settled track therefore needs one frame to restart the clock and a second
-/// one to see movement.
+/// The clock also stamps every declaration made between its frames with the
+/// last frame's instant (the engine otherwise stamps a declaration with the
+/// real instant it is made), so a run declared between frames is charged
+/// exactly one frame on the next one, whether the engine was idle or not.
 #[derive(Debug)]
 pub struct FrameClock {
     motion: Motion,
@@ -103,9 +108,11 @@ impl FrameClock {
     /// Creates a clock for `motion`, starting now. Nothing is ticked yet.
     #[must_use]
     pub fn new(motion: &Motion) -> Self {
+        let now = Instant::now();
+        motion.declare_at(Some(now));
         Self {
             motion: motion.clone(),
-            now: Instant::now(),
+            now,
         }
     }
 
@@ -162,9 +169,11 @@ mod tests {
         let _ = m.to(key, FAST, 0.0_f32);
         let value = m.to(key, FAST, 100.0_f32);
 
+        let _ = clock.run(1);
         assert!(
-            clock.run(1).animating,
-            "the first tick only starts the clock"
+            value.get() > 0.0 && value.get() < 100.0,
+            "the first frame after a declaration moves it: {}",
+            value.get()
         );
         assert!(clock.run(1).animating);
 

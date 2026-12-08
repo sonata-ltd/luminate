@@ -4,6 +4,7 @@
 //! [`Header`] is horizontal by default and casts a configurable external
 //! shadow.
 
+mod axis;
 mod compute_layout;
 mod core;
 mod icons;
@@ -11,5 +12,6 @@ mod icons;
 pub mod header;
 pub mod sidebar;
 
+pub use axis::{Axis, ShadowSide};
 pub use header::{EdgeShadow, Header};
 pub use sidebar::Sidebar;

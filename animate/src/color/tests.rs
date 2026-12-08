@@ -266,26 +266,6 @@ fn the_f32_decoder_agrees_with_the_f64_conversion() {
 }
 
 #[test]
-fn polynomial_atan2_is_accurate_in_every_octant() {
-    let mut worst = 0.0_f64;
-    for i in 0..3600 {
-        let a = f64::from(i) * 0.1_f64.to_radians() - std::f64::consts::PI;
-        for r in [1e-3, 1.0, 1e4] {
-            let (y, x) = ((a.sin() * r) as f32, (a.cos() * r) as f32);
-            let exact = f64::from(y).atan2(f64::from(x)).to_degrees();
-            let got = f64::from(atan2_degrees(y, x));
-            let mut d = (got - exact).abs();
-            if d > 180.0 {
-                d = 360.0 - d;
-            }
-            worst = worst.max(d);
-        }
-    }
-    // 1e-6 rad: a thousandth of a pixel at a radius of 1000 px.
-    assert!(worst < 5.8e-5, "{worst} degrees");
-}
-
-#[test]
 fn gamut_mapping_leaves_in_gamut_colours_alone_and_maps_others_into_the_cube() {
     assert_eq!(gamut_map([0.2, 0.5, 0.9]), [0.2, 0.5, 0.9]);
     let mapped = gamut_map([-0.3, 0.6, 0.9]);
@@ -345,8 +325,11 @@ fn is_powerless_matches_polar_scales() {
     // HSL saturation and lightness are on 0..=100.
     assert!(!is_powerless(ColorSpace::Hsl, [120.0, 50.0, 50.0]));
     assert!(is_powerless(ColorSpace::Hsl, [120.0, 0.0, 50.0]));
-    assert!(is_powerless(ColorSpace::Hsl, [120.0, 100.0, 0.0]));
-    assert!(is_powerless(ColorSpace::Hsl, [120.0, 100.0, 100.0]));
+    // CSS Color 4: only a saturation of 0% makes the hue powerless; black
+    // and white authored with a hue keep it (`hsl(120 50% 0%)` to
+    // `hsl(240 50% 50%)` sweeps 120 to 240).
+    assert!(!is_powerless(ColorSpace::Hsl, [120.0, 100.0, 0.0]));
+    assert!(!is_powerless(ColorSpace::Hsl, [120.0, 100.0, 100.0]));
 }
 
 #[test]

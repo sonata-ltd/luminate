@@ -18,6 +18,9 @@ use iced_animate::Motion;
 
 use crate::widget::fading_scrollable::fading_scrollable;
 use crate::widget::pick_indicator::{self, Pick};
+pub(super) use crate::widget::sanitize::{
+    non_negative as sanitize_non_negative, padding as sanitize_padding,
+};
 use crate::widget::virtual_list::VirtualList;
 use crate::{Element, Theme};
 
@@ -32,23 +35,6 @@ pub(super) fn sanitize_row_height(height: f32) -> f32 {
         height.max(1.0)
     } else {
         DEFAULT_ROW_HEIGHT
-    }
-}
-
-pub(super) fn sanitize_non_negative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
-}
-
-pub(super) fn sanitize_padding(padding: Padding) -> Padding {
-    Padding {
-        top: sanitize_non_negative(padding.top),
-        right: sanitize_non_negative(padding.right),
-        bottom: sanitize_non_negative(padding.bottom),
-        left: sanitize_non_negative(padding.left),
     }
 }
 
@@ -110,6 +96,7 @@ pub struct Table<'a, T, Message> {
     selected: Option<Box<dyn Fn(&'a T) -> bool + 'a>>,
     pending: Option<Box<dyn Fn(&'a T) -> bool + 'a>>,
     disabled: Option<Box<dyn Fn(&'a T) -> bool + 'a>>,
+    any_pending: Option<bool>,
     row_key: Option<Box<dyn Fn(&'a T) -> u64 + 'a>>,
     placeholder: Option<Element<'a, Message>>,
     width: Length,
@@ -137,6 +124,7 @@ pub fn table<'a, T, Message>(
         selected: None,
         pending: None,
         disabled: None,
+        any_pending: None,
         row_key: None,
         placeholder: None,
         width: Length::Fill,
@@ -192,7 +180,21 @@ impl<'a, T, Message> Table<'a, T, Message> {
         self
     }
 
-    /// A key for a row, so that its state follows the data when rows are reordered. Keys must be unique.
+    /// Whether any row is pending, when the application knows it already.
+    ///
+    /// While a row is pending the selected row's indicator goes dark. Left
+    /// unset, the table finds out by asking [`pending`](Self::pending) of
+    /// every row, once per `view` and only when a selected row is built; a
+    /// very long table can spare that scan by passing the answer here.
+    #[must_use]
+    pub fn any_pending(mut self, any_pending: bool) -> Self {
+        self.any_pending = Some(any_pending);
+        self
+    }
+
+    /// A key for a row, so that its state (its cells' widget state and the
+    /// keyboard-active ring) follows the data when rows are reordered,
+    /// inserted or removed. Keys must be unique.
     #[must_use]
     pub fn row_key<K: Hash>(mut self, key: impl Fn(&'a T) -> K + 'a) -> Self {
         self.row_key = Some(Box::new(move |row| {
@@ -316,7 +318,7 @@ struct Logic<'a, T, Message> {
     selected: Option<Box<dyn Fn(&'a T) -> bool + 'a>>,
     pending: Option<Box<dyn Fn(&'a T) -> bool + 'a>>,
     disabled: Option<Box<dyn Fn(&'a T) -> bool + 'a>>,
-    any_pending: bool,
+    any_pending: Option<bool>,
 }
 
 impl<'a, Message: 'a> Rows<'a, Message> {
@@ -337,6 +339,8 @@ impl<'a, Message: 'a> Rows<'a, Message> {
             Some(disabled) => Rc::from(disabled),
             None => Rc::new(|_| false),
         };
+        // Only a selected, not pending row asks, and at most once per view.
+        let any_pending = Cell::new(any_pending);
 
         Self {
             count: rows.len(),
@@ -348,11 +352,22 @@ impl<'a, Message: 'a> Rows<'a, Message> {
                     let is_disabled = disabled(row);
 
                     Meta {
-                        pick: Pick::resolve(
-                            selected.as_ref().is_some_and(|selected| selected(row)),
-                            pending.as_ref().is_some_and(|pending| pending(row)),
-                            any_pending,
-                        ),
+                        pick: {
+                            let selected = selected.as_ref().is_some_and(|selected| selected(row));
+                            let is_pending = pending.as_ref().is_some_and(|pending| pending(row));
+                            let others = if selected && !is_pending {
+                                any_pending.get().unwrap_or_else(|| {
+                                    let any = pending
+                                        .as_ref()
+                                        .is_some_and(|pending| rows.iter().any(pending));
+                                    any_pending.set(Some(any));
+                                    any
+                                })
+                            } else {
+                                is_pending
+                            };
+                            Pick::resolve(selected, is_pending, others)
+                        },
                         disabled: is_disabled,
                         on_press: if is_disabled {
                             None
@@ -396,6 +411,7 @@ where
             selected,
             pending,
             disabled,
+            any_pending,
             row_key,
             placeholder,
             width,
@@ -412,10 +428,6 @@ where
         } = table;
 
         let indicator = indicator.filter(|_| on_select.is_some());
-
-        let any_pending = pending
-            .as_ref()
-            .is_some_and(|pending| rows.iter().any(pending));
 
         let mut headers = Vec::with_capacity(columns.len());
         let mut widths = Vec::with_capacity(columns.len());
@@ -456,6 +468,8 @@ where
         });
 
         let scrolls = !matches!(height, Length::Shrink);
+        let key_of: Option<Rc<dyn Fn(usize) -> u64 + 'a>> = row_key
+            .map(|key| Rc::new(move |i: usize| key(&rows[i])) as Rc<dyn Fn(usize) -> u64 + 'a>);
 
         let body: Element<'a, Message> = if rows.is_empty() {
             placeholder.unwrap_or_else(|| Space::new().into())
@@ -467,8 +481,8 @@ where
             })
             .padding(inset);
 
-            let list = match row_key {
-                Some(key) => list.key(move |i| key(&rows[i])),
+            let list = match key_of.clone() {
+                Some(key_of) => list.key(move |i| key_of(i)),
                 None => list,
             };
 
@@ -496,6 +510,7 @@ where
             cell_padding_x,
             inset,
             scrolls,
+            key_of,
             id,
         }))
     }
@@ -534,7 +549,12 @@ pub mod operation {
 
     use super::RowRequest;
 
-    /// Scrolls the table with `id` to `row`, even if the row is not built.
+    /// Scrolls the table with `id` to `row`, even if the row is not built,
+    /// and makes it the keyboard-active row.
+    ///
+    /// Only a table with a height of its own (not `Shrink`) scrolls: a
+    /// `Shrink` table is scrolled by an ancestor, which a widget cannot
+    /// reach; scroll that ancestor with its own operation.
     #[must_use]
     pub fn scroll_to_row<T>(id: Id, row: usize) -> impl Operation<T> {
         struct ScrollToRow {
@@ -565,7 +585,8 @@ pub mod operation {
     }
 }
 
-/// Scrolls the table with `id` to `row`, even if the row is not built.
+/// Scrolls the table with `id` to `row`, even if the row is not built (see
+/// [`operation::scroll_to_row`] for a `Shrink` table).
 pub fn scroll_to_row<T>(id: impl Into<Id>, row: usize) -> Task<T>
 where
     T: Send + 'static,

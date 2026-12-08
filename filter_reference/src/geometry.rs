@@ -1,4 +1,4 @@
-//! Independent f64 geometry reference for D44 R2-F.
+//! Independent f64 geometry reference for warped (projected) texture reads.
 //!
 //! This module intentionally shares no clipping, mip selection or sampling
 //! code with `iced_texture_cache`. A source texel is a constant unit square;

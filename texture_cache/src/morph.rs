@@ -19,7 +19,7 @@
 //! drawing something alongside the content — a shadow that has to follow
 //! the same rectangle — can ask for the very same frame.
 
-use iced_core::{Point, Rectangle, Size, Transformation, border};
+use iced_core::{Point, Rectangle, Size, Transformation};
 
 use crate::geometry::SCALE_EPS;
 
@@ -183,8 +183,8 @@ impl MorphFrame {
 
     /// The frame's corners in the content's own units, for a composite under
     /// [`transform`](Self::transform): it scales them back to `radius`.
-    pub(crate) fn corners(self) -> border::Radius {
-        border::Radius::from(self.radius / self.scale)
+    pub(crate) fn corners(self) -> iced_animate::Corners {
+        iced_animate::Corners::from(self.radius / self.scale)
     }
 
     /// The point of the content shown at `point` of the frame, or `None`

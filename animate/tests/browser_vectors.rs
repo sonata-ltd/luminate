@@ -37,12 +37,10 @@ const CHROMIUM: [(&str, [[u8; 3]; 9]); 4] = [
 ];
 
 fn row(g: &Gradient) -> Vec<[u8; 3]> {
-    let r = g
-        .resolve_for(Size::new(256.0, 16.0), Encoding::Srgb)
-        .unwrap();
+    let r = g.resolve(Size::new(256.0, 16.0)).unwrap();
     XS.iter()
         .map(|&x| {
-            let c = r.pixel([x as f32 + 0.5, 8.0], [[1.0, 0.0], [0.0, 1.0]]);
+            let c = r.sample_at([x as f64 + 0.5, 8.0], Encoding::Srgb);
             // Over white.
             [0, 1, 2].map(|i| ((c[i] + (1.0 - c[3])) * 255.0).round() as u8)
         })
@@ -62,7 +60,7 @@ fn worst(a: &[[u8; 3]], b: &[[u8; 3]]) -> u8 {
 }
 
 /// `linear-gradient(to right, red, 0%, blue)`: a hint on the first stop is
-/// the limit C = 1 (D8): blue from the start. Browsers agree.
+/// the limit C = 1: blue from the start. Browsers agree.
 #[test]
 fn a_hint_on_a_stop_matches_browsers() {
     let g = Gradient::linear(Side::Right)
@@ -87,11 +85,9 @@ fn the_conic_example_matches_browsers_not_the_drafts_numbers() {
     )
     .stop_at(hex(255, 0, 0), LineOffset::fraction(-0.5))
     .stop_at(hex(255, 255, 0), LineOffset::fraction(1.5));
-    let r = g
-        .resolve_for(Size::new(256.0, 16.0), Encoding::Srgb)
-        .unwrap();
-    let at = |x: f32| {
-        let c = r.pixel([x + 0.5, 1.5], [[1.0, 0.0], [0.0, 1.0]]);
+    let r = g.resolve(Size::new(256.0, 16.0)).unwrap();
+    let at = |x: f64| {
+        let c = r.sample_at([x + 0.5, 1.5], Encoding::Srgb);
         [0, 1, 2].map(|i| (c[i] * 255.0).round() as u8)
     };
     let (right, left) = (at(130.0), at(126.0));
@@ -103,7 +99,7 @@ fn the_conic_example_matches_browsers_not_the_drafts_numbers() {
 
 /// Zero-period repeating gradients: the texts say the evenly-spaced
 /// average (rgb(75%, 50%, 75%) for red, white, blue); both browsers draw the
-/// last stop. Luminate follows the texts (N2), and this documents the gap.
+/// last stop. Luminate follows the texts, and this documents the gap.
 #[test]
 fn zero_period_repeating_gradients_follow_the_texts_not_browsers() {
     let g = Gradient::linear(Side::Right)
@@ -134,7 +130,6 @@ fn an_out_of_gamut_oklch_line_maps_where_browsers_clip() {
     // In between, mapping lowers chroma where clipping does not.
     let gap = worst(&ours, &browser);
     assert!(gap > 2, "mapping and clipping differ here: {ours:?}");
-    eprintln!("oklch #1A1 → #23F: ours {ours:?}, chromium {browser:?}, gap {gap}");
 }
 
 #[test]

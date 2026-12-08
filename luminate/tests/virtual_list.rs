@@ -410,3 +410,277 @@ fn unique_keys_follow_data_when_rows_are_reordered() {
         ]
     );
 }
+
+#[test]
+fn distant_duplicate_keys_do_not_transfer_state_across_jump_scroll() {
+    let renderer = headless_tiny_skia();
+    let limits = Limits::new(Size::ZERO, Size::new(200.0, f32::INFINITY));
+
+    // Rows 0 and 40 share key 999; every other row has a unique key.
+    let mut list: Element<'_, ()> = VirtualList::new(50, 20.0, |row| StatefulRow { row }.into())
+        .key(|row| {
+            if row == 0 || row == 40 {
+                999
+            } else {
+                row as u64
+            }
+        })
+        .overscan(0.0)
+        .into();
+    let mut tree = Tree::new(list.as_widget());
+
+    let top_viewport = Rectangle::new(
+        iced_luminate::iced::Point::new(0.0, 0.0),
+        Size::new(200.0, 100.0),
+    );
+    let bottom_viewport = Rectangle::new(
+        iced_luminate::iced::Point::new(0.0, 40.0 * 20.0),
+        Size::new(200.0, 100.0),
+    );
+
+    // Materialise rows 0..5 (row 40 is offscreen past INITIAL_ROWS) and stamp state.
+    let node = settle(&mut list, &mut tree, &renderer, &limits, top_viewport);
+    list.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut Stamp(|row| 100 + row),
+    );
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![
+            (0, 0, 100),
+            (1, 1, 101),
+            (2, 2, 102),
+            (3, 3, 103),
+            (4, 4, 104),
+        ]
+    );
+
+    // Jump directly to rows 40..45: row 40 must get fresh state, not row 0's.
+    let node = settle(&mut list, &mut tree, &renderer, &limits, bottom_viewport);
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![
+            (40, 40, 0),
+            (41, 41, 0),
+            (42, 42, 0),
+            (43, 43, 0),
+            (44, 44, 0),
+        ]
+    );
+
+    // Stamp row 40, then jump back to 0..5: row 0 must also start fresh, not inherit row 40's.
+    list.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut Stamp(|row| 400 + row),
+    );
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![
+            (40, 40, 440),
+            (41, 41, 441),
+            (42, 42, 442),
+            (43, 43, 443),
+            (44, 44, 444),
+        ]
+    );
+
+    let node = settle(&mut list, &mut tree, &renderer, &limits, top_viewport);
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![(0, 0, 0), (1, 1, 0), (2, 2, 0), (3, 3, 0), (4, 4, 0)]
+    );
+}
+
+#[test]
+fn edge_crossing_duplicate_keys_do_not_transfer_state_on_single_row_scroll() {
+    let renderer = headless_tiny_skia();
+    let limits = Limits::new(Size::ZERO, Size::new(200.0, f32::INFINITY));
+
+    // Rows 0 and 5 share key 999; every other row has a unique key.
+    let mut list: Element<'_, ()> = VirtualList::new(20, 20.0, |row| StatefulRow { row }.into())
+        .key(|row| {
+            if row == 0 || row == 5 {
+                999
+            } else {
+                row as u64
+            }
+        })
+        .overscan(0.0)
+        .into();
+    let mut tree = Tree::new(list.as_widget());
+
+    // First settle outside 0..6 so the initial 0..INITIAL_ROWS build is pruned,
+    // ensuring row 0 is subsequently built alone as a Unique key at 0..5.
+    let _ = settle(
+        &mut list,
+        &mut tree,
+        &renderer,
+        &limits,
+        Rectangle::new(
+            iced_luminate::iced::Point::new(0.0, 10.0 * 20.0),
+            Size::new(200.0, 100.0),
+        ),
+    );
+
+    // Settle at 0..5 (only row 0 has key 999) and stamp distinct state.
+    let node = settle(
+        &mut list,
+        &mut tree,
+        &renderer,
+        &limits,
+        Rectangle::new(
+            iced_luminate::iced::Point::new(0.0, 0.0),
+            Size::new(200.0, 100.0),
+        ),
+    );
+    list.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut Stamp(|row| 500 + row),
+    );
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![
+            (0, 0, 500),
+            (1, 1, 501),
+            (2, 2, 502),
+            (3, 3, 503),
+            (4, 4, 504),
+        ]
+    );
+
+    // Scroll down by one row (0..5 -> 1..6): row 0 exits on the exact layout
+    // row 5 enters. Row 5 must get fresh state, not row 0's.
+    let node = settle(
+        &mut list,
+        &mut tree,
+        &renderer,
+        &limits,
+        Rectangle::new(
+            iced_luminate::iced::Point::new(0.0, 20.0),
+            Size::new(200.0, 100.0),
+        ),
+    );
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![
+            (1, 1, 501),
+            (2, 2, 502),
+            (3, 3, 503),
+            (4, 4, 504),
+            (5, 5, 0),
+        ]
+    );
+}
+
+#[test]
+fn unique_key_preserves_state_when_reordered_across_jump_scroll() {
+    let renderer = headless_tiny_skia();
+    let limits = Limits::new(Size::ZERO, Size::new(200.0, f32::INFINITY));
+    let ids = Rc::new(RefCell::new((1000_u64..1050).collect::<Vec<_>>()));
+
+    let build = |ids: &Rc<RefCell<Vec<u64>>>| -> Element<'static, ()> {
+        let keys = Rc::clone(ids);
+        VirtualList::new(50, 20.0, |row| StatefulRow { row }.into())
+            .key(move |row| keys.borrow()[row])
+            .overscan(0.0)
+            .into()
+    };
+
+    let mut list = build(&ids);
+    let mut tree = Tree::new(list.as_widget());
+
+    let top_viewport = Rectangle::new(
+        iced_luminate::iced::Point::new(0.0, 0.0),
+        Size::new(200.0, 100.0),
+    );
+    let bottom_viewport = Rectangle::new(
+        iced_luminate::iced::Point::new(0.0, 40.0 * 20.0),
+        Size::new(200.0, 100.0),
+    );
+
+    // Materialise rows 0..5 and stamp row 0 (key 1000).
+    let node = settle(&mut list, &mut tree, &renderer, &limits, top_viewport);
+    list.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut Stamp(|row| 700 + row),
+    );
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![
+            (0, 0, 700),
+            (1, 1, 701),
+            (2, 2, 702),
+            (3, 3, 703),
+            (4, 4, 704),
+        ]
+    );
+
+    // Update with the jumped viewport 40..45 (invalidating layout with wanted = 40..45),
+    // then move the unique item from row 0 to row 40 before the next layout runs.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    list.as_widget_mut().update(
+        &mut tree,
+        &frame_event(),
+        Layout::new(&node),
+        mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &bottom_viewport,
+    );
+    assert!(shell.is_layout_invalid());
+
+    ids.borrow_mut().swap(0, 40);
+    let mut list = build(&ids);
+    let node = list.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+    // Row 40 now holds key 1000 and must preserve row 0's widget tree and marker.
+    assert_eq!(
+        read_states(&mut list, &mut tree, &node, &renderer),
+        vec![
+            (40, 0, 700),
+            (41, 41, 0),
+            (42, 42, 0),
+            (43, 43, 0),
+            (44, 44, 0),
+        ]
+    );
+}
+
+/// iced lays an overlay out again on every event batch: a list asked for the
+/// same items at the same size lays out the items it built, without building
+/// them again.
+#[test]
+fn a_repeated_layout_reuses_the_built_items() {
+    let renderer = headless_tiny_skia();
+    let built = Rc::new(std::cell::Cell::new(0_usize));
+    let counter = Rc::clone(&built);
+    let mut list: Element<'_, ()> = VirtualList::new(100, 32.0, move |i| {
+        counter.set(counter.get() + 1);
+        iced_luminate::iced::widget::text(format!("Row {i}")).into()
+    })
+    .into();
+    let mut tree = Tree::new(list.as_widget());
+    let limits = Limits::new(Size::ZERO, Size::new(200.0, 300.0));
+
+    let first = list.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let once = built.get();
+    assert!(once > 0, "the first layout builds the items");
+    let second = list.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+    // Exact: a count of `view` calls.
+    assert_eq!(built.get(), once, "the second layout builds nothing");
+    assert_eq!(first.children().len(), second.children().len());
+    for (a, b) in first.children().iter().zip(second.children()) {
+        assert_eq!(a.bounds(), b.bounds(), "the same layout");
+    }
+}

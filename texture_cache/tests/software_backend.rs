@@ -387,9 +387,13 @@ fn a_small_skew_over_a_tall_layer_is_drawn_live_as_composited() {
         [255, 255, 255, 255],
         "and leaves it at the bottom"
     );
+    // These are anti-aliased edge pixels drawn two ways (rasterised in place,
+    // or rasterised into the texture and resampled): 8 levels (tolerance
+    // policy for AA edges across paths). A lost skew moves the edge by 0.72
+    // px, about 180 levels.
     for (c, l) in composited.iter().zip(&live) {
         assert!(
-            c.iter().zip(l).all(|(a, b)| a.abs_diff(*b) <= 12),
+            c.iter().zip(l).all(|(a, b)| a.abs_diff(*b) <= 8),
             "composited {composited:?}, live {live:?}"
         );
     }
@@ -397,9 +401,10 @@ fn a_small_skew_over_a_tall_layer_is_drawn_live_as_composited() {
 
 /// A scale so large its area overflows `f32` has no faithful iced
 /// transformation, and must not be handed to the renderer as one: drawn
-/// live or composited, it draws without panicking.
+/// live or composited, it draws without panicking (all this checks; what
+/// such a frame shows is not specified).
 #[test]
-fn a_scale_whose_area_overflows_is_never_drawn_live() {
+fn a_scale_whose_area_overflows_draws_without_panicking() {
     use iced_texture_cache::transform::{TransformList, TransformOrigin};
 
     for live in [false, true] {

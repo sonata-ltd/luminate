@@ -8,7 +8,6 @@
 
 use std::any::Any;
 
-use iced_luminate::descriptor::Button;
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::widget::{column, text};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
@@ -61,8 +60,7 @@ impl Page for SnapshotPage {
             column![
                 text(format!("clicked {} times", self.count)),
                 text("Leave and come back: the page is dropped, the count is restored.").size(12),
-                self.luminate
-                    .button(Button::new("Click").on_press(Message::Increment)),
+                self.luminate.button("Click").on_press(Message::Increment),
             ]
             .spacing(theme.spacing.xl),
         )

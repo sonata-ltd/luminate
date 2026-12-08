@@ -47,7 +47,7 @@ where
         let effects = self.visual_effects();
         match hit {
             Some((id, local))
-                if id == self.cache.id()
+                if id == self.own_cache().id()
                     && (captured
                         || self.is_morphing()
                         || effects.clips_corners_in_warp_destination(backend)
@@ -101,7 +101,7 @@ where
             caret: None,
         };
         if let Some(hits) = hits {
-            let local_viewport = if let Some(capture) = hits.capture_plane(self.cache.id()) {
+            let local_viewport = if let Some(capture) = hits.capture_plane(self.own_cache().id()) {
                 inverse_viewport(
                     hits.viewport,
                     bounds,
@@ -121,9 +121,11 @@ where
                     renderer.backend(),
                 )
             };
-            let event = hits.event_for(self.cache.id(), bounds.position());
-            let captured = hits.is_captured(self.cache.id());
-            let claim = hits.press.filter(|press| press.target == self.cache.id());
+            let event = hits.event_for(self.own_cache().id(), bounds.position());
+            let captured = hits.is_captured(self.own_cache().id());
+            let claim = hits
+                .press
+                .filter(|press| press.target == self.own_cache().id());
             UpdateFrame {
                 cursor: self.hit_cursor(cursor, hits.cursor, captured, bounds, renderer.backend()),
                 event,

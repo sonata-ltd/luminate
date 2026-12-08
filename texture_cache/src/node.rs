@@ -35,12 +35,12 @@ use id::{
 };
 use picture::{PictureCell, same_content, same_picture};
 use render::{
-    BoundedGroupFilter, Chunks, Filtered, aim, authored_scope, backdrop_path, backdrop_stamp,
-    bounded_group_filter, contains, cut_for, draw_own_plane, empty_group_reader, filter_picture,
-    filtered_chunks, grid_offset, grouped_backdrops, grouped_frost, is_sparse_disconnected,
-    member_frame, overflowing, own_depth, pane_from_root, prepare_grouped_glass_read, record_at,
-    record_list, recorded_grid, refuse, render_prefix, surface_minified, surface_tiles, then,
-    tile_generations, total_records,
+    BoundedGroupFilter, Chunks, FilterDemand, Filtered, aim, backdrop_path, backdrop_stamp,
+    bounded_group_filter, contains, cut_for, draw_own_plane, empty_group_reader,
+    filter_demand_decision, filtered_chunks, grid_offset, grouped_backdrops, grouped_frost,
+    is_sparse_disconnected, member_frame, overflowing, own_depth, pane_from_root, plan_filtered,
+    prepare_grouped_glass_read, record_at, record_list, recorded_grid, refuse, render_prefix,
+    run_planned, surface_minified, surface_tiles, then, tile_generations, total_records,
 };
 use runtime::{
     ContextSource, RUNTIMES, Reader, ReaderSelection, Shared, context_entry, context_pieces,
@@ -50,13 +50,14 @@ use runtime::{
 };
 use snapshot::{
     CAPTURING, PLACEMENTS, Previous, Snapshot, SurfaceEvidence, backdrop_rect, demand_snapshot,
-    in_own_pixels, note_reader, owner_placement, parts_cover_demand, placed_stamp, placing,
-    published_snapshot, reads_placed, snapshot_demanded_source_rects, surface_evidence,
+    has_tiled_layer, in_own_pixels, note_reader, owner_placement, parts_cover_demand, placed_stamp,
+    placing, published_snapshot, reads_placed, snapshot_demanded_source_rects, surface_evidence,
+    with_capturing,
 };
 use tiles::{
-    PLANNING, device_scale, draw_tile, everything, everything_rect, mip, note_past_exact,
-    owned_rect, reader_tile_sampling, recorded, stretch_at, surface_tiles_forced, tile_composite,
-    tiles, want, with_plan_scale,
+    PLANNING, device_scale, directly_reads, draw_tile, everything, everything_rect, mip,
+    native_visible_tiles, note_past_exact, owned_rect, reader_tile_sampling, recorded, stretch_at,
+    surface_tiles_forced, tile_composite, tiles, want, with_plan_scale,
 };
 use tree::{
     OutputDemand, as_last_drawn, clipped, covered, footprint, member_damage, output_demand,
@@ -113,13 +114,12 @@ pub(crate) use glass::{
     snapshot_sources as snapshot_glass_sources,
 };
 pub(crate) use id::{
-    NodeId, fresh_generation, hash_f32, hash_f64, hash_homography, hash_opt_rect, hash_point,
-    hash_radius, hash_rect,
+    NodeId, fresh_generation, hash_corners, hash_f32, hash_f64, hash_homography, hash_opt_rect,
+    hash_point, hash_rect,
 };
-pub(crate) use picture::{Attachment, Picture, Strategy, VisualEffects};
+pub(crate) use picture::{Attachment, GroupOp, Picture, Strategy, VisualEffects};
 pub(crate) use render::{
-    addressed, flattening, isolates_backdrop_reads, matrix_of, passive_outer_scope, render,
-    render_members,
+    addressed, flattening, isolates_backdrop_reads, matrix_of, render, render_members,
 };
 pub(crate) use runtime::{
     ContextPart, ReadInstance, ReaderDeclaration, Registry, ResolvedPlacement, SourceHeld,
@@ -145,4 +145,8 @@ pub(crate) use tiles::{
     Area, AreaKey, EXACT_LEVELS, MAX_LEVEL, TILE_TEXELS, Tile, TileEntry, TileKey, area_level,
     evict_areas, next_frame, plan, tile_of, tiled_past_exact, visible_tiles,
 };
-pub(crate) use tree::{Damage, Node, note_visible, release_dropped, visible_part};
+#[cfg(feature = "tiny-skia")]
+pub(crate) use tree::quietly;
+pub(crate) use tree::{
+    Damage, Node, note_visible, release_dropped, scene_changed, visible_part,
+};

@@ -376,7 +376,6 @@ mod gpu {
             FilterQuality::Snap => FilterQuality::Bilinear,
             tier => tier,
         };
-        eprintln!("automatic tier {tier:?}, read as {reads:?}");
         let mut failures = Vec::new();
         for (what, transform) in placements() {
             if what == "translated" || what == "scaled" {

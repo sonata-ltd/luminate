@@ -175,6 +175,12 @@ fn auto_lets_a_layer_moved_by_an_ancestor_land_between_pixels() {
         "at rest the square must sit on the device grid, centroid {resting}"
     );
 
+    // The travel is declared in the next frame's build, at that frame's
+
+    // time (the harness's clock runs ahead of real time).
+
+    iced_animate::testing::declare_at(&harness.motion, Some(harness.now + FRAME));
+
     let travel: Vec<f64> = (0..14).map(|_| harness.frame(TO)).collect();
 
     assert!(
@@ -234,6 +240,12 @@ fn the_default_lets_a_travelling_layer_glide_and_still_rests_on_the_grid() {
     }
     let resting = harness.frame(FROM);
     assert!(off_grid(resting) < 0.02, "at rest, on the grid: {resting}");
+
+    // The travel is declared in the next frame's build, at that frame's
+
+    // time (the harness's clock runs ahead of real time).
+
+    iced_animate::testing::declare_at(&harness.motion, Some(harness.now + FRAME));
 
     let travel: Vec<f64> = (0..14).map(|_| harness.frame(TO)).collect();
     assert!(

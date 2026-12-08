@@ -5,11 +5,10 @@
 //! `text`, `svg`, `scrollable`, `rule`, and the kit widgets) and every
 //! other stock widget an application may put inside a Luminate element
 //! (`checkbox`, `toggler`, `slider`, `radio`, `pick_list`, `overlay::menu`,
-//! `progress_bar`, `text_editor`, `combo_box`) style itself from the tokens. Each iced widget gets a class enum
+//! `progress_bar`, `text_editor`, `combo_box`, `pane_grid`) style itself from the tokens. Each iced widget gets a class enum
 //! ([`ButtonClass`], [`InputClass`], …) naming the looks Luminate draws, plus
 //! a `Custom` variant so `.style(|theme, status| …)` closures keep working.
-//! The kit widgets keep a boxed style function as their class, as phase 7's
-//! `catalog!` macro expects.
+//! The kit widgets keep a boxed style function as their class.
 
 use std::fmt;
 
@@ -18,12 +17,12 @@ use iced::overlay::menu;
 use iced::theme::{self, Base, Mode};
 use iced::widget::{button, container, scrollable};
 use iced::widget::{
-    checkbox, combo_box, pick_list, progress_bar, radio, rule, slider, svg, text, text_editor,
-    text_input, toggler,
+    checkbox, combo_box, pane_grid, pick_list, progress_bar, radio, rule, slider, svg, text,
+    text_editor, text_input, toggler,
 };
 use iced::{Background, Border, Color, Shadow, Vector, border};
 
-use crate::descriptor::ButtonHierarchy;
+use crate::kit::ButtonHierarchy;
 use crate::theme::Theme;
 use crate::theme::palette::mix;
 use crate::widget::pick_indicator::{self, Pick};
@@ -967,6 +966,42 @@ impl menu::Catalog for Theme {
 
 impl combo_box::Catalog for Theme {}
 
+/// The pane grid's drop highlight and split lines, in the accent colour.
+fn pane_grid_style(theme: &Theme) -> pane_grid::Style {
+    let accent = theme.palette.accent;
+
+    pane_grid::Style {
+        hovered_region: pane_grid::Highlight {
+            background: Background::Color(Color { a: 0.5, ..accent }),
+            border: Border {
+                width: 2.0,
+                color: accent,
+                radius: 0.0.into(),
+            },
+        },
+        hovered_split: pane_grid::Line {
+            color: accent,
+            width: 2.0,
+        },
+        picked_split: pane_grid::Line {
+            color: accent,
+            width: 2.0,
+        },
+    }
+}
+
+impl pane_grid::Catalog for Theme {
+    type Class<'a> = pane_grid::StyleFn<'a, Self>;
+
+    fn default<'a>() -> <Self as pane_grid::Catalog>::Class<'a> {
+        Box::new(pane_grid_style)
+    }
+
+    fn style(&self, class: &<Self as pane_grid::Catalog>::Class<'_>) -> pane_grid::Style {
+        class(self)
+    }
+}
+
 impl crate::widget::progress_bar::Catalog for Theme {
     type Class<'a> = crate::widget::progress_bar::StyleFn<'a, Self>;
 
@@ -1111,6 +1146,7 @@ impl tabs::Catalog for Theme {
                 backing: tokens.backing,
                 backing_shadow: tokens.backing_shadow,
                 separator: tokens.separator,
+                focus_ring: theme.input.ring,
             }
         })
     }

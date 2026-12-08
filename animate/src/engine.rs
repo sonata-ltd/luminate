@@ -2,9 +2,9 @@
 
 use std::any::Any;
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -12,13 +12,15 @@ use arc_swap::ArcSwap;
 use iced_core::Size;
 use iced_core::time::Instant;
 
+use crate::interpolate::{Interpolate, InterpolateContext};
 use crate::key::{MotionKey, TrackKey};
+use crate::keyframes::Keyframes;
 use crate::set::MotionSet;
 use crate::slots::Slots;
 use crate::structured::{Shared, Source, Structure};
-use crate::track::{Curve, Phase, Tier, Track};
+use crate::track::{self, Curve, CurveKind, Nanos, Phase, Tier, Track};
 use crate::transform::pose::{Start, TransformEnds};
-use crate::transform::{Interpolate, TransformList, TransformPose};
+use crate::transform::{TransformList, TransformPose};
 use crate::value::{Anim, Animatable, Reading};
 
 /// How many view builds a settled, unreferenced track survives after the
@@ -55,22 +57,9 @@ impl HostId {
 /// Sentinel for "no animation has started yet".
 const NEVER: u64 = u64::MAX;
 
-/// The largest delta one frame may spend, in seconds: about four frames of a
-/// 60 Hz display.
-///
-/// A frame is charged the wall-clock time since the previous one, and that is
-/// right up to the point where there *was* no previous frame in any
-/// meaningful sense — a stall while a pipeline compiled, a window that came
-/// back from behind another one. Passing such a gap through would advance an
-/// animation to its end in a single step, which reads as a teleport rather
-/// than motion. Capping it makes the animation lose time instead of position:
-/// it resumes from where it stopped and still arrives, a little later than
-/// wall-clock would say.
-///
-/// The cap is deliberately generous. A machine genuinely running at 20 FPS is
-/// under it, and keeps animating in real time; only an actual hitch is
-/// clipped.
-pub(crate) const MAX_FRAME: f32 = 1.0 / 15.0;
+/// How many events the engine keeps for [`Motion::drain_events`]; past it,
+/// the oldest go.
+const MAX_EVENTS: usize = 1024;
 
 /// What one [`Motion::tick`] changed, and therefore what the host must
 /// invalidate.
@@ -107,8 +96,52 @@ pub enum Presence {
     Gone,
 }
 
-/// The two ends of a [`Motion::transition`]: its progress runs from `from`
-/// at 0 to `to` at 1.
+/// Where a key's animation is in its life ([`Motion::play_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlayState {
+    /// Moving (or holding its delay).
+    Running,
+    /// Held by [`Motion::pause`].
+    Paused,
+    /// At rest.
+    Finished,
+}
+
+/// Something that happened to a key's animation: what CSS reports as
+/// `transitionrun`, `transitionstart`, `transitionend`, `transitioncancel`
+/// and `animationiteration`. Collected with [`Motion::drain_events`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MotionEvent {
+    /// The key it happened to.
+    pub key: MotionKey,
+    /// What happened.
+    pub kind: EventKind,
+    /// How long the run had been moving, its delay not included (CSS
+    /// `elapsedTime`).
+    pub elapsed: Duration,
+}
+
+/// What a [`MotionEvent`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EventKind {
+    /// A run was declared (it may be holding a delay).
+    Run,
+    /// Its delay is over: it moves.
+    Start,
+    /// A repeat began another run.
+    Iteration,
+    /// It came to rest.
+    End,
+    /// It was stopped before it ended: retargeted mid-flight,
+    /// [`cancel`](Motion::cancel)led, or replaced.
+    Cancel,
+}
+
+/// The two ends of a blend driven by a progress: its progress runs from
+/// `from` at 0 to `to` at 1.
 struct Segment<T> {
     from: T,
     to: T,
@@ -116,9 +149,18 @@ struct Segment<T> {
     /// [`Track::restart_with`].
     run: u64,
     /// The value where that run comes to rest: the blend at the progress
-    /// track's own final value. An even alternating cycle returns to the
-    /// progress at which it began. What [`Anim::target`] reads.
+    /// track's own final value. What [`Anim::target`] reads.
     rest: T,
+    /// The value outside a one-shot's run where its fill does not reach
+    /// (the key's value before it).
+    base: T,
+}
+
+/// A key's keyframe animation: its list and what plays it.
+struct KeyframeRun<T> {
+    keyframes: Keyframes<T>,
+    run: u64,
+    base: T,
 }
 
 /// The components of `value`, one slot each.
@@ -165,7 +207,7 @@ thread_local! {
 /// Reports a key reused with a value of another shape or kind: a
 /// programming error, so a debug assertion and an error in the log. In
 /// release the caller then degrades as documented on [`Motion`]: the key is
-/// given a fresh track of the new shape (and [`Motion::get`] finds nothing).
+/// given a fresh track of the new shape.
 fn report_reuse(key: MotionKey, mismatch: Mismatch) {
     let message = match mismatch {
         Mismatch::Shape => "was reused with a different `Animatable` type",
@@ -191,27 +233,51 @@ fn remove_segment(
     }
 }
 
+/// What a blend's progress needs to shorten a reversal (CSS Transitions
+/// §3): the reversing-adjusted start value, the shortening factor in force,
+/// and the curve as declared (the one in force may be shortened).
+struct Reversal<V> {
+    start: Option<V>,
+    factor: f64,
+    curve: Curve,
+}
+
 /// Per-key state shared by all handles, so retargets reach earlier handles.
 enum SegmentState {
-    Ends(Arc<dyn Any + Send + Sync>),
+    Ends {
+        ends: Arc<dyn Any + Send + Sync>,
+        reversal: Box<dyn Any + Send + Sync>,
+    },
     Structured(Arc<dyn Source>),
 }
 
 impl SegmentState {
     fn erased(&self) -> Arc<dyn Any + Send + Sync> {
         match self {
-            Self::Ends(ends) => Arc::clone(ends),
+            Self::Ends { ends, .. } => Arc::clone(ends),
             Self::Structured(group) => group.clone(),
         }
     }
 }
 
-struct TickClock {
+/// The engine's clock.
+///
+/// Engine time advances by the real time between frames, however long (as a
+/// CSS document timeline does), and stands still across idle stretches, when no frames
+/// are drawn. A declaration is stamped with the engine time of the instant
+/// it is made, so the first frame of a run is charged from its declaration:
+/// while frames flow, the time since the last frame; after an idle stretch,
+/// the first frame's own time since the first declaration.
+struct Clock {
+    /// The last frame's instant.
     last: Option<Instant>,
-    /// Uncapped elapsed wall-clock time since the engine's first tick:
-    /// advances by the true `now.saturating_duration_since(previous)` on
-    /// every tick with `now > previous`, never clipped by [`MAX_FRAME`].
-    wall_clock: Duration,
+    /// Whether the last frame left anything moving: the next frame follows
+    /// on from it.
+    moving: bool,
+    /// The first declaration since the engine went idle.
+    woke: Option<Instant>,
+    /// Tests: the instant declarations are stamped with, instead of now.
+    declared_at: Option<Instant>,
 }
 
 struct Engine {
@@ -220,19 +286,13 @@ struct Engine {
     /// Monotonic id for newly created structured groups so leaves from a
     /// replaced group can never collide with its replacement's ordinals.
     next_group: AtomicU64,
-    /// Counts `view()` builds. This is the garbage collector's clock. See
-    /// [`GC_IDLE_BUILDS`].
-    build: AtomicU64,
-    tick_clock: Mutex<TickClock>,
-    /// The engine's own time, in nanoseconds: the sum of the frame times it
-    /// has advanced its tracks by (each capped as they are). What a
-    /// discrete change's switch instant is compared with (R4.8).
-    clock: Arc<AtomicU64>,
+    /// The build counter and the active set every track shares.
+    cx: track::Context,
+    clock: Mutex<Clock>,
+    /// Engine time, in nanoseconds, as of the last frame. What a structured
+    /// value's pending discrete switch is compared with.
+    time: Arc<AtomicU64>,
     ticked: AtomicBool,
-    /// Whether the previous tick left anything moving. Frames are produced on
-    /// demand, so this is what separates "the last frame was one frame ago"
-    /// from "there were no frames at all until now". See [`MAX_FRAME`].
-    was_moving: AtomicBool,
     /// The build during which the first animation started, or [`NEVER`].
     first_start_build: AtomicU64,
     warned_never_ticked: AtomicBool,
@@ -242,15 +302,17 @@ struct Engine {
     last_host: AtomicU64,
     last_host_build: AtomicU64,
     warned_two_hosts: AtomicBool,
+    events: Mutex<VecDeque<MotionEvent>>,
+    warned_events: AtomicBool,
 }
 
-impl Engine {
-    fn wall_clock(&self) -> Duration {
-        self.tick_clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .wall_clock
-    }
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `duration` in nanoseconds, saturated.
+fn nanos(duration: Duration) -> Nanos {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// A handle onto the animation engine.
@@ -271,7 +333,16 @@ impl Engine {
 /// mismatch takes the one path: the key is given a fresh track, as if it
 /// had never been seen. A handle on the old track keeps reading it as it
 /// was, in its own meaning — that track is never ticked or retargeted
-/// again — and [`get`](Self::get) of the other type finds nothing.
+/// again. A *lookup* of another type ([`get`](Self::get)) is not an error:
+/// it finds nothing.
+///
+/// # Time
+///
+/// The engine runs on one clock: every animation, discrete switch and
+/// keyframe list advances by the time between frames, and a run starts at
+/// the instant it was declared. Eases and springs are both functions of the
+/// time since their run began, so [`pause`](Self::pause) and
+/// [`seek`](Self::seek) work on either.
 #[derive(Clone)]
 pub struct Motion(Arc<Engine>);
 
@@ -282,7 +353,7 @@ impl std::fmt::Debug for Motion {
             Ok(tracks) => out.field("tracks", &tracks.len()),
             Err(_) => out.field("tracks", &"<locked>"),
         };
-        out.field("build", &self.0.build.load(Ordering::Relaxed))
+        out.field("build", &self.0.cx.build.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -301,21 +372,56 @@ impl Motion {
             tracks: Mutex::new(HashMap::new()),
             segments: Mutex::new(HashMap::new()),
             next_group: AtomicU64::new(1),
-            build: AtomicU64::new(0),
-            tick_clock: Mutex::new(TickClock {
+            cx: track::Context {
+                build: Arc::new(AtomicU64::new(0)),
+                active: Arc::default(),
+            },
+            clock: Mutex::new(Clock {
                 last: None,
-                wall_clock: Duration::ZERO,
+                moving: false,
+                woke: None,
+                declared_at: None,
             }),
-            clock: Arc::new(AtomicU64::new(0)),
+            time: Arc::new(AtomicU64::new(0)),
             ticked: AtomicBool::new(false),
-            was_moving: AtomicBool::new(false),
             first_start_build: AtomicU64::new(NEVER),
             warned_never_ticked: AtomicBool::new(false),
             last_gc_build: AtomicU64::new(0),
             last_host: AtomicU64::new(0),
             last_host_build: AtomicU64::new(0),
             warned_two_hosts: AtomicBool::new(false),
+            events: Mutex::new(VecDeque::new()),
+            warned_events: AtomicBool::new(false),
         }))
+    }
+
+    fn build(&self) -> u64 {
+        self.0.cx.build.load(Ordering::Relaxed)
+    }
+
+    /// The engine time of a declaration made now: see [`Clock`].
+    pub(crate) fn now(&self) -> Nanos {
+        let mut clock = locked(&self.0.clock);
+        let at = clock.declared_at.unwrap_or_else(Instant::now);
+        let time = self.0.time.load(Ordering::Relaxed);
+        match clock.last {
+            Some(last) if clock.moving => {
+                time.saturating_add(nanos(at.saturating_duration_since(last)))
+            }
+            _ => {
+                if clock.woke.is_none() {
+                    clock.woke = Some(at);
+                }
+                time
+            }
+        }
+    }
+
+    /// Tests: stamps declarations with `at` instead of the instant they are
+    /// made (`None` to go back), so that a synthetic clock is deterministic.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn declare_at(&self, at: Option<Instant>) {
+        locked(&self.0.clock).declared_at = at;
     }
 
     /// Remembers the build in which the first animation started, so a missing
@@ -334,10 +440,9 @@ impl Motion {
             return;
         }
 
-        let build = self.0.build.load(Ordering::Relaxed);
         let _ = self.0.first_start_build.compare_exchange(
             NEVER,
-            build,
+            self.build(),
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
@@ -352,9 +457,7 @@ impl Motion {
         }
 
         let first = self.0.first_start_build.load(Ordering::Relaxed);
-        let build = self.0.build.load(Ordering::Relaxed);
-
-        first != NEVER && build.saturating_sub(first) > 2
+        first != NEVER && self.build().saturating_sub(first) > 2
     }
 
     /// Whether two distinct hosts have ever ticked this engine in one build.
@@ -364,7 +467,7 @@ impl Motion {
     }
 
     fn note_host(&self, host: HostId) {
-        let build = self.0.build.load(Ordering::Relaxed);
+        let build = self.build();
         let previous = self.0.last_host.swap(host.0, Ordering::Relaxed);
         let previous_build = self.0.last_host_build.swap(build, Ordering::Relaxed);
 
@@ -380,17 +483,54 @@ impl Motion {
         }
     }
 
+    /// Queues an event for [`drain_events`](Self::drain_events).
+    fn emit(&self, key: MotionKey, kind: EventKind, elapsed: f64) {
+        let mut events = locked(&self.0.events);
+        if events.len() == MAX_EVENTS {
+            let _ = events.pop_front();
+            if !self.0.warned_events.swap(true, Ordering::Relaxed) {
+                log::debug!(
+                    "the motion event queue is full and drops its oldest events; call \
+                     `Motion::drain_events` every frame, or ignore this if events are unused"
+                );
+            }
+        }
+        events.push_back(MotionEvent {
+            key,
+            kind,
+            elapsed: Duration::from_secs_f64(elapsed.max(0.0)),
+        });
+    }
+
+    /// Reports a declaration on a public track: the end of a run it
+    /// interrupted, and the run it started.
+    fn declared(&self, key: MotionKey, was_moving: bool, track: &Track) {
+        if was_moving {
+            self.emit(key, EventKind::Cancel, 0.0);
+        }
+        if track.is_moving() {
+            self.emit(key, EventKind::Run, 0.0);
+            self.note_started();
+        }
+    }
+
+    /// The events since the last call, oldest first: what CSS reports as
+    /// transition and animation events. Events are kept for public keys;
+    /// a structured value ([`Target`]) reports [`EventKind::Run`],
+    /// [`EventKind::Cancel`] and [`EventKind::End`] for its key as a whole.
+    ///
+    /// The engine keeps at most the last 1024 undrained events.
+    #[must_use]
+    pub fn drain_events(&self) -> Vec<MotionEvent> {
+        locked(&self.0.events).drain(..).collect()
+    }
+
     /// Looks up the plain track at `key`, creating it at `initial` if
     /// absent.
     ///
     /// Returns the track and whether this call created it.
     fn track_for(&self, key: MotionKey, curve: &Curve, initial: &[f32]) -> (Arc<Track>, bool) {
-        let mut tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
+        let mut tracks = locked(&self.0.tracks);
         self.track_in(&mut tracks, None, key, curve, initial, None)
     }
 
@@ -416,21 +556,12 @@ impl Motion {
         if let Some(track) = tracks.get(&TrackKey::Public(key)) {
             match reuse_mismatch(track, initial.len(), ends) {
                 None => return (Arc::clone(track), false),
-                // Never handed a track of another shape: its state is sized
-                // by its components, and feeding it this declaration would
-                // index past them. The old track stays with any handle that
-                // holds it, consistent with itself.
                 Some(mismatch) => {
                     report_reuse(key, mismatch);
                     if let Some(segments) = segments {
                         remove_segment(tracks, segments, key);
                     } else {
-                        let mut segments = self
-                            .0
-                            .segments
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        remove_segment(tracks, &mut segments, key);
+                        remove_segment(tracks, &mut locked(&self.0.segments), key);
                     }
                 }
             }
@@ -440,11 +571,10 @@ impl Motion {
             curve,
             initial,
             ends,
-            self.0.build.load(Ordering::Relaxed),
+            TrackKey::Public(key),
+            &self.0.cx,
         ));
-
         let _ = tracks.insert(TrackKey::Public(key), Arc::clone(&track));
-
         (track, true)
     }
 
@@ -455,6 +585,13 @@ impl Motion {
     /// Idempotent: safe to call from `view()` on every rebuild. A track seen
     /// for the first time starts *at* `target` rather than animating in from
     /// nowhere. Use [`enter`] for that.
+    ///
+    /// Retargeting mid-flight behaves like a CSS transition: a spring keeps
+    /// its velocity; an ease starts a new run from the value now, and one
+    /// that goes back to where the run in progress started takes only as
+    /// long as the way already gone (CSS's reversing shortening). An
+    /// [`INSTANT`](Curve::INSTANT) curve lands at once (see
+    /// [`set`](Self::set)).
     ///
     /// Re-declaring a key with `to` cancels a pending exit ([`retire`]) and
     /// ends an entrance ([`enter`]) for the purposes of [`presence`].
@@ -467,13 +604,12 @@ impl Motion {
     /// [`retire`]: Self::retire
     /// [`presence`]: Self::presence
     ///
-    /// A structured value — a
-    /// [`LengthPercentage`](crate::values::LengthPercentage), a
-    /// [`TransformOrigin`](crate::transform::TransformOrigin), a
-    /// [`TransformList`](crate::transform::TransformList), a
-    /// [`Gradient`](crate::gradient::Gradient), a
-    /// [`FilterList`](crate::filter::FilterList) — animates through the same
-    /// method under any curve: see [`Target`].
+    /// Every [`Target`] animates through this method under any curve, but
+    /// in one of two ways (see [`Target`]): plain values and structured
+    /// values leaf by leaf, each leaf keeping its velocity across a
+    /// retarget; a [`TransformList`](crate::transform::TransformList)
+    /// through one progress that blends its two ends, which starts over on
+    /// a retarget.
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
     pub fn to<T: Target>(
         &self,
@@ -503,6 +639,14 @@ impl Motion {
         target.animate(self, key, curve.borrow(), options)
     }
 
+    /// Jumps `key` to `value` at once, stopping any motion: a declaration
+    /// under [`Curve::INSTANT`] (CSS `transition: none`). The next
+    /// declaration animates from `value`.
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn set<T: Target>(&self, key: MotionKey, value: T) -> Anim<T::Output> {
+        self.to(key, Curve::INSTANT, value)
+    }
+
     /// [`to`](Self::to) for a value whose components are plain numbers.
     pub(crate) fn to_slots<T: Animatable>(
         &self,
@@ -514,17 +658,17 @@ impl Motion {
         let (track, _) = self.track_for(key, curve, &goal);
 
         track.touch();
-        track.retarget(curve, &goal);
         track.set_phase(Phase::Present);
-
-        if !track.is_settled() {
-            self.note_started();
+        if !track.is_declared(curve, &goal) {
+            let was_moving = track.is_moving();
+            track.retarget(curve, &goal, self.now());
+            self.declared(key, was_moving, &track);
         }
 
         Anim::live(track)
     }
 
-    /// Animates a structured value toward `target` leaf by leaf (R4): see
+    /// Animates a structured value toward `target` leaf by leaf: see
     /// [`crate::structured`]. Idempotent like [`to`](Self::to).
     pub(crate) fn structured<T: Structure>(
         &self,
@@ -532,16 +676,8 @@ impl Motion {
         curve: &Curve,
         target: T,
     ) -> (Anim<T::Output>, Arc<Shared<T>>) {
-        let mut tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut segments = self
-            .0
-            .segments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
         let (anchor, created) = self.track_in(
             &mut tracks,
             Some(&mut segments),
@@ -554,10 +690,13 @@ impl Motion {
             .then(|| segments.get(&key))
             .flatten()
             .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
-        let build = self.0.build.load(Ordering::Relaxed);
-        let shared = if let Some(shared) = existing {
-            shared.update(curve, target, build, &mut tracks);
-            Arc::clone(&shared)
+        let (shared, changed) = if let Some(shared) = existing {
+            let was_moving = !crate::structured::settled(&*shared);
+            let changed = shared.update(curve, target, self.now(), &self.0.cx, &mut tracks);
+            if changed && was_moving {
+                self.emit(key, EventKind::Cancel, 0.0);
+            }
+            (Arc::clone(&shared), changed)
         } else {
             let group = self.0.next_group.fetch_add(1, Ordering::Relaxed);
             let shared = Shared::create(
@@ -565,20 +704,22 @@ impl Motion {
                 group,
                 curve,
                 target,
-                build,
                 Arc::clone(&anchor),
-                Arc::clone(&self.0.clock),
+                Arc::clone(&self.0.time),
+                self.now(),
+                &self.0.cx,
                 &mut tracks,
             );
             let _ = segments.insert(key, SegmentState::Structured(shared.clone()));
-            shared
+            (shared, false)
         };
         drop(segments);
         drop(tracks);
 
         anchor.touch();
         crate::structured::touch(&*shared);
-        if !crate::structured::settled(&*shared) {
+        if changed && !crate::structured::settled(&*shared) {
+            self.emit(key, EventKind::Run, 0.0);
             self.note_started();
         }
         let read = Arc::clone(&shared);
@@ -610,7 +751,10 @@ impl Motion {
     ///
     /// This is the one-shot form, the equivalent of a web
     /// `animate(el, { opacity: [0, 1] })`. Combine with [`Curve::delayed`] to
-    /// stagger a sequence.
+    /// stagger a sequence, and [`Curve::fill`] for what it shows outside its
+    /// run. Any [`Playable`] value works: a plain value runs on its own
+    /// track; any other value ([`Interpolate`]) blends its two ends by a
+    /// progress.
     ///
     /// Unlike [`to`] it is **not** idempotent: every call restarts the
     /// sequence. Call it in response to the event that should trigger it,
@@ -620,21 +764,32 @@ impl Motion {
     ///
     /// [`to`]: Self::to
     /// [`get`]: Self::get
-    pub fn play<T: Animatable>(
+    pub fn play<T: Playable>(
         &self,
         key: MotionKey,
         curve: impl Borrow<Curve>,
         from: T,
         to: T,
+    ) -> Anim<T::Output> {
+        T::play(self, key, curve.borrow(), from, to)
+    }
+
+    /// [`play`](Self::play) for a plain value.
+    pub(crate) fn play_slots<T: Animatable>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: T,
+        to: T,
     ) -> Anim<T> {
-        let curve = curve.borrow();
         let (start, goal) = (slots_of(from), slots_of(to));
         let (track, _) = self.track_for(key, curve, &start);
 
         track.touch();
-        track.restart(curve, &start, &goal);
+        let was_moving = track.is_moving();
+        track.restart(curve, &start, &goal, self.now());
         track.set_phase(Phase::Present);
-        self.note_started();
+        self.declared(key, was_moving, &track);
 
         Anim::live(track)
     }
@@ -655,9 +810,11 @@ impl Motion {
     /// value is now, so an interrupted transition carries on from its
     /// current pose rather than jumping; the progress restarts at 0 under
     /// `curve`, without the velocity of the previous run (two blends have
-    /// no common velocity to keep). The same `target` and `curve` again
-    /// change nothing. Changing only the curve keeps the blend's two ends
-    /// and retargets its progress from the current position.
+    /// no common velocity to keep). Going back to where a running eased
+    /// transition started shortens the new one as CSS does. The same
+    /// `target` and `curve` again change nothing. Changing only the curve
+    /// keeps the blend's two ends and retargets its progress from the
+    /// current position.
     ///
     /// Every handle on the key reads the same two ends, held behind a
     /// lock-free [`ArcSwap`]: a handle obtained before a retarget — kept in
@@ -665,10 +822,7 @@ impl Motion {
     /// from its first frame, never the old ends with the new progress. The
     /// ends are tagged with the run of the progress they belong to, so this
     /// holds even for a read on another thread racing the retarget, and two
-    /// threads declaring a new key at once share one pair of ends. A read is
-    /// a few atomic loads and the blend itself, which for a
-    /// [`TransformList`](crate::transform::TransformList) allocates the
-    /// blended list; keep the list short.
+    /// threads declaring a new key at once share one pair of ends.
     ///
     /// Reusing a key of another transition type (or of a
     /// [`TransformList`](crate::transform::TransformList)), or a key of a
@@ -690,27 +844,33 @@ impl Motion {
         target: T,
     ) -> Anim<T> {
         let curve = curve.borrow();
-        let (fresh, compare) = (target.clone(), target.clone());
+        let cx = InterpolateContext::DEFAULT;
+        let fresh = target.clone();
         let (track, segment) = self.ended_track(
             key,
             curve,
+            target.clone(),
             |run| Segment {
                 from: fresh.clone(),
                 rest: fresh.clone(),
+                base: fresh.clone(),
                 to: fresh,
                 run,
             },
-            move |ends: &Segment<T>| ends.to != compare,
+            |ends: &Segment<T>, target: &T| ends.to == *target,
+            |ends: &Segment<T>| ends.to.clone(),
             |ends, rest| Segment {
                 from: ends.from.clone(),
                 to: ends.to.clone(),
                 run: ends.run,
-                rest: ends.from.interpolate(&ends.to, rest),
+                rest: ends.from.interpolate(&ends.to, rest, &cx),
+                base: ends.base.clone(),
             },
             |ends, progress, run, end| {
-                let from = ends.from.interpolate(&ends.to, progress);
-                let rest = from.interpolate(&target, end);
+                let from = ends.from.interpolate(&ends.to, progress, &cx);
+                let rest = from.interpolate(&target, end, &cx);
                 Segment {
+                    base: from.clone(),
                     from,
                     to: target,
                     run,
@@ -718,7 +878,15 @@ impl Motion {
                 }
             },
         );
+        Self::read_segment(track, segment)
+    }
 
+    /// A handle reading a blend's segment through its progress track.
+    fn read_segment<T: Interpolate>(
+        track: Arc<Track>,
+        segment: Arc<ArcSwap<Segment<T>>>,
+    ) -> Anim<T> {
+        let cx = InterpolateContext::DEFAULT;
         Anim::derived(track, move |track, reading| match reading {
             // Stored with the ends, so it is always the rest of the run
             // they belong to.
@@ -730,13 +898,194 @@ impl Motion {
                 // first progress this read just missed, which is 0, where
                 // the blend is exactly their `from`.
                 let run = track.run();
+                let outside = track.is_outside();
                 let progress = track.value()[0];
                 let ends = segment.load();
                 if ends.run > run {
                     ends.from.clone()
+                } else if outside {
+                    ends.base.clone()
                 } else {
-                    ends.from.interpolate(&ends.to, progress)
+                    ends.from.interpolate(&ends.to, progress, &cx)
                 }
+            }
+        })
+    }
+
+    /// [`play`](Self::play) for a value that blends by a progress.
+    pub(crate) fn play_blend<T: Interpolate + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: T,
+        to: T,
+    ) -> Anim<T> {
+        let cx = InterpolateContext::DEFAULT;
+        let (track, segment) = self.blend_track::<T>(key, curve, &from);
+        let base = Self::read_segment(Arc::clone(&track), Arc::clone(&segment)).get();
+        let was_moving = track.is_moving();
+        track.touch();
+        track.restart_with(curve, &[0.0], &[1.0], self.now(), |_, run, rest| {
+            segment.store(Arc::new(Segment {
+                rest: from.interpolate(&to, rest[0], &cx),
+                from,
+                to,
+                run,
+                base,
+            }));
+        });
+        track.set_phase(Phase::Present);
+        self.declared(key, was_moving, &track);
+        Self::read_segment(track, segment)
+    }
+
+    /// The progress track and segment of a blend key, made at `initial` if
+    /// absent.
+    fn blend_track<T: Interpolate + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        initial: &T,
+    ) -> (Arc<Track>, Arc<ArcSwap<Segment<T>>>) {
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (track, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            curve,
+            &[1.0],
+            Some(std::any::TypeId::of::<Segment<T>>()),
+        );
+        drop(tracks);
+        let existing = (!created)
+            .then(|| segments.get(&key))
+            .flatten()
+            .and_then(|state| state.erased().downcast::<ArcSwap<Segment<T>>>().ok());
+        let segment = existing.unwrap_or_else(|| {
+            let segment = Arc::new(ArcSwap::from_pointee(Segment {
+                from: initial.clone(),
+                to: initial.clone(),
+                rest: initial.clone(),
+                base: initial.clone(),
+                run: track.run(),
+            }));
+            let _ = segments.insert(
+                key,
+                SegmentState::Ends {
+                    ends: segment.clone(),
+                    reversal: Box::new(Reversal::<T> {
+                        start: Some(initial.clone()),
+                        factor: 1.0,
+                        curve: curve.clone(),
+                    }),
+                },
+            );
+            segment
+        });
+        (track, segment)
+    }
+
+    /// Plays `keyframes` on `key` under `curve` (its duration, delay,
+    /// repeat and fill; its timing function eases the whole list, CSS's
+    /// `linear` leaving each keyframe's own): the foundation of CSS
+    /// animations.
+    ///
+    /// Idempotent: the same list and curve again change nothing; another
+    /// list or curve starts over, as a changed `animation` does in CSS.
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn animate<T: Interpolate + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        keyframes: Keyframes<T>,
+    ) -> Anim<T> {
+        let curve = curve.borrow();
+        let cx = InterpolateContext::DEFAULT;
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (track, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            curve,
+            &[0.0],
+            Some(std::any::TypeId::of::<KeyframeRun<T>>()),
+        );
+        drop(tracks);
+        let existing =
+            (!created)
+                .then(|| segments.get(&key))
+                .flatten()
+                .and_then(|state| match state {
+                    SegmentState::Ends { ends, reversal } => Some((
+                        Arc::clone(ends)
+                            .downcast::<ArcSwap<KeyframeRun<T>>>()
+                            .ok()?,
+                        reversal.downcast_ref::<Reversal<()>>()?.curve.clone(),
+                    )),
+                    SegmentState::Structured(_) => None,
+                });
+        let base = keyframes.at(0.0);
+        let segment = match existing {
+            Some((segment, declared))
+                if declared == *curve && segment.load().keyframes == keyframes =>
+            {
+                drop(segments);
+                segment
+            }
+            existing => {
+                let segment = existing.map_or_else(
+                    || {
+                        Arc::new(ArcSwap::from_pointee(KeyframeRun {
+                            keyframes: keyframes.clone(),
+                            run: 0,
+                            base: base.clone(),
+                        }))
+                    },
+                    |(segment, _)| segment,
+                );
+                let _ = segments.insert(
+                    key,
+                    SegmentState::Ends {
+                        ends: segment.clone(),
+                        reversal: Box::new(Reversal::<()> {
+                            start: None,
+                            factor: 1.0,
+                            curve: curve.clone(),
+                        }),
+                    },
+                );
+                drop(segments);
+                let was_moving = track.is_moving();
+                track.restart_with(curve, &[0.0], &[1.0], self.now(), |_, run, _| {
+                    segment.store(Arc::new(KeyframeRun {
+                        keyframes,
+                        run,
+                        base,
+                    }));
+                });
+                self.declared(key, was_moving, &track);
+                segment
+            }
+        };
+        track.touch();
+        track.set_phase(Phase::Present);
+        Anim::derived(track, move |track, reading| {
+            let run = track.run();
+            let outside = track.is_outside();
+            let mut progress = [0.0];
+            match reading {
+                Reading::Value => track.value_into(&mut progress),
+                Reading::Target => track.target_into(&mut progress),
+            }
+            let state = segment.load();
+            if state.run > run {
+                state.keyframes.sample(0.0, false, &cx)
+            } else if outside && reading == Reading::Value {
+                state.base.clone()
+            } else {
+                state.keyframes.sample(progress[0], false, &cx)
             }
         })
     }
@@ -751,17 +1100,19 @@ impl Motion {
         target: TransformList,
         reference: Option<Size>,
     ) -> Anim<TransformPose> {
-        let (fresh, compare) = (target.clone(), target.clone());
+        let fresh = target.clone();
         let (track, ends) = self.ended_track(
             key,
             curve,
+            target.clone(),
             |run| TransformEnds {
                 from: Start::Resolved(fresh.clone()),
                 to: fresh,
                 run,
                 rest: 1.0,
             },
-            move |ends: &TransformEnds| ends.to != compare,
+            |ends: &TransformEnds, target: &TransformList| ends.to == *target,
+            |ends: &TransformEnds| ends.to.clone(),
             |ends, rest| TransformEnds {
                 rest,
                 ..ends.clone()
@@ -793,19 +1144,24 @@ impl Motion {
     /// kept together: what [`transition`](Self::transition) and
     /// [`TransformList`] targets are made of.
     ///
-    /// A new key gets `fresh(run)`. An existing one whose ends are
-    /// `changed` restarts its progress at 0 under `curve`, and the ends
-    /// `restart(old, progress, run, rest)` makes go out under the progress
-    /// track's lock, tagged with the run that starts from them, so a reader
-    /// never pairs them with the old run's progress; `rest` is the progress
-    /// that run comes to rest at. A curve-only change keeps the blend and
-    /// run tag, publishing its new resting progress through `with_rest`.
-    fn ended_track<S: Send + Sync + 'static>(
+    /// A new key gets `fresh(run)`. An existing one whose declared target
+    /// (`target_of` its ends) is not `target` restarts its progress at 0
+    /// under `curve`, and the ends `restart(old, progress, run, rest)` makes
+    /// go out under the progress track's lock, tagged with the run that
+    /// starts from them, so a reader never pairs them with the old run's
+    /// progress; `rest` is the progress that run comes to rest at. Going
+    /// back to where a running eased run started shortens the new run (CSS
+    /// Transitions §3). A curve-only change keeps the blend and run tag,
+    /// publishing its new resting progress through `with_rest`.
+    #[allow(clippy::too_many_arguments)]
+    fn ended_track<S: Send + Sync + 'static, V: PartialEq + Clone + Send + Sync + 'static>(
         &self,
         key: MotionKey,
         curve: &Curve,
+        target: V,
         fresh: impl FnOnce(u64) -> S,
-        changed: impl FnOnce(&S) -> bool,
+        is_target: impl Fn(&S, &V) -> bool,
+        target_of: impl Fn(&S) -> V,
         with_rest: impl FnOnce(&S, f32) -> S,
         restart: impl FnOnce(&S, f32, u64, f32) -> S,
     ) -> (Arc<Track>, Arc<ArcSwap<S>>) {
@@ -816,16 +1172,8 @@ impl Motion {
         // cannot each install ends of their own and leave one handle on
         // ends nothing updates. Retargets stay under the ends' lock, one at
         // a time.
-        let mut tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut segments = self
-            .0
-            .segments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
         let (track, created) = self.track_in(
             &mut tracks,
             Some(&mut segments),
@@ -836,36 +1184,88 @@ impl Motion {
         );
         drop(tracks);
 
-        let existing = (!created)
-            .then(|| segments.get(&key))
-            .flatten()
-            .map(|state| state.erased().downcast::<ArcSwap<S>>());
+        let existing = if created {
+            None
+        } else {
+            match segments.get_mut(&key) {
+                Some(SegmentState::Ends { ends, reversal }) => Some((
+                    Arc::clone(ends).downcast::<ArcSwap<S>>(),
+                    reversal.downcast_mut::<Reversal<V>>(),
+                )),
+                _ => None,
+            }
+        };
 
         let segment = match existing {
             // `track_in` hands back an existing track only when its ends are
             // of this type: every other case was given a fresh track, and
             // fresh ends below.
-            Some(Err(_)) => {
+            Some((Err(_), _) | (_, None)) => {
                 unreachable!("{key:?}: a kept progress track with ends of another type")
             }
-            Some(Ok(segment)) => {
+            Some((Ok(segment), Some(reversal))) => {
                 let ends = segment.load_full();
-                if changed(&ends) {
-                    track.restart_with(curve, &[0.0], &declared, |progress, run, end| {
-                        segment.store(Arc::new(restart(&ends, progress[0], run, end[0])));
-                    });
-                } else {
+                if !is_target(&ends, &target) {
+                    let old = target_of(&ends);
+                    let running = track.is_moving();
+                    let eased_once = |curve: &Curve| {
+                        matches!(curve.kind(), CurveKind::Ease { .. })
+                            && curve.repetition().is_once()
+                    };
+                    let reversing = running
+                        && eased_once(curve)
+                        && eased_once(&reversal.curve)
+                        && reversal.start.as_ref() == Some(&target);
+                    let mut run_curve = curve.clone();
+                    if reversing {
+                        let eased = f64::from(track.value()[0]);
+                        let previous = reversal.factor;
+                        let factor = (eased * previous + 1.0 - previous).abs().clamp(0.0, 1.0);
+                        run_curve = run_curve.shortened(factor);
+                        reversal.factor = factor;
+                        reversal.start = Some(old);
+                    } else {
+                        reversal.factor = 1.0;
+                        reversal.start = (!running).then_some(old);
+                    }
+                    reversal.curve = curve.clone();
+                    let was_moving = track.is_moving();
+                    track.restart_with(
+                        &run_curve,
+                        &[0.0],
+                        &declared,
+                        self.now(),
+                        |progress, run, end| {
+                            segment.store(Arc::new(restart(&ends, progress[0], run, end[0])));
+                        },
+                    );
+                    self.declared(key, was_moving, &track);
+                } else if reversal.curve != *curve {
                     // A changed curve keeps the blend and starts its cycle
                     // at the current progress. Only its resting pose changes.
-                    track.retarget_with(curve, &declared, |rest| {
+                    reversal.curve = curve.clone();
+                    reversal.factor = 1.0;
+                    let was_moving = track.is_moving();
+                    track.retarget_with(curve, &declared, self.now(), |rest| {
                         segment.store(Arc::new(with_rest(&ends, rest[0])));
                     });
+                    self.declared(key, was_moving, &track);
                 }
                 segment
             }
             None => {
                 let segment = Arc::new(ArcSwap::from_pointee(fresh(track.run())));
-                let _ = segments.insert(key, SegmentState::Ends(segment.clone()));
+                let _ = segments.insert(
+                    key,
+                    SegmentState::Ends {
+                        ends: segment.clone(),
+                        reversal: Box::new(Reversal::<V> {
+                            start: Some(target),
+                            factor: 1.0,
+                            curve: curve.clone(),
+                        }),
+                    },
+                );
                 segment
             }
         };
@@ -873,9 +1273,6 @@ impl Motion {
 
         track.touch();
         track.set_phase(Phase::Present);
-        if !track.is_settled() {
-            self.note_started();
-        }
         (track, segment)
     }
 
@@ -885,16 +1282,33 @@ impl Motion {
     /// This is how a newly appended list item slides and fades into place
     /// without the application tracking which items are new.
     ///
+    /// "First seen" means first seen since the engine last collected the
+    /// key: a key whose track settled, that no handle holds, and that no
+    /// build declared for a few builds (`GC_IDLE_BUILDS`) is forgotten, and
+    /// enters again when it comes back. A row of a virtual list scrolled out
+    /// of view and back after that replays its entrance; keep a handle (or
+    /// declare the key with [`to`] while it is out of view) to prevent it.
+    ///
     /// [`to`]: Self::to
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn enter<T: Animatable>(
+    pub fn enter<T: Playable>(
         &self,
         key: MotionKey,
         curve: impl Borrow<Curve>,
         from: T,
         to: T,
+    ) -> Anim<T::Output> {
+        T::enter(self, key, curve.borrow(), from, to)
+    }
+
+    /// [`enter`](Self::enter) for a plain value.
+    pub(crate) fn enter_slots<T: Animatable>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: T,
+        to: T,
     ) -> Anim<T> {
-        let curve = curve.borrow();
         let ignored_repeat = !curve.repetition().is_once();
         let curve = curve.clone().once();
         let (start, goal) = (slots_of(from), slots_of(to));
@@ -905,23 +1319,50 @@ impl Motion {
         }
 
         track.touch();
-
+        let was_moving = track.is_moving();
         if created {
             track.set_phase(Phase::Entering);
-            track.restart(&curve, &start, &goal);
+            track.restart(&curve, &start, &goal, self.now());
+            self.declared(key, false, &track);
         } else {
-            track.retarget(&curve, &goal);
+            if !track.is_declared(&curve, &goal) {
+                track.retarget(&curve, &goal, self.now());
+                self.declared(key, was_moving, &track);
+            }
             // A rebuild mid-entrance keeps `Entering`; only an exit is cancelled.
             if track.phase() == Phase::Exiting {
                 track.set_phase(Phase::Present);
             }
         }
 
-        if !track.is_settled() {
-            self.note_started();
-        }
-
         Anim::live(track)
+    }
+
+    /// [`enter`](Self::enter) for a value that blends by a progress.
+    pub(crate) fn enter_blend<T: Interpolate + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: T,
+        to: T,
+    ) -> Anim<T> {
+        let known = locked(&self.0.tracks).contains_key(&TrackKey::Public(key));
+        if known {
+            let anim = self.transition(key, curve.clone().once(), to);
+            let track = self.public(key);
+            if let Some(track) = track
+                && track.phase() == Phase::Exiting
+            {
+                track.set_phase(Phase::Present);
+            }
+            anim
+        } else {
+            let anim = self.play_blend(key, &curve.clone().once(), from, to);
+            if let Some(track) = self.public(key) {
+                track.set_phase(Phase::Entering);
+            }
+            anim
+        }
     }
 
     /// Marks `key` as leaving and animates it toward `to`.
@@ -936,13 +1377,22 @@ impl Motion {
     ///
     /// [`presence`]: Self::presence
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
-    pub fn retire<T: Animatable>(
+    pub fn retire<T: Playable>(
         &self,
         key: MotionKey,
         curve: impl Borrow<Curve>,
         to: T,
+    ) -> Anim<T::Output> {
+        T::retire(self, key, curve.borrow(), to)
+    }
+
+    /// [`retire`](Self::retire) for a plain value.
+    pub(crate) fn retire_slots<T: Animatable>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        to: T,
     ) -> Anim<T> {
-        let curve = curve.borrow();
         let ignored_repeat = !curve.repetition().is_once();
         let curve = curve.clone().once();
         let goal = slots_of(to);
@@ -954,23 +1404,42 @@ impl Motion {
 
         track.touch();
         track.set_phase(Phase::Exiting);
-        track.retarget(&curve, &goal);
-
-        // An unseen key rests at `to` already; that is not a missing host.
-        if !track.is_settled() {
-            self.note_started();
+        if !track.is_declared(&curve, &goal) {
+            let was_moving = track.is_moving();
+            track.retarget(&curve, &goal, self.now());
+            self.declared(key, was_moving, &track);
         }
 
         Anim::live(track)
     }
 
-    /// Looks a track up without retargeting it.
+    /// [`retire`](Self::retire) for a value that blends by a progress.
+    pub(crate) fn retire_blend<T: Interpolate + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        to: T,
+    ) -> Anim<T> {
+        let anim = self.transition(key, curve.clone().once(), to);
+        if let Some(track) = self.public(key) {
+            track.set_phase(Phase::Exiting);
+        }
+        anim
+    }
+
+    /// The public track of `key`, if any.
+    fn public(&self, key: MotionKey) -> Option<Arc<Track>> {
+        locked(&self.0.tracks).get(&TrackKey::Public(key)).cloned()
+    }
+
+    /// Looks a key up without retargeting it.
     ///
     /// The `view()`-side half of a one-shot: call [`play`] from `update` in
     /// response to the triggering event, then bind the handle in `view` with
     /// `get`, which touches the track (keeping it out of the garbage
     /// collector) but never restarts it. Returns `None` for a key the engine
-    /// has not seen.
+    /// has not seen, and for a key holding a value of another type or
+    /// meaning (a lookup is not a declaration: no error).
     ///
     /// ```
     /// use iced_animate::{curves::FADE, key, Motion};
@@ -988,35 +1457,43 @@ impl Motion {
     ///
     /// [`play`]: Self::play
     #[must_use]
-    pub fn get<T: Animatable>(&self, key: MotionKey) -> Option<Anim<T>> {
-        let tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let track = tracks.get(&TrackKey::Public(key))?;
+    pub fn get<T: Playable>(&self, key: MotionKey) -> Option<Anim<T::Output>> {
+        T::get(self, key)
+    }
 
-        // A value of another shape or kind is not this one.
+    /// [`get`](Self::get) for a plain value.
+    pub(crate) fn get_slots<T: Animatable>(&self, key: MotionKey) -> Option<Anim<T>> {
+        let tracks = locked(&self.0.tracks);
+        let track = tracks.get(&TrackKey::Public(key))?;
         if let Some(mismatch) = reuse_mismatch(track, T::COMPONENTS, None) {
-            report_reuse(key, mismatch);
+            log::debug!("{key:?}: `get` of another type or meaning ({mismatch:?}) finds nothing");
             return None;
         }
-
         track.touch();
-
         Some(Anim::live(Arc::clone(track)))
+    }
+
+    /// [`get`](Self::get) for a value that blends by a progress.
+    pub(crate) fn get_blend<T: Interpolate>(&self, key: MotionKey) -> Option<Anim<T>> {
+        let track = self.public(key)?;
+        if track.ends() != Some(std::any::TypeId::of::<Segment<T>>()) {
+            log::debug!("{key:?}: `get` of another type or meaning finds nothing");
+            return None;
+        }
+        let segments = locked(&self.0.segments);
+        let SegmentState::Ends { ends, .. } = segments.get(&key)? else {
+            return None;
+        };
+        let segment = Arc::clone(ends).downcast::<ArcSwap<Segment<T>>>().ok()?;
+        drop(segments);
+        track.touch();
+        Some(Self::read_segment(track, segment))
     }
 
     /// Reports whether a keyed element is entering, settled, leaving, or done.
     #[must_use]
     pub fn presence(&self, key: MotionKey) -> Presence {
-        let tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let Some(track) = tracks.get(&TrackKey::Public(key)) else {
+        let Some(track) = self.public(key) else {
             return Presence::Gone;
         };
 
@@ -1030,24 +1507,116 @@ impl Motion {
         }
     }
 
+    /// Every track of `key`: its public track, and a structured value's
+    /// leaves.
+    fn tracks_of(&self, key: MotionKey) -> Vec<Arc<Track>> {
+        let tracks = locked(&self.0.tracks);
+        let mut out: Vec<Arc<Track>> = tracks
+            .get(&TrackKey::Public(key))
+            .cloned()
+            .into_iter()
+            .collect();
+        drop(tracks);
+        if let Some(SegmentState::Structured(group)) = locked(&self.0.segments).get(&key) {
+            group.for_each_leaf(&mut |track| out.push(track));
+        }
+        out
+    }
+
+    /// Holds `key`'s animation where it is (CSS `animation-play-state:
+    /// paused`), until [`resume`](Self::resume). A paused key asks for no
+    /// frames. Returns whether anything was moving.
+    #[allow(clippy::must_use_candidate)] // the answer is optional information
+    pub fn pause(&self, key: MotionKey) -> bool {
+        let now = self.now();
+        let mut any = false;
+        for track in self.tracks_of(key) {
+            any |= track.pause(now);
+        }
+        any
+    }
+
+    /// Lets a [`pause`](Self::pause)d animation run on from where it was
+    /// held. Returns whether anything was paused.
+    #[allow(clippy::must_use_candidate)] // the answer is optional information
+    pub fn resume(&self, key: MotionKey) -> bool {
+        let now = self.now();
+        let mut any = false;
+        for track in self.tracks_of(key) {
+            any |= track.resume(now);
+        }
+        if any {
+            self.note_started();
+        }
+        any
+    }
+
+    /// Moves `key`'s animation to `time` into its run, its delay included
+    /// (CSS `currentTime`), paused or not: the value there shows at once.
+    /// A time past the end ends it. Works on eases and springs alike.
+    /// Returns whether the key had anything running.
+    #[allow(clippy::must_use_candidate)] // the answer is optional information
+    pub fn seek(&self, key: MotionKey, time: Duration) -> bool {
+        let now = self.now();
+        let mut any = false;
+        for track in self.tracks_of(key) {
+            if track.is_settled() && !track.is_paused() {
+                continue;
+            }
+            track.seek(time.as_secs_f64(), now);
+            any = true;
+        }
+        any
+    }
+
+    /// Stops `key`'s animation at once, at the value it would come to rest
+    /// at, and reports [`EventKind::Cancel`]. Returns whether it was moving.
+    #[allow(clippy::must_use_candidate)] // the answer is optional information
+    pub fn cancel(&self, key: MotionKey) -> bool {
+        let mut any = false;
+        for track in self.tracks_of(key) {
+            any |= track.finish();
+        }
+        if any {
+            self.emit(key, EventKind::Cancel, 0.0);
+        }
+        any
+    }
+
+    /// Where `key`'s animation is: `None` for a key the engine has not seen.
+    #[must_use]
+    pub fn play_state(&self, key: MotionKey) -> Option<PlayState> {
+        let tracks = self.tracks_of(key);
+        if tracks.is_empty() {
+            return None;
+        }
+        Some(if tracks.iter().any(|track| track.is_paused()) {
+            PlayState::Paused
+        } else if tracks.iter().any(|track| track.is_moving()) {
+            PlayState::Running
+        } else {
+            PlayState::Finished
+        })
+    }
+
+    /// Whether anything is moving: whether the next frame would change a
+    /// value.
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.pending_status().animating
+    }
+
     /// Advances every track to `now`.
     ///
     /// Called once per frame by [`Host`], before the event reaches the rest
     /// of the tree, so every widget reads this frame's values.
     ///
-    /// The real elapsed time is used; springs are evaluated in closed form,
-    /// so wall-clock and animation time agree frame by frame. A timestamp
-    /// equal to or older than the last one advances nothing and only reports
-    /// whether frames are still wanted.
-    ///
-    /// Two gaps are not animation time and are not spent as such. A frame
-    /// that follows a tick which left everything at rest starts the clock and
-    /// advances nothing, exactly as the very first tick of an engine does:
-    /// frames are produced on demand, so the interval before an animation
-    /// began is however long the interface sat still, not motion anybody
-    /// missed. Beyond that, a single frame spends at most 1/15 s, so a stall
-    /// — a pipeline compiling, a window coming back from behind another —
-    /// resumes the animation instead of teleporting it to the end.
+    /// The real time since the previous frame is spent, at any frame rate
+    /// and however long the gap: after a stall an animation is where real
+    /// time puts it, as on a CSS document timeline. After an idle
+    /// stretch — no frames, because nothing moved — the first frame is
+    /// charged from the first declaration since, not from the last frame. A
+    /// timestamp equal to or older than the last one advances nothing.
     ///
     /// [`Host`]: crate::widget::Host
     #[must_use = "the status says whether to request a redraw and invalidate the layout"]
@@ -1063,79 +1632,46 @@ impl Motion {
         if let Some(host) = host {
             self.note_host(host);
         }
-
-        let dt = {
-            let mut clock = self
-                .0
-                .tick_clock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-            match clock.last {
-                // A repeated or older timestamp advances nothing. Two redraws
-                // can legitimately share an instant; it is not a diagnostic.
-                Some(previous) if now <= previous => {
-                    drop(clock);
-                    let status = self.pending_status();
-                    self.0.was_moving.store(status.animating, Ordering::Relaxed);
-                    return status;
-                }
-                Some(previous) => {
-                    let raw = now.saturating_duration_since(previous);
-                    clock.last = Some(now);
-                    clock.wall_clock = clock.wall_clock.saturating_add(raw);
-                    raw
-                }
-                None => {
-                    clock.last = Some(now);
-                    Duration::ZERO
-                }
-            }
-        };
-        let step = dt.min(std::time::Duration::from_secs_f32(MAX_FRAME));
-        let dt = dt.as_secs_f32();
-
         self.0.ticked.store(true, Ordering::Relaxed);
 
-        // Nothing was moving when the last frame was drawn, so no frames have
-        // been produced since: the gap is idle time, not a long frame. The
-        // clock restarts, the same as on the engine's first tick ever, and
-        // this frame's own delta is the next one's to spend.
-        let dt = if self.0.was_moving.load(Ordering::Relaxed) {
-            dt.min(MAX_FRAME)
-        } else {
-            0.0
+        let time = {
+            let mut clock = locked(&self.0.clock);
+            let spent = match (clock.last, clock.moving, clock.woke) {
+                // A repeated or older timestamp advances nothing. Two redraws
+                // can legitimately share an instant; it is not a diagnostic.
+                (Some(previous), _, _) if now <= previous => {
+                    drop(clock);
+                    let status = self.pending_status();
+                    locked(&self.0.clock).moving = status.animating;
+                    return status;
+                }
+                (Some(previous), true, _) => now.saturating_duration_since(previous),
+                (_, false, Some(woke)) => now.saturating_duration_since(woke),
+                _ => Duration::ZERO,
+            };
+            clock.last = Some(now);
+            clock.woke = None;
+            if clock.declared_at.is_some() {
+                clock.declared_at = Some(now);
+            }
+            let spent = nanos(spent);
+            self.0.time.fetch_add(spent, Ordering::Relaxed) + spent
         };
 
-        if dt > 0.0 {
-            let nanos = u64::try_from(step.as_nanos()).unwrap_or(u64::MAX);
-            let _ = self.0.clock.fetch_add(nanos, Ordering::Relaxed);
-        }
-
-        if dt <= 0.0 {
-            // The clock starts (or restarts); nothing advances. A track that
-            // was just retargeted reports as animating, so the host asks for
-            // the frame that will move it.
-            let status = self.pending_status();
-            self.0.was_moving.store(status.animating, Ordering::Relaxed);
-            return status;
-        }
-
-        let mut tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let keys = self.0.cx.active.take();
+        let mut tracks = locked(&self.0.tracks);
         let mut status = TickStatus::default();
+        let mut keep = Vec::with_capacity(keys.len());
         let mut settled_parents: HashSet<MotionKey> = HashSet::new();
 
-        for (&track_key, track) in tracks.iter() {
-            let step = track.tick(dt);
+        for key in keys {
+            let Some(track) = tracks.get(&key) else {
+                continue;
+            };
+            let step = track.tick(time);
             status.animating |= step.animating;
-            if step.settled
-                && let TrackKey::Leaf { parent, .. } = track_key
-            {
-                let _ = settled_parents.insert(parent);
+            if step.animating {
+                keep.push(key);
             }
             if step.changed {
                 let layout = track.tier() == Some(Tier::Layout);
@@ -1145,54 +1681,72 @@ impl Motion {
                     track.warn_forever_layout();
                 }
             }
-        }
-
-        if !settled_parents.is_empty() {
-            let segments = self
-                .0
-                .segments
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let build = self.0.build.load(Ordering::Relaxed);
-            let clock = self.0.clock.load(Ordering::Relaxed);
-            let mut pruned_any = false;
-            for parent in settled_parents {
-                if let Some(SegmentState::Structured(group)) = segments.get(&parent) {
-                    pruned_any |= group.prune(&mut tracks, build, clock);
+            match key {
+                TrackKey::Public(public) => {
+                    let elapsed = track.elapsed();
+                    if step.started {
+                        self.emit(public, EventKind::Start, elapsed);
+                    }
+                    for _ in 0..step.iterations.min(16) {
+                        self.emit(public, EventKind::Iteration, elapsed);
+                    }
+                    if step.settled {
+                        self.emit(public, EventKind::End, elapsed);
+                    }
+                }
+                TrackKey::Leaf { parent, .. } => {
+                    if step.settled {
+                        let _ = settled_parents.insert(parent);
+                    }
                 }
             }
-            drop(segments);
-            if pruned_any && status.animating {
-                status.animating = tracks.values().any(|track| !track.is_settled());
+        }
+        self.0.cx.active.restore(keep);
+
+        if !settled_parents.is_empty() {
+            let segments = locked(&self.0.segments);
+            for parent in settled_parents {
+                if let Some(SegmentState::Structured(group)) = segments.get(&parent) {
+                    let _ = group.prune(&mut tracks, time, &self.0.cx);
+                    if crate::structured::settled(&**group) {
+                        self.emit(parent, EventKind::End, 0.0);
+                    }
+                }
             }
         }
+        drop(tracks);
 
-        self.0.was_moving.store(status.animating, Ordering::Relaxed);
-
+        locked(&self.0.clock).moving = status.animating;
         status
     }
 
     /// The status for a frame that advanced nothing: whether tracks are still
     /// waiting for frames, and whether any layout-tier track already published
-    /// a new value out-of-tick (e.g. a zero-delay `STEP_START` or reversed
-    /// spring).
+    /// a new value out of a tick (a zero-delay `STEP_START`, say).
     fn pending_status(&self) -> TickStatus {
-        let tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
+        let keys = self.0.cx.active.take();
+        let tracks = locked(&self.0.tracks);
         let mut status = TickStatus::default();
-        for track in tracks.values() {
-            status.animating |= !track.is_settled();
+        let mut keep = Vec::with_capacity(keys.len());
+        for key in keys {
+            let Some(track) = tracks.get(&key) else {
+                continue;
+            };
+            if track.is_moving() {
+                status.animating = true;
+                keep.push(key);
+            }
             if track.tier() == Some(Tier::Layout) && track.take_dirty() {
                 status.layout_invalid = true;
                 if track.is_forever() {
                     track.warn_forever_layout();
                 }
+            } else if !track.is_moving() && track.is_dirty() {
+                keep.push(key);
             }
         }
+        drop(tracks);
+        self.0.cx.active.restore(keep);
         status
     }
 
@@ -1208,17 +1762,7 @@ impl Motion {
     /// [`Host::new`]: crate::widget::Host::new
     /// [`collect`]: Self::collect
     pub fn end_build(&self) {
-        let ended = self.0.build.fetch_add(1, Ordering::Relaxed);
-        let tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        for track in tracks.values() {
-            track.stamp(ended);
-        }
-        drop(tracks);
+        let _ = self.0.cx.build.fetch_add(1, Ordering::Relaxed);
 
         if self.never_ticked_stale() && !self.0.warned_never_ticked.swap(true, Ordering::Relaxed) {
             log::warn!(
@@ -1239,18 +1783,10 @@ impl Motion {
     ///
     /// [`Host`]: crate::widget::Host
     pub fn collect(&self) {
-        let build = self.0.build.load(Ordering::Relaxed);
-        let mut tracks = self
-            .0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        let mut segments = self
-            .0
-            .segments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let build = self.build();
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        // A paused track is held, not settled: it stays.
         let active_or_recent = |track: &Track| {
             (!track.is_settled() && !track.is_forever())
                 || build.saturating_sub(track.last_touched()) < GC_IDLE_BUILDS
@@ -1261,7 +1797,9 @@ impl Motion {
         // A group owns its anchor and leaves. Release it before counting
         // track references, once no handle owns it and all its tracks can go.
         segments.retain(|key, state| match state {
-            SegmentState::Ends(_) => tracks.get(&TrackKey::Public(*key)).is_some_and(keep_track),
+            SegmentState::Ends { .. } => {
+                tracks.get(&TrackKey::Public(*key)).is_some_and(keep_track)
+            }
             SegmentState::Structured(group) => {
                 if Arc::strong_count(group) > 1 {
                     return true;
@@ -1277,53 +1815,48 @@ impl Motion {
     /// Runs [`collect`](Self::collect) once per view build rather than once
     /// per frame.
     pub(crate) fn gc_if_built(&self) {
-        let build = self.0.build.load(Ordering::Relaxed);
+        let build = self.build();
         if self.0.last_gc_build.swap(build, Ordering::Relaxed) != build {
             self.collect();
         }
     }
 
-    /// Returns the uncapped wall-clock time elapsed since the engine's first
-    /// [`tick`](Self::tick).
-    ///
-    /// Unlike the per-frame step fed to springs (which caps hitches at
-    /// `MAX_FRAME` and pauses across idle stretches), this clock advances by
-    /// the true `now.saturating_duration_since(previous)` on every forward
-    /// tick, keeping timeline-driven animations such as CSS `@keyframes`
-    /// aligned with real elapsed time.
-    #[must_use]
-    pub fn wall_clock(&self) -> Duration {
-        self.0.wall_clock()
-    }
-
     /// Returns the number of live tracks. Intended for demos and diagnostics.
     #[must_use]
     pub fn track_count(&self) -> usize {
-        self.0
-            .tracks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        locked(&self.0.tracks).len()
     }
 
     /// Returns the number of per-key segment / structured-group entries.
     #[cfg(test)]
     pub(crate) fn segment_count(&self) -> usize {
-        self.0
-            .segments
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        locked(&self.0.segments).len()
+    }
+
+    /// How many tracks the next frame advances.
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        let keys = self.0.cx.active.take();
+        let count = keys.len();
+        self.0.cx.active.restore(keys);
+        count
     }
 }
 
-/// A value [`Motion::to`] / [`Motion::to_with`] animates: every [`Animatable`]
-/// (component by component, on one track), [`TransformList`], and the
-/// structured values (leaf by leaf, R4):
-/// [`LengthPercentage`](crate::values::LengthPercentage),
-/// [`TransformOrigin`](crate::transform::TransformOrigin),
-/// [`Gradient`](crate::gradient::Gradient), and
-/// [`FilterList`](crate::filter::FilterList).
+/// A value [`Motion::to`] / [`Motion::to_with`] animates, in one of two
+/// ways:
+///
+/// * **leaf by leaf**: every [`Animatable`] (its components on one track),
+///   and the structured values
+///   [`LengthPercentage`](crate::values::LengthPercentage),
+///   [`TransformOrigin`](crate::transform::TransformOrigin),
+///   [`Gradient`](crate::gradient::Gradient) and
+///   [`FilterList`](crate::filter::FilterList) (one track per number). A
+///   spring keeps each leaf's velocity across a retarget.
+/// * **by one progress**: [`TransformList`], whose blend is not per number.
+///   A retarget starts the progress over from the pose shown, without the
+///   previous velocity (as [`Motion::transition`] does for any
+///   [`Interpolate`] value).
 pub trait Target: Clone + 'static {
     /// What the handle reads.
     type Output: Clone + 'static;
@@ -1351,18 +1884,124 @@ impl<T: Animatable> Target for T {
     }
 }
 
+/// A value the one-shot methods take: [`Motion::play`], [`Motion::enter`],
+/// [`Motion::retire`] and [`Motion::get`].
+///
+/// Every [`Animatable`] value runs on a track of its own components. The
+/// CSS values that are not ([`LengthPercentage`](crate::values::LengthPercentage),
+/// [`FilterList`](crate::filter::FilterList), ...) blend their two ends by
+/// a progress ([`Interpolate`]); their handles read through the same key's
+/// [`Motion::transition`].
+pub trait Playable: Interpolate + PartialEq {
+    /// What the handle reads.
+    type Output: Clone + 'static;
+
+    #[doc(hidden)]
+    fn play(
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        from: Self,
+        to: Self,
+    ) -> Anim<Self::Output>;
+    #[doc(hidden)]
+    fn enter(
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        from: Self,
+        to: Self,
+    ) -> Anim<Self::Output>;
+    #[doc(hidden)]
+    fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: Self) -> Anim<Self::Output>;
+    #[doc(hidden)]
+    fn get(motion: &Motion, key: MotionKey) -> Option<Anim<Self::Output>>;
+}
+
+impl<T: Animatable + PartialEq + Send + Sync> Playable for T {
+    type Output = T;
+
+    fn play(motion: &Motion, key: MotionKey, curve: &Curve, from: T, to: T) -> Anim<T> {
+        motion.play_slots(key, curve, from, to)
+    }
+
+    fn enter(motion: &Motion, key: MotionKey, curve: &Curve, from: T, to: T) -> Anim<T> {
+        motion.enter_slots(key, curve, from, to)
+    }
+
+    fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: T) -> Anim<T> {
+        motion.retire_slots(key, curve, to)
+    }
+
+    fn get(motion: &Motion, key: MotionKey) -> Option<Anim<T>> {
+        motion.get_slots(key)
+    }
+}
+
+/// [`Playable`] through a progress, for values that are not [`Animatable`].
+macro_rules! playable_by_blend {
+    ($($ty:ty),* $(,)?) => {$(
+        impl Playable for $ty {
+            type Output = $ty;
+
+            fn play(motion: &Motion, key: MotionKey, curve: &Curve, from: Self, to: Self) -> Anim<Self> {
+                motion.play_blend(key, curve, from, to)
+            }
+
+            fn enter(motion: &Motion, key: MotionKey, curve: &Curve, from: Self, to: Self) -> Anim<Self> {
+                motion.enter_blend(key, curve, from, to)
+            }
+
+            fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: Self) -> Anim<Self> {
+                motion.retire_blend(key, curve, to)
+            }
+
+            fn get(motion: &Motion, key: MotionKey) -> Option<Anim<Self>> {
+                motion.get_blend(key)
+            }
+        }
+    )*};
+}
+
+playable_by_blend!(
+    crate::values::LengthPercentage,
+    crate::transform::TransformList,
+    crate::transform::TransformOrigin,
+    crate::filter::FilterList,
+    crate::gradient::Gradient,
+);
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use iced::time::Instant;
 
-    use super::{GC_IDLE_BUILDS, HostId, MAX_FRAME};
+    use super::{GC_IDLE_BUILDS, HostId};
     use crate::testing::FrameClock;
     use crate::{Curve, Motion, Presence, SpringParams, Tier, key};
 
     /// A fast spring for tests; not the shipped `curves::SMOOTH`.
     const FAST: Curve = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)));
+
+    /// AC-8: a frame advances only the tracks that move, however many rest.
+    #[test]
+    fn a_frame_advances_only_moving_tracks() {
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let resting: Vec<_> = (0..1000)
+            .map(|i| m.to(crate::MotionKey::unique(), FAST, i as f32))
+            .collect();
+        let k = key!();
+        let _ = m.to(k, FAST, 0.0_f32);
+        let moving = m.to(k, FAST, 100.0_f32);
+        let _ = clock.run(1);
+        assert_eq!(m.active_count(), 1, "only the moving track is visited");
+        let _ = clock.run_until_settled();
+        assert_eq!(m.active_count(), 0);
+        assert_eq!(moving.get(), 100.0);
+        drop(resting);
+    }
 
     #[test]
     fn track_settles_at_its_target() {
@@ -1463,7 +2102,7 @@ mod tests {
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let key = key!();
-        let curve = Curve::ease(iced::animation::Easing::Linear, Duration::from_millis(500));
+        let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(500));
 
         let _ = m.to(key, &curve, 0.0_f32);
         let value = m.to(key, &curve, 100.0_f32);
@@ -1487,7 +2126,7 @@ mod tests {
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let key = key!();
-        let curve = Curve::ease(iced::animation::Easing::Linear, Duration::from_millis(200))
+        let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(200))
             .delayed(Duration::from_millis(300));
 
         let _ = m.to(key, &curve, 0.0_f32);
@@ -1645,39 +2284,6 @@ mod tests {
     }
 
     #[test]
-    fn animation_time_tracks_wall_clock_at_any_frame_rate() {
-        // Two engines run the same animation over the same wall-clock span, one at
-        // 60 FPS and one at 20 FPS, and must land in the same place: springs are
-        // evaluated in closed form, so the frame interval does not matter.
-        let smooth = Motion::new();
-        let choppy = Motion::new();
-        let key = key!();
-
-        for m in [&smooth, &choppy] {
-            let _ = m.to(key, FAST, 0.0_f32);
-            let _ = m.to(key, FAST, 100.0_f32);
-        }
-
-        let start = Instant::now();
-
-        for frame in 1..=30_u64 {
-            let _ = smooth.tick(start + Duration::from_micros(16_667 * frame));
-        }
-
-        for frame in 1..=10_u64 {
-            let _ = choppy.tick(start + Duration::from_micros(50_000 * frame));
-        }
-
-        let a = smooth.to(key, FAST, 100.0_f32).get();
-        let b = choppy.to(key, FAST, 100.0_f32).get();
-
-        assert!(
-            (a - b).abs() < 2.0,
-            "same elapsed time must give the same progress, got {a} at 60 FPS vs {b} at 20 FPS"
-        );
-    }
-
-    #[test]
     fn a_composite_tier_animation_never_invalidates_the_layout() {
         // Opacity is consumed by the compositor, so a fade must cost a redraw and
         // nothing more. It does not run layout or record the cached texture again.
@@ -1805,11 +2411,12 @@ mod tests {
     #[test]
     fn a_backwards_timestamp_does_not_rewind_the_clock() {
         let m = Motion::new();
+        let start = Instant::now();
+        m.declare_at(Some(start));
         let key = key!();
         let _ = m.to(key, FAST, 0.0_f32);
         let value = m.to(key, FAST, 100.0_f32);
 
-        let start = Instant::now();
         let _ = m.tick(start);
         let _ = m.tick(start + Duration::from_millis(16));
         let after_one_frame = value.get();
@@ -1820,6 +2427,7 @@ mod tests {
         let _ = m.tick(start + Duration::from_millis(32));
         let after_two = value.get();
         let m2 = Motion::new();
+        m2.declare_at(Some(start));
         let _ = m2.to(key, FAST, 0.0_f32);
         let reference = m2.to(key, FAST, 100.0_f32);
         let _ = m2.tick(start);
@@ -1866,18 +2474,30 @@ mod tests {
         use crate::track::Track;
         use std::any::TypeId;
         let (scalar, list) = (Some(TypeId::of::<f32>()), Some(TypeId::of::<String>()));
-        let pair = Track::new(&FAST, &[1.0, 2.0], None, 0);
+        let pair = Track::new(
+            &FAST,
+            &[1.0, 2.0],
+            None,
+            crate::key::TrackKey::Public(key!()),
+            &crate::track::Context::detached(),
+        );
         assert_eq!(reuse_mismatch(&pair, 2, None), None);
         assert_eq!(reuse_mismatch(&pair, 1, None), Some(Mismatch::Shape));
         assert_eq!(reuse_mismatch(&pair, 2, scalar), Some(Mismatch::Kind));
-        let progress = Track::new(&FAST, &[0.0], scalar, 0);
+        let progress = Track::new(
+            &FAST,
+            &[0.0],
+            scalar,
+            crate::key::TrackKey::Public(key!()),
+            &crate::track::Context::detached(),
+        );
         assert_eq!(reuse_mismatch(&progress, 1, scalar), None);
         assert_eq!(reuse_mismatch(&progress, 1, None), Some(Mismatch::Kind));
         // The progress of transitions of different end types.
         assert_eq!(reuse_mismatch(&progress, 1, list), Some(Mismatch::Kind));
     }
 
-    /// Review 4, finding 4, in release builds: a key reused with a value of
+    /// A key reused with a value of
     /// another shape is reported and then degrades as documented — the key
     /// is given a fresh track of the new shape — on every path, and nothing
     /// panics, then or on any later frame.
@@ -1888,9 +2508,9 @@ mod tests {
         use iced_core::Size;
 
         use crate::testing::FrameClock;
-        use crate::{Curve, Easing, Motion, key};
+        use crate::{Curve, Motion, TimingFunction, key};
 
-        const LINEAR: Curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+        const LINEAR: Curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
 
         fn declare_size(m: &Motion, k: crate::MotionKey) {
             let _ = m.to(k, LINEAR, Size::new(1.0, 2.0));
@@ -1945,8 +2565,8 @@ mod tests {
         #[derive(Debug, Clone, Copy, PartialEq)]
         struct Scalar(f32);
 
-        impl crate::transform::Interpolate for Scalar {
-            fn interpolate(&self, to: &Self, t: f32) -> Self {
+        impl crate::Interpolate for Scalar {
+            fn interpolate(&self, to: &Self, t: f32, _: &crate::InterpolateContext) -> Self {
                 Self(self.0 + (to.0 - self.0) * t)
             }
         }
@@ -1955,13 +2575,13 @@ mod tests {
         #[derive(Debug, Clone, Copy, PartialEq)]
         struct Other(f32);
 
-        impl crate::transform::Interpolate for Other {
-            fn interpolate(&self, to: &Self, t: f32) -> Self {
+        impl crate::Interpolate for Other {
+            fn interpolate(&self, to: &Self, t: f32, _: &crate::InterpolateContext) -> Self {
                 Self(self.0 + (to.0 - self.0) * t)
             }
         }
 
-        /// Review 5, finding 3: a transition replaced by one of another
+        /// A transition replaced by one of another
         /// endpoint type gets a fresh progress track, and the old handle
         /// keeps its own value, whatever the new transition does.
         #[test]
@@ -2376,13 +2996,12 @@ mod tests {
 
     #[test]
     fn a_custom_easing_is_idempotent_across_rebuilds() {
-        fn quadratic(x: f32) -> f32 {
-            x * x
-        }
+        // A custom `cubic-bezier`, built anew for each declaration.
+        let quadratic = || crate::TimingFunction::CubicBezier(0.33, 0.0, 0.67, 0.33);
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let key = key!();
-        let curve = Curve::ease(crate::Easing::Custom(quadratic), Duration::from_millis(500));
+        let curve = Curve::ease(quadratic(), Duration::from_millis(500));
 
         let _ = m.to(key, &curve, 0.0_f32);
         let value = m.to(key, &curve, 100.0_f32);
@@ -2391,10 +3010,10 @@ mod tests {
         let mid = value.get();
         assert!(mid > 0.0 && mid < 100.0);
 
-        // The same fn pointer compares equal, so the rebuild is a no-op.
+        // An equal timing function compares equal, so the rebuild is a no-op.
         let _ = m.to(
             key,
-            Curve::ease(crate::Easing::Custom(quadratic), Duration::from_millis(500)),
+            Curve::ease(quadratic(), Duration::from_millis(500)),
             100.0_f32,
         );
         let _ = clock.run(1);
@@ -2406,7 +3025,7 @@ mod tests {
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let key = key!();
-        let curve = Curve::ease(crate::Easing::Linear, Duration::ZERO);
+        let curve = Curve::ease(crate::TimingFunction::Linear, Duration::ZERO);
 
         let _ = m.to(key, &curve, 0.0_f32);
         let value = m.to(key, &curve, 100.0_f32);
@@ -2416,8 +3035,11 @@ mod tests {
         assert!(!value.is_animating());
     }
 
+    /// Animation time is real time, as on a CSS document timeline: the frame
+    /// after a stall (an occluded window, a pipeline compiling) is charged
+    /// the whole stall, so a run shorter than the stall has landed by then.
     #[test]
-    fn a_stalled_frame_resumes_the_animation_instead_of_teleporting_it() {
+    fn a_stall_longer_than_the_run_lands_it() {
         let m = Motion::new();
         let key = key!();
         let _ = m.to(key, FAST, 0.0_f32);
@@ -2430,34 +3052,11 @@ mod tests {
         let before = value.get();
         assert!(before > 0.0 && before < 100.0, "in flight: {before}");
 
-        // Then the window is occluded (or a pipeline compiles) for half a
-        // minute. The frame that follows spends `MAX_FRAME`, not the stall.
+        // Then nothing is drawn for half a minute.
         let status = m.tick(start + Duration::from_secs(30));
-        let after = value.get();
-        assert!(status.animating, "the spring is still on its way");
-        assert!(
-            after > before && after < 100.0,
-            "a stall resumes the spring rather than landing it: \
-             {before} -> {after}"
-        );
-
-        // A capped frame is worth at most `MAX_FRAME` of animation, and the
-        // spring still arrives under its own steam.
-        let reference = Motion::new();
-        let _ = reference.to(key, FAST, 0.0_f32);
-        let paced = reference.to(key, FAST, 100.0_f32);
-        let mut at = start;
-        for _ in 0..2 {
-            at += Duration::from_millis(16);
-            let _ = reference.tick(at);
-        }
-        at += Duration::from_secs_f32(MAX_FRAME);
-        let _ = reference.tick(at);
-        assert_eq!(
-            after,
-            paced.get(),
-            "the stalled frame advanced exactly one `MAX_FRAME`"
-        );
+        assert!(!status.animating, "the spring has landed");
+        // Exact: a settled spring snaps to its target.
+        assert_eq!(value.get(), 100.0);
     }
 
     #[test]
@@ -2483,6 +3082,8 @@ mod tests {
             // Nothing moves, so nothing is drawn, for however long.
             at += pause;
 
+            // The click; its frame comes at the same instant.
+            m.declare_at(Some(at));
             let clicked = m.to(key, FAST, 100.0_f32);
             let mut trajectory = Vec::new();
             for _ in 0..6 {
@@ -2496,7 +3097,7 @@ mod tests {
         let brief = after_a_pause(Duration::from_millis(16));
         assert_eq!(
             brief[0], 0.0,
-            "the frame that restarts the clock advances nothing"
+            "a frame at the click's instant spends nothing"
         );
         assert!(
             brief[1] > 0.0 && brief[1] < 40.0,
@@ -2534,7 +3135,7 @@ mod tests {
     fn a_repeated_timestamp_updates_was_moving_when_motion_starts() {
         let m = Motion::new();
         let key = key!();
-        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(100));
+        let linear = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(100));
 
         let _ = m.to(key, &linear, 0.0_f32);
         let t0 = Instant::now();
@@ -2563,12 +3164,13 @@ mod tests {
     #[test]
     fn a_repeated_timestamp_clears_was_moving_when_motion_stops() {
         let m = Motion::new();
+        let t0 = Instant::now();
+        m.declare_at(Some(t0));
         let key = key!();
-        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(100));
+        let linear = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(100));
 
         let _ = m.to(key, &linear, 0.0_f32);
         let value = m.to(key, &linear, 100.0_f32);
-        let t0 = Instant::now();
         let _ = m.tick(t0);
         let moving = m.tick(t0 + Duration::from_millis(16));
         assert!(moving.animating);
@@ -2581,9 +3183,10 @@ mod tests {
         let resting = m.tick(t0 + Duration::from_millis(16));
         assert!(!resting.animating);
 
-        // Seconds later a new animation begins: the idle gap must restart the
-        // clock rather than charging `MAX_FRAME` to its first frame.
+        // Seconds later a new animation begins, its frame at the same
+        // instant: the idle gap is not charged to it.
         let later = t0 + Duration::from_secs(5);
+        m.declare_at(Some(later));
         let restarted = m.to(key, &linear, stopped_at + 100.0);
         let first = m.tick(later);
         assert!(first.animating);
@@ -2598,13 +3201,14 @@ mod tests {
     fn settling_on_frame_k_invalidates_layout_without_requesting_another_frame() {
         // Eased layout-tier track: lands on 100.0 on the exact 50 ms frame.
         let m = Motion::new();
+        let t0 = Instant::now();
+        m.declare_at(Some(t0));
         let key = key!();
-        let linear = Curve::ease(crate::Easing::Linear, Duration::from_millis(50));
+        let linear = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(50));
         let _ = m.to(key, &linear, 0.0_f32);
         let value = m.to(key, &linear, 100.0_f32);
         value.mark_tier(Tier::Layout);
 
-        let t0 = Instant::now();
         let start = m.tick(t0);
         assert!(start.animating);
         assert!(!start.layout_invalid);
@@ -2768,10 +3372,11 @@ mod tests {
 
         let _ = m.to(k, FAST, 0.0_f32);
         // 0.0001 is smaller than `Spring::tolerance()` (5e-4), so `is_settled()`
-        // is already true, yet `current != goal`: the track must still publish
-        // the new target rather than staying stuck at 0.0.
+        // is already true, yet `current != goal`: the track must publish the
+        // new target rather than stay stuck at 0.0.
         let value = m.to(k, FAST, 0.0001_f32);
-        assert!(value.is_animating());
+        // Exact: a move within the settle tolerance lands on its target.
+        assert_eq!(value.get(), 0.0001_f32);
         let _ = clock.run_until_settled();
         assert_eq!(value.get(), 0.0001_f32);
     }
@@ -2784,11 +3389,11 @@ mod tests {
         use crate::testing::FrameClock;
         use iced_core::Size;
 
-        use crate::transform::{Interpolate, TransformFunction, TransformList};
-        use crate::{Curve, Easing, Motion, Tier, key};
+        use crate::transform::{TransformFunction, TransformList};
+        use crate::{Curve, Motion, Tier, TimingFunction, key};
 
         const BOX: Size = Size::new(100.0, 50.0);
-        const LINEAR: Curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+        const LINEAR: Curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
 
         fn angle(list: &TransformList) -> f32 {
             match list.functions() {
@@ -2918,6 +3523,10 @@ mod tests {
             assert_eq!(value.get().resolve(BOX), rotate(5.0));
 
             drop(value);
+            // The read above touched it: a few builds' grace, then it goes.
+            for _ in 0..crate::engine::GC_IDLE_BUILDS {
+                m.end_build();
+            }
             m.collect();
             assert_eq!(m.track_count(), 0);
             // A collected key starts afresh, at rest.
@@ -2951,7 +3560,7 @@ mod tests {
             let _ = m.to(k, LINEAR, 99.0_f32);
         }
 
-        /// Review 5, finding 3: transitions of different end types are as
+        /// Transitions of different end types are as
         /// much a reuse as a transition and a plain track.
         #[test]
         #[cfg(debug_assertions)]
@@ -2979,7 +3588,7 @@ mod tests {
             assert_eq!(value.get().resolve(BOX), rotate(15.0));
         }
 
-        /// Review 4, finding 1: a target read racing retargets is always one
+        /// A target read racing retargets is always one
         /// of the declared targets — never the start of a run whose first
         /// progress the read missed.
         #[test]
@@ -3094,7 +3703,7 @@ mod tests {
             let _ = clock.run(2);
             let start = value.get();
             let start_pose = pose.get().resolve(BOX);
-            let slower = Curve::ease(Easing::Linear, Duration::from_millis(200))
+            let slower = Curve::ease(TimingFunction::Linear, Duration::from_millis(200))
                 .repeat(crate::Repeat::times(2).alternate());
             let _ = m.transition(scalar, &slower, Scalar(90.0));
             let _ = m.to(transform, &slower, rotate(90.0));
@@ -3118,8 +3727,8 @@ mod tests {
         #[derive(Debug, Clone, Copy, PartialEq)]
         struct Scalar(f32);
 
-        impl Interpolate for Scalar {
-            fn interpolate(&self, to: &Self, t: f32) -> Self {
+        impl crate::Interpolate for Scalar {
+            fn interpolate(&self, to: &Self, t: f32, _: &crate::InterpolateContext) -> Self {
                 Self(self.0 + (to.0 - self.0) * t)
             }
         }
@@ -3236,9 +3845,9 @@ mod tests {
         use crate::testing::FrameClock;
         use crate::transform::{TransformList, TransformOrigin};
         use crate::values::{Length, LengthPercentage};
-        use crate::{Curve, Easing, Motion, Repeat, key};
+        use crate::{Curve, Motion, Repeat, TimingFunction, key};
 
-        const LINEAR: Curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+        const LINEAR: Curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
 
         /// Exercises the release-mode key-reuse recovery path even when tests
         /// run with `debug_assertions` enabled.
@@ -3560,7 +4169,7 @@ mod tests {
 
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
-        let curve = Curve::ease(iced::animation::Easing::Linear, Duration::from_millis(100));
+        let curve = Curve::ease(crate::TimingFunction::Linear, Duration::from_millis(100));
 
         // f32
         let k_f32 = key!();
@@ -3653,57 +4262,68 @@ mod tests {
         );
     }
 
+    /// A frame is charged the real time since the last one, however long:
+    /// one 500 ms frame lands exactly where two 250 ms frames do.
     #[test]
-    fn wall_clock_is_uncapped_while_spring_dt_is_capped_across_large_gap() {
+    fn a_long_frame_is_charged_in_full() {
         use crate::curves::SMOOTH;
 
-        let m_gap = Motion::new();
-        let m_cap = Motion::new();
-        let k_gap = key!();
-        let k_cap = key!();
-
-        let _ = m_gap.to(k_gap, SMOOTH, 0.0_f32);
-        let h_gap = m_gap.to(k_gap, SMOOTH, 100.0_f32);
-
-        let _ = m_cap.to(k_cap, SMOOTH, 0.0_f32);
-        let h_cap = m_cap.to(k_cap, SMOOTH, 100.0_f32);
-
         let start = Instant::now();
-        // First tick establishes the previous timestamp.
-        let _ = m_gap.tick(start);
-        let _ = m_cap.tick(start);
-        assert_eq!(m_gap.wall_clock(), Duration::ZERO);
-
-        // Large 500ms frame gap vs MAX_FRAME step.
-        let large_gap = Duration::from_millis(500);
-        let max_frame_dur = Duration::from_secs_f32(MAX_FRAME);
-        let _ = m_gap.tick(start + large_gap);
-        let _ = m_cap.tick(start + max_frame_dur);
-
-        assert_eq!(
-            m_gap.wall_clock(),
-            large_gap,
-            "wall_clock must advance by the true uncapped elapsed duration"
-        );
-        assert_eq!(
-            m_cap.wall_clock(),
-            max_frame_dur,
-            "reference engine advances by MAX_FRAME"
-        );
+        let run = |frames: &[Duration]| {
+            let m = Motion::new();
+            m.declare_at(Some(start));
+            let k = key!();
+            let _ = m.to(k, SMOOTH, 0.0_f32);
+            let h = m.to(k, SMOOTH, 100.0_f32);
+            let mut at = start;
+            let _ = m.tick(at);
+            for frame in frames {
+                at += *frame;
+                let _ = m.tick(at);
+            }
+            h.get()
+        };
+        let long = run(&[Duration::from_millis(500)]);
+        // Exact: tracks are closed-form in local time, so both engines
+        // evaluate the spring at the same 500 ms.
+        assert_eq!(long, run(&[Duration::from_millis(250); 2]));
+        let quarter = run(&[Duration::from_millis(250)]);
         assert!(
-            (h_gap.get() - h_cap.get()).abs() < 1e-5,
-            "spring integration must cap dt at MAX_FRAME ({} vs {})",
-            h_gap.get(),
-            h_cap.get()
-        );
-        assert!(
-            h_gap.get() < 50.0,
-            "a 500ms gap must not jump a smooth spring near its target: {}",
-            h_gap.get()
+            long > quarter,
+            "500 ms moves the spring further than 250 ms: {quarter} -> {long}"
         );
     }
 
-    /// Issue #13(a): `STEP_START` must publish its jumped initial value on the
+    /// A run declared while frames flow starts at the real instant it is
+    /// declared, however long after the last frame that is.
+    #[test]
+    fn a_declaration_long_after_the_last_frame_starts_when_it_is_made() {
+        let m = Motion::new();
+        let start = Instant::now();
+        m.declare_at(Some(start));
+        let linear = Curve::ease(crate::TimingFunction::Linear, Duration::from_secs(2));
+
+        // Something keeps the engine moving.
+        let busy = key!();
+        let _ = m.to(busy, &linear, 0.0_f32);
+        let _ = m.to(busy, &linear, 1.0_f32);
+        let _ = m.tick(start);
+        let _ = m.tick(start + Duration::from_millis(16));
+
+        // A second after that frame, a 2 s linear run is declared.
+        m.declare_at(Some(start + Duration::from_millis(1016)));
+        let k = key!();
+        let _ = m.to(k, &linear, 0.0_f32);
+        let value = m.to(k, &linear, 100.0_f32);
+
+        // Half a second after its declaration it is a quarter of the way.
+        let _ = m.tick(start + Duration::from_millis(1516));
+        let shown = value.get();
+        // Within 1e-3: whole-nanosecond engine time against f32 easing.
+        assert!((shown - 25.0).abs() < 1e-3, "{shown}");
+    }
+
+    /// `STEP_START` must publish its jumped initial value on the
     /// very first redraw (including after a `dt = 0` idle wakeup tick), while
     /// delayed and reversed step curves respect their CSS boundaries.
     #[test]
@@ -3713,8 +4333,9 @@ mod tests {
 
         let m = Motion::new();
         let start = Instant::now();
+        m.declare_at(Some(start));
 
-        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+        let step_start = Curve::ease(TimingFunction::STEP_START, Duration::from_secs(1));
         let played = m.play(key!(), &step_start, 0.0_f32, 100.0);
         assert_eq!(
             played.get(),
@@ -3746,15 +4367,17 @@ mod tests {
         );
         assert_eq!(rev_start.get(), 100.0);
 
-        // Reversed STEP_END acts like STEP_START: jumps to 0.0 immediately.
+        // Reversed STEP_END: directed progress 1 at its very start (100.0,
+        // Web Animations sets no before flag in the active phase), 0.0 from
+        // the first moment after.
         let rev_end = m.play(
             key!(),
-            Curve::timing(TimingFunction::STEP_END, Duration::from_secs(1))
+            Curve::ease(TimingFunction::STEP_END, Duration::from_secs(1))
                 .repeat(Repeat::ONCE.reverse()),
             0.0_f32,
             100.0,
         );
-        assert_eq!(rev_end.get(), 0.0);
+        assert_eq!(rev_end.get(), 100.0);
 
         // Tick from idle (`dt = 0.0`): first redraw still observes 100.0.
         let status = m.tick(start);
@@ -3763,10 +4386,11 @@ mod tests {
         assert_eq!(retargeted.get(), 100.0);
         assert_eq!(delayed.get(), 0.0);
         assert_eq!(rev_start.get(), 100.0);
-        assert_eq!(rev_end.get(), 0.0);
+        assert_eq!(rev_end.get(), 100.0);
 
-        // Advance in 50ms frames (within `MAX_FRAME`): still inside the 200ms delay at 150ms.
+        // Advance in 50ms frames: still inside the 200ms delay at 150ms.
         let _ = m.tick(start + Duration::from_millis(50));
+        assert_eq!(rev_end.get(), 0.0);
         let _ = m.tick(start + Duration::from_millis(100));
         let _ = m.tick(start + Duration::from_millis(150));
         assert_eq!(delayed.get(), 0.0);
@@ -3777,83 +4401,17 @@ mod tests {
         assert_eq!(delayed.get(), 100.0);
     }
 
-    /// Issue #13(b): a discrete `FilterList` transition timed by a 1-second
-    /// `PiecewiseLinear` with a narrow spike crossing 0.5 at 100ms must switch
-    /// at 100ms, not miss the spike and delay until 950ms.
-    #[test]
-    fn discrete_filter_timeline_catches_narrow_piecewise_linear_spike() {
-        use std::sync::Arc;
-
-        use crate::Easing;
-        use crate::filter::{FilterAnimation, FilterList};
-        use crate::structured::Discrete;
-        use crate::timing::TimingFunction;
-        use crate::values::Length;
-
-        let motion = Motion::new();
-        let filter_key = key!();
-        let curve = Curve::ease(Easing::Linear, Duration::from_secs(1));
-        let spike = TimingFunction::PiecewiseLinear(Arc::from([
-            (0.0, 0.0),
-            (0.0999, 0.0),
-            (0.1000, 0.8),
-            (0.1001, 0.0),
-            (0.95, 1.0),
-            (1.0, 1.0),
-        ]));
-        let options = FilterAnimation {
-            discrete: Discrete::Timeline {
-                duration: Duration::from_secs(1),
-                easing: spike,
-            },
-            ..FilterAnimation::default()
-        };
-
-        let from = FilterList::default().blur(Length::px(4.0));
-        let to = FilterList::default().grayscale(1.0);
-        let _ = motion.to_with(filter_key, &curve, from.clone(), options.clone());
-        let handle = motion.to_with(filter_key, &curve, to.clone(), options);
-
-        let mut now = Instant::now();
-        let _ = motion.tick(now); // establish clock (dt = 0)
-        assert_eq!(
-            handle.get(),
-            from,
-            "before spike, filter must still show `from`"
-        );
-
-        // Advance in 25ms frames (< MAX_FRAME) to 75ms: still `from`.
-        for _ in 0..3 {
-            now += Duration::from_millis(25);
-            let _ = motion.tick(now);
-        }
-        assert_eq!(
-            handle.get(),
-            from,
-            "at 75ms, before 100ms spike, must still show `from`"
-        );
-
-        // One more 25ms frame reaches 100ms: must switch to `to` now (NOT at 950ms).
-        now += Duration::from_millis(25);
-        let _ = motion.tick(now);
-        assert_eq!(
-            handle.get(),
-            to,
-            "at 100ms, narrow PiecewiseLinear spike must switch discrete filter to `to`"
-        );
-    }
-
-    /// Issue #14: settling 1,000+ simultaneous structured `LengthPercentage`
+    /// Settling 1,000+ simultaneous structured `LengthPercentage`
     /// animations prunes every parent in linear time without quadratic scans.
     #[test]
     fn settling_many_structured_animations_prunes_cleanly() {
         use crate::values::LengthPercentage;
-        use crate::{Easing, MotionKey};
+        use crate::{MotionKey, TimingFunction};
 
         const COUNT: usize = 1_200;
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
-        let curve = Curve::ease(Easing::Linear, Duration::from_millis(48));
+        let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(48));
 
         let mut handles = Vec::with_capacity(COUNT);
         for i in 0..COUNT {
@@ -3878,7 +4436,7 @@ mod tests {
         assert_eq!(tracks.len(), COUNT * 3);
     }
 
-    /// Round 3 Issue #13: a `STEP_START` layout change immediately publishes
+    /// A `STEP_START` layout change immediately publishes
     /// its jumped value outside `Track::advance`, and must still report
     /// `layout_invalid: true` whether ticked from idle (`dt == 0`) or directly
     /// with `dt > 0`, for both scalar and structured (`LengthPercentage`)
@@ -3888,7 +4446,7 @@ mod tests {
         use crate::timing::TimingFunction;
         use crate::values::LengthPercentage;
 
-        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+        let step_start = Curve::ease(TimingFunction::STEP_START, Duration::from_secs(1));
 
         // 1. Scalar layout track from idle (`dt == 0`) and while moving (`dt > 0`).
         let m = Motion::new();
@@ -3952,167 +4510,17 @@ mod tests {
         );
     }
 
-    /// Round 3 Issue #14: a zero-delay reversed spring retargeted through
-    /// `Motion::to` must immediately publish its reversed starting endpoint,
-    /// matching `Motion::play`, and trigger layout invalidation when on
-    /// `Tier::Layout`; a delayed reversed spring must hold its prior pose
-    /// until the delay elapses.
-    #[test]
-    fn reversed_spring_through_to_matches_play_and_respects_delay() {
-        use crate::Repeat;
-
-        let base = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)));
-
-        for repeat in [Repeat::ONCE.reverse(), Repeat::times(2).alternate_reverse()] {
-            let curve = base.clone().repeat(repeat);
-            let m_to = Motion::new();
-            let m_play = Motion::new();
-            let k = key!();
-
-            let _ = m_to.to(k, &curve, 0.0_f32);
-            let v_to = m_to.to(k, &curve, 100.0_f32);
-            v_to.mark_tier(Tier::Layout);
-
-            let v_play = m_play.play(k, &curve, 0.0_f32, 100.0_f32);
-            v_play.mark_tier(Tier::Layout);
-
-            assert_eq!(
-                v_to.get(),
-                100.0,
-                "zero-delay reversed spring via `to` must publish 100.0 immediately ({repeat:?})"
-            );
-            assert_eq!(v_to.get(), v_play.get());
-
-            let start = Instant::now();
-            let st_to = m_to.tick(start);
-            let st_play = m_play.tick(start);
-            assert!(st_to.animating);
-            assert!(
-                st_to.layout_invalid,
-                "reversed spring jump on Layout tier must invalidate layout"
-            );
-            assert!(st_play.layout_invalid);
-            assert_eq!(v_to.get(), v_play.get());
-
-            for frame in 1..=200_u64 {
-                let at = start + Duration::from_millis(16 * frame);
-                let s1 = m_to.tick(at);
-                let s2 = m_play.tick(at);
-                assert_eq!(
-                    v_to.get(),
-                    v_play.get(),
-                    "frame {frame} ({repeat:?}): to={} vs play={}",
-                    v_to.get(),
-                    v_play.get()
-                );
-                assert_eq!(s1.animating, s2.animating);
-                if !s1.animating {
-                    break;
-                }
-            }
-            assert!(!v_to.is_animating());
-            let expected_rest = if repeat.rests_at_start() { 0.0 } else { 100.0 };
-            assert_eq!(v_to.get(), expected_rest);
-            assert_eq!(v_play.get(), expected_rest);
-        }
-
-        // Delayed reversed spring via `Motion::to`: holds 0.0 during delay,
-        // does not invalidate layout early, then runs from 100.0 toward 0.0.
-        let delayed_curve = base
-            .delayed(Duration::from_millis(200))
-            .repeat(Repeat::ONCE.reverse());
-        let m = Motion::new();
-        let k = key!();
-        let _ = m.to(k, &delayed_curve, 0.0_f32);
-        let v = m.to(k, &delayed_curve, 100.0_f32);
-        v.mark_tier(Tier::Layout);
-        assert_eq!(v.get(), 0.0, "delayed reversed spring must hold prior pose");
-
-        let start = Instant::now();
-        let s0 = m.tick(start);
-        assert!(s0.animating);
-        assert!(!s0.layout_invalid, "holding during delay must not relayout");
-
-        for step in 1..=3_u64 {
-            let s = m.tick(start + Duration::from_millis(50 * step));
-            assert!(s.animating);
-            assert!(!s.layout_invalid);
-            assert_eq!(v.get(), 0.0);
-        }
-
-        // Past 200ms delay: jumps to the reversed spring trajectory from 100.0 -> 0.0.
-        let _ = m.tick(start + Duration::from_millis(200));
-        let s_after = m.tick(start + Duration::from_millis(216));
-        assert!(s_after.layout_invalid || v.get() > 80.0);
-        assert!(
-            v.get() > 80.0 && v.get() <= 100.0,
-            "after delay, reversed spring starts near 100.0: {}",
-            v.get()
-        );
-    }
-
-    /// Round 3 Issue #15: a discrete `FilterList` transition timed by a cubic
-    /// Bézier with an early spike above 0.5 narrower than 1/4096 must switch
-    /// at the early crossing, not miss it and wait for the later crossing.
-    #[test]
-    fn discrete_filter_timeline_catches_narrow_early_cubic_bezier_crossing() {
-        use crate::Easing;
-        use crate::filter::{FilterAnimation, FilterList};
-        use crate::structured::Discrete;
-        use crate::timing::TimingFunction;
-        use crate::values::Length;
-
-        let motion = Motion::new();
-        let filter_key = key!();
-        let curve = Curve::ease(Easing::Linear, Duration::from_secs(1));
-        // Peaks briefly above 0.5 strictly inside (0, 1/4096) so a 4096-step
-        // uniform grid misses it and would delay the switch until near 1.0.
-        let early_spike = TimingFunction::CubicBezier(0.0, 140.0, 1.0, -20_000.0);
-        let crossing = early_spike.first_crossing(0.5);
-        assert!(
-            crossing > 0.0 && crossing < 1.0 / 4096.0,
-            "early spike crossing should be in (0, 1/4096), got {crossing}"
-        );
-
-        let options = FilterAnimation {
-            discrete: Discrete::Timeline {
-                duration: Duration::from_secs(1),
-                easing: early_spike,
-            },
-            ..FilterAnimation::default()
-        };
-
-        let from = FilterList::default().blur(Length::px(4.0));
-        let to = FilterList::default().grayscale(1.0);
-        let _ = motion.to_with(filter_key, &curve, from.clone(), options.clone());
-        let handle = motion.to_with(filter_key, &curve, to.clone(), options);
-
-        let mut now = Instant::now();
-        let _ = motion.tick(now); // establish clock (dt = 0)
-        assert_eq!(handle.get(), from);
-
-        // Advance to 50ms (well past the early crossing, far before ~730ms).
-        now += Duration::from_millis(50);
-        let _ = motion.tick(now);
-        assert_eq!(
-            handle.get(),
-            to,
-            "narrow early cubic-bezier crossing must switch discrete filter by 50ms"
-        );
-    }
-
-    /// Round 4 Issue #9: `Motion::transition` must invalidate layout when an
+    /// `Motion::transition` must invalidate layout when an
     /// ended/progress track jumps out-of-tick (`STEP_START`, mid-flight
-    /// `steps(2, jump-start)`, reversed spring) on both `dt == 0` and direct
+    /// `steps(2, jump-start)`) on both `dt == 0` and direct
     /// `dt > 0` ticks, and report `layout_invalid: false` on subsequent
     /// constant frames.
     #[test]
-    fn transition_step_start_and_reversed_spring_invalidate_layout() {
-        use crate::Repeat;
+    fn transition_step_start_jumps_invalidate_layout() {
         use crate::timing::{StepPosition, TimingFunction};
         use crate::values::LengthPercentage;
 
-        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+        let step_start = Curve::ease(TimingFunction::STEP_START, Duration::from_secs(1));
 
         // 1. `Motion::transition`: STEP_START (10px -> 100px), `dt == 0` and `dt > 0`.
         let m = Motion::new();
@@ -4155,7 +4563,7 @@ mod tests {
 
         // 2. Mid-flight `steps(2, jump-start)`: progress already 0.5 -> new
         // initial 0.5 still represents a jump from `start = 0.0` (old pose).
-        let jump_start_2 = Curve::timing(
+        let jump_start_2 = Curve::ease(
             TimingFunction::Steps {
                 count: 2,
                 position: StepPosition::JumpStart,
@@ -4179,37 +4587,20 @@ mod tests {
             m_mid.tick(t_mid).layout_invalid,
             "mid-flight steps(2, jump-start) jump must invalidate layout"
         );
-
-        // 3. Reversed spring via `Motion::transition`: jumps to target immediately.
-        let rev_spring = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)))
-            .repeat(Repeat::ONCE.reverse());
-        let m_rev = Motion::new();
-        let k_rev = key!();
-        let h_rev = m_rev.transition(k_rev, &rev_spring, LengthPercentage::px(10.0));
-        h_rev.mark_tier(Tier::Layout);
-        let h_rev = m_rev.transition(k_rev, &rev_spring, LengthPercentage::px(100.0));
-        assert_eq!(h_rev.get().resolve(100.0), 100.0);
-        let st_rev = m_rev.tick(Instant::now());
-        assert!(st_rev.animating);
-        assert!(
-            st_rev.layout_invalid,
-            "reversed spring transition jump must invalidate layout"
-        );
     }
 
-    /// Round 4 Issue #9: `Motion::transform_with` (`Motion::to` on
+    /// `Motion::transform_with` (`Motion::to` on
     /// `TransformList`) must invalidate layout on `STEP_START` jumps (`dt == 0`
     /// and direct `dt > 0`), and a delayed transition holding its pose at
     /// `start = 0.0` must NOT spuriously set `layout_invalid: true`.
     #[test]
     fn transform_with_step_start_and_delayed_transition_layout_invalidation() {
-        use crate::Easing;
         use crate::timing::TimingFunction;
         use crate::transform::TransformList;
         use crate::values::LengthPercentage;
         use iced_core::Size;
 
-        let step_start = Curve::timing(TimingFunction::STEP_START, Duration::from_secs(1));
+        let step_start = Curve::ease(TimingFunction::STEP_START, Duration::from_secs(1));
 
         // 1. `Motion::transform_with`: STEP_START (`dt == 0` and direct `dt > 0`).
         let m_tf = Motion::new();
@@ -4250,7 +4641,7 @@ mod tests {
         // `start = 0.0`, so `dt == 0` and delay frames must NOT spuriously set
         // `layout_invalid: true`.
         for curve in [
-            Curve::ease(Easing::Linear, Duration::from_millis(300))
+            Curve::ease(TimingFunction::Linear, Duration::from_millis(300))
                 .delayed(Duration::from_millis(200)),
             step_start.delayed(Duration::from_millis(200)),
         ] {

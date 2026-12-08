@@ -848,6 +848,9 @@ fn a_layer_that_starts_moving_records_what_it_shows_now() {
     // At rest the content changes, then a second slide starts.
     let mut harness = harness.rebuild(build(BLUE, first));
     run(&mut harness, &mut clock, 2);
+    // Declared at the test's clock (which runs ahead of real time), so
+    // the next frames are its first 16 ms steps.
+    iced_animate::testing::declare_at(&motion, Some(clock));
     let second = motion.enter(
         MotionKey::unique(),
         SMOOTH,

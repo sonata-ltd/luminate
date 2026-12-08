@@ -263,11 +263,6 @@ fn assert_changed_pixels_lie_in_the_region(renderer: fn() -> Renderer, case: Cas
         .collect();
     assert!(!told.is_empty(), "P was told nothing: {received:?}");
     let width = case.window.width as usize;
-    let diff = |a: &[u8], b: &[u8]| changed(a, b, width).len();
-    eprintln!(
-        "FOOTPRINT levels {levels:b}; {} px changed; told {told:?}",
-        diff(&before, &after)
-    );
     let moved = changed(&before, &after, width);
     assert!(!moved.is_empty(), "nothing changed on screen");
     let outside: Vec<_> = moved

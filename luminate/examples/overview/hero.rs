@@ -45,8 +45,8 @@ impl<'a, M: 'a> Hero<'a, M> {
         }
     }
 
-    pub(crate) fn showcase(mut self, content: Element<'a, M>) -> Self {
-        self.showcase = Some(content);
+    pub(crate) fn showcase(mut self, content: impl Into<Element<'a, M>>) -> Self {
+        self.showcase = Some(content.into());
         self
     }
 

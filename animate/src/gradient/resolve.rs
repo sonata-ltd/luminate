@@ -1,19 +1,23 @@
-//! A gradient resolved for one box: geometry, fixed-up stops, segments
-//! ready to interpolate, and the integrals the footprint filter reads.
+//! A gradient resolved for one gradient box: its geometry in `f64`, the
+//! stop list fixed up (CSS Images 4 §3.5.3) and cut into stop pairs whose
+//! colours are ready to interpolate. Renderers bake it into a ramp
+//! ([`Resolved::baked_ramp`]) and evaluate that; [`Resolved::sample`] is
+//! the exact colour at one point of the line.
 
 use std::sync::Arc;
 
 use iced_core::Size;
 
-use super::field::Field;
+use super::bake::{BakedCache, BakedRamp};
 use super::{
     CircleSize, Corner, Direction, EllipseSize, Ending, Extent, Gradient, Item, MAX_ITEMS, Shape,
     Side,
 };
-use crate::color::{self, Decoder, InSpace, Invalid};
+use crate::color::{self, ColorSpace, Decoder, InSpace, Invalid};
 
 /// How the destination stores colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum Encoding {
     /// Gamma-encoded sRGB, premultiplied after encoding: iced's
     /// `web-colors` (used by stock `iced_tiny_skia`).
@@ -24,444 +28,249 @@ pub enum Encoding {
     Linear,
 }
 
-/// The colour between two adjacent stops, `start..end` of the gradient
-/// line, and its integrals.
-///
-/// Colours `c0`/`c1` are in the interpolation space, premultiplied (all
-/// but a polar space's hue), with missing components filled and the hue
-/// fixed up for this pair of stops. `m0`/`m1` are the integrals over the
-/// segment of the decoded colour `g` (premultiplied, storage encoding) and
-/// of `(u − start)·g`. Sums over runs of whole segments come from the
-/// [`Resolved`]'s moment tree (built by `resolve::moment_tree`), not from prefix sums.
+/// Where a point of the gradient box falls on the gradient line, in
+/// `f64`: each shape's map from a point (logical pixels from the box's
+/// top-left corner) to its position `t` on the line, in line units
+/// (pixels, or degrees on a conic gradient), measured from the line's
+/// start (CSS's `0%`).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Segment {
-    /// Where it starts on the line.
-    pub(crate) start: f32,
-    /// Where it ends.
-    pub(crate) end: f32,
-    /// Where the colour's parameter starts: the stop pair's start. A
-    /// segment is a stop pair's interval or a piece of it (cut where the
-    /// decoded colour needs it, see `filter::split`); every piece keeps its
-    /// pair's parameter, so the colour is the pair's wherever it is cut.
-    pub(crate) origin: f32,
-    /// `1 / length` of the stop pair, `0` for a hard stop (zero length).
-    pub(crate) inv_len: f32,
+#[non_exhaustive]
+pub enum Geometry {
+    /// A linear gradient: `t = (p − start) · direction`.
+    Linear {
+        /// The line's start (`0%`): the corner the line starts at.
+        start: [f64; 2],
+        /// The unit direction, `(sin A, −cos A)` with `y` pointing down.
+        direction: [f64; 2],
+    },
+    /// A radial gradient: `t = hypot(dx, dy · ratio)`, measured along the
+    /// `+x` ray (CSS Images 3 §3.2.2). A circle has `ratio` 1.
+    Radial {
+        /// The centre.
+        centre: [f64; 2],
+        /// The ending shape's `rx / ry`.
+        ratio: f64,
+    },
+    /// An ellipse of zero width (CSS Images 3 §3.2.3): `t = |dx|`, a
+    /// horizontal gradient mirrored about the centre.
+    ZeroWidth {
+        /// The centre's `x`.
+        centre_x: f64,
+    },
+    /// A conic gradient: `t` the angle clockwise from up, less `from`, in
+    /// `[0, 360)`.
+    Conic {
+        /// The centre.
+        centre: [f64; 2],
+        /// The rotation, in degrees (`0..360`).
+        from: f64,
+    },
+    /// One colour throughout: an ellipse of zero height, a repeating
+    /// gradient whose period is zero, or an empty box.
+    Solid,
+}
+
+impl Geometry {
+    /// The position on the gradient line of the point `p` of the box.
+    #[must_use]
+    pub fn t(&self, p: [f64; 2]) -> f64 {
+        match *self {
+            Self::Linear { start, direction } => {
+                (p[0] - start[0]) * direction[0] + (p[1] - start[1]) * direction[1]
+            }
+            Self::Radial { centre, ratio } => (p[0] - centre[0]).hypot((p[1] - centre[1]) * ratio),
+            Self::ZeroWidth { centre_x } => (p[0] - centre_x).abs(),
+            Self::Conic { centre, from } => {
+                let (dx, dy) = (p[0] - centre[0], p[1] - centre[1]);
+                if dx == 0.0 && dy == 0.0 {
+                    return 0.0;
+                }
+                let t = (dx.atan2(-dy).to_degrees() - from).rem_euclid(360.0);
+                if t >= 360.0 { 0.0 } else { t }
+            }
+            Self::Solid => 0.0,
+        }
+    }
+}
+
+/// Two adjacent stops: the colour between them, `start..end` of the line.
+///
+/// Colours are in the interpolation space, premultiplied (all but a polar
+/// space's hue), with missing components filled and the hue fixed up for
+/// this pair.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Pair {
+    pub(crate) start: f64,
+    pub(crate) end: f64,
+    pub(crate) c0: [f32; 4],
+    pub(crate) c1: [f32; 4],
     /// The hint's exponent `ln 0.5 / ln H`: `1` is linear, `0` the limit
     /// at `H = 0`, `+∞` the limit at `H = 1`.
     pub(crate) hint: f32,
-    /// The colour at the start.
-    pub(crate) c0: [f32; 4],
-    /// The colour at the end.
-    pub(crate) c1: [f32; 4],
-    /// `∫ g` over the segment.
-    pub(crate) m0: [f32; 4],
-    /// `∫ (u − start) g` over the segment.
-    pub(crate) m1: [f32; 4],
-    /// Whether its colour is the same throughout.
-    pub(crate) constant: bool,
 }
 
-/// One repetition of a repeating gradient.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct Period {
-    /// The first stop's position: where a period starts.
-    pub(crate) first: f32,
-    /// Its length.
-    pub(crate) length: f32,
+impl Pair {
+    /// The interpolated (not yet decoded) colour at parameter `p` in
+    /// `0..=1` of the pair.
+    pub(crate) fn mix(&self, p: f64) -> [f32; 4] {
+        let f = ease(p, self.hint);
+        std::array::from_fn(|i| {
+            let (a, b) = (f64::from(self.c0[i]), f64::from(self.c1[i]));
+            (a + (b - a) * f) as f32
+        })
+    }
+
+    pub(crate) fn constant(&self) -> bool {
+        self.c0 == self.c1
+    }
+}
+
+/// What a gradient that is one colour throughout is filled with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fill {
+    /// Not one colour.
+    None,
+    /// The box is empty: nothing is painted.
+    Empty,
+    /// The last stop's colour (an ellipse of zero height).
+    Last,
+    /// The average over one period (a repeating ellipse of zero height).
+    PeriodAverage,
+    /// CSS Images 3 §3.3: a repeating gradient whose period is zero is the
+    /// average of the same stops evenly spaced over any length.
+    EvenAverage,
 }
 
 /// A [`Gradient`] resolved for one gradient box. See the module docs.
+///
+/// It is independent of how a renderer stores colour: the renderer bakes
+/// it for its [`Encoding`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
-    pub(crate) field: Field,
-    /// The field origin's position on the line, from its start (see
-    /// [`origin_t`](Self::origin_t)): every `t`, stop and segment position
-    /// here is measured from it.
-    pub(crate) origin_t: f64,
-    pub(crate) line_length: f32,
-    pub(crate) segments: Arc<[Segment]>,
-    pub(crate) decoder: Decoder,
-    /// Before the first stop and after the last (non-repeating).
+    pub(crate) gradient: Gradient,
+    pub(crate) size: Size,
+    pub(crate) geometry: Geometry,
+    pub(crate) line_length: f64,
+    pub(crate) space: ColorSpace,
+    pub(crate) pairs: Arc<[Pair]>,
+    /// The first and the last stop's own colours (interpolation space).
     pub(crate) before: [f32; 4],
     pub(crate) after: [f32; 4],
-    /// Sums of whole segments' moments, as a binary tree in heap order
-    /// (built by `resolve::moment_tree`): `[Σ m0, Σ (m1 + (start − first)·m0)]` per
-    /// node, each about the start of its own first segment.
-    pub(crate) moments: Arc<[[[f32; 4]; 2]]>,
-    /// The total `Σ m0` over every segment.
-    pub(crate) total0: [f32; 4],
-    /// `∫ (u − first)·g` over one period of a repeating gradient.
-    pub(crate) period1: [f32; 4],
-    pub(crate) period: Option<Period>,
-    /// A conic gradient's integrals of the line over one turn, `[0, 360)`.
-    pub(crate) turn0: [f32; 4],
-    pub(crate) turn1: [f32; 4],
-    /// One colour throughout (premultiplied, storage encoding).
-    pub(crate) solid: Option<[f32; 4]>,
-    /// Nothing to paint: the gradient box is empty.
-    pub(crate) empty: bool,
-    /// Every integral (segment moments, prefix sums, period and turn
-    /// totals) is finite. Not so for a line some 10¹⁹ units long, whose
-    /// second moments overflow `f32`: the filter then takes the centre's
-    /// colour rather than integrate (`filter::limit`).
-    pub(crate) finite: bool,
-    /// The positions every `f32` one here is narrowed from, in `f64`: what
-    /// [`measured_from`](Self::measured_from) measures afresh.
-    pub(crate) exact: Arc<Exact>,
-    /// Lazy CPU-baked piecewise-linear ramp (in this gradient's storage encoding)
-    /// for GPU rendering.
-    pub(crate) baked: super::bake::BakedCache,
-}
-
-/// A resolved gradient's positions on its line in `f64`, measured from
-/// the line's start (CSS's `0%`; a radial or conic centre): stops, hints
-/// and segment bounds as CSS places them, before any is narrowed to `f32`
-/// (review round 8). The `f32` positions of a [`Resolved`] are these less
-/// its [`origin_t`](Resolved::origin_t), subtracted here and only then
-/// narrowed, so near the field's origin they keep `f32`'s precision
-/// however far the line's other stops are.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Exact {
-    /// Per segment: its start, its end, its stop pair's start (the
-    /// colour's parameter origin), and the stop pair's full length.
-    pub(crate) positions: Vec<[f64; 4]>,
-    /// Direction used to place linear stops before narrowing the local field.
-    pub(crate) direction: [f64; 2],
-    /// Original radial axis ratio, before narrowing.
-    pub(crate) radial_ratio: f64,
-    /// A radial centre or linear line's start (CSS's `0%`) in box coordinates, `f64`.
-    pub(crate) start: [f64; 2],
-    /// A repeating gradient's first stop and period, `f64`.
+    /// The first stop's position and the period's length, when repeating.
     pub(crate) period: Option<(f64, f64)>,
-}
-
-impl Exact {
-    /// The segments placed with their positions measured from `origin_t`
-    /// on the line, subtracted in `f64` and then narrowed; and the period,
-    /// its start measured alike. A repeating gradient's positions are
-    /// moved by the whole periods that bring its first stop nearest
-    /// `origin_t` (in `f64`, a fused multiply-add: the phase is kept to
-    /// `f64`'s rounding of `origin_t` itself), so a point near the origin
-    /// is near a period of the table however many periods from the first
-    /// stop it is.
-    fn place(&self, template: &[Segment], origin_t: f64) -> (Arc<[Segment]>, Option<Period>) {
-        // `pos'` = `(pos − first) + first'` for a repeating gradient,
-        // `pos − origin_t` otherwise: one rounding of a small value each.
-        let (base, first) = match self.period {
-            Some((first, length)) => {
-                let k = ((origin_t - first) / length).round();
-                let k = if k.is_finite() { k } else { 0.0 };
-                (first, (-k).mul_add(-length, first - origin_t))
-            }
-            None => (origin_t, 0.0),
-        };
-        let at = |pos: f64| ((pos - base) + first) as f32;
-        let segments = template
-            .iter()
-            .zip(&self.positions)
-            .map(|(segment, [start, end, origin, _])| Segment {
-                start: at(*start),
-                end: at(*end),
-                origin: at(*origin),
-                ..*segment
-            })
-            .collect();
-        let period = self.period.map(|(_, length)| Period {
-            first: first as f32,
-            length: length as f32,
-        });
-        (segments, period)
-    }
+    pub(crate) fill: Fill,
+    /// The first and last stop's positions.
+    pub(crate) span: (f64, f64),
+    pub(crate) baked: [BakedCache; 2],
 }
 
 impl Resolved {
-    /// The geometry.
+    /// The gradient this was resolved from.
     #[must_use]
-    pub fn field(&self) -> Field {
-        self.field
+    pub fn gradient(&self) -> &Gradient {
+        &self.gradient
     }
 
-    /// Box-space measuring point before narrowing a radial or conic centre
-    /// to the field's public `f32` coordinates.
+    /// The gradient box size it was resolved for.
     #[must_use]
-    pub fn field_origin(&self) -> [f64; 2] {
-        match self.field {
-            Field::Radial { .. } | Field::Conic { .. } => self.exact.start,
-            Field::ZeroWidth { .. } => [self.exact.start[0], 0.0],
-            _ => self.field.origin().map(f64::from),
-        }
+    pub fn size(&self) -> Size {
+        self.size
+    }
+
+    /// The geometry.
+    #[must_use]
+    pub fn geometry(&self) -> Geometry {
+        self.geometry
     }
 
     /// The gradient line's length (100%), in line units.
     #[must_use]
-    pub fn line_length(&self) -> f32 {
+    pub fn line_length(&self) -> f64 {
         self.line_length
-    }
-
-    /// The segments, in order along the line.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn segments(&self) -> &[Segment] {
-        &self.segments
-    }
-
-    /// CPU-baked premultiplied piecewise-linear ramp (in this gradient's
-    /// [`encoding`](Self::encoding)) for GPU rendering, cached lazily on first
-    /// call.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn baked_ramp(&self) -> &Arc<super::bake::BakedRamp> {
-        self.baked.get_or_init(|| super::bake::bake(self))
     }
 
     /// Whether the gradient box is empty, so nothing is painted (CSS
     /// Backgrounds 3: an image of zero width or height draws nothing).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.empty
+        self.fill == Fill::Empty
     }
 
-    /// The colour, when it is one colour throughout.
+    /// Whether it is one colour throughout.
     #[must_use]
-    pub fn solid(&self) -> Option<[f32; 4]> {
-        self.solid
-    }
-
-    /// Whether every integral the filter uses is finite (not so for a line
-    /// some 10¹⁹ units long, whose second moments overflow `f32`).
-    #[must_use]
-    pub fn finite_integrals(&self) -> bool {
-        self.finite
-    }
-
-    /// Where the field's [`origin`](Field::origin) is on the gradient
-    /// line, measured from the line's start (CSS's `0%`, the corner a
-    /// linear gradient's line starts at): add it to a `t` of this
-    /// gradient ([`Field::t`], [`sample`](Self::sample), a
-    /// segment's positions) for the position CSS gives it (to whole
-    /// periods, for a repeating gradient measured from a point other than
-    /// its first stop: see [`measured_from`](Self::measured_from)). For a
-    /// linear gradient as resolved, its first stop's position (to the
-    /// rounding of the origin to `f32` box coordinates), or where the
-    /// point it is [`measured_from`](Self::measured_from) is. For a
-    /// [`Field::RadialWindow`] this is its reference radius. All other
-    /// fields use zero.
-    #[must_use]
-    pub fn origin_t(&self) -> f64 {
-        self.origin_t
-    }
-
-    /// The same gradient measured from the point `origin` (box
-    /// coordinates, `f64`) of a linear line: its field's origin there (to
-    /// `f32` box coordinates), [`origin_t`](Self::origin_t) where `origin`
-    /// is on the line, and every stop, hint, segment bound and the
-    /// period's start measured from it — subtracted in `f64` from the
-    /// positions CSS gives them, and only then narrowed to `f32` (review
-    /// round 8). So the stops near `origin` keep `f32`'s precision
-    /// however far the line's other stops are from them (a stop 1e9
-    /// before `blue 0, green 100px` no longer rounds them to multiples of
-    /// 64), and the whole-segment moments, which are sums local to their
-    /// segments (see `moment_tree`), are shared unchanged. A repeating
-    /// line's positions are moved by whole periods as well, to the period
-    /// nearest `origin` (its phase kept in `f64`).
-    ///
-    /// The gradient is the same function of the plane wherever it is
-    /// measured from, to `f32`'s rounding near the origin: a renderer
-    /// measures from a point near what it draws, and hands the shader and
-    /// the filter points relative to that same point (placed exactly, see
-    /// `iced_texture_cache`'s `Device::localise`).
-    ///
-    /// Returns `None` for other shapes, solid or empty gradients, and
-    /// nonfinite origins. Renderers use [`Self::measured_for_pixels`]
-    /// to place distant radial fields as well.
-    #[must_use]
-    pub fn measured_from(&self, origin: [f64; 2]) -> Option<Resolved> {
-        let Field::Linear { direction, .. } = self.field else {
-            return None;
-        };
-        if self.solid.is_some() || self.empty || !origin.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let d = self.exact.direction;
-        let s = self.exact.start;
-        let origin_t = (origin[0] - s[0]) * d[0] + (origin[1] - s[1]) * d[1];
-        if !origin_t.is_finite() {
-            return None;
-        }
-        let template = Arc::clone(&self.segments);
-        let (segments, period) = self.exact.place(&template, origin_t);
-        Some(Resolved {
-            field: Field::Linear {
-                origin: origin.map(crate::spring::saturate),
-                direction,
-            },
-            origin_t,
-            segments,
-            period,
-            ..self.clone()
-        })
-    }
-
-    /// Measures a gradient for rendering near `origin`, with a logical
-    /// pixel of size `step`. At large radii, keep only the change in
-    /// distance on the local line so pixel offsets and repeat phase survive.
-    #[must_use]
-    pub fn measured_for_pixels(&self, origin: [f64; 2], step: f64) -> Option<Self> {
-        let ratio = match self.field {
-            Field::Radial { .. } | Field::ZeroWidth { .. } | Field::RadialWindow { .. } => {
-                self.exact.radial_ratio
-            }
-            _ => return self.measured_from(origin),
-        };
-        if self.solid.is_some() || self.empty {
-            return None;
-        }
-        let start = self.exact.start;
-        let delta = [origin[0] - start[0], (origin[1] - start[1]) * ratio];
-        let radius = delta[0].hypot(delta[1]);
-        // A few thousand pixel widths from the centre, f32 spacing
-        // approaches a thousandth of a pixel. Keep the ordinary near-centre
-        // geometry and its exact disk integration there.
-        if !(step > 0.0
-            && (ratio as f32).is_finite()
-            && radius.is_finite()
-            && (radius.recip() as f32).is_finite()
-            && radius > 8192.0 * step * ratio.max(1.0))
-        {
-            return None;
-        }
-        let (segments, period) = self.exact.place(&self.segments, radius);
-        Some(Self {
-            field: Field::RadialWindow {
-                origin: origin.map(crate::spring::saturate),
-                normal: delta.map(|d| (d / radius) as f32),
-                inverse_radius: (1.0 / radius) as f32,
-                ratio: ratio as f32,
-            },
-            origin_t: radius,
-            segments,
-            period,
-            ..self.clone()
-        })
-    }
-
-    /// The storage encoding this gradient was resolved for.
-    #[must_use]
-    pub fn encoding(&self) -> Encoding {
-        if self.decoder.encode {
-            Encoding::Srgb
-        } else {
-            Encoding::Linear
-        }
+    pub fn is_solid(&self) -> bool {
+        self.fill != Fill::None
     }
 
     /// The period of a repeating gradient, in line units.
     #[must_use]
-    pub fn period(&self) -> Option<f32> {
-        self.period.map(|p| p.length)
+    pub fn period(&self) -> Option<f64> {
+        self.period.map(|(_, length)| length)
     }
 
-    /// The colour at `t` on the line: premultiplied, storage encoding.
+    /// The ramp a renderer storing `encoding` draws, baked on first use
+    /// and kept with this resolution: see [`bake`](super::bake).
     #[must_use]
-    pub fn sample(&self, t: f32) -> [f32; 4] {
-        self.sample_f64(f64::from(t))
+    pub fn baked_ramp(&self, encoding: Encoding) -> &Arc<BakedRamp> {
+        let index = usize::from(encoding == Encoding::Srgb);
+        self.baked[index].get_or_init(|| super::bake::bake(self, encoding))
     }
 
-    /// The colour at `t` (`f64`) on the line (wrapping into one period when
-    /// repeating): premultiplied, storage encoding.
-    pub(crate) fn sample_f64(&self, t: f64) -> [f32; 4] {
-        if let Some(solid) = self.solid {
-            return solid;
-        }
-        if let Some(period) = self.period {
-            let w = wrap_into_period(t, f64::from(period.first), f64::from(period.length));
-            return self.sample_line_f64(w, true);
-        }
-        self.sample_line_f64(t, false)
+    pub(crate) fn decoder(&self, encoding: Encoding) -> Decoder {
+        Decoder::new(self.space, encoding == Encoding::Srgb)
     }
 
-    /// The colour at `u` (`f64`) on the bare (non-repeating) line. When
-    /// `in_period` is `true`, `u` has already been wrapped into
-    /// `[period.first, period.first + period.length)` and stays inside the
-    /// last positive-length segment rather than falling through to `after` or
-    /// a zero-length hard stop at `last.end`.
-    pub(crate) fn sample_line_f64(&self, u: f64, in_period: bool) -> [f32; 4] {
-        if let Some(solid) = self.solid {
-            return solid;
+    /// The exact colour at `t` on the line (CSS's position, from `0%`),
+    /// premultiplied, in `encoding`.
+    #[must_use]
+    pub fn sample(&self, t: f64, encoding: Encoding) -> [f32; 4] {
+        if self.fill != Fill::None {
+            return self.baked_ramp(encoding).solid.unwrap_or([0.0; 4]);
         }
-        let segments = &self.segments;
-        let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
-            return self.before;
+        let decoder = self.decoder(encoding);
+        let (first, last) = self.span;
+        let t = match self.period {
+            Some((first, length)) if t.is_finite() => {
+                let wrapped = first + (t - first).rem_euclid(length);
+                if wrapped >= first + length {
+                    first
+                } else {
+                    wrapped
+                }
+            }
+            _ => t,
         };
-        if !u.is_finite() {
-            return if !in_period && u == f64::INFINITY {
-                self.after
-            } else {
-                self.before
-            };
+        if t.is_nan() || t < first {
+            return decoder.decode(self.before);
         }
-        if u < f64::from(first.start) {
-            return self.before;
+        if t >= last {
+            return decoder.decode(self.after);
         }
-        if !in_period && u >= f64::from(last.end) {
-            // Right-continuous at the last stop; a repeating gradient never
-            // gets here (`in_period` keeps wrapped points below `last.end`).
-            return self.after;
-        }
-        let k = if in_period {
-            super::filter::find_in_period(segments, u)
-        } else {
-            super::filter::find_f64(segments, u)
-        };
-        sample_in_f64(&segments[k], u, &self.decoder)
+        // The first pair ending past `t`: its start is at or before `t`,
+        // and it has a length.
+        let k = self.pairs.partition_point(|pair| pair.end <= t);
+        let pair = &self.pairs[k.min(self.pairs.len() - 1)];
+        let p = ((t - pair.start) / (pair.end - pair.start)).clamp(0.0, 1.0);
+        decoder.decode(pair.mix(p))
     }
-}
 
-/// Wraps `t` into `[first, first + length)` in `f64`, preserving the left side
-/// of a period seam: a value strictly below `first` wraps near `first + length`
-/// (the end of the last segment) rather than snapping forward to `first`.
-pub(crate) fn wrap_into_period(t: f64, first: f64, length: f64) -> f64 {
-    if !t.is_finite() || !length.is_finite() || length <= 0.0 {
-        return t;
+    /// The resolved pairs of stops, for tests.
+    #[cfg(test)]
+    pub(crate) fn segments(&self) -> &[Pair] {
+        &self.pairs
     }
-    let rem = (t - first).rem_euclid(length);
-    let end = first + length;
-    let wrapped = first + rem;
-    if wrapped >= end {
-        // Reached only when `rem` rounded up to `length` (a tiny negative
-        // `t - first` below half an `f64` ULP of `length`, or `first + rem`
-        // rounding up to `end`): mathematically the point lies strictly before
-        // the seam, at the end of the period.
-        end.next_down().max(first)
-    } else {
-        wrapped
-    }
-}
 
-/// The colour of `segment` at `u`, `start ≤ u ≤ end` (clamped).
-pub(crate) fn sample_in(segment: &Segment, u: f32, decoder: &Decoder) -> [f32; 4] {
-    sample_in_f64(segment, f64::from(u), decoder)
-}
-
-/// The colour of `segment` at `u` (`f64`), `start ≤ u ≤ end` (clamped).
-pub(crate) fn sample_in_f64(segment: &Segment, u: f64, decoder: &Decoder) -> [f32; 4] {
-    if segment.constant {
-        return decoder.decode(segment.c0);
+    /// The exact colour at the point `p` of the box (logical pixels from
+    /// its top-left corner), premultiplied, in `encoding`.
+    #[must_use]
+    pub fn sample_at(&self, p: [f64; 2], encoding: Encoding) -> [f32; 4] {
+        self.sample(self.geometry.t(p), encoding)
     }
-    let p = ((u - f64::from(segment.origin)) * f64::from(segment.inv_len)).clamp(0.0, 1.0) as f32;
-    let c = ease(p, segment.hint);
-    let mix = |a: f32, b: f32| a + (b - a) * c;
-    decoder.decode([
-        mix(segment.c0[0], segment.c1[0]),
-        mix(segment.c0[1], segment.c1[1]),
-        mix(segment.c0[2], segment.c1[2]),
-        mix(segment.c0[3], segment.c1[3]),
-    ])
 }
 
 /// CSS Images 4 §3.5.2's `C = P^(log_H 0.5)`, with its limits at `H = 0`
 /// (exponent 0) and `H = 1` (exponent `+∞`).
-pub(crate) fn ease(p: f32, exponent: f32) -> f32 {
+pub(crate) fn ease(p: f64, exponent: f32) -> f64 {
     if exponent == 1.0 {
         p
     } else if exponent == 0.0 {
@@ -470,8 +279,10 @@ pub(crate) fn ease(p: f32, exponent: f32) -> f32 {
         if p < 1.0 { 0.0 } else { 1.0 }
     } else if p <= 0.0 {
         0.0
+    } else if p >= 1.0 {
+        1.0
     } else {
-        p.powf(exponent)
+        p.powf(f64::from(exponent))
     }
 }
 
@@ -516,7 +327,8 @@ pub(crate) fn linear_angle(direction: Direction, size: Size) -> f64 {
     }
 }
 
-/// The radii of a radial gradient's ending shape, or an error.
+/// The radii of a radial gradient's ending shape, and whether it is a
+/// circle; or an error.
 pub(crate) fn radii(
     ending: &Ending,
     centre: [f64; 2],
@@ -572,338 +384,9 @@ pub(crate) fn radii(
     })
 }
 
-struct Stop {
-    color: InSpace,
-    at: f64,
-}
-
-#[allow(clippy::too_many_lines)] // CSS's steps in order: geometry, fix-up, segments, integrals, repetition
-pub(crate) fn resolve(
-    gradient: &Gradient,
-    size: Size,
-    encoding: Encoding,
-) -> Result<Resolved, Invalid> {
-    let items = gradient.items();
-    if items.len() > MAX_ITEMS {
-        return Err(Invalid::TooManyItems);
-    }
-    if !items.iter().any(|item| matches!(item, Item::Stop { .. })) {
-        return Err(Invalid::NoStops);
-    }
-    if !size.width.is_finite() || !size.height.is_finite() {
-        return Err(Invalid::NotFinite);
-    }
-    for item in items {
-        let offset = match item {
-            Item::Stop { at: Some(at), .. } | Item::Hint(at) => &at.0,
-            Item::Stop { at: None, .. } => continue,
-        };
-        if !offset.is_finite() {
-            return Err(Invalid::NotFinite);
-        }
-    }
-    let (space, method) = gradient.used_interpolation();
-    let decoder = Decoder::new(space, encoding == Encoding::Srgb);
-    let empty = Resolved {
-        field: Field::Solid,
-        origin_t: 0.0,
-        line_length: 0.0,
-        segments: Arc::from([]),
-        moments: Arc::from([]),
-        decoder,
-        before: [0.0; 4],
-        after: [0.0; 4],
-        total0: [0.0; 4],
-        period1: [0.0; 4],
-        period: None,
-        turn0: [0.0; 4],
-        turn1: [0.0; 4],
-        solid: Some([0.0; 4]),
-        empty: true,
-        finite: true,
-        exact: Arc::new(Exact {
-            positions: Vec::new(),
-            start: [0.0; 2],
-            radial_ratio: 1.0,
-            direction: [0.0; 2],
-            period: None,
-        }),
-        baked: super::bake::BakedCache::default(),
-    };
-    if size.width <= 0.0 || size.height <= 0.0 {
-        return Ok(empty);
-    }
-    let (w, h) = (f64::from(size.width), f64::from(size.height));
-
-    let mut line_start = [0.0; 2];
-    let mut radial_ratio = 1.0;
-    let mut line_direction = [0.0; 2];
-    // Geometry.
-    let mut zero_height = false;
-    let (mut field, line_length) = match gradient.shape() {
-        Shape::Linear(direction) => {
-            let angle = linear_angle(*direction, size);
-            if !angle.is_finite() {
-                return Err(Invalid::NotFinite);
-            }
-            let (s, c) = sin_cos_degrees(angle);
-            line_direction = [s, -c];
-            let length = (w * s).abs() + (h * c).abs();
-            // The corner the line starts at (CSS's `0%`); the field's
-            // origin moves from it to the first stop once the stops are
-            // placed, below.
-            let start = [
-                if s >= 0.0 { 0.0 } else { size.width },
-                if -c >= 0.0 { 0.0 } else { size.height },
-            ];
-            (
-                Field::Linear {
-                    origin: start,
-                    direction: [s as f32, -c as f32],
-                },
-                length,
-            )
-        }
-        Shape::Radial(shape) => {
-            let centre = position(&shape.center, size)?;
-            let (rx, ry, circle) = radii(&shape.ending, centre, size)?;
-            line_start = centre;
-            let c = [centre[0] as f32, centre[1] as f32];
-            if circle {
-                radial_ratio = 1.0;
-                // A zero radius renders as a vanishingly small circle:
-                // percentages resolve to 0, lengths still make rings.
-                (
-                    Field::Radial {
-                        centre: c,
-                        ratio: 1.0,
-                    },
-                    rx,
-                )
-            } else if rx == 0.0 {
-                radial_ratio = 0.0;
-                (Field::ZeroWidth { centre: c[0] }, 0.0)
-            } else if ry == 0.0 {
-                radial_ratio = 0.0;
-                zero_height = true;
-                (Field::Solid, rx)
-            } else {
-                let ratio64 = rx / ry;
-                let ratio = ratio64 as f32;
-                if !ratio.is_finite() {
-                    radial_ratio = 0.0;
-                    zero_height = true;
-                    (Field::Solid, rx)
-                } else if ratio == 0.0 || !ratio.recip().is_finite() {
-                    radial_ratio = 0.0;
-                    (Field::ZeroWidth { centre: c[0] }, rx)
-                } else {
-                    radial_ratio = ratio64;
-                    (Field::Radial { centre: c, ratio }, rx)
-                }
-            }
-        }
-        Shape::Conic { from, center } => {
-            if !from.0.is_finite() {
-                return Err(Invalid::NotFinite);
-            }
-            let centre = position(center, size)?;
-            line_start = centre;
-            let from = from.0.rem_euclid(360.0);
-            let from = if from >= 360.0 { 0.0 } else { from };
-            (
-                Field::Conic {
-                    centre: [centre[0] as f32, centre[1] as f32],
-                    from,
-                },
-                360.0,
-            )
-        }
-    };
-
-    // Stop fix-up (CSS Images 4 §3.5.3).
-    let (stops, hints) = fix_up(items, line_length, space);
-
-    // A linear field is measured by default from its first stop's point
-    // on the line (round 7, decision 2). The point is rounded to `f32`
-    // box coordinates, and `origin_t` is where that rounded point is on
-    // the line, in `f64`. Every position stays in `f64` from the line's
-    // start (`Exact`) and is narrowed only once measured from the origin
-    // (round 8): a renderer measures afresh from a point near what it
-    // draws (`Resolved::measured_from`), so a stop far from the first one
-    // keeps its own precision there.
-    let mut origin_t = 0.0;
-    if let Field::Linear { origin, .. } = &mut field {
-        let d = line_direction;
-        let first = stops[0].at;
-        let start = origin.map(f64::from);
-        line_start = start;
-        let moved = [0, 1].map(|i| crate::spring::saturate(start[i] + d[i] * first));
-        // As the field measures it: `(p − start)·d` is `(p − origin)·d`
-        // plus this.
-        origin_t =
-            (f64::from(moved[0]) - start[0]) * d[0] + (f64::from(moved[1]) - start[1]) * d[1];
-        *origin = moved;
-    }
-
-    // Segments, each stop pair resolved, cut (where the decoded colour
-    // turns faster than the filter's quadrature follows: a hue route
-    // through HSL's sectors, a gamut boundary, a transfer function's knee)
-    // and integrated in its own frame, from its midpoint (so a pair as
-    // long as two `f32::MAX`s still has finite bounds in it): its pieces'
-    // bounds and moments are as precise however far along the line the
-    // pair is. Their positions on the line are kept in `f64`.
-    let mut template = Vec::with_capacity(stops.len().saturating_sub(1));
-    let mut positions = Vec::with_capacity(stops.len().saturating_sub(1));
-    let mut integrals = Vec::with_capacity(stops.len().saturating_sub(1));
-    for i in 0..stops.len().saturating_sub(1) {
-        let (a, b) = (&stops[i], &stops[i + 1]);
-        let (c0, c1) = color::pair(&a.color, &b.color, space, method);
-        let length = b.at - a.at;
-        let hint = match hints[i] {
-            Some(hint) if length > 0.0 => hint_exponent((hint - a.at) / length),
-            _ => 1.0,
-        };
-        let c0 = c0.map(|v| v as f32);
-        let c1 = c1.map(|v| v as f32);
-        let (mid, half) = (a.at + 0.5 * length, (0.5 * length) as f32);
-        let pair = Segment {
-            start: -half,
-            end: half,
-            origin: -half,
-            inv_len: if length > 0.0 {
-                (1.0 / length) as f32
-            } else {
-                0.0
-            },
-            hint,
-            c0,
-            c1,
-            m0: [0.0; 4],
-            m1: [0.0; 4],
-            constant: c0 == c1,
-        };
-        let pieces = super::filter::split(vec![pair], &decoder);
-        let last = pieces.len().saturating_sub(1);
-        for (k, mut piece) in pieces.into_iter().enumerate() {
-            // ∫ (u − start)·g is the same wherever the piece is measured
-            // from: its moments are its own.
-            let (m0, m1) = super::filter::segment_integrals(&piece, &decoder);
-            piece.m0 = m0.map(|v| v as f32);
-            piece.m1 = m1.map(|v| v as f32);
-            integrals.push((m0, m1));
-            let start = if k == 0 {
-                a.at
-            } else {
-                mid + f64::from(piece.start)
-            };
-            let end = if k == last {
-                b.at
-            } else {
-                mid + f64::from(piece.end)
-            };
-            positions.push([start, end, a.at, length]);
-            template.push(piece);
-        }
-    }
-    let own = |stop: &Stop| {
-        let (c, _) = color::pair(&stop.color, &stop.color, space, method);
-        decoder.decode(c.map(|v| v as f32))
-    };
-    let before = own(&stops[0]);
-    let after = own(stops.last().expect("a stop"));
-    let starts: Vec<f64> = positions.iter().map(|[start, _, _, _]| *start).collect();
-    let (moments, (whole0, whole1)) = moment_tree(&starts, &integrals);
-
-    // Repetition: the period, in `f64`, when `f32` holds it (measured from
-    // the default origin, as before round 8).
-    let mut period = None;
-    let mut solid = None;
-    if gradient.repeating() {
-        let first = stops[0].at;
-        let last = stops.last().expect("a stop").at;
-        let length = last - first;
-        let (near_first, near_last) = (first - origin_t, last - origin_t);
-        let representable =
-            length > 2f64.powi(-16) * near_first.abs().max(near_last.abs()).max(1.0);
-        let fits = (length as f32).is_finite() && (near_first as f32).is_finite();
-        if !fits {
-            // A period past `f32` (stops some 10³⁸ units apart): no
-            // repetition can show, and the line is drawn as it is.
-        } else if representable {
-            period = Some((first, length));
-        } else {
-            // CSS Images 3 §3.3: the average of the same stops, evenly
-            // spaced an arbitrary distance apart (hints dropped).
-            solid = Some(evenly_spaced_average(&stops, space, method, &decoder));
-        }
-    }
-    let exact = Exact {
-        positions,
-        start: line_start,
-        radial_ratio,
-        direction: line_direction,
-        period,
-    };
-    let (segments, placed_period) = exact.place(&template, origin_t);
-
-    let mut resolved = Resolved {
-        field,
-        origin_t,
-        line_length: line_length as f32,
-        segments,
-        moments: moments.into(),
-        decoder,
-        before,
-        after,
-        total0: whole0.map(|v| v as f32),
-        // About the first segment's start: the first stop's position.
-        period1: whole1.map(|v| v as f32),
-        period: placed_period,
-        turn0: [0.0; 4],
-        turn1: [0.0; 4],
-        solid,
-        empty: false,
-        finite: true,
-        exact: Arc::new(exact),
-        baked: super::bake::BakedCache::default(),
-    };
-    if zero_height && resolved.solid.is_none() {
-        if resolved.period.is_some() {
-            resolved.solid = Some(average(&resolved));
-        } else {
-            resolved.solid = Some(after);
-        }
-    }
-    if resolved.solid.is_none() && field.is_conic() {
-        let (t0, t1) = super::filter::turn_integrals(&resolved);
-        resolved.turn0 = t0;
-        resolved.turn1 = t1;
-    }
-    let finite = |v: &[f32; 4]| v.iter().all(|c| c.is_finite());
-    resolved.finite = resolved
-        .segments
-        .iter()
-        .all(|s| finite(&s.m0) && finite(&s.m1))
-        && resolved
-            .moments
-            .iter()
-            .all(|[m0, m1]| finite(m0) && finite(m1))
-        && [
-            resolved.total0,
-            resolved.period1,
-            resolved.turn0,
-            resolved.turn1,
-        ]
-        .iter()
-        .all(finite);
-    Ok(resolved)
-}
-
 /// `sin` and `cos` of `angle` degrees, exact on the axes: reduced to its
-/// quadrant first, so `to right` is `(1, 0)`, not `(1, 6e-17)` — a tilt
-/// that, in a box 1e30 tall, moved the line's start 6e13 along it (review
-/// round 6).
+/// quadrant first, so `to right` is `(1, 0)`, not `(1, 6e-17)`, a tilt that
+/// in a very tall box would move the line's start along it.
 pub(crate) fn sin_cos_degrees(angle: f64) -> (f64, f64) {
     let a = angle.rem_euclid(360.0);
     let quadrant = (a / 90.0).floor();
@@ -915,63 +398,6 @@ pub(crate) fn sin_cos_degrees(angle: f64) -> (f64, f64) {
         2 => (-s, -c),
         _ => (-c, s),
     }
-}
-
-/// The moment tree of the segments starting at `starts` (their positions
-/// on the line in `f64`, see `Exact`) with the integrals `(m0, m1)` (in
-/// `f64`):
-/// a complete binary tree over `n.next_power_of_two()` leaves in heap order
-/// (node 1 the root, node `v`'s children `2v` and `2v + 1`, leaf `k` at
-/// `size + k`; node 0 and the leaves past `n` are zero). Each node holds
-/// `Σ m0` and `Σ (m1 + (start − first)·m0)` over its segments, `first`
-/// its own first segment's start: every sum is of its own segments, about
-/// a point among them, so none is a difference of large sums. The filter
-/// takes a run of whole segments as `O(log n)` nodes (`filter::whole`),
-/// each shifted by its distance from the run's start, which is never more
-/// than the run's length: no cancellation however far along the line the
-/// run is (review round 6, finding 4: prefix sums from the line's start,
-/// subtracted, made five identical greys 1e6 along it 0.35% bright). The
-/// shifts are differences of the `f64` positions, so the tree is the same
-/// wherever the gradient is measured from (`Resolved::measured_from`
-/// shares it). Also returns the root's sums in `f64`.
-#[allow(clippy::type_complexity)]
-pub(crate) fn moment_tree(
-    starts: &[f64],
-    integrals: &[([f64; 4], [f64; 4])],
-) -> (Vec<[[f32; 4]; 2]>, ([f64; 4], [f64; 4])) {
-    let n = starts.len();
-    if n == 0 {
-        return (Vec::new(), ([0.0; 4], [0.0; 4]));
-    }
-    let size = n.next_power_of_two();
-    let mut tree = vec![([0.0_f64; 4], [0.0_f64; 4]); 2 * size];
-    tree[size..size + n].copy_from_slice(integrals);
-    // The first segment under node `v`.
-    let first = |mut v: usize| {
-        while v < size {
-            v *= 2;
-        }
-        v - size
-    };
-    for v in (1..size).rev() {
-        let (left, right) = (tree[2 * v], tree[2 * v + 1]);
-        let k = first(2 * v + 1);
-        let shift = if k < n {
-            starts[k] - starts[first(2 * v)]
-        } else {
-            0.0
-        };
-        tree[v] = (
-            [0, 1, 2, 3].map(|i| left.0[i] + right.0[i]),
-            [0, 1, 2, 3].map(|i| left.1[i] + right.1[i] + shift * right.0[i]),
-        );
-    }
-    let root = tree[1];
-    let packed = tree
-        .iter()
-        .map(|(m0, m1)| [m0.map(|v| v as f32), m1.map(|v| v as f32)])
-        .collect();
-    (packed, root)
 }
 
 fn position(position: &super::Position, size: Size) -> Result<[f64; 2], Invalid> {
@@ -988,71 +414,200 @@ fn position(position: &super::Position, size: Size) -> Result<[f64; 2], Invalid>
     Ok(pos)
 }
 
-/// The average colour over one period of a repeating gradient: the
-/// integral of the line's colour divided by its length.
-pub(crate) fn average(resolved: &Resolved) -> [f32; 4] {
-    let Some(period) = resolved.period else {
-        return resolved.after;
-    };
-    let inv = 1.0 / f64::from(period.length);
-    [0, 1, 2, 3].map(|i| (f64::from(resolved.total0[i]) * inv) as f32)
+struct Stop {
+    color: InSpace,
+    at: f64,
 }
 
-fn evenly_spaced_average(
-    stops: &[Stop],
-    space: color::ColorSpace,
-    method: color::HueMethod,
-    decoder: &Decoder,
-) -> [f32; 4] {
-    if stops.len() < 2 {
-        let (c, _) = color::pair(&stops[0].color, &stops[0].color, space, method);
-        return decoder.decode(c.map(|v| v as f32));
+/// The geometry of `shape` in a box of `size`, its line's length, and
+/// whether it is an ellipse of zero height (one colour).
+fn geometry(shape: &Shape, size: Size) -> Result<(Geometry, f64, bool), Invalid> {
+    let (w, h) = (f64::from(size.width), f64::from(size.height));
+    Ok(match shape {
+        Shape::Linear(direction) => {
+            let angle = linear_angle(*direction, size);
+            if !angle.is_finite() {
+                return Err(Invalid::NotFinite);
+            }
+            let (s, c) = sin_cos_degrees(angle);
+            let start = [
+                if s >= 0.0 { 0.0 } else { w },
+                if -c >= 0.0 { 0.0 } else { h },
+            ];
+            (
+                Geometry::Linear {
+                    start,
+                    direction: [s, -c],
+                },
+                (w * s).abs() + (h * c).abs(),
+                false,
+            )
+        }
+        Shape::Radial(shape) => {
+            let centre = position(&shape.center, size)?;
+            let (rx, ry, circle) = radii(&shape.ending, centre, size)?;
+            if circle {
+                // A zero radius renders as a vanishingly small circle:
+                // percentages resolve to 0, lengths still make rings.
+                (Geometry::Radial { centre, ratio: 1.0 }, rx, false)
+            } else if rx == 0.0 {
+                (
+                    Geometry::ZeroWidth {
+                        centre_x: centre[0],
+                    },
+                    0.0,
+                    false,
+                )
+            } else if ry == 0.0 {
+                (Geometry::Solid, rx, true)
+            } else {
+                // The renderers measure the ratio in `f32`.
+                let ratio = rx / ry;
+                let narrow = ratio as f32;
+                if !narrow.is_finite() {
+                    (Geometry::Solid, rx, true)
+                } else if narrow == 0.0 || !narrow.recip().is_finite() {
+                    (
+                        Geometry::ZeroWidth {
+                            centre_x: centre[0],
+                        },
+                        rx,
+                        false,
+                    )
+                } else {
+                    (Geometry::Radial { centre, ratio }, rx, false)
+                }
+            }
+        }
+        Shape::Conic { from, center } => {
+            if !from.0.is_finite() {
+                return Err(Invalid::NotFinite);
+            }
+            let centre = position(center, size)?;
+            let from = f64::from(from.0).rem_euclid(360.0);
+            let from = if from >= 360.0 { 0.0 } else { from };
+            (Geometry::Conic { centre, from }, 360.0, false)
+        }
+    })
+}
+
+pub(crate) fn resolve(gradient: &Gradient, size: Size) -> Result<Resolved, Invalid> {
+    let items = gradient.items();
+    if items.len() > MAX_ITEMS {
+        return Err(Invalid::TooManyItems);
     }
-    let mut sum = [0.0_f64; 4];
-    for pair in stops.windows(2) {
-        let (c0, c1) = color::pair(&pair[0].color, &pair[1].color, space, method);
-        let c0 = c0.map(|v| v as f32);
-        let c1 = c1.map(|v| v as f32);
-        let segment = Segment {
-            start: 0.0,
-            end: 1.0,
-            origin: 0.0,
-            inv_len: 1.0,
-            hint: 1.0,
-            c0,
-            c1,
-            m0: [0.0; 4],
-            m1: [0.0; 4],
-            constant: c0 == c1,
+    if !items.iter().any(|item| matches!(item, Item::Stop { .. })) {
+        return Err(Invalid::NoStops);
+    }
+    if !size.width.is_finite() || !size.height.is_finite() {
+        return Err(Invalid::NotFinite);
+    }
+    for item in items {
+        let offset = match item {
+            Item::Stop { at: Some(at), .. } | Item::Hint(at) => &at.length,
+            Item::Stop { at: None, .. } => continue,
         };
-        let (m0, _) = super::filter::segment_integrals(&segment, decoder);
-        for i in 0..4 {
-            sum[i] += m0[i];
+        if !offset.is_finite() {
+            return Err(Invalid::NotFinite);
         }
     }
-    let n = (stops.len() - 1) as f64;
-    sum.map(|v| (v / n) as f32)
+    let (space, method) = gradient.used_interpolation();
+    let mut resolved = Resolved {
+        gradient: gradient.clone(),
+        size,
+        geometry: Geometry::Solid,
+        line_length: 0.0,
+        space,
+        pairs: Arc::from([]),
+        before: [0.0; 4],
+        after: [0.0; 4],
+        period: None,
+        fill: Fill::Empty,
+        span: (0.0, 0.0),
+        baked: Default::default(),
+    };
+    if size.width <= 0.0 || size.height <= 0.0 {
+        return Ok(resolved);
+    }
+    let (geometry, line_length, zero_height) = geometry(gradient.shape(), size)?;
+    let (stops, hints) = fix_up(items, line_length, space);
+    let pairs: Vec<Pair> = stops
+        .windows(2)
+        .zip(&hints)
+        .map(|(ab, hint)| {
+            let (a, b) = (&ab[0], &ab[1]);
+            let (c0, c1) = color::pair(&a.color, &b.color, space, method);
+            let length = b.at - a.at;
+            let hint = match hint {
+                Some(hint) if length > 0.0 => hint_exponent((hint - a.at) / length),
+                _ => 1.0,
+            };
+            Pair {
+                start: a.at,
+                end: b.at,
+                c0: c0.map(|v| v as f32),
+                c1: c1.map(|v| v as f32),
+                hint,
+            }
+        })
+        .collect();
+    let own = |stop: &Stop| {
+        let (c, _) = color::pair(&stop.color, &stop.color, space, method);
+        c.map(|v| v as f32)
+    };
+    let (first, last) = (stops[0].at, stops.last().expect("a stop").at);
+    resolved.geometry = geometry;
+    resolved.line_length = line_length;
+    resolved.before = own(&stops[0]);
+    resolved.after = own(stops.last().expect("a stop"));
+    resolved.pairs = pairs.into();
+    resolved.span = (first, last);
+    resolved.fill = Fill::None;
+    if gradient.repeating() {
+        let length = last - first;
+        if length > 0.0 && length.is_finite() {
+            resolved.period = Some((first, length));
+        } else if length == 0.0 {
+            resolved.fill = Fill::EvenAverage;
+        }
+        // An infinite period: no repetition can show; drawn as it is.
+    }
+    if zero_height && resolved.fill == Fill::None {
+        resolved.fill = if resolved.period.is_some() {
+            Fill::PeriodAverage
+        } else {
+            Fill::Last
+        };
+    }
+    if resolved.fill != Fill::None {
+        resolved.geometry = Geometry::Solid;
+    }
+    Ok(resolved)
 }
 
 /// CSS Images 4 §3.5.3. Returns the stops with their positions and, for
 /// each interval `i` (between stops `i` and `i + 1`), the hint in it.
 ///
 /// A hint that is not between two stops (first, last, or after another
-/// hint) is ignored; this is the typed form of a syntax error.
-fn fix_up(items: &[Item], line: f64, space: color::ColorSpace) -> (Vec<Stop>, Vec<Option<f64>>) {
+/// hint) is ignored, with a warning: CSS rejects such a list as a syntax
+/// error, which a typed list cannot express.
+fn fix_up(items: &[Item], line: f64, space: ColorSpace) -> (Vec<Stop>, Vec<Option<f64>>) {
     // Positions resolved, in list order; `None` for an omitted stop.
     let mut list: Vec<(bool, Option<f64>, Option<&super::StopColor>)> = Vec::new();
+    let mut misplaced = false;
     for item in items {
         match item {
             Item::Stop { color, at } => list.push((
                 true,
-                at.as_ref().map(|at| at.0.resolve_wide(line)),
+                at.as_ref().map(|at| at.length.resolve_wide(line)),
                 Some(color),
             )),
             Item::Hint(at) => {
                 let after_stop = list.last().is_some_and(|(stop, _, _)| *stop);
                 if after_stop {
-                    list.push((false, Some(at.0.resolve_wide(line)), None));
+                    list.push((false, Some(at.length.resolve_wide(line)), None));
+                } else {
+                    misplaced = true;
                 }
             }
         }
@@ -1060,6 +615,10 @@ fn fix_up(items: &[Item], line: f64, space: color::ColorSpace) -> (Vec<Stop>, Ve
     // A trailing hint has no stop after it.
     while list.last().is_some_and(|(stop, _, _)| !*stop) {
         list.pop();
+        misplaced = true;
+    }
+    if misplaced {
+        log::warn!("a gradient hint not between two colour stops is ignored");
     }
     // 1. The first and last stops.
     if let Some(first) = list.first_mut()
@@ -1082,7 +641,8 @@ fn fix_up(items: &[Item], line: f64, space: color::ColorSpace) -> (Vec<Stop>, Ve
             largest = largest.max(*at);
         }
     }
-    // 3. Each positioned item, including a hint, bounds the adjacent run.
+    // 3. Each positioned item, including a hint, bounds the adjacent run
+    // of unpositioned stops (as Chromium keeps hints in its stop list).
     let mut left = 0;
     for right in 1..list.len() {
         if let Some(to) = list[right].1 {

@@ -28,6 +28,8 @@ pub(super) struct Parts<'a, Message> {
     pub(super) cell_padding_x: f32,
     pub(super) inset: Padding,
     pub(super) scrolls: bool,
+    /// The row keys, when the table has them: the active row follows its key.
+    pub(super) key_of: Option<Rc<dyn Fn(usize) -> u64 + 'a>>,
     pub(super) id: Option<Id>,
 }
 
@@ -39,6 +41,8 @@ pub(super) struct TableWidget<'a, Message> {
 struct State {
     focus: Focus,
     active: Option<usize>,
+    /// The key of the active row, when the table has keys.
+    active_key: Option<u64>,
     keyboard: bool,
     request: RowRequest,
 }
@@ -139,6 +143,7 @@ impl<'a, Message> TableWidget<'a, Message> {
         renderer: &Renderer,
         row: usize,
     ) {
+        // A `Shrink` table scrolls with an ancestor it cannot reach.
         if !self.parts.scrolls {
             return;
         }
@@ -157,17 +162,7 @@ impl<'a, Message> TableWidget<'a, Message> {
 }
 
 pub(super) fn page_size(visible: f32, row_height: f32, count: usize) -> usize {
-    let row_height = sanitize_row_height(row_height);
-    if !visible.is_finite() || visible <= 0.0 {
-        return 1;
-    }
-
-    let rows = (visible / row_height).floor();
-    if !rows.is_finite() || rows <= 1.0 {
-        1
-    } else {
-        (rows.min(count.max(1) as f32) as usize).max(1)
-    }
+    crate::widget::sanitize::page_size(visible, sanitize_row_height(row_height), count)
 }
 
 fn measure_headers<Message>(
@@ -256,6 +251,22 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TableWidget<'_, Messag
             .collect();
 
         tree.diff_children(&children);
+
+        // The data may have moved under the active row: find it again by
+        // key. Only a mismatch pays for the search.
+        let state = tree.state.downcast_mut::<State>();
+        if let (Some(key_of), Some(key)) = (&self.parts.key_of, state.active_key) {
+            let count = self.parts.data.count;
+            let still = state
+                .active
+                .is_some_and(|row| row < count && key_of(row) == key);
+            if !still {
+                state.active = (0..count).find(|&row| key_of(row) == key);
+                if state.active.is_none() {
+                    state.active_key = None;
+                }
+            }
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -482,6 +493,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TableWidget<'_, Messag
             (moved, body_trees.first_mut(), body_layout)
         {
             self.ensure_visible(body_tree, body_layout, renderer, row);
+        }
+
+        if let Some(key_of) = &self.parts.key_of {
+            state.active_key = state
+                .active
+                .filter(|&row| row < self.parts.data.count)
+                .map(|row| key_of(row));
         }
 
         self.parts.shared.keyboard.set(state.keyboard);

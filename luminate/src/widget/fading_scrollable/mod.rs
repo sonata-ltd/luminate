@@ -5,6 +5,7 @@
 //! travel and [`FadingScrollable::follow`] keeps a descendant visible as its
 //! layout changes, without application messages or tasks.
 
+mod bars;
 mod content;
 #[cfg(test)]
 mod enhancements;
@@ -22,12 +23,16 @@ use iced::time::{Duration, Instant};
 use iced::widget::container;
 use iced::widget::scrollable::{self, AbsoluteOffset, Direction, Scrollable, Scrollbar};
 use iced::{
-    Background, Border, Color, Element, Event, Length, Padding, Rectangle, Size, Vector, border,
-    window,
+    Background, Border, Color, Element, Event, Length, Padding, Rectangle, Size, Vector, window,
 };
-use iced_animate::{Anim, Curve, CurveKind, Motion, MotionKey, Spring, SpringParams, curves};
+use iced_animate::{Anim, Curve, Motion, MotionKey, SpringParams, curves};
 
-use crate::theme::palette::mix;
+use crate::widget::sanitize::padding as non_negative;
+pub use bars::Axis;
+use bars::{
+    Axes, Bar, Change, Cue, Phase, Reach, Scroll, bar_style, cues, dragged_to, grabbed, grip,
+    gutters, pill, pill_span, relay, same_offset, thickness, travels, zones,
+};
 
 /// Colours a [`FadingScrollable`]'s bars are drawn with.
 ///
@@ -53,2849 +58,24 @@ pub struct Style {
     pub radius: Radius,
 }
 
-catalog!(|theme| {
-    let palette = theme.extended_palette();
-
-    Style {
-        rail: None,
-        rail_hover: None,
-        scroller: palette.background.strong.color,
-        scroller_hover: palette.background.base.text,
-        scroller_dragged: palette.primary.base.color,
-        radius: Radius::new(u32::MAX),
-    }
-});
-
-/// How thick the pill is at this much `expand`, between the two ends the
-/// builder set.
-fn thickness(rest: f32, hover: f32, expand: f32) -> f32 {
-    rest + (hover - rest) * expand.clamp(0.0, 1.0)
-}
-
-/// The pill's fill: blended toward hover and drag, then faded by `reveal`.
-///
-/// A pill with no reveal left comes back as exactly [`Color::TRANSPARENT`],
-/// which is the one value `scrollable`'s `draw` tests for before it paints
-/// a quad — anything else has it painting an invisible one every frame.
-fn fill(style: &Style, reveal: f32, expand: f32, press: f32) -> Color {
-    let reveal = reveal.clamp(0.0, 1.0);
-
-    // Below half a percent nothing is visible anyway, and landing on the
-    // exact value is what buys the skipped quad.
-    if reveal < 0.005 {
-        return Color::TRANSPARENT;
-    }
-
-    let engaged = mix(style.scroller, style.scroller_hover, expand);
-
-    mix(engaged, style.scroller_dragged, press).scale_alpha(reveal)
-}
-
-/// One of the two scrollbars a [`FadingScrollable`] can show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Axis {
-    /// The bar down the trailing edge, scrolling the content vertically.
-    Vertical,
-    /// The bar along the bottom edge, scrolling the content horizontally.
-    Horizontal,
-}
-
-/// A value held once per [`Axis`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Axes<T> {
-    vertical: T,
-    horizontal: T,
-}
-
-impl<T> Axes<T> {
-    /// The value belonging to `axis`.
-    fn of(&self, axis: Axis) -> &T {
-        match axis {
-            Axis::Vertical => &self.vertical,
-            Axis::Horizontal => &self.horizontal,
-        }
-    }
-
-    /// The value belonging to `axis`, mutably.
-    fn of_mut(&mut self, axis: Axis) -> &mut T {
-        match axis {
-            Axis::Vertical => &mut self.vertical,
-            Axis::Horizontal => &mut self.horizontal,
-        }
-    }
-}
-
-impl Axis {
-    /// Both axes, vertical first.
-    const BOTH: [Self; 2] = [Self::Vertical, Self::Horizontal];
-
-    /// The insets at the start and the end of this axis' track.
-    fn ends(self, padding: Padding) -> (f32, f32) {
-        match self {
-            Self::Vertical => (padding.top, padding.bottom),
-            Self::Horizontal => (padding.left, padding.right),
-        }
-    }
-
-    /// The insets on either side of this axis' pill, across its rail.
-    fn across(self, padding: Padding) -> (f32, f32) {
-        match self {
-            Self::Vertical => (padding.left, padding.right),
-            Self::Horizontal => (padding.top, padding.bottom),
-        }
-    }
-
-    /// The extent of `rect` along this axis — the length of a bar's track.
-    fn length(self, rect: Rectangle) -> f32 {
-        match self {
-            Self::Vertical => rect.height,
-            Self::Horizontal => rect.width,
-        }
-    }
-
-    /// This axis' component of an offset, where `None` means the offset
-    /// leaves the axis alone.
-    fn component(self, offset: AbsoluteOffset<Option<f32>>) -> Option<f32> {
-        match self {
-            Self::Vertical => offset.y,
-            Self::Horizontal => offset.x,
-        }
-    }
-
-    /// Asks `offset` to take this axis to `to`.
-    fn aim_at(self, offset: &mut AbsoluteOffset<Option<f32>>, to: f32) {
-        match self {
-            Self::Vertical => offset.y = Some(to),
-            Self::Horizontal => offset.x = Some(to),
-        }
-    }
-}
-
-/// Whether the offset a scrollable took from `event` is worth travelling to
-/// rather than cutting to.
-///
-/// A wheel's `Lines` are the one delta with nothing behind them: a notch is a
-/// discrete step, and something has to carry the eye across it. A touchpad's
-/// `Pixels` arrive smoothed by the hand that sent them, and a drag — of a
-/// pill or of the content under a finger — *is* the hand, where any lag reads
-/// as the widget slipping out from under it. Those land where they say.
-fn travels(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Lines { .. }
-        })
-    )
-}
-
-/// The rail's fill, blended toward hover and faded by `reveal`.
-///
-/// `None` where nothing would show: `scrollable`'s `draw` skips the rail
-/// entirely for a background of `None` and paints an invisible quad every
-/// frame for a transparent `Some`.
-fn rail(style: &Style, reveal: f32, expand: f32) -> Option<Color> {
-    let colour = match (style.rail, style.rail_hover) {
-        (None, None) => return None,
-        (Some(rest), None) => rest.scale_alpha(reveal),
-        (Some(rest), Some(hovered)) => mix(rest, hovered, expand).scale_alpha(reveal),
-        // Nothing at rest and something on hover: the rail belongs to the
-        // cursor, so it rides in on the hover blend as well as the fade.
-        (None, Some(hovered)) => hovered.scale_alpha(reveal * expand.clamp(0.0, 1.0)),
-    };
-
-    (colour.a >= 0.005).then_some(colour)
-}
-
-/// One bar's whole appearance at this frame's three values.
-///
-/// The join between the numbers the frame published and the `Rail` iced
-/// draws, kept out of the style closure so it can be looked at directly.
-fn bar_style(style: &Style, reveal: f32, expand: f32, press: f32) -> scrollable::Rail {
-    scrollable::Rail {
-        background: rail(style, reveal, expand).map(Background::Color),
-        border: border::rounded(style.radius),
-        scroller: scrollable::Scroller {
-            background: Background::Color(fill(style, reveal, expand, press)),
-            border: border::rounded(style.radius),
-        },
-    }
-}
-
-/// Carries everything but the messages from a shell a child updated into
-/// over to the one this widget was handed.
-fn relay<Message>(from: &Shell<'_, Message>, to: &mut Shell<'_, Message>) {
-    if from.is_event_captured() {
-        to.capture_event();
-    }
-    to.request_redraw_at(from.redraw_request());
-    if from.is_layout_invalid() {
-        to.invalidate_layout();
-    }
-    if from.are_widgets_invalid() {
-        to.invalidate_widgets();
-    }
-    to.input_method_mut().merge(from.input_method());
-}
-
-/// Whether two offsets are the same to within what the scrollable rounds
-/// its translation to.
-fn same_offset(a: AbsoluteOffset, b: AbsoluteOffset) -> bool {
-    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
-}
-
-/// Where in the pill a press landed, 0 at its leading edge and 1 at its
-/// trailing one.
-///
-/// A press on the rail rather than the pill comes back as half, which takes
-/// the pill's middle to the cursor instead of jumping it by an edge — the
-/// same thing iced does with a press on its own rail.
-fn grip(bar: Bar, axis: Axis, gutter: &Rectangle, reach: Reach, cursor: mouse::Cursor) -> f32 {
-    let Some(at) = cursor.position() else {
-        return 0.5;
-    };
-
-    let Some((start, length)) = pill_span(
-        bar,
-        axis,
-        axis.length(*gutter),
-        reach.viewport,
-        reach.content,
-        reach.offset,
-    ) else {
-        return 0.5;
-    };
-
-    let along = match axis {
-        Axis::Vertical => at.y - gutter.y,
-        Axis::Horizontal => at.x - gutter.x,
-    };
-
-    if length <= 0.0 || along < start || along > start + length {
-        0.5
-    } else {
-        (along - start) / length
-    }
-}
-
-/// Where a drag with the cursor here takes the content.
-fn dragged_to(
-    bar: Bar,
-    axis: Axis,
-    gutter: Rectangle,
-    reach: Reach,
-    grabbed_at: f32,
-    cursor: iced::Point,
-) -> AbsoluteOffset<Option<f32>> {
-    let track = axis.length(gutter);
-
-    let length = pill_span(
-        bar,
-        axis,
-        track,
-        reach.viewport,
-        reach.content,
-        reach.offset,
-    )
-    .map_or(0.0, |(_, length)| length);
-
-    let along = match axis {
-        Axis::Vertical => cursor.y - gutter.y,
-        Axis::Horizontal => cursor.x - gutter.x,
-    };
-
-    let offset = offset_for(
-        bar,
-        axis,
-        track,
-        reach.viewport,
-        reach.content,
-        length,
-        grabbed_at,
-        along,
-    );
-
-    match axis {
-        Axis::Vertical => AbsoluteOffset {
-            x: None,
-            y: Some(offset),
-        },
-        Axis::Horizontal => AbsoluteOffset {
-            x: Some(offset),
-            y: None,
-        },
-    }
-}
-
-/// How much reveal a pill needs before a press may grab it.
-///
-/// A bar nobody can see must not be grabbable, or a press near the trailing
-/// edge of the content jumps the scroll for no visible reason. The cursor
-/// entering the gutter reveals the bar, so the only presses this turns away
-/// are the ones inside the first frames of that fade.
-const GRABBABLE: f32 = 0.35;
-
-/// The axis a press lands on, or `None` if the press belongs to the content.
-fn grabbed(
-    gutters: Axes<Option<Rectangle>>,
-    reveal: Axes<f32>,
-    cursor: mouse::Cursor,
-) -> Option<Axis> {
-    let at = cursor.position()?;
-
-    Axis::BOTH.into_iter().find(|axis| {
-        *reveal.of(*axis) >= GRABBABLE
-            && gutters.of(*axis).is_some_and(|gutter| gutter.contains(at))
-    })
-}
-
-/// What each axis takes from one event.
-///
-/// Split out of the widget so the whole trigger set — a wheel turn, the
-/// cursor entering a gutter, a pill under the button — can be tested
-/// against plain geometry, with no runtime in the way.
-fn cues(
-    bar: Bar,
-    axes: Axes<bool>,
-    dragging: Option<Axis>,
-    event: &Event,
-    layout: Layout<'_>,
-    cursor: mouse::Cursor,
-) -> Axes<Cue> {
-    let bounds = layout.bounds();
-    let content = layout
-        .children()
-        .next()
-        .map_or(bounds, |content| content.bounds());
-
-    let gutters = gutters(bar, axes, bounds, content);
-    let zones = zones(bar, gutters, bounds);
-    let mut cues = Axes::<Cue>::default();
-
-    for axis in Axis::BOTH {
-        let cue = cues.of_mut(axis);
-
-        cue.hovered = zones
-            .of(axis)
-            .zip(cursor.position())
-            .is_some_and(|(gutter, at)| gutter.contains(at));
-        cue.dragging = dragging == Some(axis);
-    }
-
-    // A wheel turn reaches every widget the pointer's path crosses, so it
-    // only counts where the pointer is actually over this one.
-    if let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event
-        && (cursor.is_over(bounds)
-            || Axis::BOTH
-                .into_iter()
-                .any(|axis| zones.of(axis).is_some_and(|zone| cursor.is_over(zone))))
-    {
-        let (x, y) = match delta {
-            mouse::ScrollDelta::Lines { x, y } | mouse::ScrollDelta::Pixels { x, y } => (*x, *y),
-        };
-
-        cues.vertical.scrolled = y != 0.0 && gutters.vertical.is_some();
-        cues.horizontal.scrolled = x != 0.0 && gutters.horizontal.is_some();
-    }
-
-    cues
-}
-
-/// `padding` with every side below zero taken back to zero.
-fn non_negative(padding: Padding) -> Padding {
-    Padding {
-        top: padding.top.max(0.0),
-        right: padding.right.max(0.0),
-        bottom: padding.bottom.max(0.0),
-        left: padding.left.max(0.0),
-    }
-}
-
-/// The fixed geometry both bars are laid out with.
-///
-/// Nothing in it animates: the rail is sized for the thickest pill and the
-/// grab zone for the gutter, so neither moves while `rest` and `hover` move
-/// the pill inside them.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct Bar {
-    /// The narrowest the grab zone gets across a bar.
-    gutter: f32,
-    /// The thickest the pill gets. The rail is sized for it, so a pill
-    /// growing under the cursor never moves the rail.
-    thickest: f32,
-    /// The inset inside each rail, around the lane its pill runs in: see
-    /// [`Axis::ends`] and [`Axis::across`] for which side does what to
-    /// which bar.
-    track_padding: Padding,
-    /// The inset outside the rails, between them and the viewport's
-    /// edges: the bars live in the viewport shrunk by it.
-    margin: Padding,
-    /// Cross-axis translations: x moves the vertical bar, y the horizontal bar.
-    offset: Vector,
-    /// The shortest the pill may get. Without it a long page shrinks the
-    /// pill to a few pixels nobody can grab.
-    min_pill: f32,
-}
-
-/// The rail of each bar the content overflows: the box its background is
-/// painted in and the cursor is answered in, padding included.
-///
-/// This widget's own geometry, not iced's: the inner scrollable's bar is
-/// zero-width and grabs nothing, so nothing here has to agree with it. A
-/// bar exists only where the content is longer than the viewport, lies
-/// against the edge it runs along of the viewport shrunk by the margin,
-/// and gives way to the other bar in the corner.
-fn gutters(
-    bar: Bar,
-    axes: Axes<bool>,
-    bounds: Rectangle,
-    content: Rectangle,
-) -> Axes<Option<Rectangle>> {
-    let scrolls_y = axes.vertical && content.height > bounds.height;
-    let scrolls_x = axes.horizontal && content.width > bounds.width;
-
-    let thick = |axis: Axis| {
-        let (near, far) = axis.across(bar.track_padding);
-        near + bar.thickest + far
-    };
-    let right = thick(Axis::Vertical);
-    let bottom = thick(Axis::Horizontal);
-
-    // The margin is outside the rails: they are laid out in what it leaves.
-    let bounds = Rectangle {
-        x: bounds.x + bar.margin.left,
-        y: bounds.y + bar.margin.top,
-        width: (bounds.width - bar.margin.left - bar.margin.right).max(0.0),
-        height: (bounds.height - bar.margin.top - bar.margin.bottom).max(0.0),
-    };
-
-    let mut vertical = scrolls_y.then_some(Rectangle {
-        x: bounds.x + bounds.width - right + bar.offset.x,
-        y: bounds.y,
-        width: right,
-        height: bounds.height,
-    });
-    let mut horizontal = scrolls_x.then_some(Rectangle {
-        x: bounds.x,
-        y: bounds.y + bounds.height - bottom + bar.offset.y,
-        width: bounds.width,
-        height: bottom,
-    });
-
-    // Preserve the original arithmetic at zero offset, including fractional layouts.
-    if bar.offset == Vector::ZERO {
-        if let Some(rail) = &mut vertical {
-            rail.height = (bounds.height - if scrolls_x { bottom } else { 0.0 }).max(0.0);
-        }
-        if let Some(rail) = &mut horizontal {
-            rail.width = (bounds.width - if scrolls_y { right } else { 0.0 }).max(0.0);
-        }
-        return Axes {
-            vertical,
-            horizontal,
-        };
-    }
-
-    // Reserve only the corner where the translated rails would actually meet.
-    if let (Some(v), Some(h)) = (&mut vertical, &mut horizontal) {
-        v.height = v.height.min((h.y - v.y).max(0.0));
-        h.width = h.width.min((v.x - h.x).max(0.0));
-    }
-
-    Axes {
-        vertical,
-        horizontal,
-    }
-}
-
-/// The zone each bar answers the cursor in: its rail, carried across to
-/// the edge it runs along and never narrower than the gutter.
-///
-/// A rail held off its edge by the margin should still be caught by a
-/// cursor thrown against that edge — it is the easiest target on the
-/// screen, and leaving a dead strip there would waste it.
-fn zones(bar: Bar, rails: Axes<Option<Rectangle>>, bounds: Rectangle) -> Axes<Option<Rectangle>> {
-    // Out to the edge, and in from it by at least the gutter.
-    let vertical = rails.vertical.map(|rail| {
-        let x = rail.x.min(rail.x + rail.width - bar.gutter);
-        Rectangle {
-            x,
-            width: (bounds.x + bounds.width + bar.offset.x - x).max(rail.width),
-            ..rail
-        }
-    });
-    let horizontal = rails.horizontal.map(|rail| {
-        let y = rail.y.min(rail.y + rail.height - bar.gutter);
-        Rectangle {
-            y,
-            height: (bounds.y + bounds.height + bar.offset.y - y).max(rail.height),
-            ..rail
-        }
-    });
-
-    // Widened, the two could meet in the corner: each stops where the
-    // other begins, so one press is only ever one axis.
-    match (vertical, horizontal) {
-        (Some(v), Some(h)) => Axes {
-            vertical: Some(Rectangle {
-                height: v.height.min((h.y - v.y).max(0.0)),
-                ..v
-            }),
-            horizontal: Some(Rectangle {
-                width: h.width.min((v.x - h.x).max(0.0)),
-                ..h
-            }),
-        },
-        _ => Axes {
-            vertical,
-            horizontal,
-        },
-    }
-}
-
-/// What the inner scrollable last reported about one axis.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Reach {
-    /// How much of the content the viewport shows.
-    viewport: f32,
-    /// How much there is.
-    content: f32,
-    /// How far in it has been taken.
-    offset: f32,
-}
-
-/// Reads the inner scrollable's offset, and optionally moves it.
-///
-/// The bar's geometry is this widget's own, so the drag has to write the
-/// offset through the same door the scrollable opens to any other
-/// operation rather than guess at its state. `traverse` deliberately does
-/// nothing: the answer is at the scrollable itself, and walking the whole
-/// page below it every frame would be paid for nothing.
-struct Scroll {
-    /// Filled in by the scrollable as the operation reaches it.
-    reach: Option<(Rectangle, Rectangle, Vector)>,
-    /// Where to take it, if anywhere.
-    to: Option<AbsoluteOffset<Option<f32>>>,
-}
-
-impl<T> Operation<T> for Scroll {
-    fn traverse(&mut self, _operate: &mut dyn FnMut(&mut dyn Operation<T>)) {}
-
-    fn scrollable(
-        &mut self,
-        _id: Option<&iced::advanced::widget::Id>,
-        bounds: Rectangle,
-        content_bounds: Rectangle,
-        translation: Vector,
-        state: &mut dyn iced::advanced::widget::operation::Scrollable,
-    ) {
-        self.reach = Some((bounds, content_bounds, translation));
-
-        if let Some(to) = self.to {
-            state.scroll_to(to);
-        }
-    }
-}
-
-impl Scroll {
-    /// What the operation learned, per axis.
-    fn reaches(&self) -> Axes<Reach> {
-        let Some((bounds, content, translation)) = self.reach else {
-            return Axes::default();
-        };
-
-        Axes {
-            vertical: Reach {
-                viewport: bounds.height,
-                content: content.height,
-                offset: translation.y,
-            },
-            horizontal: Reach {
-                viewport: bounds.width,
-                content: content.width,
-                offset: translation.x,
-            },
-        }
-    }
-}
-
-/// The pill's rectangle: `span` along `gutter`, `thickness` across it.
-///
-/// Centred across the gutter, so a pill that grows under the cursor grows
-/// from the middle and never slides out from under it.
-fn pill(bar: Bar, axis: Axis, gutter: Rectangle, span: (f32, f32), thickness: f32) -> Rectangle {
-    let (start, length) = span;
-    let (near, _) = axis.across(bar.track_padding);
-
-    match axis {
-        Axis::Vertical => Rectangle {
-            x: gutter.x + near + (bar.thickest - thickness) / 2.0,
-            y: gutter.y + start,
-            width: thickness,
-            height: length,
-        },
-        Axis::Horizontal => Rectangle {
-            x: gutter.x + start,
-            y: gutter.y + near + (bar.thickest - thickness) / 2.0,
-            width: length,
-            height: thickness,
-        },
-    }
-}
-
-/// How far through its scrollable range the content has been taken, 0 to 1.
-fn progress(viewport: f32, content: f32, offset: f32) -> f32 {
-    let scrollable = content - viewport;
-
-    if scrollable <= 0.0 {
-        0.0
-    } else {
-        (offset / scrollable).clamp(0.0, 1.0)
-    }
-}
-
-/// Where the pill sits along its track, as `(start, length)` measured from
-/// the start of the gutter.
-///
-/// `None` when the content fits, or when the padding has eaten the track.
-/// The mapping is deliberately the plain one — the pill's travel is
-/// `track - length`, spread over the content's scrollable range — because
-/// [`offset_for`] has to invert it exactly or a dragged pill drifts out
-/// from under the cursor.
-fn pill_span(
-    bar: Bar,
-    axis: Axis,
-    gutter: f32,
-    viewport: f32,
-    content: f32,
-    offset: f32,
-) -> Option<(f32, f32)> {
-    let (lead, trail) = axis.ends(bar.track_padding);
-    let track = gutter - lead - trail;
-
-    if content <= viewport || track <= 0.0 {
-        return None;
-    }
-
-    let length = (track * (viewport / content)).max(bar.min_pill).min(track);
-
-    Some((
-        lead + (track - length) * progress(viewport, content, offset),
-        length,
-    ))
-}
-
-/// The offset that puts the `grabbed_at` point of a pill of `length` under
-/// a cursor `along` the gutter from its start. The inverse of [`pill_span`].
-#[allow(clippy::too_many_arguments)]
-fn offset_for(
-    bar: Bar,
-    axis: Axis,
-    gutter: f32,
-    viewport: f32,
-    content: f32,
-    length: f32,
-    grabbed_at: f32,
-    along: f32,
-) -> f32 {
-    let (lead, trail) = axis.ends(bar.track_padding);
-    let travel = gutter - lead - trail - length;
-    let scrollable = (content - viewport).max(0.0);
-
-    if travel <= 0.0 {
-        return 0.0;
-    }
-
-    let start = along - length * grabbed_at;
-
-    ((start - lead) / travel).clamp(0.0, 1.0) * scrollable
-}
-
-/// What one axis is being asked for on this frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Cue {
-    /// The offset moved, or the wheel turned over the content.
-    scrolled: bool,
-    /// The cursor is inside this axis' gutter.
-    hovered: bool,
-    /// This axis' pill is being dragged.
-    dragging: bool,
-}
-
-impl Cue {
-    /// Whether anything at all wants the bar on screen.
-    fn wants_bar(self) -> bool {
-        self.scrolled || self.hovered || self.dragging
-    }
-
-    /// The part of a cue that is a pose rather than an edge.
-    ///
-    /// A wheel turn happens and is over; the cursor, by contrast, is
-    /// somewhere and stays there. Only the pose can be compared against the
-    /// last frame's to tell whether anything has actually changed.
-    fn pose(self) -> (bool, bool) {
-        (self.hovered, self.dragging)
-    }
-}
-
-/// What [`Phase::settle`] asks the widget to do.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Change {
-    /// Retarget the reveal track to this value.
-    Retarget(f32),
-    /// Ask for one frame at this instant, when the hold runs out. A plain
-    /// `Curve::delayed` would do the same thing by spinning every frame of
-    /// the hold, which is a lot of frames to spend holding still.
-    WakeAt(Instant),
-    /// Nothing to do this frame.
-    None,
-}
-
-/// Whether one axis' bar is on screen, and when it is due to leave.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Phase {
-    shown: bool,
-    hide_at: Option<Instant>,
-}
-
-impl Phase {
-    /// Folds this frame's [`Cue`] in and says what the reveal track needs.
-    fn settle(&mut self, cue: Cue, now: Instant, hold: Duration) -> Change {
-        if cue.wants_bar() {
-            // The hide the last quiet frame booked is off: the bar is
-            // wanted again, and the hold restarts from whenever it next
-            // stops being wanted.
-            self.hide_at = None;
-
-            return if std::mem::replace(&mut self.shown, true) {
-                Change::None
-            } else {
-                Change::Retarget(1.0)
-            };
-        }
-
-        if self.hide_at.is_some_and(|hide_at| now >= hide_at) {
-            self.shown = false;
-            self.hide_at = None;
-            return Change::Retarget(0.0);
-        }
-
-        if let Some(hide_at) = self.hide_at {
-            // A booked wake-up lasts only until some pass asks for the next
-            // frame — the fade still in flight does, and wipes it. Asking
-            // again on every quiet frame keeps it on the last pass before
-            // the window sleeps, at the cost of no frame at all.
-            return Change::WakeAt(hide_at);
-        }
-
-        if self.shown {
-            let hide_at = now + hold;
-            self.hide_at = Some(hide_at);
-            return Change::WakeAt(hide_at);
-        }
-
-        Change::None
-    }
+/// Computes the [`Style`].
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme) -> Style + 'a>;
+
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class.
+    fn style(&self, class: &Self::Class<'_>) -> Style;
 }
 
 #[cfg(test)]
-mod tests {
-    use iced::advanced::clipboard;
-    use iced::advanced::layout::{self, Node};
-    use iced::advanced::renderer::Headless;
-    use iced::mouse::ScrollDelta;
-    use iced::{Point, Size};
-
-    use super::*;
-
-    /// The layout a `scrollable` builds: the viewport, with the content it
-    /// scrolls as its one child.
-    fn nodes(bounds: Rectangle, content: Rectangle) -> Node {
-        Node::with_children(bounds.size(), vec![Node::new(content.size())])
-            .move_to(bounds.position())
-    }
-
-    fn wheel(x: f32, y: f32) -> Event {
-        Event::Mouse(iced::mouse::Event::WheelScrolled {
-            delta: ScrollDelta::Lines { x, y },
-        })
-    }
-
-    fn at(point: Point) -> mouse::Cursor {
-        mouse::Cursor::Available(point)
-    }
-
-    // --- the widget, end to end -----------------------------------------
-
-    /// What the page under test publishes when iced actually scrolls it.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct Scrolled;
-
-    type Page<'a> = FadingScrollable<'a, Scrolled, iced::Theme, crate::Renderer>;
-
-    /// The viewport every widget test lays out into.
-    const FRAME: Size = Size::new(200.0, 100.0);
-
-    fn headless() -> crate::Renderer {
-        iced_test::futures::futures::executor::block_on(<crate::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(16.0),
-            Some("tiny-skia"),
-        ))
-        .expect("tiny_skia needs no GPU")
-    }
-
-    /// A page taller than the frame, so a vertical bar exists at all.
-    fn page(motion: &Motion) -> Page<'static> {
-        fading_scrollable(iced::widget::container(iced::widget::text("a long page")).height(900.0))
-            .motion(motion.clone())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .on_scroll(|_| Scrolled)
-    }
-
-    /// What one delivered event produced.
-    struct Delivered {
-        messages: Vec<Scrolled>,
-        /// Whether the widget asked for a frame. Nothing moves without one.
-        asked_for_a_frame: bool,
-        /// Exactly what it asked the runtime for.
-        request: iced::window::RedrawRequest,
-    }
-
-    /// Hands `widget` one event and reports what came back.
-    fn deliver(
-        widget: &mut Page<'_>,
-        tree: &mut Tree,
-        renderer: &crate::Renderer,
-        node: &Node,
-        event: &Event,
-        cursor: mouse::Cursor,
-    ) -> Delivered {
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-
-        widget.update(
-            tree,
-            event,
-            Layout::new(node),
-            cursor,
-            renderer,
-            &mut clipboard::Null,
-            &mut shell,
-            &Rectangle::with_size(FRAME),
-        );
-
-        Delivered {
-            asked_for_a_frame: shell.redraw_request() != iced::window::RedrawRequest::Wait,
-            request: shell.redraw_request(),
-            messages,
-        }
-    }
-
-    /// Advances the clock and hands `widget` the frame that follows.
-    fn frame(
-        widget: &mut Page<'_>,
-        tree: &mut Tree,
-        renderer: &crate::Renderer,
-        node: &Node,
-        motion: &Motion,
-        now: Instant,
-        cursor: mouse::Cursor,
-    ) {
-        let _ = motion.tick(now);
-        let _ = deliver(
-            widget,
-            tree,
-            renderer,
-            node,
-            &Event::Window(window::Event::RedrawRequested(now)),
-            cursor,
-        );
-    }
-
-    /// Everything the widget owns lives in one place; a test that drives it
-    /// wants the widget, its tree and the layout together.
-    struct Rig {
-        widget: Page<'static>,
-        tree: Tree,
-        renderer: crate::Renderer,
-        node: Node,
-        motion: Motion,
-        start: Instant,
-        /// Whether a frame has been asked for and not yet produced. The
-        /// runtime keeps exactly this book; [`Rig::pump`] spends it.
-        pending: bool,
-    }
-
-    impl Rig {
-        fn new() -> Self {
-            Self::with(page)
-        }
-
-        fn with(build: fn(&Motion) -> Page<'static>) -> Self {
-            let motion = Motion::new();
-            let renderer = headless();
-            let mut widget = build(&motion);
-            let mut tree =
-                Tree::new(&widget as &dyn Widget<Scrolled, iced::Theme, crate::Renderer>);
-            let node = widget.layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, FRAME),
-            );
-
-            Self {
-                widget,
-                tree,
-                renderer,
-                node,
-                motion,
-                start: Instant::now(),
-                pending: false,
-            }
-        }
-
-        /// The gutter the vertical bar grabs in.
-        fn vertical_gutter(&self) -> Rectangle {
-            let layout = Layout::new(&self.node);
-
-            gutters(
-                self.widget.bar,
-                self.widget.axes,
-                layout.bounds(),
-                layout.children().next().expect("content").bounds(),
-            )
-            .vertical
-            .expect("the page overflows")
-        }
-
-        fn deliver(&mut self, event: &Event, cursor: mouse::Cursor) -> Delivered {
-            let delivered = deliver(
-                &mut self.widget,
-                &mut self.tree,
-                &self.renderer,
-                &self.node,
-                event,
-                cursor,
-            );
-
-            self.pending |= delivered.asked_for_a_frame;
-
-            delivered
-        }
-
-        /// Runs `steps` frames of 16 ms from `at`, holding the cursor still.
-        fn run(&mut self, from: Duration, steps: u32, cursor: mouse::Cursor) -> Duration {
-            for step in 0..steps {
-                let now = self.start + from + Duration::from_millis(16 * u64::from(step));
-                let _ = self.motion.tick(now);
-                let _ = self.deliver(&Event::Window(window::Event::RedrawRequested(now)), cursor);
-            }
-
-            from + Duration::from_millis(16 * u64::from(steps))
-        }
-
-        /// What the widget last read back about the vertical axis.
-        fn reach(&self) -> Reach {
-            self.tree.state.downcast_ref::<State>().reach.vertical
-        }
-
-        /// Where the widget would draw the vertical pill right now.
-        fn pill(&self) -> Rectangle {
-            let gutter = self.vertical_gutter();
-            let reach = self.reach();
-            let span = pill_span(
-                self.widget.bar,
-                Axis::Vertical,
-                Axis::Vertical.length(gutter),
-                reach.viewport,
-                reach.content,
-                reach.offset,
-            )
-            .expect("the page overflows");
-
-            pill(
-                self.widget.bar,
-                Axis::Vertical,
-                gutter,
-                span,
-                self.widget.hover,
-            )
-        }
-
-        /// Which axis, if any, the widget thinks is being dragged.
-        fn dragging(&self) -> Option<Axis> {
-            self.tree.state.downcast_ref::<State>().dragging
-        }
-
-        /// Runs frames the way the runtime does: only while something is
-        /// still asking for one, either the bar itself or the engine with a
-        /// track still in flight (which is what `Host` watches for).
-        ///
-        /// [`run`](Self::run) forces its frames and so cannot see a bar that
-        /// has stopped asking for them; this can.
-        fn pump(&mut self, from: Duration, cursor: mouse::Cursor) -> Duration {
-            let mut at = from;
-
-            for _ in 0..300 {
-                // No frame was asked for, so the runtime produces none —
-                // not even one. A bar that forgot to ask stops here.
-                if !self.pending {
-                    break;
-                }
-
-                self.pending = false;
-
-                let now = self.start + at;
-                let status = self.motion.tick(now);
-                let _ = self.deliver(&Event::Window(window::Event::RedrawRequested(now)), cursor);
-
-                // `Host` asks for the next frame while anything is in
-                // flight; this stands in for it.
-                self.pending |= status.animating;
-                at += Duration::from_millis(16);
-            }
-
-            at
-        }
-
-        /// Runs the window the way `iced_winit` does, from the request the
-        /// last pass left behind, until the window has nothing to wake for.
-        ///
-        /// A pass's request lives for that pass only: `NextFrame` draws the
-        /// next frame and forgets any booked wake-up, `At` books one, `Wait`
-        /// keeps whatever is booked. `Host` asks for the next frame, ahead
-        /// of its content, while a track is in flight — and in the merge the
-        /// sooner request wins. With no frame coming and nothing booked the
-        /// window sleeps, and so does this.
-        fn live(
-            &mut self,
-            from: Duration,
-            mut request: iced::window::RedrawRequest,
-            cursor: mouse::Cursor,
-        ) -> Duration {
-            use iced::window::RedrawRequest;
-
-            let mut at = from;
-            let mut booked: Option<Instant> = None;
-
-            for _ in 0..1000 {
-                let next_frame = match request {
-                    RedrawRequest::NextFrame => {
-                        booked = None;
-                        true
-                    }
-                    RedrawRequest::At(wake) => {
-                        booked = Some(wake);
-                        false
-                    }
-                    RedrawRequest::Wait => false,
-                };
-
-                let now = if next_frame {
-                    self.start + at + Duration::from_millis(16)
-                } else if let Some(wake) = booked.take() {
-                    wake.max(self.start + at)
-                } else {
-                    break;
-                };
-                at = now - self.start;
-
-                let status = self.motion.tick(now);
-                let delivered =
-                    self.deliver(&Event::Window(window::Event::RedrawRequested(now)), cursor);
-
-                let host = if status.animating {
-                    RedrawRequest::NextFrame
-                } else {
-                    RedrawRequest::Wait
-                };
-                request = host.min(delivered.request);
-            }
-
-            at
-        }
-
-        /// This frame's `(reveal, expand, press)` on the vertical bar.
-        fn vertical(&self) -> (f32, f32, f32) {
-            self.tree
-                .state
-                .downcast_ref::<State>()
-                .values(Axis::Vertical)
-        }
-    }
-
-    #[test]
-    fn the_cursor_in_the_gutter_fades_the_bar_in_and_thickens_it() {
-        let mut rig = Rig::new();
-        let inside = at(rig.vertical_gutter().center());
-
-        let _ = rig.run(Duration::ZERO, 30, inside);
-
-        let (reveal, expand, _) = rig.vertical();
-        assert!(reveal > 0.9, "faded in: {reveal}");
-        assert!(expand > 0.9, "thickened: {expand}");
-    }
-
-    #[test]
-    fn the_bar_leaves_again_once_the_cursor_does() {
-        let mut rig = Rig::new();
-        let gutter = rig.vertical_gutter();
-        let away = at(Point::new(20.0, 20.0));
-
-        let settled = rig.run(Duration::ZERO, 30, at(gutter.center()));
-        assert!(rig.vertical().0 > 0.9);
-
-        // Long enough for the hold to run out and the fade to finish.
-        let _ = rig.run(settled, 80, away);
-
-        assert_eq!(rig.vertical().0, 0.0, "gone again");
-    }
-
-    /// The thickening is what the grab zone must *not* follow: a pill that
-    /// moved out from under the cursor as it grew would be unusable.
-    #[test]
-    fn the_grab_zone_holds_still_while_the_pill_grows() {
-        let mut rig = Rig::new();
-        let thin = rig.vertical_gutter();
-
-        let _ = rig.run(Duration::ZERO, 30, at(thin.center()));
-
-        assert!(rig.vertical().1 > 0.9, "the pill did grow");
-        assert_eq!(rig.vertical_gutter(), thin);
-    }
-
-    /// A page that overflows both ways, with both bars turned on.
-    fn wide_page(motion: &Motion) -> Page<'static> {
-        fading_scrollable(
-            iced::widget::container(iced::widget::text("a long wide page"))
-                .width(900.0)
-                .height(900.0),
-        )
-        .motion(motion.clone())
-        .horizontal()
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(|_| Scrolled)
-    }
-
-    /// Each bar answers for its own gutter: the corner belongs to neither,
-    /// and hovering one must leave the other where it was.
-    #[test]
-    fn the_two_bars_fade_in_one_at_a_time() {
-        let mut rig = Rig::with(wide_page);
-        let layout = Layout::new(&rig.node);
-        let zones = gutters(
-            rig.widget.bar,
-            rig.widget.axes,
-            layout.bounds(),
-            layout.children().next().expect("content").bounds(),
-        );
-        let in_horizontal = at(zones.horizontal.expect("overflowing").center());
-
-        let _ = rig.run(Duration::ZERO, 30, in_horizontal);
-
-        let horizontal = rig
-            .tree
-            .state
-            .downcast_ref::<State>()
-            .values(Axis::Horizontal);
-        assert!(
-            horizontal.0 > 0.9,
-            "the hovered bar is up: {}",
-            horizontal.0
-        );
-        assert_eq!(rig.vertical().0, 0.0, "the other one stayed away");
-    }
-
-    /// The kit theme draws the bars from its own token group, so an
-    /// application retunes them with struct update syntax rather than by
-    /// writing a style closure.
-    #[test]
-    fn the_kit_theme_draws_the_bars_from_its_tokens() {
-        use crate::Theme;
-        use crate::theme::FadingScrollableTheme;
-
-        let marker = Color::from_rgb(0.0, 1.0, 1.0);
-        let theme = Theme {
-            fading_scrollable: FadingScrollableTheme {
-                rail_hover: Some(marker),
-                ..Theme::LIGHT.fading_scrollable
-            },
-            ..Theme::LIGHT
-        };
-
-        let style = <Theme as Catalog>::style(&theme, &<Theme as Catalog>::default());
-
-        assert_eq!(style.rail_hover, Some(marker));
-        assert_eq!(style.scroller, Theme::LIGHT.fading_scrollable.scroller);
-    }
-
-    /// The two looks have to differ, or the dark one is drawing the light
-    /// one's bars.
-    #[test]
-    fn the_two_kit_looks_give_the_bars_different_colours() {
-        use crate::Theme;
-
-        let class = <Theme as Catalog>::default();
-        let light = <Theme as Catalog>::style(&Theme::LIGHT, &class);
-        let dark = <Theme as Catalog>::style(&Theme::DARK, &class);
-
-        assert_ne!(light.scroller, dark.scroller);
-        assert_ne!(light.rail_hover, dark.rail_hover);
-        assert!(light.rail.is_none(), "an overlay bar has no resting rail");
-    }
-
-    #[test]
-    fn the_iced_theme_catalog_follows_the_palette() {
-        let class = <iced::Theme as Catalog>::default();
-        let light = <iced::Theme as Catalog>::style(&iced::Theme::Light, &class);
-        let dark = <iced::Theme as Catalog>::style(&iced::Theme::Dark, &class);
-
-        assert_ne!(light.scroller, dark.scroller);
-        assert_ne!(light.scroller, light.scroller_dragged);
-    }
-
-    /// A curve slow enough that a fifth of a second into it the track is
-    /// unmistakably still on its way.
-    fn crawl() -> Curve {
-        Curve::ease(iced_animate::Easing::Linear, Duration::from_secs(2))
-    }
-
-    /// `Motion::to` starts a track it has never seen *at* its target, so a
-    /// bar whose tracks were never seeded would cut in rather than fade.
-    /// Endpoints alone cannot tell the two apart; this looks mid-flight.
-    #[test]
-    fn the_bar_fades_in_rather_than_cutting_in() {
-        let mut rig = Rig::new();
-        let hovered = at(rig.vertical_gutter().center());
-
-        let _ = rig.run(Duration::ZERO, 3, hovered);
-
-        let (reveal, expand, _) = rig.vertical();
-        assert!(reveal > 0.0 && reveal < 0.9, "part way in: {reveal}");
-        assert!(expand > 0.0 && expand < 0.9, "part way out: {expand}");
-    }
-
-    #[test]
-    fn a_slower_expand_curve_takes_longer_to_thicken() {
-        let mut quick = Rig::new();
-        let mut slow = Rig::with(|motion| page(motion).expand_curve(crawl()));
-
-        let hovered = at(quick.vertical_gutter().center());
-        let _ = quick.run(Duration::ZERO, 20, hovered);
-        let _ = slow.run(Duration::ZERO, 20, hovered);
-
-        assert!(quick.vertical().1 > 0.9, "default: {}", quick.vertical().1);
-        assert!(slow.vertical().1 < 0.5, "slowed: {}", slow.vertical().1);
-    }
-
-    #[test]
-    fn a_slower_fade_curve_takes_longer_to_arrive() {
-        let mut quick = Rig::new();
-        let mut slow = Rig::with(|motion| page(motion).fade_curve(crawl()));
-
-        let hovered = at(quick.vertical_gutter().center());
-        let _ = quick.run(Duration::ZERO, 20, hovered);
-        let _ = slow.run(Duration::ZERO, 20, hovered);
-
-        assert!(quick.vertical().0 > 0.9, "default: {}", quick.vertical().0);
-        assert!(slow.vertical().0 < 0.5, "slowed: {}", slow.vertical().0);
-    }
-
-    #[test]
-    fn a_slower_press_curve_takes_longer_to_darken() {
-        let mut quick = Rig::new();
-        let mut slow = Rig::with(|motion| page(motion).press_curve(crawl()));
-
-        let hovered = at(quick.vertical_gutter().center());
-
-        for rig in [&mut quick, &mut slow] {
-            let settled = rig.run(Duration::ZERO, 30, hovered);
-            let _ = rig.deliver(&press(), hovered);
-            let _ = rig.run(settled, 20, hovered);
-        }
-
-        assert!(quick.vertical().2 > 0.9, "default: {}", quick.vertical().2);
-        assert!(slow.vertical().2 < 0.5, "slowed: {}", slow.vertical().2);
-    }
-
-    fn release() -> Event {
-        Event::Mouse(iced::mouse::Event::ButtonReleased(
-            iced::mouse::Button::Left,
-        ))
-    }
-
-    fn moved(to: Point) -> Event {
-        Event::Mouse(iced::mouse::Event::CursorMoved { position: to })
-    }
-
-    /// The reported bug, end to end: driven by real events alone and given
-    /// only the frames those events ask for, the bar has to thicken under
-    /// the cursor and settle again once the pill is let go — without
-    /// waiting for an unrelated scroll to produce a frame.
-    #[test]
-    fn the_bar_thickens_and_settles_on_real_events_alone() {
-        let mut rig = Rig::new();
-        let away = Point::new(20.0, 20.0);
-        let mut when = rig.pump(Duration::ZERO, at(away));
-
-        let inside = rig.vertical_gutter().center();
-        let _ = rig.deliver(&moved(inside), at(inside));
-        when = rig.pump(when, at(inside));
-
-        assert!(rig.vertical().1 > 0.9, "thickened: {}", rig.vertical().1);
-
-        let _ = rig.deliver(&press(), at(inside));
-        when = rig.pump(when, at(inside));
-
-        assert!(rig.vertical().2 > 0.9, "darkened: {}", rig.vertical().2);
-
-        let _ = rig.deliver(&release(), at(inside));
-        let _ = rig.deliver(&moved(away), at(away));
-        let _ = rig.pump(when, at(away));
-
-        assert_eq!(rig.vertical().2, 0.0, "let go of");
-        assert_eq!(rig.vertical().1, 0.0, "and thinned again");
-    }
-
-    /// A frame only happens if something asks for one, and nothing else on
-    /// the page need be moving when the cursor reaches the gutter. Without
-    /// this the bar lights up only when an unrelated redraw happens along —
-    /// which is to say, not reliably.
-    #[test]
-    fn the_cursor_reaching_the_gutter_asks_for_a_frame() {
-        let mut rig = Rig::new();
-        let _ = rig.run(Duration::ZERO, 2, at(Point::new(20.0, 20.0)));
-
-        let inside = rig.vertical_gutter().center();
-
-        assert!(rig.deliver(&moved(inside), at(inside)).asked_for_a_frame);
-    }
-
-    #[test]
-    fn the_cursor_leaving_the_gutter_asks_for_a_frame() {
-        let mut rig = Rig::new();
-        let inside = rig.vertical_gutter().center();
-        let _ = rig.run(Duration::ZERO, 30, at(inside));
-
-        let away = Point::new(20.0, 20.0);
-
-        assert!(rig.deliver(&moved(away), at(away)).asked_for_a_frame);
-    }
-
-    /// Letting go has to settle the pill back, and settling needs a frame.
-    #[test]
-    fn letting_go_of_the_pill_asks_for_a_frame() {
-        let mut rig = Rig::new();
-        let inside = rig.vertical_gutter().center();
-        let _ = rig.run(Duration::ZERO, 30, at(inside));
-        let _ = rig.deliver(&press(), at(inside));
-        let settled = rig.run(Duration::from_millis(480), 20, at(inside));
-        let _ = settled;
-
-        assert!(rig.deliver(&release(), at(inside)).asked_for_a_frame);
-    }
-
-    /// The builders have to reach the geometry, not just the struct: a
-    /// padding nobody reads is a padding nobody sees.
-    #[test]
-    fn the_track_padding_builder_moves_the_drawn_pill() {
-        let mut bare = Rig::new();
-        let mut padded = Rig::with(|motion| page(motion).track_padding(20.0).min_pill(40.0));
-
-        for rig in [&mut bare, &mut padded] {
-            let _ = rig.run(Duration::ZERO, 30, at(rig.vertical_gutter().center()));
-        }
-
-        let gutter = padded.vertical_gutter();
-        assert_eq!(padded.pill().y, gutter.y + 20.0);
-        assert_eq!(padded.pill().height, 40.0, "the floor is read too");
-        assert_eq!(bare.pill().y, gutter.y + PADDING);
-    }
-
-    /// Every side given to `.track_padding` lands where it says: `top` ahead
-    /// of the pill, `left` and `right` inside the rail on either side of it.
-    #[test]
-    fn the_track_padding_builder_places_the_pill_side_by_side() {
-        let mut rig = Rig::with(|motion| {
-            page(motion)
-                .track_padding(Padding {
-                    top: 20.0,
-                    right: 7.0,
-                    bottom: 0.0,
-                    left: 5.0,
-                })
-                .min_pill(0.0)
-        });
-        let _ = rig.run(Duration::ZERO, 30, at(rig.vertical_gutter().center()));
-
-        let bounds = Layout::new(&rig.node).bounds();
-        let rail = rig.vertical_gutter();
-
-        assert_eq!(rail.x + rail.width, bounds.x + bounds.width);
-        assert_eq!(rail.width, 5.0 + HOVER.max(REST) + 7.0);
-        assert_eq!(rig.pill().y, rail.y + 20.0);
-        assert_eq!(
-            rig.pill().center_x(),
-            bounds.x + bounds.width - 7.0 - HOVER.max(REST) / 2.0
-        );
-    }
-
-    /// A single number is the same inset on every side.
-    #[test]
-    fn a_single_track_padding_goes_on_every_side() {
-        let rig = Rig::with(|motion| page(motion).track_padding(5.0));
-
-        assert_eq!(rig.widget.bar.track_padding, Padding::new(5.0));
-    }
-
-    /// `.margin` holds the drawn bar off the edges, and leaves the track
-    /// padding inside the rail as it was.
-    #[test]
-    fn the_margin_builder_holds_the_drawn_bar_off_the_edges() {
-        let mut rig = Rig::with(|motion| {
-            page(motion)
-                .margin(Padding {
-                    top: 6.0,
-                    right: 4.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                })
-                .min_pill(0.0)
-        });
-        let _ = rig.run(Duration::ZERO, 30, at(rig.vertical_gutter().center()));
-
-        let bounds = Layout::new(&rig.node).bounds();
-        let rail = rig.vertical_gutter();
-
-        assert_eq!(rail.x + rail.width, bounds.x + bounds.width - 4.0);
-        assert_eq!(rail.y, bounds.y + 6.0);
-        assert_eq!(rail.width, PADDING + HOVER.max(REST) + PADDING);
-        assert_eq!(rig.pill().y, rail.y + PADDING);
-    }
-
-    /// `.pill` sizes the rail too: it is as thick as the thicker pill.
-    #[test]
-    fn the_pill_builder_sizes_the_rail() {
-        let rig = Rig::with(|motion| page(motion).pill(2.0, 8.0).track_padding(0.0));
-
-        assert_eq!(rig.vertical_gutter().width, 8.0);
-    }
-
-    /// The whole point of owning the bar: the drawn pill and the drag are
-    /// the same geometry, so the pill goes exactly where the cursor takes
-    /// it and the content follows.
-    #[test]
-    fn dragging_the_pill_scrolls_the_content() {
-        // Its own padding: a long default leaves a track too short for the
-        // 30 px drag below, which would clamp and prove nothing.
-        let mut rig = Rig::with(|motion| page(motion).track_padding(3.0));
-        let gutter = rig.vertical_gutter();
-        let _ = rig.run(Duration::ZERO, 30, at(gutter.center()));
-
-        let grabbed = rig.pill().center();
-        let _ = rig.deliver(&press(), at(grabbed));
-        assert_eq!(rig.dragging(), Some(Axis::Vertical));
-
-        let down = Point::new(grabbed.x, grabbed.y + 30.0);
-        let _ = rig.deliver(&moved(down), at(down));
-
-        assert!(rig.reach().offset > 0.0, "scrolled: {}", rig.reach().offset);
-        let moved_pill = rig.pill();
-        assert!(
-            (moved_pill.center().y - down.y).abs() < 0.5,
-            "the pill followed the cursor: {} vs {}",
-            moved_pill.center().y,
-            down.y
-        );
-    }
-
-    fn press() -> Event {
-        Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
-    }
-
-    #[test]
-    fn dragging_the_pill_takes_it_to_the_dragged_colour() {
-        let mut rig = Rig::new();
-        let inside = at(rig.vertical_gutter().center());
-
-        // The pill has to be visible before it can be grabbed.
-        let settled = rig.run(Duration::ZERO, 30, inside);
-        let _ = rig.deliver(&press(), inside);
-        assert_eq!(
-            rig.dragging(),
-            Some(Axis::Vertical),
-            "a visible pill answers"
-        );
-
-        let _ = rig.run(settled, 20, inside);
-
-        assert!(rig.vertical().2 > 0.9, "darkened: {}", rig.vertical().2);
-    }
-
-    /// A press on a pill nobody can see belongs to the content, or the
-    /// scroll jumps for a reason the eye cannot connect it to.
-    #[test]
-    fn a_press_on_a_faded_out_pill_never_reaches_the_scrollable() {
-        let mut rig = Rig::new();
-        let inside = at(rig.vertical_gutter().center());
-
-        // One frame, so nothing has had time to fade in yet.
-        let _ = rig.run(Duration::ZERO, 1, at(Point::new(20.0, 20.0)));
-
-        assert!(
-            rig.deliver(&press(), inside).messages.is_empty(),
-            "the press never reached the scrollable, so nothing scrolled"
-        );
-        assert_eq!(rig.dragging(), None, "and nothing was grabbed");
-    }
-
-    #[test]
-    fn a_wheel_turn_fades_the_bar_in() {
-        let motion = Motion::new();
-        let renderer = headless();
-        let mut widget = page(&motion);
-        let mut tree = Tree::new(&widget as &dyn Widget<Scrolled, iced::Theme, crate::Renderer>);
-        let node = widget.layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, FRAME),
-        );
-        let start = Instant::now();
-        let away = at(Point::new(20.0, 20.0));
-
-        frame(
-            &mut widget,
-            &mut tree,
-            &renderer,
-            &node,
-            &motion,
-            start,
-            away,
-        );
-        assert_eq!(
-            tree.state.downcast_ref::<State>().values(Axis::Vertical).0,
-            0.0,
-            "nothing has called for the bar yet"
-        );
-
-        deliver(
-            &mut widget,
-            &mut tree,
-            &renderer,
-            &node,
-            &wheel(0.0, -3.0),
-            away,
-        );
-
-        for step in 1..30 {
-            frame(
-                &mut widget,
-                &mut tree,
-                &renderer,
-                &node,
-                &motion,
-                start + Duration::from_millis(16 * step),
-                away,
-            );
-        }
-
-        assert!(
-            tree.state.downcast_ref::<State>().values(Axis::Vertical).0 > 0.9,
-            "faded in: {}",
-            tree.state.downcast_ref::<State>().values(Axis::Vertical).0
-        );
-    }
-
-    // --- smooth scrolling ------------------------------------------------
-
-    fn pixels(x: f32, y: f32) -> Event {
-        Event::Mouse(iced::mouse::Event::WheelScrolled {
-            delta: ScrollDelta::Pixels { x, y },
-        })
-    }
-
-    /// One notch of the wheel in pixels: what iced spends a `Lines` delta of
-    /// one as.
-    const NOTCH: f32 = 60.0;
-
-    /// A page with no engine behind it. Every track is a constant, so
-    /// nothing may animate — including the scroll.
-    fn plain(_: &Motion) -> Page<'static> {
-        fading_scrollable(iced::widget::container(iced::widget::text("a long page")).height(900.0))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .on_scroll(|_| Scrolled)
-    }
-
-    /// A turn of the wheel is somewhere to go, not somewhere to be: the
-    /// content sets off in the frame the wheel turns and arrives over the
-    /// frames after it.
-    #[test]
-    fn a_wheel_turn_is_travelled_rather_than_jumped() {
-        let mut rig = Rig::new();
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -1.0), away);
-
-        assert_eq!(
-            rig.reach().offset,
-            0.0,
-            "still where it was in the frame the wheel turned"
-        );
-
-        let under_way = rig.run(Duration::from_millis(16), 3, away);
-        let part = rig.reach().offset;
-
-        assert!(part > 0.0 && part < NOTCH, "under way: {part}");
-
-        let _ = rig.run(under_way, 60, away);
-
-        assert!(
-            (rig.reach().offset - NOTCH).abs() <= 1.0,
-            "arrived: {}",
-            rig.reach().offset
-        );
-    }
-
-    /// A second turn while the first is still travelling adds to it. Reading
-    /// the delta off the content instead would lose whatever the first turn
-    /// had left to travel.
-    ///
-    /// Acceleration off: two notches this close are a series, and this is
-    /// about what a notch adds, not about what a series makes of it.
-    #[test]
-    fn a_second_turn_inside_the_travel_counts_too() {
-        let mut rig = Rig::with(|motion| page(motion).scroll_acceleration(1.0));
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -1.0), away);
-        let under_way = rig.run(Duration::from_millis(16), 3, away);
-        let _ = rig.deliver(&wheel(0.0, -1.0), away);
-        let _ = rig.run(under_way, 60, away);
-
-        assert!(
-            (rig.reach().offset - 2.0 * NOTCH).abs() <= 1.0,
-            "both turns counted: {}",
-            rig.reach().offset
-        );
-    }
-
-    /// A turn the other way sets off from where the content is, not from
-    /// where it was going: a reversal has to answer the hand at once rather
-    /// than spend what is left of a travel going the wrong way.
-    #[test]
-    fn a_turn_the_other_way_starts_from_where_the_content_is() {
-        let mut rig = Rig::new();
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -3.0), away);
-        let under_way = rig.run(Duration::from_millis(16), 3, away);
-        let reached = rig.reach().offset;
-
-        assert!(reached < 3.0 * NOTCH, "still travelling: {reached}");
-
-        let _ = rig.deliver(&wheel(0.0, 1.0), away);
-        let _ = rig.run(under_way, 60, away);
-
-        assert!(
-            rig.reach().offset < reached,
-            "turned back from {reached}, where it was, not from where it was going: {}",
-            rig.reach().offset
-        );
-    }
-
-    /// A touchpad's pixels arrive smoothed already, and a second smoothing
-    /// is only lag under the fingers.
-    #[test]
-    fn a_pixel_delta_lands_at_once() {
-        let mut rig = Rig::new();
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&pixels(0.0, -40.0), away);
-
-        assert_eq!(rig.reach().offset, 40.0, "there in the frame it arrived");
-    }
-
-    /// However much is asked for, the travel ends at the end of the content.
-    #[test]
-    fn a_flurry_of_turns_stops_at_the_end_of_the_content() {
-        let mut rig = Rig::new();
-        let away = at(Point::new(20.0, 20.0));
-
-        for _ in 0..20 {
-            let _ = rig.deliver(&wheel(0.0, -3.0), away);
-        }
-
-        let _ = rig.run(Duration::ZERO, 120, away);
-
-        assert_eq!(
-            rig.reach().offset,
-            800.0,
-            "the content is 900 tall in a frame of 100"
-        );
-    }
-
-    /// The travel ends. A widget that kept writing an offset would keep the
-    /// window awake for as long as the page was open.
-    #[test]
-    fn a_travel_that_has_arrived_lets_the_window_sleep() {
-        let mut rig = Rig::new();
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -1.0), away);
-        let _ = rig.pump(Duration::ZERO, away);
-
-        assert!(!rig.pending, "nothing is asking for another frame");
-        assert!(
-            (rig.reach().offset - NOTCH).abs() <= 1.0,
-            "and the content arrived: {}",
-            rig.reach().offset
-        );
-    }
-
-    /// A page far too long to reach the end of, so a flurry of turns is
-    /// measured rather than clamped.
-    fn tall(motion: &Motion) -> Page<'static> {
-        fading_scrollable(
-            iced::widget::container(iced::widget::text("a long page")).height(20_000.0),
-        )
-        .motion(motion.clone())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(|_| Scrolled)
-    }
-
-    /// Turns delivered one after another with no frame between them: a wheel
-    /// spun hard enough that the events outrun the display.
-    fn flurry(rig: &mut Rig, turns: u32, cursor: mouse::Cursor) {
-        // One frame first: a series is measured against the clock the last
-        // frame left behind, and before any frame there is none.
-        let _ = rig.run(Duration::ZERO, 1, cursor);
-
-        for _ in 0..turns {
-            let _ = rig.deliver(&wheel(0.0, -1.0), cursor);
-        }
-    }
-
-    /// The wheel spun hard carries further per notch than the same notches
-    /// spread out, which is the whole of what acceleration is.
-    #[test]
-    fn a_fast_series_carries_further_than_the_same_turns_spread_out() {
-        let away = at(Point::new(20.0, 20.0));
-
-        let mut spread = Rig::with(tall);
-        let mut when = Duration::ZERO;
-
-        for _ in 0..4 {
-            let _ = spread.deliver(&wheel(0.0, -1.0), away);
-            // 320 ms: well past the window, and still inside the travel.
-            when = spread.run(when, 20, away);
-        }
-
-        let _ = spread.run(when, 60, away);
-
-        assert!(
-            (spread.reach().offset - 4.0 * NOTCH).abs() <= 1.0,
-            "four unhurried notches are four notches: {}",
-            spread.reach().offset
-        );
-
-        let mut fast = Rig::with(tall);
-        flurry(&mut fast, 4, away);
-        let _ = fast.run(Duration::from_millis(16), 60, away);
-
-        assert!(
-            fast.reach().offset > spread.reach().offset,
-            "the same four, spun: {} against {}",
-            fast.reach().offset,
-            spread.reach().offset
-        );
-    }
-
-    /// However long the series, a notch is worth at most the ceiling the
-    /// builder set.
-    #[test]
-    fn the_ceiling_holds_the_fastest_notch_down() {
-        let away = at(Point::new(20.0, 20.0));
-        let mut rig = Rig::with(|motion| tall(motion).scroll_acceleration(2.0));
-
-        flurry(&mut rig, 14, away);
-        let _ = rig.run(Duration::from_millis(16), 90, away);
-
-        let travelled = rig.reach().offset;
-
-        assert!(
-            travelled > 14.0 * NOTCH,
-            "it did accelerate: {travelled} against {}",
-            14.0 * NOTCH
-        );
-        assert!(
-            travelled <= 14.0 * 2.0 * NOTCH,
-            "but no notch was worth more than twice its own: {travelled} against {}",
-            14.0 * 2.0 * NOTCH
-        );
-    }
-
-    /// The series is over once the hand stops: the next notch is a notch
-    /// again.
-    #[test]
-    fn a_turn_after_a_pause_is_worth_one_notch_again() {
-        let away = at(Point::new(20.0, 20.0));
-        let mut rig = Rig::with(tall);
-
-        flurry(&mut rig, 6, away);
-
-        // Long enough for the travel to end, which is longer than the window.
-        let settled = rig.run(Duration::from_millis(16), 60, away);
-        let spun = rig.reach().offset;
-
-        let _ = rig.deliver(&wheel(0.0, -1.0), away);
-        let _ = rig.run(settled, 60, away);
-
-        assert!(
-            (rig.reach().offset - (spun + NOTCH)).abs() <= 1.0,
-            "one notch on from {spun}: {}",
-            rig.reach().offset
-        );
-    }
-
-    /// A turn the other way starts the series over. Without that, working the
-    /// wheel back and forth would wind the multiplier up to its ceiling and
-    /// leave it there.
-    #[test]
-    fn a_turn_the_other_way_starts_the_series_again() {
-        let away = at(Point::new(20.0, 20.0));
-        let mut rig = Rig::with(tall);
-
-        flurry(&mut rig, 6, away);
-
-        // Part way along, so there is somewhere above to turn back to.
-        let under_way = rig.run(Duration::from_millis(16), 12, away);
-        let before = rig.reach().offset;
-
-        assert!(before > NOTCH, "far enough down to turn back: {before}");
-
-        let _ = rig.deliver(&wheel(0.0, 1.0), away);
-        let _ = rig.run(under_way, 60, away);
-
-        assert!(
-            (rig.reach().offset - (before - NOTCH)).abs() <= 1.0,
-            "one notch back up from {before}, not a spun one: {}",
-            rig.reach().offset
-        );
-    }
-
-    /// A ceiling of one is acceleration off, and every notch is a notch.
-    #[test]
-    fn a_ceiling_of_one_counts_every_notch_the_same() {
-        let away = at(Point::new(20.0, 20.0));
-        let mut rig = Rig::with(|motion| tall(motion).scroll_acceleration(1.0));
-
-        flurry(&mut rig, 4, away);
-        let _ = rig.run(Duration::from_millis(16), 60, away);
-
-        assert!(
-            (rig.reach().offset - 4.0 * NOTCH).abs() <= 1.0,
-            "four notches, spun or not: {}",
-            rig.reach().offset
-        );
-    }
-
-    /// A page holding a scrollable of its own, with the inner one under the
-    /// cursor every test below puts there.
-    fn nested(motion: &Motion) -> Page<'static> {
-        fading_scrollable(
-            iced::widget::container(
-                iced::widget::scrollable(
-                    iced::widget::container(iced::widget::text("a long page")).height(900.0),
-                )
-                .height(300.0),
-            )
-            .height(900.0),
-        )
-        .motion(motion.clone())
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .on_scroll(|_| Scrolled)
-    }
-
-    /// The wheel is read back off the scrollable rather than taken from it,
-    /// and that is what leaves a scrollable inside this one working: it
-    /// answers the wheel first, and this one never sees the offset move.
-    #[test]
-    fn a_scrollable_inside_takes_the_wheel_first() {
-        let mut rig = Rig::with(nested);
-        let inside = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -3.0), inside);
-        let _ = rig.run(Duration::ZERO, 60, inside);
-
-        assert_eq!(
-            rig.reach().offset,
-            0.0,
-            "the inner scrollable took the turn"
-        );
-    }
-
-    /// Turned off, the widget is iced's own scrollable again.
-    #[test]
-    fn a_scrollable_with_no_smooth_scroll_lands_at_once() {
-        let mut rig = Rig::with(|motion| page(motion).no_smooth_scroll());
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -3.0), away);
-
-        assert_eq!(rig.reach().offset, 3.0 * NOTCH, "there at once");
-    }
-
-    /// A spring curve is run by the widget itself: the offset lives in its
-    /// own state, so the wheel glides with no engine to tick it, and the
-    /// window goes back to sleep once it has arrived.
-    #[test]
-    fn a_spring_travel_needs_no_engine() {
-        let mut rig = Rig::with(plain);
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -3.0), away);
-        assert_eq!(rig.reach().offset, 0.0, "not there at once");
-
-        let _ = rig.pump(Duration::from_millis(16), away);
-
-        assert_eq!(rig.reach().offset, 3.0 * NOTCH, "arrived exactly");
-        assert!(!rig.pending, "and stopped asking for frames");
-    }
-
-    /// Any other curve needs the engine to run it. Without one the content
-    /// is where the wheel put it, exactly as the other tracks jump.
-    #[test]
-    fn a_curve_only_the_engine_can_run_lands_at_once_without_one() {
-        let mut rig = Rig::with(|motion| {
-            plain(motion).scroll_curve(Curve::ease(
-                iced_animate::Easing::EaseOut,
-                Duration::from_millis(200),
-            ))
-        });
-        let away = at(Point::new(20.0, 20.0));
-
-        let _ = rig.deliver(&wheel(0.0, -3.0), away);
-
-        assert_eq!(rig.reach().offset, 3.0 * NOTCH, "there at once");
-    }
-
-    const BAR: Bar = Bar {
-        gutter: 10.0,
-        thickest: 4.0,
-        track_padding: Padding::ZERO,
-        margin: Padding::ZERO,
-        min_pill: 0.0,
-        offset: Vector::ZERO,
-    };
-
-    /// A bar with uneven ends and a floor under the pill. The ends differ
-    /// on purpose: equal ones would hide a track that took its start from
-    /// its end.
-    const PADDED: Bar = Bar {
-        gutter: 10.0,
-        thickest: 4.0,
-        track_padding: Padding {
-            top: 4.0,
-            right: 6.0,
-            bottom: 9.0,
-            left: 11.0,
-        },
-        margin: Padding::ZERO,
-        min_pill: 20.0,
-        offset: Vector::ZERO,
-    };
-
-    /// A bar held off every edge, by different amounts so a test can tell
-    /// which side went where.
-    const EDGED: Bar = Bar {
-        gutter: 10.0,
-        thickest: 4.0,
-        track_padding: Padding::ZERO,
-        margin: Padding {
-            top: 2.0,
-            right: 3.0,
-            bottom: 5.0,
-            left: 7.0,
-        },
-        min_pill: 0.0,
-        offset: Vector::ZERO,
-    };
-
-    const BOTH: Axes<bool> = Axes {
-        vertical: true,
-        horizontal: true,
-    };
-
-    const DOWN_ONLY: Axes<bool> = Axes {
-        vertical: true,
-        horizontal: false,
-    };
-
-    const HOLD: Duration = Duration::from_millis(700);
-
-    const SCROLLED: Cue = Cue {
-        scrolled: true,
-        hovered: false,
-        dragging: false,
-    };
-
-    fn both_ways(bounds: Rectangle) -> Rectangle {
-        Rectangle::new(bounds.position(), Size::new(600.0, 400.0))
-    }
-
-    fn viewport() -> Rectangle {
-        Rectangle::new(Point::new(5.0, 7.0), Size::new(200.0, 100.0))
-    }
-
-    /// A bar that cannot scroll anything must not claim the grab zone: a
-    /// press near the trailing edge belongs to the content.
-    #[test]
-    fn a_scroll_reveals_the_bar() {
-        let mut phase = Phase::default();
-
-        let change = phase.settle(SCROLLED, Instant::now(), HOLD);
-
-        assert_eq!(change, Change::Retarget(1.0));
-        assert!(phase.shown);
-    }
-
-    /// The bar does not leave the moment the wheel stops; it waits out the
-    /// hold, and the widget is told when to come back and look.
-    #[test]
-    fn a_quiet_frame_books_a_wake_up_at_the_end_of_the_hold() {
-        let start = Instant::now();
-        let mut phase = Phase::default();
-        let _ = phase.settle(SCROLLED, start, HOLD);
-
-        let change = phase.settle(Cue::default(), start, HOLD);
-
-        assert_eq!(change, Change::WakeAt(start + HOLD));
-        assert!(phase.shown, "still on screen while the hold runs");
-    }
-
-    /// The runtime keeps a wake-up only until a pass asks for the next
-    /// frame, so every quiet frame inside the hold has to ask for it again.
-    #[test]
-    fn every_quiet_frame_inside_the_hold_asks_again_for_the_same_wake_up() {
-        let start = Instant::now();
-        let mut phase = Phase::default();
-        let _ = phase.settle(SCROLLED, start, HOLD);
-        let _ = phase.settle(Cue::default(), start, HOLD);
-
-        let change = phase.settle(Cue::default(), start + HOLD / 2, HOLD);
-
-        assert_eq!(change, Change::WakeAt(start + HOLD));
-    }
-
-    /// The first quiet frame falls while the fade-in is still in flight, so
-    /// `Host`'s `NextFrame` wipes the wake-up that frame booked. A bar that
-    /// booked its hide only then would sleep on screen until something else
-    /// woke the window.
-    #[test]
-    fn a_bar_left_alone_leaves_on_its_own() {
-        let mut rig = Rig::new();
-        let over_content = at(Point::new(10.0, 10.0));
-
-        let scrolled = rig.deliver(&wheel(0.0, -3.0), over_content);
-        let slept_at = rig.live(Duration::ZERO, scrolled.request, over_content);
-
-        assert!(
-            rig.vertical().0 < 0.01,
-            "the window slept at {slept_at:?} with the bar still up: {}",
-            rig.vertical().0
-        );
-        assert!(slept_at >= rig.widget.hold, "it waited out the hold first");
-    }
-
-    #[test]
-    fn the_bar_leaves_once_the_hold_has_run_out() {
-        let start = Instant::now();
-        let mut phase = Phase::default();
-        let _ = phase.settle(SCROLLED, start, HOLD);
-        let _ = phase.settle(Cue::default(), start, HOLD);
-
-        let change = phase.settle(Cue::default(), start + HOLD, HOLD);
-
-        assert_eq!(change, Change::Retarget(0.0));
-        assert!(!phase.shown);
-    }
-
-    /// A second scroll inside the hold must call the hide off rather than
-    /// let it fire on the instant it was booked for.
-    #[test]
-    fn scrolling_again_inside_the_hold_calls_the_hide_off() {
-        let start = Instant::now();
-        let mut phase = Phase::default();
-        let _ = phase.settle(SCROLLED, start, HOLD);
-        let _ = phase.settle(Cue::default(), start, HOLD);
-
-        let resumed = start + HOLD / 2;
-        let _ = phase.settle(SCROLLED, resumed, HOLD);
-        let change = phase.settle(Cue::default(), resumed, HOLD);
-
-        assert_eq!(change, Change::WakeAt(resumed + HOLD));
-        assert_eq!(
-            phase.settle(Cue::default(), start + HOLD, HOLD),
-            Change::WakeAt(resumed + HOLD),
-            "the hold the first scroll booked must not still fire: only the new one is asked for"
-        );
-        assert!(
-            phase.shown,
-            "still on screen when the first hold would have ended"
-        );
-    }
-
-    /// Nothing is moving and nothing is on screen: the widget must not keep
-    /// booking frames it has no use for.
-    #[test]
-    fn a_hidden_bar_left_alone_asks_for_nothing() {
-        let mut phase = Phase::default();
-
-        let change = phase.settle(Cue::default(), Instant::now(), HOLD);
-
-        assert_eq!(change, Change::None);
-    }
-
-    #[test]
-    fn resting_the_cursor_in_the_gutter_reveals_the_bar() {
-        let mut phase = Phase::default();
-
-        let change = phase.settle(
-            Cue {
-                hovered: true,
-                ..Cue::default()
-            },
-            Instant::now(),
-            HOLD,
-        );
-
-        assert_eq!(change, Change::Retarget(1.0));
-    }
-
-    /// A drag can outlast both the scrolling and the cursor leaving the
-    /// gutter, and the bar has to stay up for all of it.
-    #[test]
-    fn a_drag_alone_keeps_the_bar_up() {
-        let start = Instant::now();
-        let mut phase = Phase::default();
-        let dragging = Cue {
-            dragging: true,
-            ..Cue::default()
-        };
-
-        let change = phase.settle(dragging, start, HOLD);
-
-        assert_eq!(change, Change::Retarget(1.0));
-        assert_eq!(phase.settle(dragging, start + HOLD * 2, HOLD), Change::None);
-        assert!(phase.shown);
-    }
-
-    const RAIL: Color = Color::from_rgb(0.0, 0.0, 1.0);
-    const RAIL_HOVER: Color = Color::from_rgb(1.0, 1.0, 0.0);
-
-    fn style() -> Style {
-        Style {
-            rail: None,
-            rail_hover: None,
-            scroller: Color::from_rgb(0.0, 0.0, 0.0),
-            scroller_hover: Color::from_rgb(1.0, 0.0, 0.0),
-            scroller_dragged: Color::from_rgb(0.0, 1.0, 0.0),
-            radius: Radius::new(0),
-        }
-    }
-
-    #[test]
-    fn the_pill_grows_from_the_resting_thickness_to_the_hovered_one() {
-        assert_eq!(thickness(4.0, 10.0, 0.0), 4.0);
-        assert_eq!(thickness(4.0, 10.0, 1.0), 10.0);
-        assert_eq!(thickness(4.0, 10.0, 0.5), 7.0);
-    }
-
-    /// `scrollable::draw` skips the quad only for exactly `TRANSPARENT`, so
-    /// a faded-out pill has to land on that value and not merely near it.
-    #[test]
-    fn a_pill_with_no_reveal_left_is_exactly_transparent() {
-        assert_eq!(fill(&style(), 0.0, 0.0, 0.0), Color::TRANSPARENT);
-        assert_eq!(fill(&style(), 0.0, 1.0, 1.0), Color::TRANSPARENT);
-    }
-
-    #[test]
-    fn a_bar_given_no_rail_colours_paints_no_rail() {
-        assert_eq!(rail(&style(), 1.0, 1.0), None);
-    }
-
-    #[test]
-    fn a_rail_with_no_reveal_left_is_unpainted() {
-        let style = Style {
-            rail: Some(RAIL),
-            ..style()
-        };
-
-        assert_eq!(rail(&style, 0.0, 1.0), None);
-    }
-
-    #[test]
-    fn a_rail_with_no_hover_colour_holds_the_resting_one() {
-        let style = Style {
-            rail: Some(RAIL),
-            ..style()
-        };
-
-        assert_eq!(rail(&style, 1.0, 0.0), Some(RAIL));
-        assert_eq!(rail(&style, 1.0, 1.0), Some(RAIL));
-    }
-
-    #[test]
-    fn a_hovered_rail_takes_the_hover_colour() {
-        let style = Style {
-            rail: Some(RAIL),
-            rail_hover: Some(RAIL_HOVER),
-            ..style()
-        };
-
-        assert_eq!(rail(&style, 1.0, 0.0), Some(RAIL));
-        assert_eq!(rail(&style, 1.0, 1.0), Some(RAIL_HOVER));
-    }
-
-    /// A hover colour with no resting one is the "background only under the
-    /// cursor" case: it must be absent until the cursor arrives, and it
-    /// rides the same fade in as the pill.
-    #[test]
-    fn a_rail_that_only_exists_on_hover_arrives_with_the_cursor() {
-        let style = Style {
-            rail_hover: Some(RAIL_HOVER),
-            ..style()
-        };
-
-        assert_eq!(rail(&style, 1.0, 0.0), None);
-        assert_eq!(rail(&style, 1.0, 1.0), Some(RAIL_HOVER));
-        assert_eq!(rail(&style, 0.0, 1.0), None, "and only while the bar is up");
-    }
-
-    /// The rail and the pill are drawn from the same three numbers; this is
-    /// the join that hands both to iced.
-    #[test]
-    fn a_hovered_bar_carries_its_rail_and_its_pill_together() {
-        let style = Style {
-            rail_hover: Some(RAIL_HOVER),
-            ..style()
-        };
-
-        let bar = bar_style(&style, 1.0, 1.0, 0.0);
-
-        assert_eq!(bar.background, Some(Background::Color(RAIL_HOVER)));
-        assert_eq!(
-            bar.scroller.background,
-            Background::Color(style.scroller_hover)
-        );
-    }
-
-    #[test]
-    fn a_bar_nobody_called_for_paints_neither() {
-        let style = Style {
-            rail: Some(RAIL),
-            ..style()
-        };
-
-        let bar = bar_style(&style, 0.0, 0.0, 0.0);
-
-        assert_eq!(bar.background, None);
-        assert_eq!(
-            bar.scroller.background,
-            Background::Color(Color::TRANSPARENT)
-        );
-    }
-
-    #[test]
-    fn a_dragged_pill_takes_the_dragged_colour() {
-        assert_eq!(fill(&style(), 1.0, 1.0, 1.0), style().scroller_dragged);
-    }
-
-    #[test]
-    fn a_revealed_pill_left_alone_takes_the_resting_colour() {
-        assert_eq!(fill(&style(), 1.0, 0.0, 0.0), style().scroller);
-    }
-
-    /// An axis the builder never turned on cannot scroll, so it must not
-    /// claim a grab zone however the content measures.
-    #[test]
-    fn a_vertical_only_scrollable_grows_no_horizontal_gutter() {
-        let bounds = viewport();
-
-        let gutters = gutters(BAR, DOWN_ONLY, bounds, both_ways(bounds));
-
-        assert_eq!(gutters.horizontal, None);
-        assert!(gutters.vertical.is_some());
-    }
-
-    #[test]
-    fn a_wheel_turn_over_the_content_cues_the_axis_it_scrolls() {
-        let bounds = viewport();
-        let content = both_ways(bounds);
-        let node = nodes(bounds, content);
-
-        let cues = cues(
-            BAR,
-            BOTH,
-            None,
-            &wheel(0.0, -3.0),
-            Layout::new(&node),
-            at(bounds.center()),
-        );
-
-        assert!(cues.vertical.scrolled);
-        assert!(!cues.horizontal.scrolled);
-    }
-
-    /// A wheel turn is delivered to every widget under the pointer's path,
-    /// so the bar must check that the pointer is actually over it.
-    #[test]
-    fn a_wheel_turn_away_from_the_widget_cues_nothing() {
-        let bounds = viewport();
-        let node = nodes(bounds, both_ways(bounds));
-
-        let cues = cues(
-            BAR,
-            BOTH,
-            None,
-            &wheel(0.0, -3.0),
-            Layout::new(&node),
-            at(Point::new(bounds.x - 40.0, bounds.y - 40.0)),
-        );
-
-        assert!(!cues.vertical.scrolled);
-        assert!(!cues.horizontal.scrolled);
-    }
-
-    #[test]
-    fn the_cursor_in_one_gutter_cues_that_axis_alone() {
-        let bounds = viewport();
-        let node = nodes(bounds, both_ways(bounds));
-        let layout = Layout::new(&node);
-        let in_vertical = gutters(BAR, BOTH, bounds, both_ways(bounds))
-            .vertical
-            .expect("overflowing")
-            .center();
-
-        let cues = cues(BAR, BOTH, None, &wheel(0.0, 0.0), layout, at(in_vertical));
-
-        assert!(cues.vertical.hovered);
-        assert!(!cues.horizontal.hovered);
-    }
-
-    #[test]
-    fn a_grabbed_axis_is_cued_as_dragging() {
-        let bounds = viewport();
-        let node = nodes(bounds, both_ways(bounds));
-
-        let cues = cues(
-            BAR,
-            BOTH,
-            Some(Axis::Horizontal),
-            &wheel(0.0, 0.0),
-            Layout::new(&node),
-            mouse::Cursor::Unavailable,
-        );
-
-        assert!(cues.horizontal.dragging);
-        assert!(!cues.vertical.dragging);
-    }
-
-    fn shown() -> Axes<f32> {
-        Axes {
-            vertical: 1.0,
-            horizontal: 1.0,
-        }
-    }
-
-    #[test]
-    fn a_press_in_the_vertical_gutter_grabs_that_axis() {
-        let bounds = viewport();
-        let zones = zones(BAR, gutters(BAR, BOTH, bounds, both_ways(bounds)), bounds);
-        let inside = zones.vertical.expect("overflowing").center();
-
-        assert_eq!(grabbed(zones, shown(), at(inside)), Some(Axis::Vertical));
-    }
-
-    #[test]
-    fn a_press_on_the_content_grabs_nothing() {
-        let bounds = viewport();
-        let zones = zones(BAR, gutters(BAR, BOTH, bounds, both_ways(bounds)), bounds);
-
-        assert_eq!(grabbed(zones, shown(), at(bounds.center())), None);
-    }
-
-    /// The pill is invisible until something calls for it, and what cannot
-    /// be seen must not answer the button.
-    #[test]
-    fn a_press_on_an_invisible_pill_is_left_to_the_content() {
-        let bounds = viewport();
-        let zones = zones(BAR, gutters(BAR, BOTH, bounds, both_ways(bounds)), bounds);
-        let inside = zones.vertical.expect("overflowing").center();
-
-        assert_eq!(grabbed(zones, Axes::default(), at(inside)), None);
-    }
-
-    // --- where the pill sits ---------------------------------------------
-
-    /// A 200-long gutter over a viewport of 100 showing content of 400.
-    const GUTTER_LEN: f32 = 200.0;
-    const VIEWPORT: f32 = 100.0;
-    const CONTENT: f32 = 400.0;
-
-    #[test]
-    fn the_pill_starts_after_the_padding() {
-        let (start, _) = pill_span(PADDED, Axis::Vertical, GUTTER_LEN, VIEWPORT, CONTENT, 0.0)
-            .expect("overflows");
-
-        assert_eq!(start, PADDED.track_padding.top);
-    }
-
-    #[test]
-    fn the_pill_stops_before_the_padding_at_the_far_end() {
-        let scrollable = CONTENT - VIEWPORT;
-        let (start, length) = pill_span(
-            PADDED,
-            Axis::Vertical,
-            GUTTER_LEN,
-            VIEWPORT,
-            CONTENT,
-            scrollable,
-        )
-        .expect("overflows");
-
-        assert_eq!(start + length, GUTTER_LEN - PADDED.track_padding.bottom);
-    }
-
-    #[test]
-    fn the_pill_never_shrinks_below_its_minimum() {
-        let (_, length) = pill_span(PADDED, Axis::Vertical, GUTTER_LEN, VIEWPORT, 100_000.0, 0.0)
-            .expect("overflows");
-
-        assert_eq!(length, PADDED.min_pill);
-    }
-
-    /// A floor taller than the track it has to sit in gives way to the
-    /// track: a pill longer than its rail would draw outside the gutter.
-    #[test]
-    fn a_minimum_that_cannot_fit_gives_way_to_the_track() {
-        // A 24-long gutter leaves an 11-long track once the top and bottom
-        // have had theirs, shorter than the 20 the bar asks for as a floor.
-        let (_, length) =
-            pill_span(PADDED, Axis::Vertical, 24.0, VIEWPORT, 100_000.0, 0.0).expect("overflows");
-
-        assert_eq!(
-            length,
-            24.0 - PADDED.track_padding.top - PADDED.track_padding.bottom
-        );
-    }
-
-    #[test]
-    fn a_content_that_fits_has_no_pill() {
-        assert_eq!(
-            pill_span(PADDED, Axis::Vertical, GUTTER_LEN, VIEWPORT, VIEWPORT, 0.0),
-            None
-        );
-    }
-
-    /// The drag has to be the exact inverse of the drawing, or the pill
-    /// slides out from under the cursor as it is dragged.
-    #[test]
-    fn dragging_a_pill_to_where_it_already_is_moves_nothing() {
-        let offset = 137.0;
-        let (start, length) = pill_span(
-            PADDED,
-            Axis::Vertical,
-            GUTTER_LEN,
-            VIEWPORT,
-            CONTENT,
-            offset,
-        )
-        .expect("overflows");
-
-        let grabbed_at = 0.25;
-        let under_cursor = start + length * grabbed_at;
-        let back = offset_for(
-            PADDED,
-            Axis::Vertical,
-            GUTTER_LEN,
-            VIEWPORT,
-            CONTENT,
-            length,
-            grabbed_at,
-            under_cursor,
-        );
-
-        assert!((back - offset).abs() < 0.001, "{back} vs {offset}");
-    }
-
-    #[test]
-    fn a_drag_past_the_end_stops_at_the_end() {
-        let (_, length) = pill_span(PADDED, Axis::Vertical, GUTTER_LEN, VIEWPORT, CONTENT, 0.0)
-            .expect("overflows");
-
-        let far = offset_for(
-            PADDED,
-            Axis::Vertical,
-            GUTTER_LEN,
-            VIEWPORT,
-            CONTENT,
-            length,
-            0.5,
-            GUTTER_LEN * 4.0,
-        );
-
-        assert_eq!(far, CONTENT - VIEWPORT);
-    }
-
-    #[test]
-    fn the_vertical_pill_runs_down_its_gutter_and_is_centred_across_it() {
-        let gutter = Rectangle::new(Point::new(190.0, 7.0), Size::new(10.0, GUTTER_LEN));
-
-        let bar = Bar {
-            thickest: 10.0,
-            ..BAR
-        };
-        let pill = pill(bar, Axis::Vertical, gutter, (4.0, 60.0), 6.0);
-
-        assert_eq!(pill.y, gutter.y + 4.0);
-        assert_eq!(pill.height, 60.0);
-        assert_eq!(pill.width, 6.0);
-        assert_eq!(pill.center_x(), gutter.center_x());
-    }
-
-    #[test]
-    fn the_horizontal_pill_runs_along_its_gutter_and_is_centred_across_it() {
-        let gutter = Rectangle::new(Point::new(5.0, 97.0), Size::new(GUTTER_LEN, 10.0));
-
-        let bar = Bar {
-            thickest: 10.0,
-            ..BAR
-        };
-        let pill = pill(bar, Axis::Horizontal, gutter, (4.0, 60.0), 6.0);
-
-        assert_eq!(pill.x, gutter.x + 4.0);
-        assert_eq!(pill.width, 60.0);
-        assert_eq!(pill.height, 6.0);
-        assert_eq!(pill.center_y(), gutter.center_y());
-    }
-
-    /// The padding lives inside the rail: across the bar it widens the box
-    /// the rail is painted in, and the box itself stays against its edge.
-    #[test]
-    fn the_padding_widens_the_rail_across_the_bar() {
-        let bounds = viewport();
-        let rails = gutters(PADDED, BOTH, bounds, both_ways(bounds));
-
-        let vertical = rails.vertical.expect("overflowing");
-        let horizontal = rails.horizontal.expect("overflowing");
-
-        assert_eq!(vertical.x + vertical.width, bounds.x + bounds.width);
-        assert_eq!(
-            vertical.width,
-            11.0 + PADDED.thickest + 6.0,
-            "left + gutter + right"
-        );
-        assert_eq!(horizontal.y + horizontal.height, bounds.y + bounds.height);
-        assert_eq!(
-            horizontal.height,
-            4.0 + PADDED.thickest + 9.0,
-            "top + gutter + bottom"
-        );
-    }
-
-    /// Across its rail the pill sits in what the padding leaves: after
-    /// `left` for the vertical bar, after `top` for the horizontal one —
-    /// uneven sides, so a pill centred on the whole rail is caught.
-    #[test]
-    fn the_pill_sits_between_the_padding_across_its_rail() {
-        let vertical_rail = Rectangle::new(Point::new(190.0, 7.0), Size::new(21.0, GUTTER_LEN));
-        let horizontal_rail = Rectangle::new(Point::new(5.0, 97.0), Size::new(GUTTER_LEN, 17.0));
-
-        let vertical = pill(PADDED, Axis::Vertical, vertical_rail, (4.0, 60.0), 2.0);
-        let horizontal = pill(PADDED, Axis::Horizontal, horizontal_rail, (4.0, 60.0), 2.0);
-
-        assert_eq!(vertical.center_x(), 190.0 + 11.0 + PADDED.thickest / 2.0);
-        assert_eq!(horizontal.center_y(), 97.0 + 4.0 + PADDED.thickest / 2.0);
-    }
-
-    /// With no track padding there is nothing around the pill: the rail is
-    /// the pill, across and at the start of the track alike.
-    #[test]
-    fn a_rail_with_no_padding_hugs_the_pill() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), Size::new(200.0, 400.0));
-        let rail = gutters(BAR, BOTH, bounds, content)
-            .vertical
-            .expect("overflowing");
-
-        let pill = pill(BAR, Axis::Vertical, rail, (0.0, 30.0), BAR.thickest);
-
-        assert_eq!(rail.width, BAR.thickest);
-        assert_eq!((pill.x, pill.width), (rail.x, rail.width));
-        assert_eq!(pill.y, rail.y);
-    }
-
-    /// An even track padding is even: the thickest pill sits as far from
-    /// the rail's sides as from the start of its track.
-    #[test]
-    fn an_even_track_padding_is_even_on_every_side() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), Size::new(200.0, 400.0));
-        let bar = Bar {
-            track_padding: Padding::new(3.0),
-            ..BAR
-        };
-        let rail = gutters(bar, BOTH, bounds, content)
-            .vertical
-            .expect("overflowing");
-        let span =
-            pill_span(bar, Axis::Vertical, rail.height, VIEWPORT, CONTENT, 0.0).expect("overflows");
-
-        let pill = pill(bar, Axis::Vertical, rail, span, bar.thickest);
-
-        assert_eq!(pill.x - rail.x, 3.0, "left");
-        assert_eq!((rail.x + rail.width) - (pill.x + pill.width), 3.0, "right");
-        assert_eq!(pill.y - rail.y, 3.0, "top");
-    }
-
-    /// A rail drawn thin must not be a thin target: the grab zone keeps
-    /// the gutter's width in from the edge whatever the rail measures.
-    #[test]
-    fn a_thin_rail_is_still_grabbed_across_the_whole_gutter() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), Size::new(200.0, 400.0));
-        let rails = gutters(BAR, BOTH, bounds, content);
-
-        let zone = zones(BAR, rails, bounds).vertical.expect("overflowing");
-
-        assert!(rails.vertical.expect("overflowing").width < BAR.gutter);
-        assert_eq!(zone.x, bounds.x + bounds.width - BAR.gutter);
-        assert_eq!(zone.width, BAR.gutter);
-    }
-
-    /// Widened past their rails, the two zones would meet in the corner:
-    /// each stops where the other begins, so one press is one axis.
-    #[test]
-    fn the_widened_zones_never_share_the_corner() {
-        let bounds = viewport();
-        let zones = zones(BAR, gutters(BAR, BOTH, bounds, both_ways(bounds)), bounds);
-
-        let v = zones.vertical.expect("overflowing");
-        let h = zones.horizontal.expect("overflowing");
-        let overlap = v.x < h.x + h.width
-            && h.x < v.x + v.width
-            && v.y < h.y + h.height
-            && h.y < v.y + v.height;
-
-        assert!(!overlap, "{v:?} and {h:?}");
-    }
-
-    /// The margin sits outside the rails: they live in the viewport shrunk
-    /// by it, each against its own inset edge, and still give the corner up.
-    #[test]
-    fn the_margin_holds_the_rails_off_the_edges() {
-        let bounds = viewport();
-        let rails = gutters(EDGED, BOTH, bounds, both_ways(bounds));
-
-        assert_eq!(
-            rails.vertical,
-            Some(Rectangle {
-                x: bounds.x + bounds.width - 3.0 - EDGED.thickest,
-                y: bounds.y + 2.0,
-                width: EDGED.thickest,
-                height: bounds.height - 2.0 - 5.0 - EDGED.thickest,
-            })
-        );
-        assert_eq!(
-            rails.horizontal,
-            Some(Rectangle {
-                x: bounds.x + 7.0,
-                y: bounds.y + bounds.height - 5.0 - EDGED.thickest,
-                width: bounds.width - 7.0 - 3.0 - EDGED.thickest,
-                height: EDGED.thickest,
-            })
-        );
-    }
-
-    /// Margin and track padding are two different boxes: one moves the rail,
-    /// the other stays inside it.
-    #[test]
-    fn the_margin_leaves_the_rail_its_track_padding() {
-        let bounds = viewport();
-        let bar = Bar {
-            margin: EDGED.margin,
-            ..PADDED
-        };
-
-        let rail = gutters(bar, BOTH, bounds, both_ways(bounds))
-            .vertical
-            .expect("overflowing");
-
-        assert_eq!(rail.x + rail.width, bounds.x + bounds.width - 3.0);
-        assert_eq!(rail.width, 11.0 + PADDED.thickest + 6.0);
-    }
-
-    /// Holding a rail off its edge must not leave a dead strip there.
-    #[test]
-    fn a_rail_held_off_its_edge_still_answers_at_the_edge() {
-        let bounds = viewport();
-        let rails = gutters(EDGED, BOTH, bounds, both_ways(bounds));
-        let zones = zones(EDGED, rails, bounds);
-
-        let vertical = zones.vertical.expect("overflowing");
-        let horizontal = zones.horizontal.expect("overflowing");
-        let rail = rails.vertical.expect("overflowing");
-
-        assert_eq!(vertical.x + vertical.width, bounds.x + bounds.width);
-        assert_eq!(vertical.y, rail.y);
-        assert_eq!(horizontal.y + horizontal.height, bounds.y + bounds.height);
-    }
-
-    /// A lone bar has its whole inset edge: the margin ends it, not a corner.
-    #[test]
-    fn a_lone_rail_runs_its_edge_between_the_margins() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), Size::new(200.0, 400.0));
-
-        let rail = gutters(EDGED, BOTH, bounds, content)
-            .vertical
-            .expect("overflowing");
-
-        assert_eq!(rail.height, bounds.height - 2.0 - 5.0);
-    }
-
-    #[test]
-    fn a_content_that_fits_grows_no_gutter() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), bounds.size());
-
-        let gutters = gutters(BAR, BOTH, bounds, content);
-
-        assert_eq!(gutters.vertical, None);
-        assert_eq!(gutters.horizontal, None);
-    }
-
-    /// Neither bar may claim the corner: each stops short of the other's
-    /// whole rail, padding included.
-    #[test]
-    fn each_gutter_gives_the_corner_up_to_the_other() {
-        let bounds = viewport();
-
-        let gutters = gutters(PADDED, BOTH, bounds, both_ways(bounds));
-
-        assert_eq!(
-            gutters.vertical.expect("overflowing").height,
-            bounds.height - (4.0 + PADDED.thickest + 9.0)
-        );
-        assert_eq!(
-            gutters.horizontal.expect("overflowing").width,
-            bounds.width - (11.0 + PADDED.thickest + 6.0)
-        );
-    }
-
-    /// The horizontal bar's track runs left to right, so it takes its ends
-    /// from `left` and `right` and not from the vertical bar's pair.
-    #[test]
-    fn the_horizontal_track_takes_its_ends_from_left_and_right() {
-        let (start, _) = pill_span(PADDED, Axis::Horizontal, GUTTER_LEN, VIEWPORT, CONTENT, 0.0)
-            .expect("overflows");
-        let (far_start, far_length) = pill_span(
-            PADDED,
-            Axis::Horizontal,
-            GUTTER_LEN,
-            VIEWPORT,
-            CONTENT,
-            CONTENT - VIEWPORT,
-        )
-        .expect("overflows");
-
-        assert_eq!(start, PADDED.track_padding.left);
-        assert_eq!(
-            far_start + far_length,
-            GUTTER_LEN - PADDED.track_padding.right
-        );
-    }
-
-    #[test]
-    fn a_horizontal_drag_with_uneven_ends_lands_where_it_started() {
-        let offset = 211.0;
-        let (start, length) = pill_span(
-            PADDED,
-            Axis::Horizontal,
-            GUTTER_LEN,
-            VIEWPORT,
-            CONTENT,
-            offset,
-        )
-        .expect("overflows");
-
-        let back = offset_for(
-            PADDED,
-            Axis::Horizontal,
-            GUTTER_LEN,
-            VIEWPORT,
-            CONTENT,
-            length,
-            0.75,
-            start + length * 0.75,
-        );
-
-        assert!((back - offset).abs() < 0.001, "{back} vs {offset}");
-    }
-
-    /// One bar alone has the whole edge: there is no corner to give up.
-    #[test]
-    fn a_lone_gutter_runs_the_whole_edge() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), Size::new(200.0, 400.0));
-
-        let gutters = gutters(BAR, BOTH, bounds, content);
-
-        assert_eq!(gutters.vertical.expect("overflowing").height, bounds.height);
-    }
-
-    #[test]
-    fn a_wider_content_puts_the_horizontal_gutter_along_the_bottom_edge() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), Size::new(600.0, 100.0));
-
-        let gutters = gutters(BAR, BOTH, bounds, content);
-
-        assert_eq!(
-            gutters.horizontal,
-            Some(Rectangle {
-                x: bounds.x,
-                y: bounds.y + bounds.height - BAR.thickest,
-                width: bounds.width,
-                height: BAR.thickest,
-            })
-        );
-    }
-
-    #[test]
-    fn a_taller_content_puts_the_vertical_gutter_on_the_trailing_edge() {
-        let bounds = viewport();
-        let content = Rectangle::new(bounds.position(), Size::new(200.0, 400.0));
-
-        let gutters = gutters(BAR, BOTH, bounds, content);
-
-        assert_eq!(
-            gutters.vertical,
-            Some(Rectangle {
-                x: bounds.x + bounds.width - BAR.thickest,
-                y: bounds.y,
-                width: BAR.thickest,
-                height: bounds.height,
-            })
-        );
-    }
-}
+mod tests;
 
 /// A scrollable whose bars stay out of the way until they are wanted.
 ///
@@ -2907,8 +87,9 @@ mod tests {
 /// After the last of that, the bar waits out a hold and leaves again.
 ///
 /// All the scrolling itself is iced's: this wraps `scrollable` rather than
-/// replacing it, so offsets, touch, the keyboard, auto-scroll and
-/// `scrollable`'s operations behave exactly as they do everywhere else.
+/// replacing it, so offsets, touch, auto-scroll and `scrollable`'s
+/// operations behave exactly as they do everywhere else. Like iced's
+/// `scrollable`, it does not scroll from the keyboard.
 ///
 /// Bind it to a [`Motion`] for any of that to move; without one the bars
 /// jump between their poses.
@@ -2918,16 +99,16 @@ mod tests {
 /// ```
 /// use iced_luminate::animate::Motion;
 /// use iced_luminate::iced::widget::text;
-/// use iced_luminate::iced::{Element, Theme};
+/// use iced_luminate::Element;
 /// use iced_luminate::widget::fading_scrollable::fading_scrollable;
 ///
 /// let motion = Motion::new();
-/// let page: Element<'_, (), Theme, iced_luminate::Renderer> =
+/// let page: Element<'_, ()> =
 ///     fading_scrollable(text("a long page"))
 ///         .motion(motion.clone())
 ///         .into();
 /// ```
-pub struct FadingScrollable<'a, Message, Theme = iced::Theme, Renderer = crate::Renderer>
+pub struct FadingScrollable<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
 where
     Theme: Catalog + scrollable::Catalog,
     Renderer: iced::advanced::text::Renderer,
@@ -2951,6 +132,8 @@ where
     edge_fade: Option<fade::EdgeFade<Renderer>>,
     follow: Option<iced::widget::Id>,
     follow_margin: f32,
+    /// The id given to [`id`](Self::id), which [`glide_to`] aims at.
+    id: Option<iced::advanced::widget::Id>,
     /// The most a turn of the wheel can grow to inside a fast series.
     fastest: f32,
     /// The application's `on_scroll`, kept here as well as in the inner
@@ -2986,10 +169,6 @@ const FASTEST: f32 = 4.0;
 const GROWTH: f32 = 1.15;
 /// The longest gap between two turns that still reads as one gesture.
 const SERIES: Duration = Duration::from_millis(200);
-
-/// How close a glide has to be to its target to be over, in pixels: the
-/// offset is written in whole pixels, so anything nearer rounds onto it.
-const GLIDE_TOLERANCE: f32 = 0.5;
 
 /// The curve each of a bar's three tracks moves on, and the one the content
 /// travels on under them.
@@ -3077,6 +256,7 @@ where
             edge_fade: None,
             follow: None,
             follow_margin: 8.0,
+            id: None,
             fastest: FASTEST,
             on_scroll: None,
             heard: Rc::new(Cell::new(None)),
@@ -3120,10 +300,14 @@ where
     /// At corners, horizontal and vertical alpha multiply. Scrollbars and
     /// overlays are not faded. Horizontal overflow requires [`Self::horizontal`].
     ///
-    /// ```ignore
-    /// fading_scrollable(content).edge_fade_sides(
-    ///     iced::Padding::ZERO.top(12).bottom(24).left(8).right(0),
-    /// );
+    /// ```
+    /// use iced_luminate::Element;
+    /// use iced_luminate::iced::Padding;
+    /// use iced_luminate::widget::{fading_scrollable, text};
+    ///
+    /// let page: Element<'_, ()> = fading_scrollable(text("a long page"))
+    ///     .edge_fade_sides(Padding::ZERO.top(12).bottom(24).left(8).right(0))
+    ///     .into();
     /// ```
     #[must_use]
     pub fn edge_fade_sides(mut self, lengths: impl Into<Padding>) -> Self
@@ -3159,12 +343,13 @@ where
         self
     }
 
-    /// Rebuilds the inner scrollable's `Direction` from the axes and bar
-    /// geometry as they now stand, with both pills at rest.
+    /// Rebuilds the inner scrollable's `Direction` from the axes as they
+    /// now stand.
     ///
-    /// Every builder that moves either has to call this: which axes scroll
-    /// decides what limits the content is laid out against, so setting the
-    /// flag alone would leave a bar that never has anything to scroll.
+    /// Every builder that changes the axes has to call this: which axes
+    /// scroll decides what limits the content is laid out against, so
+    /// setting the flag alone would leave a bar that never has anything to
+    /// scroll.
     fn reapply_direction(&mut self) {
         let direction = self.direction();
 
@@ -3203,9 +388,11 @@ where
     }
 
     /// The [`widget::Id`](iced::advanced::widget::Id) of the scrollable, so
-    /// `scrollable`'s operations can reach it.
+    /// `scrollable`'s operations and [`glide_to`] can reach it.
     #[must_use]
     pub fn id(mut self, id: impl Into<iced::advanced::widget::Id>) -> Self {
+        let id = id.into();
+        self.id = Some(id.clone());
         self.map_inner(|inner| inner.id(id));
         self
     }
@@ -3262,7 +449,6 @@ where
     #[must_use]
     pub fn gutter(mut self, gutter: impl Into<iced::Pixels>) -> Self {
         self.bar.gutter = gutter.into().0.max(0.0);
-        self.reapply_direction();
         self
     }
 
@@ -3275,7 +461,6 @@ where
         self.rest = rest.into().0.max(0.0);
         self.hover = hover.into().0.max(0.0);
         self.bar.thickest = self.rest.max(self.hover);
-        self.reapply_direction();
         self
     }
 
@@ -3306,12 +491,12 @@ where
 
     /// The curve the content travels on after a turn of the wheel.
     ///
-    /// Defaults to [`curves::SMOOTH`], a spring: a turn arriving while the
+    /// Defaults to a critically damped 200 ms spring: a turn arriving while the
     /// last one is still travelling continues that motion rather than
-    /// restarting it, so a flurry of notches reads as one gesture. A spring
-    /// without a delay is run by the widget itself and needs no
-    /// [`motion`](Self::motion). A fixed-duration curve works through the
-    /// engine, but restarts on every notch.
+    /// restarting it, so a flurry of notches reads as one gesture. Any curve
+    /// travels with or without a [`motion`](Self::motion): without one the
+    /// widget runs the travel on an engine of its own. A fixed-duration curve
+    /// restarts on every notch, as a CSS transition does.
     #[must_use]
     pub fn scroll_curve(mut self, curve: Curve) -> Self {
         self.curves.scroll = curve;
@@ -3335,10 +520,9 @@ where
     /// Lands every scroll in the frame it arrives, the way iced does on its
     /// own.
     ///
-    /// The travel is otherwise on. On a spring curve — the default — the
-    /// widget runs it itself; any other [`scroll_curve`](Self::scroll_curve)
-    /// needs a [`motion`](Self::motion) to travel through, and jumps
-    /// without one.
+    /// The travel is otherwise on, on any
+    /// [`scroll_curve`](Self::scroll_curve), with or without a
+    /// [`motion`](Self::motion).
     #[must_use]
     pub fn no_smooth_scroll(mut self) -> Self {
         self.smooth = false;
@@ -3387,9 +571,14 @@ where
     /// never outside the ancestor viewport. Ancestors must leave paint/input
     /// space for the bar; this does not enlarge a window or bypass parent clips.
     ///
-    /// ```ignore
-    /// fading_scrollable(content)
-    ///     .scrollbar_offset(iced::Vector::new(16.0, 0.0));
+    /// ```
+    /// use iced_luminate::Element;
+    /// use iced_luminate::iced::Vector;
+    /// use iced_luminate::widget::{fading_scrollable, text};
+    ///
+    /// let page: Element<'_, ()> = fading_scrollable(text("a long page"))
+    ///     .scrollbar_offset(Vector::new(16.0, 0.0))
+    ///     .into();
     /// ```
     #[must_use]
     pub fn scrollbar_offset(mut self, offset: Vector) -> Self {
@@ -3470,8 +659,10 @@ where
 }
 
 /// A scroll an operation asked a [`FadingScrollable`] for, handed to
-/// operations through `Operation::custom`. The widget takes it on its next
-/// event and glides there the way it does after a turn of the wheel.
+/// operations through `Operation::custom` with the scrollable's
+/// [`id`](FadingScrollable::id). The widget takes it on its next event and
+/// glides there the way it does after a turn of the wheel; [`glide_to`] is
+/// the task that asks.
 #[derive(Debug, Default)]
 pub struct Glide {
     to: Option<AbsoluteOffset<Option<f32>>>,
@@ -3506,21 +697,17 @@ struct State {
     /// pose, so it is collected here and spent when the frame arrives with
     /// the clock the hold needs.
     scrolled: Axes<bool>,
-    /// The offset the content is drawn at, on its way to [`target`], when
-    /// the travel runs through the engine: a curve that is not a plain
-    /// spring. At rest it holds where the content is.
+    /// The offset the content is drawn at, on its way to [`target`]: a
+    /// track on the bound [`motion`](FadingScrollable::motion), or on
+    /// `engine` without one. At rest it holds where the content is.
     ///
     /// [`target`]: Self::target
     scroll: Axes<Anim<f32>>,
-    /// The travel on a spring curve, owned here rather than by the engine,
-    /// or `None` when there is none. The offset lives in this widget's
-    /// state, so it needs no host to tick it: the wheel glides with or
-    /// without a [`motion`](FadingScrollable::motion).
-    glide: Axes<Option<Spring>>,
-    /// The frame each glide was last ticked on, `None` before its first:
-    /// a glide sets off on the frame after the turn that started it, not
-    /// from however long ago the last frame was drawn.
-    glided_at: Axes<Option<Instant>>,
+    /// The scroll travel's own engine, ticked by this widget, for a
+    /// scrollable bound to no motion: the wheel glides on any
+    /// [`scroll_curve`](FadingScrollable::scroll_curve) with or without
+    /// one, through one path.
+    engine: Motion,
     /// Where that travel ends.
     target: Axes<f32>,
     /// The last frame's clock, which is the only one a wheel turn has: the
@@ -3548,6 +735,7 @@ struct State {
     requested: Glide,
     follow_id: Option<iced::widget::Id>,
     following: bool,
+    /// The edge fade's per-frame scratch targets (see `draw`).
     fade_cache: TextureCache,
     fade_intermediate_cache: TextureCache,
 }
@@ -3565,7 +753,8 @@ impl State {
             horizontal: MotionKey::unique(),
         };
 
-        let seed = |name: &str, curve: &Curve| {
+        let engine = Motion::new();
+        let seed = |motion: Option<&Motion>, name: &str, curve: &Curve| {
             let at_rest = |axis: Axis| {
                 let mut slot = Anim::constant(0.0);
                 drive(motion, keys.of(axis).with(name), curve, 0.0, &mut slot);
@@ -3579,10 +768,11 @@ impl State {
         };
 
         Self {
-            reveal: seed("reveal", &curves.fade),
-            expand: seed("expand", &curves.expand),
-            press: seed("press", &curves.press),
-            scroll: seed("scroll", &curves.scroll),
+            reveal: seed(motion, "reveal", &curves.fade),
+            expand: seed(motion, "expand", &curves.expand),
+            press: seed(motion, "press", &curves.press),
+            scroll: seed(Some(motion.unwrap_or(&engine)), "scroll", &curves.scroll),
+            engine,
             keys,
             phase: Axes::default(),
             dragging: None,
@@ -3591,8 +781,6 @@ impl State {
             reach: Axes::default(),
             scrolled: Axes::default(),
             target: Axes::default(),
-            glide: Axes::default(),
-            glided_at: Axes::default(),
             left_at: Axes::default(),
             withheld: None,
             clock: None,
@@ -3609,6 +797,7 @@ impl State {
         }
     }
 
+    /// Marks the edge fade's targets stale for this frame's draw.
     fn invalidate_fade(&self) {
         self.fade_cache.invalidate();
         self.fade_intermediate_cache.invalidate();
@@ -3625,16 +814,12 @@ impl State {
 
     /// Where the content is drawn on `axis` this frame.
     fn offset(&self, axis: Axis) -> f32 {
-        self.glide
-            .of(axis)
-            .map_or_else(|| self.scroll.of(axis).get(), |glide| glide.position())
+        self.scroll.of(axis).get()
     }
 
     /// Where the content on `axis` is headed.
     fn heading(&self, axis: Axis) -> f32 {
-        self.glide
-            .of(axis)
-            .map_or_else(|| self.scroll.of(axis).target(), |glide| glide.target())
+        self.scroll.of(axis).target()
     }
 
     /// This frame's reveal on both axes, as [`grabbed`] wants it.
@@ -3731,8 +916,8 @@ where
     ///
     /// Always [`Scrollbar::hidden`]: a zero-width bar makes iced's
     /// `total_bounds` empty, so it neither draws a bar nor answers the
-    /// button, while the wheel, touch, the keyboard and every `scrollable`
-    /// operation go on working. The visible bar is this widget's own, drawn
+    /// button, while the wheel, touch and every `scrollable` operation go
+    /// on working. The visible bar is this widget's own, drawn
     /// in `draw` from geometry it can inset and floor as it likes.
     fn direction(&self) -> Direction {
         match (self.axes.vertical, self.axes.horizontal) {
@@ -3881,43 +1066,17 @@ where
         Some(offset)
     }
 
-    /// The spring a wheel travel glides on, when the curve is a plain one:
-    /// a spring with no lead-in delay. Anything else goes through the
-    /// engine, which knows how to run it.
-    fn glide_spring(&self) -> Option<SpringParams> {
-        match self.curves.scroll.kind() {
-            CurveKind::Spring(params) if self.curves.scroll.delay().is_zero() => Some(*params),
-            _ => None,
-        }
+    /// The engine the scroll travel runs on: the bound motion (its host
+    /// ticks it), or the state's own.
+    fn scroll_engine(&self, state: &State) -> Motion {
+        self.motion.clone().unwrap_or_else(|| state.engine.clone())
     }
 
-    /// Advances every glide to `now`, and lands the ones that have arrived.
-    fn glide(&self, state: &mut State, now: Instant, shell: &mut Shell<'_, Message>) {
-        for axis in Axis::BOTH {
-            let Some(mut glide) = *state.glide.of(axis) else {
-                continue;
-            };
-
-            if let Some(then) = *state.glided_at.of(axis) {
-                glide.tick(now.saturating_duration_since(then).as_secs_f32());
-            }
-            *state.glided_at.of_mut(axis) = Some(now);
-
-            if glide.is_settled_within(GLIDE_TOLERANCE) {
-                // Handed back to the resting track, exactly on target, so
-                // the next jump or engine travel starts from here.
-                *state.glide.of_mut(axis) = None;
-                jump(
-                    self.motion.as_ref(),
-                    state.keys.of(axis).with("scroll"),
-                    &self.curves.scroll,
-                    glide.target(),
-                    state.scroll.of_mut(axis),
-                );
-            } else {
-                *state.glide.of_mut(axis) = Some(glide);
-                shell.request_redraw();
-            }
+    /// Advances the scroll travel's own engine to `now` when no motion is
+    /// bound, asking for the next frame while it moves.
+    fn glide(&self, state: &State, now: Instant, shell: &mut Shell<'_, Message>) {
+        if self.motion.is_none() && state.engine.tick(now).animating {
+            shell.request_redraw();
         }
     }
 
@@ -4057,6 +1216,26 @@ where
                     );
                     // The host only asks for frames while a track is already
                     // moving, and this one was retargeted after its tick.
+                    shell.request_redraw();
+                }
+                Change::Hide { late } => {
+                    // The fade began when the hold ran out, `late` ago:
+                    // start that far in, so its pace is the clock's and not
+                    // the frame rate's.
+                    let fade =
+                        self.curves
+                            .fade
+                            .clone()
+                            .with_delay(iced_animate::Delay::from_secs_f64(
+                                self.curves.fade.delay().as_secs_f64() - late.as_secs_f64(),
+                            ));
+                    drive(
+                        motion.as_ref(),
+                        state.keys.of(axis).with("reveal"),
+                        &fade,
+                        0.0,
+                        state.reveal.of_mut(axis),
+                    );
                     shell.request_redraw();
                 }
                 Change::WakeAt(at) => shell.request_redraw_at(at),
@@ -4213,6 +1392,7 @@ where
     ) -> Option<AbsoluteOffset<Option<f32>>> {
         let mut to = AbsoluteOffset { x: None, y: None };
 
+        let engine = self.scroll_engine(state);
         for axis in Axis::BOTH {
             let reach = *seen.of(axis);
             let limit = (reach.content - reach.viewport).max(0.0);
@@ -4268,37 +1448,25 @@ where
 
                 if travel {
                     if state.heading(axis) != target {
-                        match self.glide_spring() {
-                            // Retargeted in flight, a glide keeps its
-                            // velocity: a flurry of notches is one motion.
-                            Some(params) => match state.glide.of_mut(axis) {
-                                Some(glide) => glide.set_target(target),
-                                glide @ None => {
-                                    let mut spring = Spring::new(params, at);
-                                    spring.set_target(target);
-                                    *glide = Some(spring);
-                                    *state.glided_at.of_mut(axis) = None;
-                                }
-                            },
-                            None => drive(
-                                self.motion.as_ref(),
-                                key,
-                                &self.curves.scroll,
-                                target,
-                                state.scroll.of_mut(axis),
-                            ),
-                        }
+                        // A spring retargeted in flight keeps its velocity:
+                        // a flurry of notches is one motion.
+                        drive(
+                            Some(&engine),
+                            key,
+                            &self.curves.scroll,
+                            target,
+                            state.scroll.of_mut(axis),
+                        );
 
-                        // A glide ticks only on the frames it asks for, and
-                        // the host only produces frames while a track is
+                        // The engine ticks only on the frames asked for, and
+                        // a host only produces frames while a track is
                         // already moving: this one was retargeted after its
                         // tick — or started from nothing.
                         shell.request_redraw();
                     }
                 } else if at != target || state.heading(axis) != target {
-                    *state.glide.of_mut(axis) = None;
                     jump(
-                        self.motion.as_ref(),
+                        Some(&engine),
                         key,
                         &self.curves.scroll,
                         target,
@@ -4342,7 +1510,6 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
-        tree.state.downcast_ref::<State>().invalidate_fade();
         if let Some(child) = tree.children.first_mut() {
             child.diff(self.as_widget());
         } else {
@@ -4364,7 +1531,6 @@ where
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        tree.state.downcast_ref::<State>().invalidate_fade();
         let Some(child) = tree.children.first_mut() else {
             return layout::Node::new(Size::ZERO);
         };
@@ -4390,6 +1556,10 @@ where
                 .draw(child, renderer, theme, style, layout, cursor, viewport);
         };
         if let Some(fade) = &self.edge_fade {
+            // The fade's targets are per-frame scratch, not a cache: the
+            // content under them can change on any frame without telling
+            // this widget, so every draw records it again.
+            state.invalidate_fade();
             let bounds = layout.bounds();
             let edges = self.visible_fade_lengths(state, bounds, fade.lengths);
             (fade.paint)(
@@ -4479,7 +1649,6 @@ where
     ) {
         {
             let state = tree.state.downcast_mut::<State>();
-            state.invalidate_fade();
             if state.follow_id != self.follow {
                 state.follow_id.clone_from(&self.follow);
                 state.following = true;
@@ -4613,7 +1782,7 @@ where
     ) {
         let state = tree.state.downcast_mut::<State>();
 
-        operation.custom(None, layout.bounds(), &mut state.requested);
+        operation.custom(self.id.as_ref(), layout.bounds(), &mut state.requested);
 
         if let Some(child) = tree.children.first_mut() {
             self.inner_mut().operate(child, layout, renderer, operation);
@@ -4681,4 +1850,44 @@ where
     Renderer: text::Renderer + TextureRenderer + 'a,
 {
     FadingScrollable::new(content)
+}
+
+/// Glides the [`FadingScrollable`] whose [`id`](FadingScrollable::id) is
+/// `id` to `offset` (`None` leaves that axis where it is), on the scroll
+/// curve, the way a turn of the wheel does.
+pub fn glide_to<T>(
+    id: impl Into<iced::advanced::widget::Id>,
+    offset: AbsoluteOffset<Option<f32>>,
+) -> iced::Task<T>
+where
+    T: Send + 'static,
+{
+    struct GlideTo {
+        target: iced::advanced::widget::Id,
+        offset: AbsoluteOffset<Option<f32>>,
+    }
+
+    impl<T> Operation<T> for GlideTo {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            operate(self);
+        }
+
+        fn custom(
+            &mut self,
+            id: Option<&iced::advanced::widget::Id>,
+            _bounds: Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if id == Some(&self.target)
+                && let Some(glide) = state.downcast_mut::<Glide>()
+            {
+                glide.to(self.offset);
+            }
+        }
+    }
+
+    iced::advanced::widget::operate(GlideTo {
+        target: id.into(),
+        offset,
+    })
 }

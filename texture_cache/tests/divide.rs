@@ -507,7 +507,6 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {
         let Some((name, out)) = run(&inputs) else {
             panic!("no adapter");
         };
-        eprintln!("adapter: {name}, {} quotients", inputs.len());
         let mut differ = Vec::new();
         let mut inexact = Vec::new();
         let mut exact_path = 0_u64;
@@ -526,7 +525,6 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
         }
-        eprintln!("{exact_path} quotients took the exact path");
         assert!(
             differ.is_empty(),
             "{name}: divide differs from divide_long:\n{}",
@@ -537,5 +535,7 @@ fn probe(@builtin(global_invocation_id) id: vec3<u32>) {
             "{name}: not the IEEE quotient:\n{}",
             inexact.join("\n")
         );
+        // The inputs reach the exact path at all.
+        assert!(exact_path > 0, "{name}: no quotient took the exact path");
     }
 }

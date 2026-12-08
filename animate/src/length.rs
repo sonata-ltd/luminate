@@ -10,13 +10,14 @@ use crate::{Anim, Tier};
 /// to animate, only [`Fixed`] carries a number of its own.
 ///
 /// Like [`Anim`], this must be resolved inside a widget's `layout`, never
-/// while building the view. That is the whole reason [`Sized`] exists: the
+/// while building the view. That is the whole reason [`Sizer`] exists: the
 /// stock iced widgets take a plain `Length` when they are constructed, so a
 /// value handed to one of them is frozen until the next rebuild.
 ///
 /// [`Fixed`]: Self::Fixed
-/// [`Sized`]: crate::widget::Sized
+/// [`Sizer`]: crate::widget::Sizer
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum AnimLength {
     /// Fill all remaining space.
     Fill,

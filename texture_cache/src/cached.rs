@@ -21,8 +21,8 @@ use iced_animate::{Anim, Tier, settle};
 use iced_core::layout::{self, Layout};
 use iced_core::widget::{Operation, Tree, Widget, tree};
 use iced_core::{
-    Clipboard, Element, Event, Length, Point, Rectangle, Shell, Size, Vector, border, mouse,
-    overlay, renderer, window,
+    Clipboard, Element, Event, Length, Point, Rectangle, Shell, Size, Vector, mouse, overlay,
+    renderer, window,
 };
 
 use crate::ancestors;
@@ -230,9 +230,10 @@ pub enum PixelSnap {
 pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     /// The texture of the layer's own plane: the one given to
-    /// [`cache`](Self::cache), or until layout adopts it, a placeholder for
-    /// the one the layer keeps in its tree state.
-    cache: TextureCache,
+    /// [`cache`](Self::cache), or once layout adopts it, the one the layer
+    /// keeps in its tree state; `None` before that (no placeholder is
+    /// allocated per `view`).
+    cache: Option<TextureCache>,
     /// Cache, snapping, supersampling, and discovery policy.
     policy: LayerPolicy,
     translate: Anim<Vector>,
@@ -340,7 +341,7 @@ pub(super) struct LayerEffects {
     /// Morph progress. Meaningless without a target.
     pub(super) morph_progress: Anim<f32>,
     /// See [`Layer::border_radius`].
-    pub(super) corners: border::Radius,
+    pub(super) corners: Anim<iced_animate::Corners>,
 }
 
 impl Default for LayerEffects {
@@ -353,7 +354,7 @@ impl Default for LayerEffects {
             warp_progress: Anim::constant(1.0),
             morph: None,
             morph_progress: Anim::constant(1.0),
-            corners: border::Radius::default(),
+            corners: Anim::constant(iced_animate::Corners::ZERO),
         }
     }
 }
@@ -440,7 +441,7 @@ impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
     pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
             content: content.into(),
-            cache: TextureCache::new(),
+            cache: None,
             policy: LayerPolicy::default(),
             translate: Anim::constant(Vector::ZERO),
             scale: Anim::constant(1.0),
@@ -468,9 +469,17 @@ impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
     /// layer keeps a texture in its tree state.
     #[must_use]
     pub fn cache(mut self, cache: TextureCache) -> Self {
-        self.cache = cache;
+        self.cache = Some(cache);
         self.policy.explicit = true;
         self
+    }
+
+    /// The texture of the layer's own plane. Bound from `layout` on (the
+    /// explicit one from the start): every caller runs after layout.
+    fn own_cache(&self) -> &TextureCache {
+        self.cache
+            .as_ref()
+            .expect("a layer's cache is bound by `cache` or by layout")
     }
 
     pub(crate) fn configure_page(&mut self, quality: Option<FilterQuality>, snap: PixelSnap) {
@@ -499,20 +508,14 @@ impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
             .map_or_else(FilterList::none, |e| e.backdrop_filter.get())
     }
 
-    pub(super) fn backdrop_config(&self) -> Backdrop {
-        self.effects
-            .as_deref()
-            .map_or_else(Backdrop::default, |e| e.backdrop.clone())
-    }
-
     pub(super) fn backdrop_source(&self) -> Option<&TextureCache> {
         self.effects.as_deref().and_then(|e| e.backdrop.source())
     }
 
-    pub(super) fn corners_radius(&self) -> border::Radius {
+    pub(super) fn corners_radius(&self) -> iced_animate::Corners {
         self.effects
             .as_deref()
-            .map_or_else(border::Radius::default, |e| e.corners)
+            .map_or(iced_animate::Corners::ZERO, |e| e.corners.get())
     }
 
     pub(super) fn warp_progress_value(&self) -> f32 {
@@ -640,18 +643,28 @@ where
     /// ([`live_at_rest`](Self::live_at_rest)): there would be no texture to
     /// cut.
     ///
+    /// Each corner may be elliptical, and the radii animate: pass an
+    /// [`Anim`] of [`Corners`](iced_animate::Corners) (a plain `f32` or
+    /// iced `border::Radius` gives circles at rest). An animating radius
+    /// redraws the composite and never re-records.
+    ///
     /// # Examples
     ///
     /// ```no_run
     /// use iced::widget::text;
+    /// use iced_animate::Corners;
     /// use iced_texture_cache::layer;
     ///
     /// let _: iced_texture_cache::Element<'_, ()> =
     ///     layer(text("rounded")).border_radius(12.0).into();
+    /// let _: iced_texture_cache::Element<'_, ()> =
+    ///     layer(text("oval")).border_radius(Corners::uniform(40.0, 16.0)).into();
     /// ```
     #[must_use]
-    pub fn border_radius(mut self, radius: impl Into<border::Radius>) -> Self {
-        self.effects_mut().corners = radius.into();
+    pub fn border_radius(mut self, radius: impl Into<Anim<iced_animate::Corners>>) -> Self {
+        let effects = self.effects_mut();
+        effects.corners = radius.into();
+        effects.corners.mark_tier(Tier::Composite);
         self
     }
 
@@ -1165,7 +1178,7 @@ where
         let previous = node.lifecycle_state.strategy.get();
         let entering = |strategy: scene_node::Strategy| {
             if previous != strategy {
-                self.cache.invalidate();
+                self.own_cache().invalidate();
             }
         };
         let mut unreplayable = false;
@@ -1175,7 +1188,7 @@ where
             && self.draws_live(bounds, renderer.scale_factor())
         {
             let current_stamp = UnreplayableStamp {
-                generation: self.cache.generation(),
+                generation: self.own_cache().generation(),
                 shape: state.shape,
                 key,
             };
@@ -1222,13 +1235,13 @@ where
         entering(scene_node::Strategy::Texture);
         if unreplayable {
             state.unreplayable.set(Some(UnreplayableStamp {
-                generation: self.cache.generation(),
+                generation: self.own_cache().generation(),
                 shape: state.shape,
                 key,
             }));
         }
         node.discovery_state.covered.set(None);
-        let told = self.cache.generation() == state.propagated_generation;
+        let told = self.own_cache().generation() == state.propagated_generation;
         let record = self.record(tree, renderer, theme, style, layout, cursor, &geometry);
         state.recorded.set(Some(key));
         node.lifecycle_state
@@ -1274,8 +1287,8 @@ where
     ) -> bool {
         let state = tree.state.downcast_ref::<State>();
         let node = &state.node;
-        let told = self.cache.generation() == state.propagated_generation;
-        let invalidated = self.cache.is_invalidated();
+        let told = self.own_cache().generation() == state.propagated_generation;
+        let invalidated = self.own_cache().is_invalidated();
         let stale = invalidated
             || entering_live
             || node.lifecycle_state.list.borrow().is_none()
@@ -1303,12 +1316,12 @@ where
                     log::warn!(
                         "{} holds content that cannot be kept as a display list (a text editor or \
                          a canvas): it is drawn from a texture rather than live",
-                        self.cache.id()
+                        self.own_cache().id()
                     );
                 }
                 return false;
             }
-            let _ = self.cache.take_invalidated();
+            let _ = self.own_cache().take_invalidated();
             if !told {
                 node.damage_state
                     .untold
@@ -1338,7 +1351,7 @@ where
                 log::warn!(
                     "{} holds content that cannot be kept as a display list (a text editor or \
                      a canvas): it is drawn from a texture rather than live",
-                    self.cache.id()
+                    self.own_cache().id()
                 );
             }
             replayable
@@ -1365,7 +1378,7 @@ where
 
     /// After a pass over the content that drew or kept quads soft-edged
     /// where snapping is on (`unsnapped`, the count before the pass): the
-    /// layer is unsettled (D30). A widget may draw by what it drew before:
+    /// layer is unsettled. A widget may draw by what it drew before:
     /// `iced_animate`'s `Shape` snaps its quad to the device grid only when
     /// its box is where its last draw put it, so its first draw, and a draw
     /// after a move, is soft-edged. Kept in a texture or a display list,
@@ -1400,7 +1413,7 @@ where
     /// Before the first pass over new content — the layer's first, or the
     /// first after its content tree took another shape, which makes widget
     /// states anew — a pass with every primitive dropped, under the same
-    /// culling (D30): a widget that draws by its last draw (`Shape`) then
+    /// culling: a widget that draws by its last draw (`Shape`) then
     /// draws new content as content drawn there before, whatever passes or
     /// frames came first; a fresh window's first frame draws what a window
     /// that drew the content before does. Only where the backend snaps
@@ -1431,7 +1444,7 @@ where
 
     /// A pass over the layer's own plane (`pass`, which returns whether it
     /// was sound) captured as a display list, made up for as a first draw
-    /// is (D30) at no extra cost where nothing needs it (D33): instead of a
+    /// is at no extra cost where nothing needs it: instead of a
     /// warm-up before, a first pass over new content is captured again
     /// when it drew or kept quads soft-edged, which the capture before then
     /// made up the history of — the list kept is the one a warm-up and a
@@ -1482,7 +1495,12 @@ where
         let state = tree.state.downcast_ref::<State>();
         state.joined_for.set(Some(layout.bounds()));
         let node = &state.node;
-        let before = std::mem::take(&mut *node.members.borrow_mut());
+        // The members as they were, given back if the content's draw
+        // unwinds: a panic leaves the scene as it was before the pass.
+        let before = MembersBefore {
+            node,
+            members: Some(std::mem::take(&mut *node.members.borrow_mut())),
+        };
         node.members_drawn_again();
         node.changed();
         // Every pass that joins members draws the content for its own box,
@@ -1518,13 +1536,15 @@ where
         // A member this pass did not find (culled out of view) holds
         // textures nothing draws any more: they are freed once a frame
         // passes unused, and recorded again if it is found again.
+        let before = before.finish();
+        let found: std::collections::HashSet<scene_node::NodeId> = node
+            .members
+            .borrow()
+            .iter()
+            .map(|member| member.id)
+            .collect();
         for dropped in &before {
-            if !node
-                .members
-                .borrow()
-                .iter()
-                .any(|member| Rc::ptr_eq(member, dropped))
-            {
+            if !found.contains(&dropped.id) {
                 scene_node::release_dropped(dropped, renderer);
             }
         }
@@ -1643,7 +1663,7 @@ where
         // (up to ½ device pixel) instead of resampling it. The content is
         // drawn in full, for its box (`draw_own_plane`): the texture holds
         // all of it.
-        // `inset` is `BLEED` made whole texels (D104).
+        // `inset` is `BLEED` made whole texels.
         let origin = Vector::new(composite.inset - bounds.x, composite.inset - bounds.y);
 
         let state = tree.state.downcast_ref::<State>();
@@ -1669,7 +1689,7 @@ where
             );
             if halvings > 0 && renderer.fits(full_physical) {
                 let full = &state.test_full;
-                if self.cache.take_invalidated() {
+                if self.own_cache().take_invalidated() {
                     full.invalidate();
                 }
                 let scale = composite.texture_scale * (1_u32 << halvings) as f32;
@@ -1687,10 +1707,10 @@ where
                                 });
                             });
                         });
-                if matches!(record, Record::Fresh) || self.cache.record_count() == 0 {
+                if matches!(record, Record::Fresh) || self.own_cache().record_count() == 0 {
                     let _ = renderer.reduce(
                         full,
-                        &self.cache,
+                        self.own_cache(),
                         halvings,
                         (0, 0),
                         composite.physical,
@@ -1705,7 +1725,7 @@ where
 
         state.node.record_own(
             renderer,
-            &self.cache,
+            self.own_cache(),
             composite.physical,
             composite.texture_scale,
             Vector::ZERO,
@@ -1726,7 +1746,7 @@ where
     /// that predates it.
     fn leave_live(&self, state: &State) {
         if state.live {
-            self.cache.invalidate();
+            self.own_cache().invalidate();
         }
     }
 }
@@ -1775,13 +1795,12 @@ pub(crate) fn record_count(tree: &Tree) -> Option<u64> {
 /// Leaving the tree: the layer around must reach its content again, or it
 /// keeps drawing this one as a member; and a snapshot source is kept for
 /// its renderer's next boundary, which takes it as the frame before
-/// completed it (D31: absence is published one boundary later).
+/// completed it (absence is published one boundary later).
 impl Drop for State {
     fn drop(&mut self) {
         scene_node::left_tree(&self.node);
         if let Some(parent) = self.node.parent.borrow().upgrade() {
-            // Before the next boundary, which takes the parent as last drawn
-            // (D26).
+            // Before the next boundary, which takes the parent as last drawn.
             parent.remove_member(&self.node);
             parent.pending.set(true);
             parent.mark_pending();
@@ -1854,7 +1873,7 @@ pub(super) struct State {
     /// content for ([`Layer::draw_own_plane`]). The members' attachments
     /// hold what the content opened around them where it drew them — a
     /// stock `Stack`'s layer over this layer's box, a clip — in the layout
-    /// space; laid out anywhere else, the layer joins them again (D49).
+    /// space; laid out anywhere else, the layer joins them again.
     joined_for: Cell<Option<Rectangle>>,
     /// Where the layout put this widget the last time nothing was moving it.
     ///
@@ -1883,7 +1902,7 @@ pub(super) struct State {
     /// new one re-records the layer's own plane.
     shape: Option<u64>,
     /// A pass drew some of the content soft-edged as moving
-    /// ([`Layer::settle`], D30): the content as laid out last seen
+    /// ([`Layer::settle`]): the content as laid out last seen
     /// ([`content_hash`]), recorded again once it holds still.
     unsettled: Cell<Option<u64>>,
     /// The content last recorded again by [`Layer::settle`]: soft-edged in
@@ -1894,16 +1913,15 @@ pub(super) struct State {
     first_drawn: Cell<Option<u64>>,
     /// The last pass over the content that drew or kept quads drew some
     /// soft-edged ([`Layer::settle`]): a record of it asks for a settling
-    /// frame (D32).
+    /// frame.
     soft: Cell<bool>,
 }
 
 impl State {
-    fn new(cache: &TextureCache, explicit: bool) -> Self {
-        let own = if explicit {
-            cache.for_layer()
-        } else {
-            TextureCache::new()
+    fn new(cache: Option<&TextureCache>, explicit: bool) -> Self {
+        let own = match cache {
+            Some(cache) if explicit => cache.for_layer(),
+            _ => TextureCache::new(),
         };
         Self {
             overlay_layout: layout::Node::default(),
@@ -1952,7 +1970,7 @@ struct UnreplayableStamp {
 }
 
 thread_local! {
-    /// A feedback read (D8) inside a layer asked for the next frame, for the
+    /// A feedback read inside a layer asked for the next frame, for the
     /// outermost layer to ask of the window (see `Layer::update`).
     static FEEDBACK_ASK: Cell<bool> = const { Cell::new(false) };
     /// The node of the layer whose warm-up pass is drawing
@@ -2019,7 +2037,7 @@ pub(super) fn pass_counts() -> (u64, u64) {
 }
 
 /// Whether `node`'s warm-up pass ([`Layer::first_draw`]) is drawing: its
-/// members join it, and do no work of their own (D33).
+/// members join it, and do no work of their own.
 fn warming(node: &Rc<Node>) -> bool {
     WARMING.with(Cell::get) == Some(node.id)
 }
@@ -2049,7 +2067,7 @@ fn content_shape(tree: &Tree) -> u64 {
     hasher.finish()
 }
 
-/// The content as a pass draws it (D30, [`Layer::settle`]): its tree's
+/// The content as a pass draws it ([`Layer::settle`]): its tree's
 /// shape and every box of its layout, exactly.
 fn content_hash(shape: Option<u64>, layout: Layout<'_>) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -2081,7 +2099,7 @@ where
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::new(&self.cache, self.policy.explicit))
+        tree::State::new(State::new(self.cache.as_ref(), self.policy.explicit))
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -2091,7 +2109,11 @@ where
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_ref::<State>();
         if state.explicit != self.policy.explicit
-            || (self.policy.explicit && state.cache_id != self.cache.id())
+            || (self.policy.explicit
+                && self
+                    .cache
+                    .as_ref()
+                    .is_some_and(|cache| cache.id() != state.cache_id))
         {
             tree.state = self.state();
         }
@@ -2127,7 +2149,7 @@ where
         // Every rebuild uses this tree's invalidation cursor for the cache.
         {
             let state = tree.state.downcast_mut::<State>();
-            self.cache = state.own.clone();
+            self.cache = Some(state.own.clone());
             state.overlay_epoch = state.overlay_epoch.wrapping_add(1);
         }
         // A new layer's shape, for the next diff to compare with.
@@ -2241,7 +2263,7 @@ where
         } = tree;
         let state = state.downcast_mut::<State>();
         let content_tree = &mut children[0];
-        // Whether this frame records the layer's content (D32).
+        // Whether this frame records the layer's content.
         let mut records = false;
 
         // Preserve first-draw detection before installing this frame's picture.
@@ -2281,7 +2303,7 @@ where
             // Carried by a moving ancestor, a layer is not at rest either.
             let live = state.at_rest && self.draws_live(bounds, renderer.scale_factor());
             if state.live && !live {
-                self.cache.invalidate();
+                self.own_cache().invalidate();
             }
             state.live = live;
 
@@ -2293,12 +2315,12 @@ where
                 renderer.scale_factor(),
                 (renderer.filter_quality(), renderer.read_quality()),
             );
-            *state.node.own.borrow_mut() = self.cache.clone();
+            state.node.set_own(self.own_cache());
             state.node.set_picture(Some(&picture), renderer.frame());
             // Laid out elsewhere than its members were joined for (moved by
             // its layout alone, its texture kept): they are joined again
             // this frame, as a fresh window joins them there, so the clips
-            // their attachments hold follow it (D49). The layers around
+            // their attachments hold follow it. The layers around
             // reach it to do so.
             if state
                 .joined_for
@@ -2310,7 +2332,7 @@ where
                 state.node.mark_pending();
             }
             // A snapshot read asks for its source's snapshot before the
-            // frame's boundary, which then takes it for this frame (D19).
+            // frame's boundary, which then takes it for this frame.
             if redraw_now.is_some() {
                 scene_node::demand_backdrop(&state.node, renderer, *viewport);
             }
@@ -2322,19 +2344,19 @@ where
                 scene_node::Strategy::Texture | scene_node::Strategy::Tiled => state.recorded.get(),
                 scene_node::Strategy::Live => state.listed.get(),
             };
-            // D30 (`settle`): drawn soft-edged as moving, the layer records
+            // `settle`: drawn soft-edged as moving, the layer records
             // again at the first frame its content holds still, once.
             if let Some(unsettled) = state.unsettled.get() {
                 let content = content_hash(state.shape, layout);
                 if unsettled == content {
                     state.unsettled.set(None);
                     state.retried.set(Some(content));
-                    self.cache.invalidate();
+                    self.own_cache().invalidate();
                 } else {
                     state.unsettled.set(Some(content));
                 }
             }
-            let stale = self.cache.is_invalidated() || kept != Some(geometry);
+            let stale = self.own_cache().is_invalidated() || kept != Some(geometry);
             if stale && !picture.hidden && state.member.get() {
                 state.node.mark_pending();
             }
@@ -2362,15 +2384,16 @@ where
         let mut local = Shell::new(&mut local_messages);
 
         let surface = state.node.surface_peek();
+        let own = self.own_cache().clone();
         let outermost = ancestors::enclosing_layer().is_none();
         // How a region of a member reaches the layers further out: this
         // layer's node as last drawn (see `ancestors::with_layer`). Its
-        // content's settling asks are this layer's to pass on (D32).
+        // content's settling asks are this layer's to pass on.
         let ((child_caret, asks), child_feedback_asked) =
             with_feedback_ask_scope(outermost, || {
                 settle::with_quads_snap(renderer.backend() == Backend::Wgpu, || {
                     settle::capture(|| {
-                        ancestors::with_layer(&self.cache, &surface, Some(&state.node), || {
+                        ancestors::with_layer(&own, &surface, &state.node, || {
                             layer_context::with_update_shell(frame.clone(), &mut local, |local| {
                                 self.content.as_widget_mut().update(
                                     content_tree,
@@ -2455,14 +2478,14 @@ where
             };
 
             if observe(&local, redraw_now, interaction_changed, &mut state.activity) {
-                self.cache.invalidate();
+                self.own_cache().invalidate();
             }
         }
 
         // Invalidated by its own content's update (or the observation just
         // above), after the check before it: the layer around must still
         // reach this one this frame, or the frame shows what it held.
-        if self.cache.is_invalidated()
+        if self.own_cache().is_invalidated()
             && state.member.get()
             && state
                 .node
@@ -2478,7 +2501,7 @@ where
         // it changed: every ancestor learns where, carried by our map (as
         // last drawn) and then by each one's own.
         let _ = ancestors::propagate_from_layer(
-            &self.cache,
+            self.own_cache(),
             &mut state.propagated_generation,
             &ancestors::Source::of(&state.node),
         );
@@ -2501,7 +2524,7 @@ where
         }
 
         // A frame that draws some of the layer soft-edged as moving asks for
-        // the one after, which draws it at rest (D32): a layer inside that
+        // the one after, which draws it at rest: a layer inside that
         // asked for itself; the layer composited in motion (`at_rest`, its
         // origin unsnapped, its texture supersampled for motion), at rest
         // next frame; and, on wgpu, a record of content that a `Shape`
@@ -2515,14 +2538,14 @@ where
                 .picture
                 .get()
                 .is_some_and(|picture| !picture.hidden);
-            let records = records || (self.cache.is_invalidated() && shown);
+            let records = records || (self.own_cache().is_invalidated() && shown);
             if asks.layer
                 || (!state.at_rest && shown)
                 || (renderer.backend() == crate::Backend::Wgpu
                     && records
                     && ((asks.moved && state.first_drawn.get() == state.shape) || state.soft.get()))
             {
-                let _ = settle::ask(settle::Reason::Layer);
+                settle::ask(shell, settle::Reason::Layer);
             }
         }
 
@@ -2530,7 +2553,7 @@ where
         // actually installed. An earlier check can mistake the old inputs
         // for a fixed point, then miss a pane change applied later here.
         // A source updated after its readers must also wake them for the
-        // boundary that adopts this frame's completed content (D11/D19).
+        // boundary that adopts this frame's completed content.
         if redraw_now.is_some()
             && (state.node.feedback_redraw(renderer.frame())
                 || undrawn
@@ -2720,7 +2743,7 @@ where
         // Drawn by a pass again: what it let go of while dropped is
         // recorded again before it is read.
         node.forget_evicted(renderer, true);
-        *node.own.borrow_mut() = self.cache.clone();
+        node.set_own(self.own_cache());
         state.member.set(matches!(role, Role::Member(_)));
         self.set_inherited_perspective(match &role {
             Role::Member(parent) => parent.perspective,
@@ -2750,13 +2773,12 @@ where
                 }
                 // The parent's warm-up (`Layer::first_draw`) only makes up
                 // the history of its own plane's widgets: this layer's own
-                // passes make up theirs, in the parent's pass that follows
-                // (D33). Joined, so the warm-up keeps it as a member.
+                // passes make up theirs, in the parent's pass that follows. Joined, so the warm-up keeps it as a member.
                 if !picture.hidden && !warming(&parent.node) {
                     self.leave_live(state);
                     // Its own drawing is no part of the parent's pass, nor
                     // are its soft-edged quads: they are in its own texture
-                    // or list, which settles itself (`Layer::settle`, D33).
+                    // or list, which settles itself (`Layer::settle`).
                     with_preserved_unsnapped(|| {
                         let _ = discovery::outside(|| {
                             self.prepare(tree, renderer, theme, style, layout, cursor)
@@ -2765,30 +2787,16 @@ where
                 }
             }
             Role::Own => {
-                struct AuthoredRootGuard<'a, R: SnapshotRenderer> {
-                    renderer: &'a mut R,
-                    scoped: bool,
-                }
-                impl<R: SnapshotRenderer> Drop for AuthoredRootGuard<'_, R> {
-                    fn drop(&mut self) {
-                        if self.scoped {
-                            self.renderer.end_authored_root();
-                        }
-                    }
-                }
                 node.glass_state
                     .root_to_window
                     .set(scene_node::to_window(renderer, Homography::IDENTITY));
                 // Before anything of the frame is drawn, feedback reads
-                // publish the frame before (D8).
+                // publish the frame before.
                 scene_node::publish_feedback(renderer);
                 let shown = scene_node::visible_part(&picture, &picture.composite, *viewport);
                 scene_node::note_visible(&node, renderer.frame(), shown, true);
                 if state.at_rest && self.draws_live(bounds, scale) && !picture.preserves {
-                    let scoped = scene_node::passive_outer_scope(&node, &picture)
-                        .is_some_and(|scope| renderer.begin_authored_root(scope));
-                    let guard = AuthoredRootGuard { renderer, scoped };
-                    self.draw_live(tree, guard.renderer, theme, style, layout, cursor, viewport);
+                    self.draw_live(tree, renderer, theme, style, layout, cursor, viewport);
                     return;
                 }
                 self.leave_live(state);
@@ -2801,7 +2809,7 @@ where
                 // in the same frame.
                 // Its records' soft-edged quads are in its own textures,
                 // which settle themselves, not in whatever this frame draws
-                // into (D33); what `render` draws of it is counted there.
+                // into; what `render` draws of it is counted there.
                 with_preserved_unsnapped(|| {
                     scene_node::plan(&node, renderer, *viewport);
                     let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
@@ -2810,10 +2818,7 @@ where
                         let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
                     }
                 });
-                let scoped = scene_node::passive_outer_scope(&node, &picture)
-                    .is_some_and(|scope| renderer.begin_authored_root(scope));
-                let guard = AuthoredRootGuard { renderer, scoped };
-                scene_node::render(&node, guard.renderer, None, None, None, *viewport);
+                scene_node::render(&node, renderer, None, None, None, *viewport);
             }
         });
     }
@@ -2828,6 +2833,28 @@ where
 {
     fn from(cached: Layer<'a, Message, Theme, Renderer>) -> Self {
         Element::new(cached)
+    }
+}
+
+/// A layer's members as they were before a pass that finds them anew:
+/// given back to the node if the pass unwinds, handed out by
+/// [`finish`](Self::finish) once it completes.
+struct MembersBefore<'a> {
+    node: &'a Rc<Node>,
+    members: Option<Vec<Rc<Node>>>,
+}
+
+impl MembersBefore<'_> {
+    fn finish(mut self) -> Vec<Rc<Node>> {
+        self.members.take().unwrap_or_default()
+    }
+}
+
+impl Drop for MembersBefore<'_> {
+    fn drop(&mut self) {
+        if let Some(members) = self.members.take() {
+            *self.node.members.borrow_mut() = members;
+        }
     }
 }
 

@@ -22,6 +22,9 @@ use iced_animate::Motion;
 use crate::theme::InputClass;
 use crate::{Element, Theme};
 
+pub(super) use crate::widget::sanitize::{
+    non_negative as sanitize_non_negative, padding as sanitize_padding,
+};
 use item::Item;
 pub use style::{Catalog, Status, Style, StyleFn};
 
@@ -36,23 +39,6 @@ pub(super) fn sanitize_positive(value: f32, fallback: f32) -> f32 {
         value.max(1.0)
     } else {
         fallback
-    }
-}
-
-pub(super) fn sanitize_non_negative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
-}
-
-pub(super) fn sanitize_padding(padding: Padding) -> Padding {
-    Padding {
-        top: sanitize_non_negative(padding.top),
-        right: sanitize_non_negative(padding.right),
-        bottom: sanitize_non_negative(padding.bottom),
-        left: sanitize_non_negative(padding.left),
     }
 }
 
@@ -107,10 +93,6 @@ pub struct Dropdown<'a, T, Message> {
     motion: Option<Motion>,
     id: Option<Id>,
     class: <Theme as Catalog>::Class<'a>,
-    pub(crate) label: Option<&'a str>,
-    pub(crate) hint: Option<&'a str>,
-    pub(crate) error: Option<&'a str>,
-    pub(crate) action: Option<Element<'a, Message>>,
 }
 
 /// A dropdown over `options` with `selected` chosen, publishing `on_select(option)` on a pick.
@@ -159,10 +141,6 @@ where
         motion: None,
         id: None,
         class: <Theme as Catalog>::default(),
-        label: None,
-        hint: None,
-        error: None,
-        action: None,
     }
 }
 
@@ -270,7 +248,8 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
 
     /// Height of the field. Negative or non-finite values are clamped to `0.0`.
     #[must_use]
-    pub fn height(mut self, height: f32) -> Self {
+    pub fn height(mut self, height: impl Into<Pixels>) -> Self {
+        let height = height.into().0;
         self.height = if height.is_finite() {
             height.max(0.0)
         } else {
@@ -288,7 +267,8 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
 
     /// Largest height of the menu.
     #[must_use]
-    pub fn menu_height(mut self, height: f32) -> Self {
+    pub fn menu_height(mut self, height: impl Into<Pixels>) -> Self {
+        let height = height.into().0;
         self.menu_height = if height.is_finite() {
             height.max(0.0)
         } else {
@@ -299,7 +279,8 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
 
     /// Padding around the items inside the menu.
     #[must_use]
-    pub fn menu_padding(mut self, padding: f32) -> Self {
+    pub fn menu_padding(mut self, padding: impl Into<Pixels>) -> Self {
+        let padding = padding.into().0;
         self.menu_padding = sanitize_non_negative(padding);
         self
     }
@@ -313,7 +294,8 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
 
     /// Size of the chevron.
     #[must_use]
-    pub fn handle_size(mut self, size: f32) -> Self {
+    pub fn handle_size(mut self, size: impl Into<Pixels>) -> Self {
+        let size = size.into().0;
         self.handle_size = sanitize_non_negative(size);
         self
     }
@@ -322,12 +304,17 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
         self.on_select.is_some()
     }
 
+    pub(crate) fn field_height(&self) -> f32 {
+        self.height
+    }
+
     /// Minimum height of an item, shared by all items for virtualization.
     /// Grows to fit the text line height and vertical item padding.
     /// Custom item content may require a larger explicit minimum.
     /// Non-positive values are clamped to `1.0`; non-finite values fall back to the default.
     #[must_use]
-    pub fn item_height(mut self, height: f32) -> Self {
+    pub fn item_height(mut self, height: impl Into<Pixels>) -> Self {
+        let height = height.into().0;
         self.item_height = sanitize_positive(height, DEFAULT_ITEM_HEIGHT);
         self
     }
@@ -397,31 +384,15 @@ impl<'a, T, Message> Dropdown<'a, T, Message> {
         self
     }
 
-    /// Caption shown above the field by `Luminate::dropdown`.
-    #[must_use]
-    pub fn label(mut self, label: &'a str) -> Self {
-        self.label = Some(label);
-        self
-    }
-
-    /// Hint shown below the field by `Luminate::dropdown`.
-    #[must_use]
-    pub fn hint(mut self, hint: &'a str) -> Self {
-        self.hint = Some(hint);
-        self
-    }
-
-    /// Error shown by `Luminate::dropdown`; `None` clears it.
-    #[must_use]
-    pub fn error(mut self, message: Option<&'a str>) -> Self {
-        self.error = message;
-        self
-    }
-
-    /// Element placed to the right of the field by `Luminate::dropdown`.
-    #[must_use]
-    pub fn action(mut self, action: impl Into<Element<'a, Message>>) -> Self {
-        self.action = Some(action.into());
+    /// Paints the border in the input tokens' error colour over whatever the
+    /// class draws: the error look of `Luminate::dropdown`.
+    pub(crate) fn error_border(mut self) -> Self {
+        let class = self.class;
+        self.class = Box::new(move |theme: &Theme, status| {
+            let mut style = class(theme, status);
+            style.border.color = theme.input.border_error;
+            style
+        });
         self
     }
 }
@@ -528,9 +499,12 @@ fn search_input<'a, Message: Clone + 'a>(
     on_search: Rc<dyn Fn(String) -> Message + 'a>,
     settings: TextSettings,
     id: Option<Id>,
+    enabled: bool,
 ) -> Element<'a, Message> {
+    // A disabled dropdown's field takes no typing: without `on_input` the
+    // text input is read-only and never publishes a query.
     let mut input = text_input(hint, query)
-        .on_input(move |query| on_search(query))
+        .on_input_maybe(enabled.then_some(move |query| on_search(query)))
         .padding(0)
         .line_height(settings.line_height)
         .width(Length::Fill)
@@ -601,7 +575,6 @@ where
             motion,
             id,
             class,
-            ..
         } = dropdown;
 
         let settings = TextSettings {
@@ -610,6 +583,7 @@ where
             font,
         };
 
+        let enabled = on_select.is_some();
         let selected_label = selected.map(|i| options[i].to_string());
         let on_search: Option<Rc<dyn Fn(String) -> Message + 'a>> = on_search.map(Rc::from);
 
@@ -621,6 +595,7 @@ where
                 Rc::clone(on_search),
                 settings,
                 id.clone(),
+                enabled,
             ),
             None => settings
                 .text(selected_label.unwrap_or_else(|| placeholder.to_owned()))

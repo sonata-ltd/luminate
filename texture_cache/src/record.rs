@@ -19,7 +19,7 @@
 //! except the texture itself.
 
 use iced_animate::transform::{Affine as TransformAffine, Homography, Transform};
-use iced_core::{Rectangle, Size, border};
+use iced_core::{Rectangle, Size};
 
 use crate::filter::FilterQuality;
 use crate::renderer::Backend;
@@ -70,7 +70,6 @@ pub enum Record {
 /// protocol tests may use [`Default`] for a root read.
 #[derive(Debug, Clone)]
 pub(crate) struct GroupedGlassInput {
-    pub(crate) authored_scope: Option<Id>,
     pub(crate) publication: crate::glass_graph::GlassPublication,
     pub(crate) picture_version: u64,
     pub(crate) backdrop: crate::glass_graph::GlassBackdrop,
@@ -163,16 +162,10 @@ impl GroupedGlassInput {
             publication,
             picture_version,
             backdrop,
-            authored_scope: None,
             additional_backdrops: Vec::new(),
             post_filter: None,
             reader_is_outer_content: true,
         }
-    }
-
-    pub(crate) fn in_authored_scope(mut self, scope: Option<Id>) -> Self {
-        self.authored_scope = scope;
-        self
     }
 
     pub(crate) fn with_post_filter(mut self, filter: GroupedGlassFilter) -> Self {
@@ -232,7 +225,7 @@ pub struct Frost {
     /// shape it is cut to. It shapes the glass, not the backdrop behind it —
     /// a blur spreads outwards, so an opaque source under a rounded pane
     /// would otherwise bleed past the rounding with nothing to clip it back.
-    pub corners: border::Radius,
+    pub corners: iced_animate::Corners,
     /// CSS filter functions run after the blur, in order, on what the pane
     /// reads (as `backdrop-filter` does): see
     /// [`FilterList`](iced_animate::filter::FilterList).
@@ -246,14 +239,14 @@ impl Frost {
     pub fn new(radius: f32) -> Self {
         Self {
             radius,
-            corners: border::Radius::default(),
+            corners: iced_animate::Corners::ZERO,
             filter: iced_animate::filter::FilterList::none(),
         }
     }
 
     /// Sets the pane's [`corners`](Self::corners).
     #[must_use]
-    pub fn with_corners(mut self, corners: impl Into<border::Radius>) -> Self {
+    pub fn with_corners(mut self, corners: impl Into<iced_animate::Corners>) -> Self {
         self.corners = corners.into();
         self
     }
@@ -312,7 +305,7 @@ pub struct Composite {
     /// invalidate a cache. [`FilterQuality::Snap`] expects the transform to
     /// have been snapped by the caller where it can be (`Cached` and `Pager`
     /// do); the backends do not re-snap it, and read the one texel each
-    /// device pixel's centre falls in, under any map (D45, D54).
+    /// device pixel's centre falls in, under any map.
     /// [`TextureRenderer::read_quality`] is what to pass for the renderer's
     /// own tier.
     ///
@@ -331,8 +324,9 @@ pub struct Composite {
     ///
     /// A warp keeps the same corners at the same radius, in screen pixels,
     /// however far it squeezes the content (wgpu only: the software
-    /// backend's affine stand-in scales the corners with it).
-    pub corners: border::Radius,
+    /// backend's affine stand-in scales the corners with it). Each corner
+    /// may be elliptical.
+    pub corners: iced_animate::Corners,
     /// The non-affine warp applied to the texture; [`Warp::None`] draws it
     /// as recorded. See [`Layer::genie`](crate::Layer::genie).
     pub warp: Warp,
@@ -363,7 +357,7 @@ pub struct Composite {
     /// straight edges as well as corners, ramping across one device pixel
     /// by the distance on screen — exactly as a pane of frosted glass is
     /// cut to its pane (`frosted`): a pane's backdrop drawn in its grid,
-    /// whose texture covers the pane's box in whole texels (D28).
+    /// whose texture covers the pane's box in whole texels.
     pub(crate) to_content: bool,
     /// `draw_cached`'s clip is the renderer-owned viewport/allocation
     /// boundary, not an authored painted edge. Crate-internal provenance:
@@ -372,7 +366,7 @@ pub struct Composite {
     /// Nonzero only for pieces of the same semantic draw. Preserved by capture.
     pub(crate) sample_family: u64,
     pub(crate) sample_grid: Option<crate::sampling::SourceGrid>,
-    /// D44 R2-F's immutable content-version owner. All storage windows of
+    /// The immutable content-version owner. All storage windows of
     /// one logical snapshot draw carry the same owner.
     pub(crate) snapshot: Option<crate::snapshot::Sampling>,
 }
@@ -386,12 +380,7 @@ impl Composite {
             transform: Transform::IDENTITY,
             opacity: 1.0,
             quality,
-            corners: border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_right: 0.0,
-                bottom_left: 0.0,
-            },
+            corners: iced_animate::Corners::ZERO,
             warp: Warp::None,
             warp_frame: None,
             clip: None,
@@ -458,7 +447,7 @@ impl Composite {
 
     /// Sets the [`corners`](Self::corners).
     #[must_use]
-    pub fn corners(mut self, corners: impl Into<border::Radius>) -> Self {
+    pub fn corners(mut self, corners: impl Into<iced_animate::Corners>) -> Self {
         self.corners = corners.into();
         self
     }
@@ -477,40 +466,25 @@ impl Composite {
 
 /// Render-to-texture operations of a renderer.
 ///
-/// Implemented by [`Renderer`](crate::Renderer). The trait is public so
-/// widget code can be generic over it. A third-party renderer can implement
-/// it too, each method documents what it must guarantee, and
-/// [`TextureCache::take_invalidated`] / [`TextureCache::note_record`] are
-/// public so it can keep the same invalidation semantics, but it must
-/// report one of this crate's [`Backend`] variants: `Backend` names only
-/// wgpu and `tiny_skia` today and is `#[non_exhaustive]` so a variant for
-/// other backends can be added later.
+/// Implemented by this crate's renderers: [`Renderer`](crate::Renderer)
+/// and its two halves. The trait is public so widget code can be generic
+/// over it (`R: TextureRenderer`), and it is **sealed**: it cannot be
+/// implemented outside this crate. Its operations share private store
+/// state (recording, comparison, publication), so a new render-to-texture
+/// operation (a box shadow, a blend, a mask) is added here without
+/// breaking anyone.
 ///
-/// Widgets that compose retained layers or sample immutable sources additionally
-/// require [`SnapshotRenderer`].
+/// Widgets that compose retained layers or sample immutable sources
+/// additionally require [`SnapshotRenderer`].
 ///
-/// Before 1.0 this trait is extended in minor versions when a new widget
-/// needs a new render-to-texture operation — [`draw_frosted`](Self::draw_frosted)
-/// arrived this way. That is a breaking change for a third-party
-/// implementor (a new required method), even though it is additive for
-/// every caller that only uses the trait generically.
-pub trait TextureRenderer: iced_core::Renderer {
+/// ```compile_fail
+/// struct Mine;
+/// impl iced_texture_cache::TextureRenderer for Mine {}
+/// ```
+pub trait TextureRenderer: iced_core::Renderer + sealed::Sealed {
     /// The active backend.
     #[must_use]
     fn backend(&self) -> Backend;
-
-    /// The intermediate buffer precision this renderer uses when executing CSS
-    /// filter chains.
-    ///
-    /// Defaults to [`Backend::filter_precision`] for
-    /// [`backend`](Self::backend). Pass the result to
-    /// [`Plan::error_bound_for`](iced_animate::filter::Plan::error_bound_for)
-    /// or [`Plan::meets_budget_for`](iced_animate::filter::Plan::meets_budget_for)
-    /// for the active backend's accuracy guarantee.
-    #[must_use]
-    fn filter_precision(&self) -> iced_animate::filter::IntermediatePrecision {
-        self.backend().filter_precision()
-    }
 
     /// The scale factor this renderer records at.
     ///
@@ -627,7 +601,7 @@ pub trait TextureRenderer: iced_core::Renderer {
     /// `wgpu`, the fragment's own pixel) is moved by `grid`, by whole
     /// pixels. So the windows of one grid, recorded apart, hold exactly the
     /// pixels a recording of the whole would (a snapshot taken in parts or
-    /// tiles, D28), whatever the scale.
+    /// tiles), whatever the scale.
     ///
     /// Coordinates inside `f` are the grid's logical pixels, `(0, 0)` at
     /// the grid's top-left. What `iced` itself rasterises (a live display
@@ -769,7 +743,8 @@ pub trait TextureRenderer: iced_core::Renderer {
     /// backends may use any equivalent coverage technique (such as analytic
     /// coverage or MSAA) that preserves this observable contract.
     ///
-    /// When every plane carries a [`piece`](crate::ContextPlane::piece),
+    /// When every plane carries a piece (crate-internal: pieces cut by an
+    /// outer ordering),
     /// the planes are pieces already ordered: each is drawn cut to its
     /// piece (and its clip), in the order given, not ordered again. A
     /// context with a backdrop filter on a plane is drawn so, each piece of
@@ -809,7 +784,7 @@ pub trait TextureRenderer: iced_core::Renderer {
     ///
     /// Required, with no default: a renderer that cannot filter would draw a
     /// filtered layer as something it is not, so one outside this crate must
-    /// say how it filters (`iced_animate::filter::Plan::run` on the
+    /// say how it filters ([`Plan::run`](crate::effect::Plan::run) on the
     /// texture's texels is the reference arithmetic) rather than fall back
     /// silently.
     fn filter_texture(
@@ -829,7 +804,7 @@ pub trait TextureRenderer: iced_core::Renderer {
 
     /// Compares the textures of `a` and `b` exactly — every stored value of
     /// every texel, alpha included, and their sizes, scales and formats; no
-    /// hash — and says whether anything differs (D12). `Some` when it is
+    /// hash — and says whether anything differs. `Some` when it is
     /// decided now (the software backend; a texture missing, or sizes or
     /// scales that differ); `None` when it is left on the GPU (wgpu): a
     /// reduction to one "any value changed" flag, read back
@@ -938,7 +913,7 @@ pub trait TextureRenderer: iced_core::Renderer {
 
     /// Which frame count [`frame`](Self::frame) is: renderers sharing one
     /// store (one window's) answer alike, others differently. What one
-    /// window's frame boundary may publish (a feedback read's picture, D8)
+    /// window's frame boundary may publish (a feedback read's picture)
     /// is only what that window's renderer drew. The default: one count.
     fn frames_of(&self) -> usize {
         0
@@ -950,19 +925,12 @@ pub trait TextureRenderer: iced_core::Renderer {
     /// [`Layer`](crate::Layer) keeps its content this way, to draw it again
     /// — live, or into the tiles of content too large for one texture —
     /// without visiting the widget.
-    ///
-    /// Custom renderers keep their commands in a private payload type with
-    /// [`DisplayList::from_payload`](crate::DisplayList::from_payload). Return
-    /// [`DisplayList::unreplayable`](crate::DisplayList::unreplayable) when
-    /// any operation cannot be retained.
     fn capture(&mut self, f: impl FnOnce(&mut Self)) -> crate::DisplayList;
 
     /// Draws `list` again, as captured, in the current space. Returns
     /// whether it could: `false` for a list another backend captured, or
     /// one holding a call that could not be kept (a text editor's buffer, a
     /// canvas's geometry), which then draws nothing.
-    /// [`DisplayList::payload`](crate::DisplayList::payload) checks for a
-    /// complete recording of the expected type before the first draw.
     fn replay(&mut self, list: &crate::DisplayList) -> bool;
 }
 
@@ -1016,30 +984,22 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         self.draw_frosted(source, bounds, clip, transform, opacity, frost);
     }
 
-    /// Opens a passive authored backdrop root around actual painting.
-    fn begin_authored_root(&mut self, _scope: Id) -> bool {
-        false
-    }
-
-    /// Closes an authored root opened by `begin_authored_root`.
-    fn end_authored_root(&mut self) {}
-
-    /// D93: a fresh painting-order block of the composition run being assembled.
+    /// A fresh painting-order block of the composition run being assembled.
     #[allow(dead_code)]
     fn next_block(&mut self) -> u32 {
         0
     }
 
-    /// D93: appends `element` to the composition run being assembled.
+    /// Appends `element` to the composition run being assembled.
     fn push_run_element(&mut self, element: crate::glass_graph::RunElement, clip: Rectangle) {
         self.draw_context(&[element.plane], clip);
     }
 
-    /// D93: ends the composition run being assembled, storing it now.
+    /// Ends the composition run being assembled, storing it now.
     #[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
     fn end_run(&mut self) {}
 
-    /// D94/D108/D109: prepares the exact pieces, reader tiles and spatial
+    /// Prepares the exact pieces, reader tiles and spatial
     /// dependencies of every glass plane in one composition run.
     fn prepare_glass_scene(
         &mut self,
@@ -1108,7 +1068,7 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         mirror: bool,
     ) -> bool;
 
-    /// D44 R2-F: like [`reduce`](TextureRenderer::reduce), but averages the
+    /// Like [`reduce`](TextureRenderer::reduce), but averages the
     /// backend's native encoded storage bytes.
     #[allow(clippy::too_many_arguments)]
     fn snapshot_reduce(
@@ -1137,8 +1097,8 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         clip: Option<[u32; 4]>,
     ) -> bool;
 
-    /// The source snapshots (D19) this renderer's frame boundaries take and
-    /// its snapshot reads sample, kept with its texture store (D22).
+    /// The source snapshots this renderer's frame boundaries take and
+    /// its snapshot reads sample, kept with its texture store.
     fn snapshots(&self) -> &crate::SnapshotStore;
 
     /// Refreshes one reader tree's exact publication interest.
@@ -1205,10 +1165,9 @@ pub(crate) trait InternalRenderer: TextureRenderer {
 ///
 /// Use this bound for generic widgets that draw a [`Layer`](crate::Layer)
 /// or [`Frosted`](crate::Frosted). The crate's wgpu and tiny-skia renderers
-/// and their fallback implement it. The capability is sealed because capture,
-/// frame-boundary publication, transfer, and replay share private store state.
-/// Custom renderers can implement [`TextureRenderer`] for ordinary texture
-/// operations and reporting containers.
+/// and their fallback implement it; like [`TextureRenderer`], it is sealed:
+/// capture, frame-boundary publication, transfer, and replay share private
+/// store state.
 ///
 /// ```
 /// use iced_core::{Element, Theme};
@@ -1234,3 +1193,18 @@ pub trait SnapshotRenderer: TextureRenderer + InternalRenderer {}
 
 #[allow(private_bounds)]
 impl<T: TextureRenderer + InternalRenderer> SnapshotRenderer for T {}
+
+/// The seal of [`TextureRenderer`]: only this crate's renderers implement
+/// it.
+mod sealed {
+    /// Public in a private module: nameable in the bound, not outside.
+    #[allow(unreachable_pub)]
+    pub trait Sealed {}
+
+    #[cfg(feature = "wgpu")]
+    impl Sealed for crate::renderer::WgpuRenderer {}
+    #[cfg(feature = "tiny-skia")]
+    impl Sealed for crate::renderer::TinySkiaRenderer {}
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    impl Sealed for crate::Renderer {}
+}

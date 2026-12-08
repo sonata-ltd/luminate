@@ -4,13 +4,16 @@ struct WarpUniform {
     curve: vec4<f32>,
     extent: vec4<f32>,
     inset_span: vec4<f32>,
+    // Horizontal and vertical corner radii (equal for a circle).
     radius: vec4<f32>,
+    radius_y: vec4<f32>,
 }
 
 struct ReaderUniform {
     bounds: vec4<f32>,
     rows: vec4<f32>,
     radius: vec4<f32>,
+    radius_y: vec4<f32>,
 }
 
 // The same destination-space corner kernel on an authored subdomain of
@@ -36,12 +39,9 @@ fn warp_reader_mask(warp: WarpUniform, reader: ReaderUniform, uv: vec2<f32>, sou
     let dr = (reader.bounds.z * w - p.x) * warp.extent.x;
     let dt = (p.y - reader.rows.x) * warp.extent.y;
     let db = (reader.rows.y - p.y) * warp.extent.y;
-    var corner = reader.radius;
-    let top_radius = select(corner.y, corner.x, dl <= dr);
-    let bottom_radius = select(corner.z, corner.w, dl <= dr);
-    let radius = min(select(bottom_radius, top_radius, dt <= db),
-        0.5 * min(width_px, (reader.rows.y - reader.rows.x) * warp.extent.y));
-    return warp_corner_alpha(dl, dr, dt, db, radius);
+    let corner = warp_corner(reader.radius, reader.radius_y, dl <= dr, dt <= db);
+    let limit = 0.5 * vec2<f32>(width_px, (reader.rows.y - reader.rows.x) * warp.extent.y);
+    return warp_corner_mask(dl, dr, dt, db, corner, limit);
 }
 
 fn warp_scaled_length(v: vec2<f32>) -> f32 {
@@ -76,15 +76,40 @@ fn warp_corner_alpha(dl: f32, dr: f32, dt: f32, db: f32, r: f32) -> f32 {
     return clamp(r - reach + 0.5, 0.0, 1.0);
 }
 
-// The radius of the corner nearest a pixel, in anchor space: `left` and
-// `top` say which edges it is closer to. `warp_radius` is in iced's order
-// there, top-left first; `warp::Genie::anchor_corners` put it there.
-fn warp_corner(warp: WarpUniform, left: bool, top: bool) -> f32 {
+// The radii `(rx, ry)` of the corner nearest a pixel, in anchor space:
+// `left` and `top` say which edges it is closer to. The radii are in
+// iced's order there, top-left first; `warp::Genie::anchor_corners` put
+// them there.
+fn warp_corner(rx: vec4<f32>, ry: vec4<f32>, left: bool, top: bool) -> vec2<f32> {
     if (top) {
-        return select(warp.radius.y, warp.radius.x, left);
+        return select(vec2<f32>(rx.y, ry.y), vec2<f32>(rx.x, ry.x), left);
     }
-    return select(warp.radius.z, warp.radius.w, left);
+    return select(vec2<f32>(rx.z, ry.z), vec2<f32>(rx.w, ry.w), left);
 }
+
+// The mask of `corner`, clamped to half the visible shape `limit`: a
+// circle by the smaller half (as it always was), an ellipse along each
+// axis, its distance `(1 - |q|) / |grad |q||` with `q` the offset from the
+// centre over the radii.
+fn warp_corner_mask(dl: f32, dr: f32, dt: f32, db: f32, corner: vec2<f32>, limit: vec2<f32>) -> f32 {
+    if (corner.x == corner.y) {
+        return warp_corner_alpha(dl, dr, dt, db, min(corner.x, min(limit.x, limit.y)));
+    }
+    let r = min(corner, limit);
+    let dx = min(dl, dr);
+    let dy = min(dt, db);
+    if (r.x <= 0.0 || r.y <= 0.0 || dx >= r.x || dy >= r.y) {
+        return 1.0;
+    }
+    let q = vec2<f32>(r.x - dx, r.y - dy) / r;
+    let reach = warp_scaled_length(q);
+    if (reach <= 0.0) {
+        return 1.0;
+    }
+    let gradient = warp_scaled_length(q / r) / reach;
+    return clamp((1.0 - reach) / gradient + 0.5, 0.0, 1.0);
+}
+
 
 // The inverse genie: which source texel this destination pixel shows, with
 // `z` set when there is one. The Rust side of the same arithmetic is
@@ -129,8 +154,8 @@ fn sample_warp_geometry(warp: WarpUniform, uv: vec2<f32>) -> vec4<f32> {
              + 3.0 * u_along * along * along * warp.curve.y
              + along * along * along;
     let w = 1.0 - k * bend * (1.0 - warp.phases.z);
-    // R4's coordinate map has a positive-width domain. The established
-    // D43 numerical point cutoff is applied by sample_warp below.
+    // The coordinate map has a positive-width domain; the numerical point
+    // cutoff is applied by sample_warp below.
     if (w <= 0.0) {
         return vec4<f32>(0.0,0.0,0.0,w);
     }
@@ -163,11 +188,8 @@ fn sample_warp_geometry(warp: WarpUniform, uv: vec2<f32>) -> vec4<f32> {
     let dr = (w - p.x) * warp.extent.x;
     let dt = p.y * warp.extent.y;
     let db = (far - p.y) * warp.extent.y;
-    let radius = min(
-        warp_corner(warp, dl <= dr, dt <= db),
-        0.5 * min(width_px, far * warp.extent.y)
-    );
-    let alpha = warp_corner_alpha(dl, dr, dt, db, radius);
+    let corner = warp_corner(warp.radius, warp.radius_y, dl <= dr, dt <= db);
+    let alpha = warp_corner_mask(dl, dr, dt, db, corner, 0.5 * vec2<f32>(width_px, far * warp.extent.y));
 
 
     // Back out of anchor space and the content's frame. The bounds test is
@@ -186,8 +208,9 @@ fn sample_warp_unbounded(warp: WarpUniform, uv: vec2<f32>) -> vec3<f32> {
     return sample_warp_geometry(warp,uv).xyz;
 }
 
-// D43 keeps its original source-domain rejection. R4 uses the same inverse
-// coordinates without replacing an out-of-domain vertex by the zero sentinel.
+// Points outside the source domain are rejected first. The geometry pass uses
+// the same inverse coordinates without replacing an out-of-domain vertex by
+// the zero sentinel.
 fn sample_warp(warp: WarpUniform, uv: vec2<f32>) -> vec3<f32> {
     let source = sample_warp_geometry(warp, uv);
     if (source.w <= 1e-4 || source.z <= 0.0 || any(source.xy < vec2<f32>(0.0)) || any(source.xy > vec2<f32>(1.0))) {

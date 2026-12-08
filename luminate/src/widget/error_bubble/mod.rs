@@ -3,6 +3,7 @@
 use std::f32::consts::PI;
 use std::sync::LazyLock;
 
+use crate::widget::sanitize::{non_negative as sanitize_non_negative, padding as sanitize_padding};
 use iced::advanced::layout::{Limits, Node};
 use iced::advanced::renderer::Quad;
 use iced::advanced::text::{self, Fragment, IntoFragment, LineHeight, Paragraph, paragraph::Plain};
@@ -23,15 +24,21 @@ pub struct Style {
     pub radius: f32,
 }
 
-catalog!(|theme| {
-    let palette = theme.extended_palette();
+/// Computes the [`Style`].
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme) -> Style + 'a>;
 
-    Style {
-        background: palette.danger.weak.color,
-        text: palette.danger.weak.text,
-        radius: 10.0,
-    }
-});
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class.
+    fn style(&self, class: &Self::Class<'_>) -> Style;
+}
 
 /// Font, size and line height of the message; `None` means the renderer's
 /// default.
@@ -101,28 +108,32 @@ struct Geometry {
     placement: Placement,
 }
 
-/// Places a `bubble_size` bubble against `anchor` inside `viewport`.
+/// Places a `bubble_size` bubble against `anchor` inside `region`, both in
+/// window space.
 ///
 /// Above the anchor when it fits, else below, else pinned to the edge of
 /// whichever side has more room.
-fn place(anchor: Rectangle, bubble_size: Size, viewport: Size, metrics: &Metrics) -> Geometry {
+fn place(anchor: Rectangle, bubble_size: Size, region: Rectangle, metrics: &Metrics) -> Geometry {
     let clearance = (metrics.arrow.height + metrics.gap).round();
-    let space_above = anchor.y;
-    let space_below = viewport.height - (anchor.y + anchor.height);
+    let space_above = anchor.y - region.y;
+    let space_below = region.y + region.height - (anchor.y + anchor.height);
 
     let (y, placement) = if space_above >= bubble_size.height + clearance {
         (anchor.y - bubble_size.height - clearance, Placement::Above)
     } else if space_below >= bubble_size.height + clearance {
         (anchor.y + anchor.height + clearance, Placement::Below)
     } else if space_above >= space_below {
-        (0.0, Placement::Above)
+        (region.y, Placement::Above)
     } else {
-        (viewport.height - bubble_size.height, Placement::Below)
+        (
+            region.y + region.height - bubble_size.height,
+            Placement::Below,
+        )
     };
 
     let x = (anchor.x + anchor.width - bubble_size.width - metrics.right_offset)
-        .max(0.0)
-        .min((viewport.width - bubble_size.width).max(0.0));
+        .max(region.x)
+        .min((region.x + region.width - bubble_size.width).max(region.x));
 
     let bubble = Rectangle::new(Point::new(x, y), bubble_size);
 
@@ -143,8 +154,11 @@ fn place(anchor: Rectangle, bubble_size: Size, viewport: Size, metrics: &Metrics
 /// Wraps `child` and, while it has a message, floats it in a bubble above
 /// the child (below when there is no room above) as an overlay.
 ///
-/// The child's own overlay (a pick-list menu, a tooltip, …) stays: both are
-/// grouped and the bubble draws on top. The message wraps at words up to
+/// The bubble stays within the viewport the child is drawn in (the nearest
+/// scrollable's visible area, or the window), points at the visible part of
+/// the child, and is not drawn while the child is scrolled out of view. The
+/// child's own overlay (a pick-list menu, a dropdown menu, …) stays and is
+/// drawn over the bubble, so an open menu is never covered by it. The message wraps at words up to
 /// [`max_width`](Self::max_width). Colours come from the [`Catalog`]; every
 /// size has a builder with a neutral default.
 ///
@@ -152,7 +166,7 @@ fn place(anchor: Rectangle, bubble_size: Size, viewport: Size, metrics: &Metrics
 ///
 /// ```
 /// use iced_luminate::iced::widget::text_input;
-/// use iced_luminate::iced::{Element, Theme};
+/// use iced_luminate::Element;
 /// use iced_luminate::widget::error_bubble::error_bubble;
 ///
 /// #[derive(Clone)]
@@ -162,13 +176,13 @@ fn place(anchor: Rectangle, bubble_size: Size, viewport: Size, metrics: &Metrics
 ///
 /// let value = "";
 /// let error: Option<&str> = Some("Required");
-/// let field: Element<'_, Message, Theme, iced_luminate::Renderer> =
+/// let field: Element<'_, Message> =
 ///     error_bubble(text_input("Name", value).on_input(Message::Typed), error)
 ///         .padding([6.0, 10.0])
 ///         .gap(4.0)
 ///         .into();
 /// ```
-pub struct ErrorBubble<'a, Message, Theme = iced::Theme, Renderer = crate::Renderer>
+pub struct ErrorBubble<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
 where
     Theme: Catalog,
 {
@@ -238,14 +252,17 @@ where
     /// Space between the arrow tip and the child (default 5.5).
     #[must_use]
     pub fn gap(mut self, gap: impl Into<Pixels>) -> Self {
-        self.metrics.gap = gap.into().0;
+        self.metrics.gap = sanitize_non_negative(gap.into().0);
         self
     }
 
     /// Size of the arrow (default 11 × 5.5).
     #[must_use]
     pub fn arrow(mut self, width: impl Into<Pixels>, height: impl Into<Pixels>) -> Self {
-        self.metrics.arrow = Size::new(width.into().0, height.into().0);
+        self.metrics.arrow = Size::new(
+            sanitize_non_negative(width.into().0),
+            sanitize_non_negative(height.into().0),
+        );
         self
     }
 
@@ -253,7 +270,7 @@ where
     /// (default 11).
     #[must_use]
     pub fn arrow_offset(mut self, offset: impl Into<Pixels>) -> Self {
-        self.metrics.arrow_offset = offset.into().0;
+        self.metrics.arrow_offset = sanitize_non_negative(offset.into().0);
         self
     }
 
@@ -261,14 +278,14 @@ where
     /// (default 7).
     #[must_use]
     pub fn right_offset(mut self, offset: impl Into<Pixels>) -> Self {
-        self.metrics.right_offset = offset.into().0;
+        self.metrics.right_offset = sanitize_non_negative(offset.into().0);
         self
     }
 
     /// Widest the bubble grows before the message wraps (default 320).
     #[must_use]
     pub fn max_width(mut self, max_width: impl Into<Pixels>) -> Self {
-        self.metrics.max_width = max_width.into().0;
+        self.metrics.max_width = sanitize_non_negative(max_width.into().0);
         self
     }
 
@@ -306,25 +323,8 @@ where
     }
 }
 
-fn sanitize_non_negative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
-}
-
 fn sanitize_limit(value: f32) -> f32 {
     if value.is_nan() { 0.0 } else { value.max(0.0) }
-}
-
-fn sanitize_padding(padding: Padding) -> Padding {
-    Padding {
-        top: sanitize_non_negative(padding.top),
-        right: sanitize_non_negative(padding.right),
-        bottom: sanitize_non_negative(padding.bottom),
-        left: sanitize_non_negative(padding.left),
-    }
 }
 
 /// The single child of an [`ErrorBubble`] layout, if present.
@@ -471,8 +471,13 @@ where
             return child_overlay;
         };
 
+        // Both in window space: the overlay's coordinates. The bubble is
+        // always returned, even with nothing visible, so the overlay tree
+        // laid out during `update` matches the one drawn.
+        let anchor = layout.bounds() + translation;
         let bubble = overlay::Element::new(Box::new(Bubble {
-            anchor: layout.bounds() + translation,
+            anchor: anchor.intersection(viewport),
+            region: *viewport,
             text,
             metrics: self.metrics,
             typography: self.typography,
@@ -481,14 +486,18 @@ where
         }));
 
         Some(match child_overlay {
-            Some(child) => overlay::Group::with_children(vec![child, bubble]).overlay(),
+            Some(child) => overlay::Group::with_children(vec![bubble, child]).overlay(),
             None => bubble,
         })
     }
 }
 
 struct Bubble<'a, 'b, Theme: Catalog, P: Paragraph> {
-    anchor: Rectangle,
+    /// The visible part of the child, in window space; `None` while the
+    /// child is out of view, which hides the bubble.
+    anchor: Option<Rectangle>,
+    /// Where the bubble may go: the viewport the child is drawn in.
+    region: Rectangle,
     text: &'b str,
     metrics: Metrics,
     typography: Typography,
@@ -504,6 +513,20 @@ where
     Theme: Catalog,
     Renderer: text::Renderer<Font = Font> + svg::Renderer,
 {
+    /// The message is text on screen: operations (searches, accessibility)
+    /// see it while the bubble is shown.
+    fn operate(
+        &mut self,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        let bounds = layout.bounds();
+        if self.anchor.is_some() && bounds.width > 0.0 && bounds.height > 0.0 {
+            operation.text(None, bounds, self.text);
+        }
+    }
+
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> Node {
         let safe_bounds = Size::new(sanitize_limit(bounds.width), sanitize_limit(bounds.height));
         let padding = sanitize_padding(self.metrics.padding);
@@ -540,7 +563,13 @@ where
             text_size.height + padding.y(),
         );
 
-        self.state.geometry = Some(place(self.anchor, bubble_size, safe_bounds, &self.metrics));
+        let region = self
+            .region
+            .intersection(&Rectangle::with_size(safe_bounds))
+            .unwrap_or(Rectangle::with_size(Size::ZERO));
+        self.state.geometry = self
+            .anchor
+            .map(|anchor| place(anchor, bubble_size, region, &self.metrics));
 
         // iced clips an overlay to its node, and the arrow hangs outside the
         // bubble: the node covers the whole viewport (as a `Group` does) and
@@ -634,9 +663,10 @@ where
         );
     }
 
-    /// Above the child's own overlay in the [`overlay::Group`].
+    /// Under the child's own overlay, which comes after it in the
+    /// [`overlay::Group`].
     fn index(&self) -> f32 {
-        2.0
+        1.0
     }
 }
 
@@ -678,13 +708,13 @@ mod tests {
         let viewport = Size::new(400.0, 300.0);
         let bubble = Size::new(100.0, 30.0);
         let anchor = Rectangle::new(Point::new(50.0, 150.0), Size::new(200.0, 40.0));
-        let above = place(anchor, bubble, viewport, &metrics());
+        let above = place(anchor, bubble, Rectangle::with_size(viewport), &metrics());
         assert_eq!(above.placement, Placement::Above);
         assert!(above.bubble.y + above.bubble.height < anchor.y);
         assert_eq!(above.arrow.y, above.bubble.y + above.bubble.height);
 
         let top = Rectangle::new(Point::new(50.0, 5.0), Size::new(200.0, 40.0));
-        let below = place(top, bubble, viewport, &metrics());
+        let below = place(top, bubble, Rectangle::with_size(viewport), &metrics());
         assert_eq!(below.placement, Placement::Below);
         assert!(below.bubble.y > top.y + top.height);
         assert_eq!(below.arrow.y, below.bubble.y - below.arrow.height);
@@ -697,13 +727,13 @@ mod tests {
 
         // More room above (40) than below (20): pinned to the top edge.
         let low = Rectangle::new(Point::new(50.0, 40.0), Size::new(200.0, 40.0));
-        let g = place(low, bubble, viewport, &metrics());
+        let g = place(low, bubble, Rectangle::with_size(viewport), &metrics());
         assert_eq!(g.placement, Placement::Above);
         assert_eq!(g.bubble.y, 0.0);
 
         // More room below (60) than above (20): pinned to the bottom edge.
         let high = Rectangle::new(Point::new(50.0, 20.0), Size::new(200.0, 20.0));
-        let g = place(high, bubble, viewport, &metrics());
+        let g = place(high, bubble, Rectangle::with_size(viewport), &metrics());
         assert_eq!(g.placement, Placement::Below);
         assert_eq!(g.bubble.y, viewport.height - bubble.height);
     }
@@ -713,12 +743,17 @@ mod tests {
         let viewport = Size::new(120.0, 300.0);
         let wide = Size::new(200.0, 30.0);
         let anchor = Rectangle::new(Point::new(10.0, 150.0), Size::new(50.0, 40.0));
-        let g = place(anchor, wide, viewport, &metrics());
+        let g = place(anchor, wide, Rectangle::with_size(viewport), &metrics());
         assert_eq!(g.bubble.x, 0.0, "left clamp");
 
         let narrow = Size::new(50.0, 30.0);
         let far_right = Rectangle::new(Point::new(100.0, 150.0), Size::new(80.0, 40.0));
-        let g = place(far_right, narrow, viewport, &metrics());
+        let g = place(
+            far_right,
+            narrow,
+            Rectangle::with_size(viewport),
+            &metrics(),
+        );
         assert_eq!(g.bubble.x + g.bubble.width, viewport.width, "right clamp");
     }
 
@@ -727,7 +762,7 @@ mod tests {
         let viewport = Size::new(400.0, 300.0);
         let bubble = Size::new(100.0, 30.0);
         let anchor = Rectangle::new(Point::new(50.0, 150.0), Size::new(200.0, 40.0));
-        let g = place(anchor, bubble, viewport, &metrics());
+        let g = place(anchor, bubble, Rectangle::with_size(viewport), &metrics());
         assert_eq!(
             g.bubble.x + g.bubble.width,
             anchor.x + anchor.width - metrics().right_offset
@@ -739,13 +774,28 @@ mod tests {
         let viewport = Size::new(400.0, 300.0);
         let bubble = Size::new(100.0, 30.0);
         let anchor = Rectangle::new(Point::new(50.0, 150.0), Size::new(200.0, 40.0));
-        let g = place(anchor, bubble, viewport, &metrics());
+        let g = place(anchor, bubble, Rectangle::with_size(viewport), &metrics());
         let m = metrics();
         assert_eq!(g.arrow.width, m.arrow.width.round());
         assert_eq!(
             g.arrow.x + g.arrow.width,
             g.bubble.x + g.bubble.width - m.arrow_offset
         );
+    }
+
+    /// A field partly scrolled out of the top of a scroller that starts at
+    /// y = 100: the bubble stays inside the scroller instead of floating
+    /// over whatever is above it (a header).
+    #[test]
+    fn the_bubble_stays_inside_the_region_it_is_drawn_in() {
+        let region = Rectangle::new(Point::new(0.0, 100.0), Size::new(400.0, 300.0));
+        let bubble = Size::new(100.0, 30.0);
+        // The visible part of a field whose top is scrolled above y = 100.
+        let visible = Rectangle::new(Point::new(50.0, 100.0), Size::new(200.0, 20.0));
+        let g = place(visible, bubble, region, &metrics());
+        assert_eq!(g.placement, Placement::Below);
+        assert!(g.bubble.y >= region.y, "{g:?}");
+        assert!(g.bubble.y + g.bubble.height <= region.y + region.height);
     }
 
     #[test]
@@ -770,7 +820,7 @@ mod tests {
     /// Lays `root` out in a `size` window, draws it once with the light theme
     /// on a white ground and returns the RGBA pixels at scale 1.
     fn render(
-        root: iced::Element<'_, (), iced::Theme, crate::Renderer>,
+        root: iced::Element<'_, (), crate::Theme, crate::Renderer>,
         size: Size,
     ) -> (Vec<u8>, usize) {
         use iced::advanced::clipboard;
@@ -801,7 +851,7 @@ mod tests {
         );
         ui.draw(
             &mut renderer,
-            &iced::Theme::Light,
+            &crate::Theme::LIGHT,
             &renderer::Style {
                 text_color: Color::BLACK,
             },
@@ -831,7 +881,7 @@ mod tests {
         use iced::widget::container;
 
         // A 200 × 40 anchor at (0, 100): the bubble goes above it.
-        let root: iced::Element<'_, (), iced::Theme, crate::Renderer> = container(error_bubble(
+        let root: iced::Element<'_, (), crate::Theme, crate::Renderer> = container(error_bubble(
             Space::new().width(200.0).height(40.0),
             Some("required"),
         ))
@@ -844,9 +894,9 @@ mod tests {
 
         let m = Metrics::DEFAULT;
         let fill = {
-            let [r, g, b, _] = <iced::Theme as Catalog>::style(
-                &iced::Theme::Light,
-                &<iced::Theme as Catalog>::default(),
+            let [r, g, b, _] = <crate::Theme as Catalog>::style(
+                &crate::Theme::LIGHT,
+                &<crate::Theme as Catalog>::default(),
             )
             .background
             .into_rgba8();
@@ -869,6 +919,30 @@ mod tests {
         assert!(close(in_gap, [255, 255, 255]), "gap: {in_gap:?}");
     }
 
+    /// A field below the visible area of a scrollable has no bubble: it used
+    /// to be placed against the window and drawn over whatever was there.
+    #[test]
+    fn a_field_scrolled_out_of_view_shows_no_bubble() {
+        use iced::widget::{Space, column, container, scrollable};
+
+        // A 100 px tall scroller at the top of a 300 × 500 window; the field
+        // sits 300 px down its content, so it is out of view.
+        let content = column![
+            Space::new().width(200.0).height(300.0),
+            error_bubble(Space::new().width(200.0).height(40.0), Some("required")),
+        ];
+        let root: iced::Element<'_, (), crate::Theme, crate::Renderer> =
+            container(scrollable(content).height(100.0)).into();
+        let (rgba, width) = render(root, Size::new(300.0, 500.0));
+
+        // Exact: nothing but the white ground is drawn below the scroller.
+        for y in 110..400 {
+            for x in (0..300).step_by(10) {
+                assert_eq!(pixel(&rgba, width, x, y), [255, 255, 255], "({x}, {y})");
+            }
+        }
+    }
+
     #[test]
     fn the_child_overlay_survives_a_shown_bubble() {
         use iced::widget::container;
@@ -881,7 +955,7 @@ mod tests {
         }
 
         // 100 px above the pick list: the bubble goes above, the menu below.
-        let root: iced::Element<'_, Message, iced::Theme, crate::Renderer> =
+        let root: iced::Element<'_, Message, crate::Theme, crate::Renderer> =
             container(error_bubble(
                 pick_list(["only option"], None::<&'static str>, Message::Picked),
                 Some("required"),
@@ -897,7 +971,7 @@ mod tests {
         ui.point_at(Point::new(10.0, 110.0));
         let _ = ui.simulate(iced_test::simulator::click());
         // Draw with the menu and the bubble both showing.
-        let _ = ui.snapshot(&iced::Theme::Light).expect("draws");
+        let _ = ui.snapshot(&crate::Theme::LIGHT).expect("draws");
 
         // The menu's single option spans roughly y ∈ [131, 162]; hovering it
         // then clicking selects it, only possible if the menu overlay exists.

@@ -1,6 +1,7 @@
 //! [`TransformList`]: a CSS `<transform-list>` and its interpolation (CSS
 //! Transforms 1 §9, Transforms 2 §13–14).
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use iced_core::{Radians, Size};
@@ -48,6 +49,14 @@ use crate::values::{Length, LengthPercentage};
 /// `matrix()` or `matrix3d()`. When any matrix to be decomposed has no
 /// inverse the whole animation is discrete, as §9 requires: the first list
 /// below `t = 0.5`, the second from there on.
+///
+/// One deliberate deviation: a 3D decomposition blends its rotations along
+/// the shorter arc ([`Quaternion::slerp`](super::Quaternion::slerp)),
+/// where §13.1.2's pseudo-code takes the arc as given, which for
+/// quaternions more than a right angle apart turns the long way round.
+/// Near a half turn the given arc flips with rounding, so the shorter one
+/// is the stable choice. A pair of named rotations (`rotateX(170deg)` to
+/// `rotateX(-170deg)`) blends by angle and is not affected.
 ///
 /// [`with_functions`]: Self::with_functions
 /// [`to_matrix`]: Self::to_matrix
@@ -250,11 +259,6 @@ impl TransformList {
         self.functions.iter().all(TransformFunction::is_2d)
     }
 
-    /// Whether any function's matrix depends on the box's size.
-    fn depends_on_size(functions: &[TransformFunction]) -> bool {
-        functions.iter().any(TransformFunction::depends_on_size)
-    }
-
     /// The whole list as one matrix, its percentages resolved against a box
     /// of `reference` size: the product of its functions, the first
     /// outermost. The identity for `none`.
@@ -306,15 +310,10 @@ impl TransformList {
         }
 
         let length = self.len().max(to.len());
-        let pad = |items: &[TransformFunction], other: &[TransformFunction], i: usize| {
-            items.get(i).cloned().unwrap_or_else(|| other[i].identity())
-        };
-        let from: Vec<_> = (0..length)
-            .map(|i| pad(&self.functions, &to.functions, i))
-            .collect();
-        let goal: Vec<_> = (0..length)
-            .map(|i| pad(&to.functions, &self.functions, i))
-            .collect();
+        // The shorter list padded with the other's identities, borrowed
+        // where it has a function: this runs every frame of an animation.
+        let from = |i: usize| padded(&self.functions, &to.functions, i);
+        let goal = |i: usize| padded(&to.functions, &self.functions, i);
 
         // A matrix with no inverse cannot be decomposed, and CSS then
         // animates the whole property discretely (Transforms 1 §9).
@@ -322,8 +321,8 @@ impl TransformList {
 
         let mut result = Vec::with_capacity(length);
         for index in 0..length {
-            let (a, b) = (&from[index], &goal[index]);
-            match a.pair(b, t) {
+            let (a, b) = (from(index), goal(index));
+            match a.pair(&b, t) {
                 Pairing::Function(function) => result.push(function),
                 Pairing::Matrices => {
                     // Matrices, perspective and rotations take no
@@ -335,15 +334,20 @@ impl TransformList {
                     result.push(blend);
                 }
                 Pairing::Mismatch => {
-                    let (rest_a, rest_b) = (&from[index..], &goal[index..]);
-                    let needs_box = Self::depends_on_size(rest_a) || Self::depends_on_size(rest_b);
+                    let rest = || (index..length).flat_map(|i| [from(i), goal(i)]);
+                    let needs_box = rest().any(|f| f.depends_on_size());
                     let reference = match reference {
                         Some(reference) => reference,
                         None if needs_box => return None,
                         None => Size::ZERO,
                     };
-                    let blend =
-                        blend_matrices(product(rest_a, reference), product(rest_b, reference), t);
+                    let product = |of_from: bool| {
+                        (index..length).fold(Matrix3d::IDENTITY, |product, i| {
+                            let function = if of_from { from(i) } else { goal(i) };
+                            product * function.to_matrix(reference)
+                        })
+                    };
+                    let blend = blend_matrices(product(true), product(false), t);
                     let Some(blend) = blend else {
                         return discrete();
                     };
@@ -357,6 +361,27 @@ impl TransformList {
             functions: result.into(),
         })
     }
+}
+
+impl crate::Interpolate for TransformList {
+    /// [`interpolate_at`](Self::interpolate_at) against `cx.reference`; with
+    /// no reference box, a remainder that has to blend as one matrix resolves
+    /// its percentages against a box of no size (as zero).
+    fn interpolate(&self, to: &Self, t: f32, cx: &crate::InterpolateContext) -> Self {
+        self.interpolate_at(to, t, cx.reference.unwrap_or(Size::ZERO))
+    }
+}
+
+/// Function `i` of `items`, or the identity of `other`'s when `items` is
+/// the shorter list.
+fn padded<'a>(
+    items: &'a [TransformFunction],
+    other: &[TransformFunction],
+    i: usize,
+) -> Cow<'a, TransformFunction> {
+    items
+        .get(i)
+        .map_or_else(|| Cow::Owned(other[i].identity()), Cow::Borrowed)
 }
 
 /// The product of `functions`, the first outermost.
@@ -418,7 +443,29 @@ mod tests {
         height: 100.0,
     };
 
-    /// Round-6 class audit: functions blended number by number, with ends
+    /// CSS falls back to a discrete blend only for a matrix with no inverse:
+    /// a tiny but invertible scale grows smoothly through the blend.
+    #[test]
+    fn a_tiny_invertible_scale_blends_smoothly() {
+        let from = TransformList::new()
+            .scale(0.00005, 0.00005)
+            .rotate(Degrees(10.0));
+        let to = TransformList::new().rotate(Degrees(30.0)).scale(1.0, 1.0);
+        let scale_at = |t: f32| {
+            let m = from.interpolate_at(&to, t, BOX).to_matrix(BOX);
+            f64::from(m.get(0, 0)).hypot(f64::from(m.get(0, 1)))
+        };
+        // Exact CPU arithmetic is not the point: the scale must rise
+        // monotonically, not jump at the halfway point.
+        let samples: Vec<f64> = (0..=10).map(|i| scale_at(i as f32 / 10.0)).collect();
+        assert!(
+            samples.windows(2).all(|w| w[1] > w[0]),
+            "not a smooth blend: {samples:?}"
+        );
+        assert!(samples[4] < 0.9 && samples[6] > 0.1, "{samples:?}");
+    }
+
+    /// Functions blended number by number, with ends
     /// so far apart that their difference is past `f32`, blend in `f64`
     /// and saturate at `±f32::MAX` (an overshoot too); a blend through
     /// matrices whose result is past `f32` is discrete, as one with no
@@ -485,7 +532,12 @@ mod tests {
             crate::transform::TransformOrigin::new(Offset::with_px(0.0), Offset::with_px(0.0)).z(z)
         };
         for t in [0.25, 0.5, 1.5] {
-            let blend = crate::transform::Interpolate::interpolate(&origin(-m), &origin(m), t);
+            let blend = crate::Interpolate::interpolate(
+                &origin(-m),
+                &origin(m),
+                t,
+                &crate::InterpolateContext::DEFAULT,
+            );
             assert!(blend.z.is_finite(), "origin at {t}: {blend:?}");
         }
     }
@@ -810,7 +862,7 @@ mod tests {
         );
     }
 
-    /// Round 3 Issue #16: `matrix()` and `matrix3d()` do not share a primitive
+    /// `matrix()` and `matrix3d()` do not share a primitive
     /// type (CSS Transforms 1 §10 / 2 §14), so `matrix(I) rotate(0deg)` ->
     /// `matrix3d(I) rotate(360deg)` must fall back to matrix interpolation for
     /// the whole remainder and stay upright (identity) at `t = 0.5`, NOT flip

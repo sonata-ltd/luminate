@@ -59,69 +59,6 @@ impl TinySkiaTexture {
     }
 }
 
-fn soft_entries_trace_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LUMINATE_TRACE_SOFT_ENTRIES").is_some())
-}
-
-fn overflow_taps_trace_enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LUMINATE_TRACE_OVERFLOW_TAPS").is_some())
-}
-
-// Opt-in receipt for the unchanged overflow-cut native-tap oracle.
-#[allow(clippy::too_many_arguments)]
-fn trace_overflow_reduction(
-    source: Id,
-    target: Id,
-    levels: u32,
-    offset: (i32, i32),
-    target_size: Size<u32>,
-    scale: f32,
-    pixmap: &tiny_skia::Pixmap,
-    reduced: (&[u8], Size<u32>),
-) {
-    eprintln!(
-        "overflow-reduce source={source:?} target={target:?} levels={levels} source_size={:?} reduced_size={:?} offset={offset:?} target_size={target_size:?} scale={scale:?}",
-        (pixmap.width(), pixmap.height()),
-        reduced.1
-    );
-    let Some(side) = 1_u32.checked_shl(levels).filter(|side| *side <= 16) else {
-        return;
-    };
-    for y in 39..=41_u32 {
-        for x in 0..=1_u32 {
-            if x >= reduced.1.width || y >= reduced.1.height {
-                continue;
-            }
-            let at = (y as usize * reduced.1.width as usize + x as usize) * 4;
-            let mut alpha_rows = Vec::new();
-            let mut colour_zero = true;
-            for dy in 0..side {
-                let mut row = Vec::new();
-                for dx in 0..side {
-                    let (sx, sy) = (x * side + dx, y * side + dy);
-                    if sx < pixmap.width() && sy < pixmap.height() {
-                        let i = (sy as usize * pixmap.width() as usize + sx as usize) * 4;
-                        let tap = &pixmap.data()[i..i + 4];
-                        colour_zero &= tap[..3] == [0; 3];
-                        row.push(tap[3]);
-                    } else {
-                        row.push(0);
-                    }
-                }
-                alpha_rows.push(row);
-            }
-            eprintln!(
-                "overflow-reduce-tap source={source:?} target={target:?} output=({x},{y}) raw_bgra={:?} source_origin=({},{}) source_colour_zero={colour_zero} source_alpha_rows={alpha_rows:?}",
-                &reduced.0[at..at + 4],
-                x * side,
-                y * side
-            );
-        }
-    }
-}
-
 impl Texture for TinySkiaTexture {
     fn liveness(&self) -> &Weak<Inner> {
         &self.liveness
@@ -184,6 +121,9 @@ struct ResampleKey {
     origin: (i32, i32),
     size: Size<u32>,
     numbers: [f32; 38],
+    /// The vertical corner radii of `corners` and of the pane, beside the
+    /// horizontal ones in `numbers`.
+    radii_y: [[f32; 4]; 2],
     clip: crate::clip::Planes,
     owned: Option<[f32; 4]>,
     edges: Rectangle,
@@ -199,14 +139,17 @@ impl ResampleKey {
         let bounds = resample.edges;
         let (shape, radii) = resample
             .corners
-            .map_or((Rectangle::default(), [0.0; 4]), |corners| {
+            .map_or((Rectangle::default(), [[0.0; 2]; 4]), |corners| {
                 (corners.shape, corners.radii)
             });
         let (to_pane, pane, pane_radii) = resample
             .pane
-            .map_or(([0.0; 9], Rectangle::default(), [0.0; 4]), |pane| {
+            .map_or(([0.0; 9], Rectangle::default(), [[0.0; 2]; 4]), |pane| {
                 (pane.to_shape.to_array(), pane.shape, pane.radii)
             });
+        let radii_y = [radii.map(|[_, y]| y), pane_radii.map(|[_, y]| y)];
+        let radii = radii.map(|[x, _]| x);
+        let pane_radii = pane_radii.map(|[x, _]| x);
         Self {
             epoch,
             kernel: resample.kernel,
@@ -252,6 +195,7 @@ impl ResampleKey {
                 pane_radii[2],
                 pane_radii[3],
             ],
+            radii_y,
             clip: resample.clip.clone(),
             owned: resample.owned,
             edges: resample.edges,
@@ -589,7 +533,8 @@ impl TinySkiaCacheStore {
         let _ = gate; // decided before: see `hash_area`
         let size = clamp_size(size);
         if !fits_cpu(size) {
-            log::warn!(
+            crate::diagnostics::log_once!(
+                warn,
                 "skipping software reduce: target size {}x{} exceeds software texture limit",
                 size.width,
                 size.height,
@@ -615,18 +560,6 @@ impl TinySkiaCacheStore {
                 return false;
             };
             let reduced = crate::reduce::halve(pixmap.data(), texture.size, levels);
-            if overflow_taps_trace_enabled() {
-                trace_overflow_reduction(
-                    source.id(),
-                    target.id(),
-                    levels,
-                    offset,
-                    size,
-                    scale_factor,
-                    pixmap,
-                    (&reduced.0, reduced.1),
-                );
-            }
             Some(reduced)
         };
         let entry = entries
@@ -638,7 +571,8 @@ impl TinySkiaCacheStore {
             if texture.size == size && texture.scratch.is_some());
         if fresh {
             let Some(pixmap) = tiny_skia::Pixmap::new(size.width, size.height) else {
-                log::warn!(
+                crate::diagnostics::log_once!(
+                    warn,
                     "skipping software reduce: failed to allocate {}x{} buffer",
                     size.width,
                     size.height,
@@ -680,18 +614,6 @@ impl TinySkiaCacheStore {
             if let Some(Entry::Recorded(src_tex)) = entries.get(&source.id())
                 && let Some((src_pixmap, _)) = &src_tex.scratch
             {
-                if overflow_taps_trace_enabled() {
-                    trace_overflow_reduction(
-                        source.id(),
-                        target.id(),
-                        0,
-                        offset,
-                        size,
-                        scale_factor,
-                        src_pixmap,
-                        (src_pixmap.data(), src_tex.size),
-                    );
-                }
                 Self::copy_clipped_rows(
                     src_pixmap.data(),
                     src_tex.size,
@@ -992,7 +914,8 @@ impl TinySkiaCacheStore {
                 texture.scale_factor,
             )
         };
-        let target = TextureCache::new();
+        // A private copy: no surface's evidence holds it (`quietly`).
+        let target = crate::node::quietly(TextureCache::new);
         let mut pixmap = tiny_skia::Pixmap::new(size.width, size.height)?;
         pixmap.data_mut().copy_from_slice(&bytes);
         let mut entries = self.entries.lock();
@@ -1010,20 +933,11 @@ impl TinySkiaCacheStore {
             }),
         );
         drop(entries);
-        target.note_record();
+        crate::node::quietly(|| target.note_record());
         self.frozen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((target.id(), target.liveness()));
-        if soft_entries_trace_enabled() {
-            eprintln!(
-                "soft-entries freeze store={:p} frame={} source={:?} target={:?} size={size:?} scale={scale_factor:?} reason=deferred-semantic-source",
-                std::ptr::from_ref(&self.entries),
-                self.frame(),
-                source.id(),
-                target.id(),
-            );
-        }
         Some(target)
     }
 
@@ -1256,8 +1170,8 @@ impl TinySkiaCacheStore {
 
     /// See [`TextureRenderer::note_window`](super::TextureRenderer::note_window).
     pub(crate) fn note_window(&self, cache: &TextureCache, window: Option<[f32; 4]>) {
+        // Dead entries go at the frame boundary (`begin_frame`).
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-        windows.retain(|_, (liveness, _)| liveness.strong_count() > 0);
         match window {
             Some(window) => {
                 let _ = windows.insert(cache.id(), (cache.liveness(), window));
@@ -1300,7 +1214,7 @@ impl TinySkiaCacheStore {
         self.entries.frame.load(Ordering::Relaxed)
     }
 
-    /// The store's source snapshots (D22).
+    /// The store's source snapshots.
     pub(crate) fn snapshots(&self) -> &crate::SnapshotStore {
         &self.entries.snapshots
     }
@@ -1380,63 +1294,7 @@ impl TinySkiaCacheStore {
     /// Textures the store is holding. Diagnostics only.
     #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn texture_count(&self) -> usize {
-        self.trace_entries("texture-count");
         self.entries.lock().len()
-    }
-
-    /// Opt-in allocation ownership receipt; never upgrades or retires an owner.
-    pub(crate) fn trace_entries(&self, stage: &str) {
-        if !soft_entries_trace_enabled() {
-            return;
-        }
-        let entries = self.entries.lock();
-        let mut live = 0_usize;
-        let mut dead = 0_usize;
-        let mut in_flight = 0_usize;
-        let mut live_pixmap_bytes = 0_usize;
-        let mut dead_pixmap_bytes = 0_usize;
-        let mut rows = Vec::with_capacity(entries.len());
-        for (id, entry) in entries.iter() {
-            match entry {
-                Entry::Recorded(texture) => {
-                    let owners = texture.liveness.strong_count();
-                    let bytes = texture
-                        .scratch
-                        .as_ref()
-                        .map_or(0, |(pixmap, _)| pixmap.data().len());
-                    if owners == 0 {
-                        dead += 1;
-                        dead_pixmap_bytes += bytes;
-                    } else {
-                        live += 1;
-                        live_pixmap_bytes += bytes;
-                    }
-                    in_flight += usize::from(texture.scratch.is_none());
-                    rows.push(format!(
-                        "id={id:?} owners={owners} size={:?} scale={:?} epoch={} scratch={} pixmap_bytes={bytes}",
-                        texture.size,
-                        texture.scale_factor,
-                        texture.epoch,
-                        texture.scratch.is_some()
-                    ));
-                }
-                Entry::Uncacheable { liveness } => rows.push(format!(
-                    "id={id:?} uncacheable owners={}",
-                    liveness.strong_count()
-                )),
-            }
-        }
-        drop(entries);
-        rows.sort_unstable();
-        eprintln!(
-            "soft-entries inventory store={:p} frame={} stage={stage} entries={} recorded_live={live} recorded_dead={dead} scratch_absent={in_flight} live_pixmap_bytes={live_pixmap_bytes} dead_pixmap_bytes={dead_pixmap_bytes}",
-            std::ptr::from_ref(&self.entries),
-            self.frame(),
-            rows.len()
-        );
-        for row in rows {
-            eprintln!("soft-entries entry stage={stage} {row}");
-        }
     }
 }
 
@@ -1669,7 +1527,12 @@ mod store_tests {
             .source(cache.id())
             .expect("recorded")
             .placement
-            .bounds_of(UNIT)
+            .map_bounds(UNIT)
+            // No placement (nothing in front of the eye): a NaN rectangle.
+            .unwrap_or(Rectangle::new(
+                iced_core::Point::new(f32::NAN, f32::NAN),
+                Size::new(f32::NAN, f32::NAN),
+            ))
     }
 
     #[test]
@@ -1796,6 +1659,25 @@ mod store_tests {
         });
         assert_eq!(outer, Record::Fresh);
         assert_eq!(store.pool.len(), 2, "one more renderer per nesting level");
+    }
+
+    /// A deep nesting met once keeps at most `POOL_CAP` renderers pooled,
+    /// not one per level (each holds a whole renderer).
+    #[test]
+    fn the_renderer_pool_is_capped() {
+        fn nest(store: &TinySkiaCacheStore, caches: &[TextureCache]) {
+            if let Some((first, rest)) = caches.split_first() {
+                let _ = store.record(first, SIZE, 1.0, |renderer, viewport| {
+                    nest(store, rest);
+                    empty(renderer, viewport)
+                });
+            }
+        }
+        let store = store();
+        let caches: Vec<TextureCache> = (0..8).map(|_| TextureCache::new()).collect();
+        nest(&store, &caches);
+        // Exact: eight levels deep, the pool keeps its cap.
+        assert_eq!(store.pool.len(), 4);
     }
 
     #[test]
@@ -1980,7 +1862,7 @@ mod store_tests {
         cache
     }
 
-    /// D12 on the CPU: two textures compare equal exactly when every byte of
+    /// The exact comparison on the CPU: two textures compare equal exactly when every byte of
     /// their pixmaps, their sizes and scales agree; one translucent texel's
     /// alpha alone (a difference an opaque composite can hide) is a change.
     #[test]
@@ -2123,7 +2005,7 @@ mod store_tests {
         let css =
             iced_animate::filter::FilterList::new([iced_animate::filter::Filter::Opacity(0.5)]);
         let job = crate::effect::FilterJob::new(
-            Arc::new(css.plan(1.0)),
+            crate::effect::plan(&css, 1.0),
             (0, 0),
             Size::new(8, 8),
             1.0,

@@ -92,7 +92,7 @@ pub(crate) enum Error {
 }
 
 /// Evaluates `B(X, S)` over `region` by compositing all non-excluded elements
-/// strictly behind `marker` onto `destination` using `context::composite_over_rgba`.
+/// strictly behind `marker` onto `destination` using `context::composite_over`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn backdrop(
     region: Tile,
@@ -160,7 +160,7 @@ pub(crate) fn backdrop(
     {
         let missing = std::cell::Cell::new(None);
         let no_groups = vec![None; active_planes.len()];
-        crate::context::composite_over_rgba(
+        crate::context::composite_over(
             &prepared,
             &active_planes,
             &no_groups,
@@ -184,8 +184,6 @@ pub(crate) fn backdrop(
             &mut rgba,
             Size::new(width, height),
             (region.x0, region.y0),
-            None,
-            None,
         );
         if let Some((glass, px, py)) = missing.get() {
             return Err(Error::MissingNested { glass, px, py });
@@ -247,7 +245,7 @@ pub(crate) fn filter_region_at_mirror(
     output: Tile,
     mirror: Option<Tile>,
 ) -> Result<Picture, Error> {
-    use iced_animate::filter::chain::TexelRect;
+    use crate::effect::TexelRect;
 
     let resolved = crate::effect::FrostPlan::resolve(frost, scale).ok_or(Error::InvalidFilter)?;
     let width = u32::try_from(picture.region.x1 - picture.region.x0).map_err(|_| {
@@ -296,7 +294,7 @@ pub(crate) fn filter_inputs(
     frost: &crate::Frost,
     scale: f32,
     pane: Tile,
-    mirror: bool,
+    mirror: Option<Tile>,
     shift: (i64, i64),
 ) -> Result<Picture, Error> {
     if let [picture] = backdrops {
@@ -308,16 +306,9 @@ pub(crate) fn filter_inputs(
                 .checked_add(shift.1)
                 .ok_or(Error::InvalidFilter)?,
         );
-        return filter_region_at_mirror(
-            picture,
-            frost,
-            scale,
-            anchor,
-            pane,
-            mirror.then_some(pane),
-        );
+        return filter_region_at_mirror(picture, frost, scale, anchor, pane, mirror);
     }
-    debug_assert!(!mirror);
+    debug_assert!(mirror.is_none());
     let source = backdrops
         .iter()
         .map(|part| part.region)
@@ -376,7 +367,6 @@ pub(crate) fn filter_job(
 mod tests {
     use iced_animate::filter::FilterList;
     use iced_animate::transform::Matrix3d;
-    use iced_core::border;
 
     use super::*;
 
@@ -431,7 +421,7 @@ mod tests {
             &Picture::new(region, rgba).unwrap(),
             &crate::Frost {
                 radius: 1.0,
-                corners: border::Radius::default(),
+                corners: iced_animate::Corners::ZERO,
                 filter: FilterList::none(),
             },
             1.0,

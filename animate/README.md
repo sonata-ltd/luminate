@@ -256,11 +256,10 @@ use iced_core::{Color, Size};
 let line = Gradient::linear(Side::Right)
     .stop(Color::BLACK)
     .stop(Color::WHITE)
-    .resolve_for(Size::new(100.0, 10.0), Encoding::Srgb)
+    .resolve(Size::new(100.0, 10.0))
     .unwrap();
-// Half way along, mid grey in sRGB storage encoding (default `resolve` stores
-// linear light for `wgpu`).
-let grey = line.sample(50.0);
+// Half way along, mid grey in sRGB storage encoding.
+let grey = line.sample(50.0, Encoding::Srgb);
 assert!((grey[0] - 0.5).abs() < 1e-6);
 ```
 

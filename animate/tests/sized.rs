@@ -1,4 +1,4 @@
-//! `Sized` shrinks the box around its content without moving the content,
+//! `Sizer` shrinks the box around its content without moving the content,
 //! never resolves a negative padding and clips what sticks out below.
 
 use iced::advanced::renderer::Headless;

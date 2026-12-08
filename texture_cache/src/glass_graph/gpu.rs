@@ -7,15 +7,15 @@
 
 use std::sync::Arc;
 
-use iced_animate::filter::chain::TexelRect;
+use crate::effect::TexelRect;
 use iced_animate::transform::{Affine, Matrix3d};
 use iced_core::{Point, Rectangle, Size, Vector};
 use iced_wgpu::wgpu;
 
 use super::{
     CachedPictureBytes, GlassBackdrop, GroupRole, Plan, ReaderFailure, ResolveError, Run, RunCache,
-    RunOp, RunScene, Tile, named_source_plane, prepare_run_scene_attributed, reach,
-    reader_piece_regions, reader_region,
+    RunOp, RunScene, Tile, prepare_run_scene_attributed, reader_mirror_box, reader_piece_regions,
+    reader_region,
 };
 use crate::context_gpu::{FrozenSources, RetainedOptions, RootPrefix};
 use crate::record::WgpuCacheStore;
@@ -23,26 +23,15 @@ use crate::record::WgpuCacheStore;
 #[path = "named_cache.rs"]
 pub(crate) mod named_cache;
 
-fn trace_feedback_source() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LUMINATE_TRACE_FEEDBACK_SOURCE").is_some())
-}
-
-fn trace_multipart_gpu_filter() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("LUMINATE_TRACE_MULTIPART_GPU_FILTER").is_some())
-}
-
 #[track_caller]
 fn invalid_picture(region: Tile, bytes: usize) -> ResolveError {
-    if trace_feedback_source() {
-        let caller = std::panic::Location::caller();
-        eprintln!(
-            "feedback graph InvalidPicture at {}:{} region={region:?} bytes={bytes}",
-            caller.file(),
-            caller.line(),
-        );
-    }
+    let caller = std::panic::Location::caller();
+    log::trace!(
+        target: "iced_texture_cache::glass",
+        "InvalidPicture at {}:{} region={region:?} bytes={bytes}",
+        caller.file(),
+        caller.line(),
+    );
     ResolveError::InvalidPicture { region, bytes }
 }
 
@@ -92,13 +81,14 @@ impl StoredPicture {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| invalid_picture(region, 0))?;
         let sampling = crate::snapshot::Sampling::filtered(logical, windows.clone());
-        if sampling.is_none() && trace_feedback_source() {
+        if sampling.is_none() {
             let windows: Vec<_> = windows
                 .iter()
                 .map(|(_, origin, size)| (*origin, *size))
                 .collect();
-            eprintln!(
-                "feedback stored sampling rejected region={region:?} logical={logical:?} windows={windows:?}"
+            log::trace!(
+                target: "iced_texture_cache::glass",
+                "stored sampling rejected region={region:?} logical={logical:?} windows={windows:?}"
             );
         }
         let sampling = sampling.ok_or_else(|| invalid_picture(region, 0))?;
@@ -267,10 +257,11 @@ fn stored_part(
     let cache = crate::TextureCache::new();
     let logical = size(storage)?;
     if !store.store_glass_view(&cache, view.clone(), logical) {
-        if trace_feedback_source() {
+        {
             let texture = view.render().texture();
-            eprintln!(
-                "feedback stored view rejected storage={storage:?} logical={logical:?} \
+            log::trace!(
+                target: "iced_texture_cache::glass",
+                "stored view rejected storage={storage:?} logical={logical:?} \
                  zero={} fit={} actual={:?} format={:?} cache_format={:?}",
                 logical.width == 0 || logical.height == 0,
                 store.fits(logical),
@@ -308,6 +299,32 @@ pub(crate) enum RetainedMap {
     RoleG,
 }
 
+/// The parts of a picture as the multipart sampler reads them: each part's
+/// view, storage and ownership, with every owned edge that lies on the
+/// picture's outer edge pushed out without bound. Ownership splits the
+/// picture between its parts; it must not cut the picture itself. A sample
+/// past the region then clamps to the edge texels of the part along that
+/// edge, as a single whole part (read without ownership) clamps, so how a
+/// picture is split never changes what is read past its edge.
+fn sampling_parts(
+    parts: &[StoredPart],
+    region: Tile,
+) -> Vec<(crate::stored_view::ReadView, Tile, Tile)> {
+    let open = |edge: i32, outer: i32, unbounded: i32| if edge == outer { unbounded } else { edge };
+    parts
+        .iter()
+        .map(|part| {
+            let owned = Tile::new(
+                open(part.owned.x0, region.x0, i32::MIN),
+                open(part.owned.y0, region.y0, i32::MIN),
+                open(part.owned.x1, region.x1, i32::MAX),
+                open(part.owned.y1, region.y1, i32::MAX),
+            );
+            (part.view.read(), part.storage, owned)
+        })
+        .collect()
+}
+
 pub(crate) fn multipart_role(
     stored: &StoredPicture,
     role: &crate::ContextPlane,
@@ -318,11 +335,7 @@ pub(crate) fn multipart_role(
     if stored.parts.len() > 1 {
         crate::diagnostics::add(|local| &local.multipart_gpu_filter_inputs, 1);
     }
-    let parts = stored
-        .parts
-        .iter()
-        .map(|part| (part.view.read(), part.storage, part.owned))
-        .collect();
+    let parts = sampling_parts(&stored.parts, stored.region);
     let semantic = size(stored.region)?;
     let semantic_read = match (placement, role.warp) {
         (RetainedMap::RoleG, None) => Some(
@@ -412,18 +425,12 @@ impl CachedPictureBytes for Picture {
     }
 }
 
-fn region(node: &super::PlanNode) -> Result<Tile, ResolveError> {
-    node.tiles
+fn region(scene: &RunScene, node: &super::PlanNode) -> Result<Tile, ResolveError> {
+    scene.glasses[node.glass]
+        .inputs
         .iter()
-        .map(|(tile, _)| *tile)
-        .reduce(|a, b| {
-            Tile::new(
-                a.x0.min(b.x0),
-                a.y0.min(b.y0),
-                a.x1.max(b.x1),
-                a.y1.max(b.y1),
-            )
-        })
+        .copied()
+        .reduce(Tile::union)
         .ok_or_else(|| invalid_picture(Tile::new(0, 0, 0, 0), 0))
 }
 
@@ -900,15 +907,7 @@ fn initialise_from_prefix(
     region: Tile,
     output: &wgpu::TextureView,
 ) -> Result<(), ResolveError> {
-    use crate::context_gpu::RootStorage;
-    let view = match &prefix.view {
-        RootStorage::Whole(view) => view,
-        RootStorage::Tiled(parts) => {
-            clear_target_view(store.gpu(), output);
-            parts.initialise_backdrop(store.gpu(), prefix.grid, region, output);
-            return Ok(());
-        }
-    };
+    let view = &prefix.view;
     let plane = device_cover(run.root.clone(), region, to_device)?;
     let shaded = vec![crate::context_gpu::lattice_read_sample(
         &view.read(),
@@ -926,15 +925,103 @@ fn initialise_from_prefix(
             ops: &ops,
             groups: &groups,
             shaded: &shaded,
-            first_scope: false,
             clear_target: true,
-            underlay: None,
+            clear: [0.0; 4],
             region,
             grid: [region.x0, region.y0],
         },
         output,
     );
     Ok(())
+}
+
+/// The cut of a named source's cover: the source's own quad `content`
+/// through `map`. A source seen through perspective that crosses the eye's
+/// plane is cut there twice over: once by the quad's near clip and once by
+/// the read's own near cut (`read_cut`, the visible-area edge the shader
+/// takes as coverage). Both are the same edge, so the polygon's near edge is
+/// pushed out along the quad's sides past everything the cover can draw
+/// (`reach`, in the polygon's space): the read alone applies the visibility,
+/// once. Without a near clip, or without a read cut, the quad is the cut.
+fn source_cover_clip(
+    map: iced_animate::transform::Homography,
+    content: Rectangle,
+    reach: Option<Rectangle>,
+    read_cut: bool,
+) -> Option<crate::clip::ClipPolygon> {
+    let quad = || crate::clip::ClipPolygon::mapped_rect(map, content);
+    let Some(reach) = reach.filter(|_| read_cut) else {
+        return quad();
+    };
+    let rows = map.to_array().map(f64::from);
+    let corners = [
+        (content.x, content.y),
+        (content.x + content.width, content.y),
+        (content.x + content.width, content.y + content.height),
+        (content.x, content.y + content.height),
+    ]
+    .map(|(x, y)| {
+        let (x, y) = (f64::from(x), f64::from(y));
+        [
+            rows[0] * x + rows[1] * y + rows[2],
+            rows[3] * x + rows[4] * y + rows[5],
+            rows[6] * x + rows[7] * y + rows[8],
+        ]
+    });
+    let clipped = iced_animate::transform::clip_near_edges(&corners);
+    let count = clipped.len();
+    let Some(cut) = clipped.iter().position(|(_, edge)| edge.is_none()) else {
+        return quad();
+    };
+    if count < 3 {
+        return quad();
+    }
+    let mut points: Vec<(f64, f64)> = clipped
+        .iter()
+        .map(|([x, y, w], _)| (x / w, y / w))
+        .collect();
+    // The cut runs from `start` to `end`; `before` precedes `start` and
+    // `after` follows `end` along the quad's sides.
+    let (start, end) = (cut, (cut + 1) % count);
+    let (before, after) = ((cut + count - 1) % count, (cut + 2) % count);
+    let centre = (
+        f64::from(reach.x) + f64::from(reach.width) * 0.5,
+        f64::from(reach.y) + f64::from(reach.height) * 0.5,
+    );
+    let distance = |(x, y): (f64, f64)| (x - centre.0).hypot(y - centre.1);
+    let far = 4.0
+        * (f64::from(reach.width).hypot(f64::from(reach.height))
+            + distance(points[start]).max(distance(points[end]))
+            + 1.0);
+    let push = |from: (f64, f64), to: (f64, f64)| {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length = dx.hypot(dy);
+        (length > 0.0 && length.is_finite())
+            .then(|| (to.0 + dx / length * far, to.1 + dy / length * far))
+    };
+    let (Some(pushed_a), Some(pushed_b)) = (
+        push(points[before], points[start]),
+        push(points[after], points[end]),
+    ) else {
+        return quad();
+    };
+    points[start] = pushed_a;
+    points[end] = pushed_b;
+    // The quad's sides diverge towards the eye's plane; should they not
+    // (the pushed polygon is not convex), keep the quad.
+    let turn = |i: usize| {
+        let (from, at, to) = (points[i], points[(i + 1) % count], points[(i + 2) % count]);
+        (at.0 - from.0) * (to.1 - at.1) - (at.1 - from.1) * (to.0 - at.0)
+    };
+    let first = turn(0).signum();
+    if (0..count).any(|i| turn(i).signum() != first) {
+        return quad();
+    }
+    let points: Vec<Point> = points
+        .into_iter()
+        .map(|(x, y)| Point::new(x as f32, y as f32))
+        .collect();
+    crate::clip::ClipPolygon::new(&points)
 }
 
 #[allow(
@@ -1015,15 +1102,17 @@ fn named_backdrop(
         {
             return Err(invalid_picture(region, 0));
         }
+        // A minified read samples the source's pooled mip window (resolved
+        // when the run was drawn), as the software path and ordinary planes do.
+        let source = super::named_sampling_plane(part)?;
         let (view, source_size) = frozen
             .views
-            .get(&part.cache.id())
+            .get(&source.cache.id())
             .cloned()
             .ok_or_else(|| invalid_picture(region, 0))?;
-        if source_size != part.size {
+        if source_size != part.mip.as_ref().map_or(part.size, |mip| mip.size) {
             return Err(invalid_picture(region, 0));
         }
-        let source = named_source_plane(part)?;
         let exact_f32 = |value: i32| {
             let converted = value as f32;
             ((converted as i32) == value).then_some(converted)
@@ -1045,10 +1134,18 @@ fn named_backdrop(
             Matrix3d::from(from_device * to_region),
         );
         cover.support = Some(crate::glass_graph::FLAT_SUPPORT);
-        if part.source_clip.is_some() {
-            cover.clip =
-                crate::clip::ClipPolygon::mapped_rect(source.transform.flatten(), source.content);
-        }
+        // The cover spans the grown region, and a sample read through it
+        // clamps to the source's edge texels; past the source's own quad
+        // (its clip, or its whole grid turned with it) B is transparent, so
+        // the cover is cut there as the software path draws the source.
+        let read_cut = crate::context_gpu::canonical_role_params(&source, to_device, source_size)
+            .is_some_and(|params| params.w[3] > 0.0);
+        cover.clip = source_cover_clip(
+            source.transform.flatten(),
+            source.content,
+            from_device.map_bounds(Rectangle::new(Point::new(x, y), Size::new(width, height))),
+            read_cut,
+        );
         geometry.push(cover);
         sources.push(source);
         views.push(Some((view.read(), source_size)));
@@ -1067,9 +1164,8 @@ fn named_backdrop(
                 ops: &ops,
                 groups: &groups,
                 shaded: &samples,
-                first_scope: false,
                 clear_target: true,
-                underlay: None,
+                clear: [0.0; 4],
                 region: tile,
                 grid: [tile.x0, tile.y0],
             },
@@ -1088,7 +1184,7 @@ fn prepared_backdrop(
     store: &WgpuCacheStore,
     published: &crate::glass_graph::PublishedGlass,
     reader: &crate::ContextPlane,
-    node: &super::PlanNode,
+    destination: Tile,
     to_device: Affine,
     frozen: &FrozenSources,
 ) -> Result<Picture, ResolveError> {
@@ -1146,12 +1242,8 @@ fn prepared_backdrop(
                 .inverse()
                 .ok_or_else(|| invalid_picture(region, 0))?,
         );
-        let destination = super::gpu::region(node)?;
         let cover = device_cover(reader.cache.clone(), destination, to_device)?;
-        let inputs = parts
-            .iter()
-            .map(|part| (part.view.read(), part.storage, part.owned))
-            .collect();
+        let inputs = sampling_parts(&parts, region);
         let (family, samples) = crate::context_gpu::multipart_lattice_read_samples(
             inputs,
             region,
@@ -1182,9 +1274,8 @@ fn prepared_backdrop(
                     ops: &ops,
                     groups: &groups,
                     shaded: &samples,
-                    first_scope: false,
                     clear_target: true,
-                    underlay: None,
+                    clear: [0.0; 4],
                     region: tile,
                     grid: [tile.x0, tile.y0],
                 },
@@ -1199,11 +1290,7 @@ fn prepared_backdrop(
     })
 }
 
-fn transparent_backdrop(
-    store: &WgpuCacheStore,
-    node: &super::PlanNode,
-) -> Result<Picture, ResolveError> {
-    let region = region(node)?;
+fn transparent_backdrop(store: &WgpuCacheStore, region: Tile) -> Result<Picture, ResolveError> {
     Ok(Picture {
         stored: render_stored_picture(store, region, |_, output| {
             clear_target_view(store.gpu(), output);
@@ -1420,10 +1507,7 @@ fn root_backdrop(
     active_groups.push(None);
     active_samples.push(None);
     let stored = render_stored_picture(store, region, |tile, output| {
-        let seeded = prefix.authored_scope.is_none() || prefix.history.is_some();
-        if seeded {
-            initialise_from_prefix(store, run, to_device, prefix, tile, output)?;
-        }
+        initialise_from_prefix(store, run, to_device, prefix, tile, output)?;
         crate::context_gpu::render_retained_planes(
             store.gpu(),
             &RetainedOptions {
@@ -1434,9 +1518,8 @@ fn root_backdrop(
                 ops: &active_ops,
                 groups: &active_groups,
                 shaded: &active_samples,
-                first_scope: false,
-                clear_target: !seeded,
-                underlay: None,
+                clear_target: false,
+                clear: prefix.clear,
                 region: tile,
                 grid: [tile.x0, tile.y0],
             },
@@ -1555,11 +1638,12 @@ fn filter(
     );
     let mut job = resolved.job_over(rect, scale, anchor);
     if payload.mirror {
+        let mirror = reader_mirror_box(run, &scene.glasses[dense].pieces, to_device)?;
         job = job.with_mirror(TexelRect::new(
-            i64::from(pane.x0) - i64::from(backdrop.stored.region.x0),
-            i64::from(pane.y0) - i64::from(backdrop.stored.region.y0),
-            i64::from(pane.x1) - i64::from(backdrop.stored.region.x0),
-            i64::from(pane.y1) - i64::from(backdrop.stored.region.y0),
+            i64::from(mirror.x0) - i64::from(backdrop.stored.region.x0),
+            i64::from(mirror.y0) - i64::from(backdrop.stored.region.y0),
+            i64::from(mirror.x1) - i64::from(backdrop.stored.region.x0),
+            i64::from(mirror.y1) - i64::from(backdrop.stored.region.y0),
         ));
     }
     if let Some(backdrop_part) = backdrop.stored.singular()
@@ -1611,8 +1695,9 @@ fn filter(
             &store.gpu().device,
         );
         let first_input_size = rect_size(source_local);
-        if trace_multipart_gpu_filter() {
-            eprintln!(
+        {
+            log::trace!(
+                target: "iced_texture_cache::glass",
                 "multipart filter window storage={storage:?} owned={owned:?} \
                  needed={needed:?} source_local={source_local:?} first_size={first_input_size:?} \
                  all_intermediates_fit={all_intermediates_fit} empty={empty_input}"
@@ -1765,12 +1850,7 @@ fn post_filter_part(
             .ok_or_else(|| invalid_picture(region, 0))?,
     );
     let canonical = samples.first().cloned().flatten();
-    let parts = filtered
-        .stored
-        .parts
-        .iter()
-        .map(|part| (part.view.read(), part.storage, part.owned))
-        .collect();
+    let parts = sampling_parts(&filtered.stored.parts, filtered.stored.region);
     let (reader_family, reader_samples) = crate::context_gpu::multipart_lattice_read_samples(
         parts,
         filtered.stored.region,
@@ -1852,9 +1932,8 @@ fn post_filter_part(
                 ops: &ops,
                 groups: &groups,
                 shaded: &samples,
-                first_scope: false,
                 clear_target: true,
-                underlay: None,
+                clear: [0.0; 4],
                 region,
                 grid: [0, 0],
             },
@@ -1952,9 +2031,8 @@ fn post_filter_part(
                             ops: &ops,
                             groups: &groups,
                             shaded: &samples,
-                            first_scope: false,
                             clear_target: true,
-                            underlay: None,
+                            clear: [0.0; 4],
                             region: tile,
                             grid: [tile.x0, tile.y0],
                         },
@@ -2020,75 +2098,69 @@ pub(crate) fn evaluate_run(
     frozen: &FrozenSources,
 ) -> Result<Vec<(crate::TextureCacheId, Picture, u64)>, ResolveError> {
     let keys = named_cache::Keys::new(store, run, to_device);
-    evaluate_run_with_named_keys(store, cache, frame, run, to_device, prefix, frozen, &keys)
-        .map_err(|failure| failure.error)
+    let scene = prepare_scene(run, to_device, prefix_region(prefix)?, frozen)
+        .map_err(|failure| failure.error)?;
+    evaluate_run_with_named_keys(
+        store,
+        cache,
+        frame,
+        run,
+        &scene,
+        to_device,
+        Some(prefix),
+        frozen,
+        &keys,
+    )
+    .map_err(|failure| failure.error)
 }
 
+/// Prepares a deferred run's glass planes against the whole target
+/// `target` (where the window prefix exists).
+pub(crate) fn prepare_scene(
+    run: &Run,
+    to_device: Affine,
+    target: Tile,
+    frozen: &FrozenSources,
+) -> Result<RunScene, ReaderFailure> {
+    let _span = crate::timing::cpu_span("GPU glass evaluate prepare scene");
+    prepare_run_scene_attributed(run, to_device, target, |id| frozen.scales.get(&id).copied())
+}
+
+/// Evaluates every filtered backdrop of a prepared deferred run, in plan
+/// order. `prefix` covers at least [`super::root_input_region`].
 #[allow(clippy::too_many_arguments)]
 #[allow(
     clippy::too_many_lines,
-    reason = "keep retained graph evaluation in plan order"
+    reason = "keep the run's evaluation in plan order"
 )]
 pub(crate) fn evaluate_run_with_named_keys(
     store: &Arc<WgpuCacheStore>,
     cache: &mut RunCache<Picture>,
     frame: u64,
     run: &Run,
+    scene: &RunScene,
     to_device: Affine,
-    prefix: &RootPrefix,
+    prefix: Option<&RootPrefix>,
     frozen: &FrozenSources,
     named_keys: &named_cache::Keys,
 ) -> Result<Vec<(crate::TextureCacheId, Picture, u64)>, ReaderFailure> {
     let traced = |stage: &str, error: ResolveError| {
-        if trace_feedback_source() {
-            eprintln!("feedback GPU graph failed stage={stage} error={error}");
-        }
+        log::trace!(target: "iced_texture_cache::glass", "GPU glass run failed at {stage}: {error}");
         error
     };
-    let scene = {
-        let _span = crate::timing::cpu_span("GPU glass evaluate prepare scene");
-        let version = prefix.exact_version();
-        prepare_run_scene_attributed(run, to_device, prefix_region(prefix)?, version, |id| {
-            frozen.scales.get(&id).copied()
-        })
-    }
-    .map_err(|failure| ReaderFailure {
-        identity: failure.identity,
-        error: traced("prepare_run_scene", failure.error),
-    })?;
-    let reach = {
-        let _span = crate::timing::cpu_span("GPU glass evaluate reach");
-        reach(&scene)
-    };
-    let plan = {
-        let _span = crate::timing::cpu_span("GPU glass evaluate plan");
-        Plan::build_run(&scene, &reach)
-    }
-    .map_err(|error| traced("plan", error))?;
-    let versions = {
-        let _span = crate::timing::cpu_span("GPU glass evaluate exact versions");
-        plan.exact_run_versions(&scene)
-    };
-    if crate::timing::cpu_enabled() {
-        eprintln!(
-            "GPU glass evaluate work: elements={} glasses={} nodes={} tiles={}",
-            run.elements.len(),
-            scene.glasses.len(),
-            plan.nodes.len(),
-            plan.nodes
-                .iter()
-                .map(|node| node.tiles.len())
-                .sum::<usize>()
-        );
-    }
+    let plan = Plan::build(scene);
+    log::trace!(
+        target: "iced_texture_cache::glass",
+        "GPU glass run: elements={} glasses={}",
+        run.elements.len(),
+        scene.glasses.len(),
+    );
     let root = run.root.id();
     for &index in &plan.order {
         let node = &plan.nodes[index];
         let cached = {
             let _span = crate::timing::cpu_span("GPU glass evaluate cache lookup");
-            cache
-                .get(root, &scene, node, &versions[index], frame)
-                .is_some()
+            cache.get(root, scene, node, frame).is_some()
         };
         if cached {
             continue;
@@ -2099,35 +2171,7 @@ pub(crate) fn evaluate_run_with_named_keys(
             .as_ref()
             .expect("validated glass payload");
         let traced = |stage, error| traced(stage, error).for_reader(payload.identity);
-        if crate::timing::cpu_enabled() {
-            let kind = match &payload.backdrop {
-                GlassBackdrop::Named(_) => "Named",
-                GlassBackdrop::NamedPrepared(_) => "NamedPrepared",
-                GlassBackdrop::Prepared(_) => "Prepared",
-                GlassBackdrop::NamedTransparent => "NamedTransparent",
-                GlassBackdrop::Root => "Root",
-            };
-            let requested = region(node).map_err(|error| error.for_reader(payload.identity))?;
-            let windows = scene.glasses[node.glass]
-                .inputs
-                .iter()
-                .try_fold(0, |count, &input| {
-                    bounded_windows(store, input).map(|windows| count + windows.len())
-                })
-                .map_err(|error| error.for_reader(payload.identity))?;
-            eprintln!(
-                "GPU glass backdrop work: frame={frame} root={root:?} identity={:?} source={:?} kind={kind} region={requested:?} windows={windows} pieces={} prefix_grid={:?} prefix_size={:?} prefix_version={} reader={:?}",
-                payload.identity,
-                payload.source.id(),
-                scene.glasses[node.glass].pieces.len(),
-                prefix.grid,
-                prefix.size,
-                prefix.version,
-                crate::read::Map64::from_affine(to_device)
-                    .then_after(crate::read::Map64::from_plane(payload.reader.transform)),
-            );
-        }
-        let requested = region(node).map_err(|error| error.for_reader(payload.identity))?;
+        let requested = region(scene, node).map_err(|error| error.for_reader(payload.identity))?;
         let named_key = named_keys
             .get(payload.identity)
             .filter(|key| key.matches_input(requested))
@@ -2152,7 +2196,7 @@ pub(crate) fn evaluate_run_with_named_keys(
                         .inputs
                         .iter()
                         .map(|&input| {
-                            named_backdrop(store, run, &scene, node.glass, input, to_device, frozen)
+                            named_backdrop(store, run, scene, node.glass, input, to_device, frozen)
                         })
                         .collect::<Result<_, _>>()
                         .map_err(|error| traced("named_backdrop", error))?,
@@ -2162,22 +2206,23 @@ pub(crate) fn evaluate_run_with_named_keys(
                             store,
                             published,
                             &payload.reader,
-                            node,
+                            requested,
                             to_device,
                             frozen,
                         )
                         .map_err(|error| traced("prepared_backdrop", error))?,
                     ],
                     GlassBackdrop::NamedTransparent => vec![
-                        transparent_backdrop(store, node)
+                        transparent_backdrop(store, requested)
                             .map_err(|error| traced("transparent_backdrop", error))?,
                     ],
                     GlassBackdrop::Root => scene.glasses[node.glass]
                         .inputs
                         .iter()
                         .map(|&input| {
+                            let prefix = prefix.ok_or_else(|| invalid_picture(input, 0))?;
                             root_backdrop(
-                                store, cache, run, &scene, &plan, node.glass, node, to_device,
+                                store, cache, run, scene, &plan, node.glass, node, to_device,
                                 prefix, frozen, input,
                             )
                         })
@@ -2187,9 +2232,7 @@ pub(crate) fn evaluate_run_with_named_keys(
             };
             let filtered = {
                 let _span = crate::timing::cpu_span("GPU glass evaluate filter");
-                filter(
-                    store, run, &scene, node.glass, &backdrops, frozen, to_device,
-                )
+                filter(store, run, scene, node.glass, &backdrops, frozen, to_device)
             }
             .map_err(|error| traced("filter", error))?;
             if !matches!(
@@ -2209,24 +2252,17 @@ pub(crate) fn evaluate_run_with_named_keys(
         };
         filtered.post = {
             let _span = crate::timing::cpu_span("GPU glass evaluate postfilter");
-            post_filter(store, run, &scene, node.glass, &filtered, frozen, to_device)
+            post_filter(store, run, scene, node.glass, &filtered, frozen, to_device)
         }
         .map_err(|error| traced("post_filter", error))?;
         let _span = crate::timing::cpu_span("GPU glass evaluate cache insert");
-        cache.insert(
-            root,
-            &scene,
-            node,
-            Arc::clone(&versions[index]),
-            filtered,
-            frame,
-        );
+        cache.insert(root, scene, node, filtered, frame);
     }
 
     let mut pictures = Vec::with_capacity(scene.glasses.len());
     for (dense, glass) in scene.glasses.iter().enumerate() {
         let picture = cache
-            .picture(root, &scene, &plan.nodes[plan.roots[dense]])
+            .picture(root, scene, &plan.nodes[plan.roots[dense]])
             .cloned()
             .ok_or_else(|| {
                 ResolveError::MissingNested {
@@ -2401,7 +2437,7 @@ mod tests {
         use iced_animate::filter::FilterList;
         let frost = crate::Frost {
             radius: 32.0,
-            corners: iced_core::border::Radius::default(),
+            corners: iced_animate::Corners::ZERO,
             filter: FilterList::none(),
         };
         let plan = crate::effect::FrostPlan::resolve(&frost, 1.0).expect("valid blur");

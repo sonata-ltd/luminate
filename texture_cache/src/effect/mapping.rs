@@ -1,4 +1,4 @@
-//! Public reader-to-source mappings and publisher identities (D15/D21).
+//! Public reader-to-source mappings and publisher identities.
 
 use iced_animate::transform::{Affine, Homography};
 use iced_core::{Point, Rectangle, Vector, window};

@@ -162,10 +162,21 @@ fn scene(turn: f32, opacity: f32, member: bool) -> El<'static> {
     }
 }
 
-/// Exact on both backends: every tile, and the layer in one texture, read
-/// the same texels with the same weights (see `Composite::owned`). A seam,
-/// gap or overlap differs by far more: without the gutter, 157; without the
-/// partition, 68.
+/// How far a tiled picture may be from the same in one texture: exact on
+/// tiny-skia (CPU arithmetic: every tile, and the layer in one texture, read
+/// the same texels with the same weights, see `Composite::owned`); on wgpu,
+/// where each tile is its own `f32` draw, 2 levels, or 8 through a warp
+/// (a filtered resample per tile). A seam, gap or overlap differs by far
+/// more: without the gutter, 157; without the partition, 68.
+fn tolerance(renderer: &Renderer, warped: bool) -> u8 {
+    match (Space::of(renderer), warped) {
+        (Space::Encoded, _) => 0,
+        (Space::Linear, false) => 2,
+        (Space::Linear, true) => 8,
+    }
+}
+
+/// Tiles meet without a seam, within [`tolerance`].
 fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
     for (turn, opacity, member) in [
         (0.0, 1.0, false),
@@ -176,6 +187,7 @@ fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
     ] {
         force_tiles(false);
         let mut one = renderer();
+        let allowed = tolerance(&one, false);
         let reference = shot(&mut one, scene(turn, opacity, member));
         force_tiles(true);
         let mut tiled = renderer();
@@ -188,7 +200,7 @@ fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
             .max()
             .unwrap_or(0);
         assert!(
-            worst == 0,
+            worst <= allowed,
             "turned {turn}°, opacity {opacity}, member {member}: differs by {worst}"
         );
         // It is tiled: more than one texture holds the canvas.
@@ -202,7 +214,7 @@ fn assert_tiles_meet_without_a_seam(renderer: fn() -> Renderer) {
 }
 
 /// A genie and a morph shape the layer as a whole: the same tiled as not,
-/// exactly.
+/// within [`tolerance`] of a warp.
 fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
     let warped = |kind: u8, resolution: f32| -> El<'static> {
         // Shrunk twenty times over: the four tiles meet in the window.
@@ -238,10 +250,9 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
         // needs (level 1 here, the coarsest the layer has): its reference is
         // the layer in one texture recorded at half resolution.
         force_tiles(false);
-        let reference = shot(
-            &mut renderer(),
-            warped(kind, if kind == 1 { 0.5 } else { 1.0 }),
-        );
+        let mut one = renderer();
+        let allowed = tolerance(&one, true);
+        let reference = shot(&mut one, warped(kind, if kind == 1 { 0.5 } else { 1.0 }));
         force_tiles(true);
         let tiles = shot(&mut renderer(), warped(kind, 1.0));
         force_tiles(false);
@@ -252,7 +263,7 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
             .max()
             .unwrap_or(0);
         assert!(
-            worst == 0,
+            worst <= allowed,
             "{}: differs by {worst}",
             ["genie", "morph"][kind as usize]
         );
@@ -261,7 +272,8 @@ fn assert_a_tiled_layer_warps_and_morphs_as_one(renderer: fn() -> Renderer) {
 
 /// A tiled layer with a member over its content, drawn as one group at
 /// half opacity, flat or as a plane of a 3D rendering context: the member
-/// is over the content, not blended with it twice — the same tiled as not.
+/// is over the content, not blended with it twice — the same tiled as not,
+/// within [`tolerance`].
 fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
     use iced::widget::scrollable;
     use iced_texture_cache::transform::scene::TransformStyle;
@@ -301,7 +313,9 @@ fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
     };
     for context in [false, true] {
         force_tiles(false);
-        let reference = shot(&mut renderer(), group(context));
+        let mut one = renderer();
+        let allowed = tolerance(&one, false);
+        let reference = shot(&mut one, group(context));
         force_tiles(true);
         let tiles = shot(&mut renderer(), group(context));
         force_tiles(false);
@@ -311,12 +325,11 @@ fn assert_a_tiled_group_is_one_layer(renderer: fn() -> Renderer) {
             .map(|(a, b)| a.abs_diff(*b))
             .max()
             .unwrap_or(0);
-        assert!(worst == 0, "context {context}: differs by {worst}");
+        assert!(worst <= allowed, "context {context}: differs by {worst}");
         // The member, opaque green in the group, the group at half opacity
         // over the white page, once: exactly that mix in the backend's own
-        // blending space (D62), rounded either way when stored — never a
-        // darker green (blended twice). Takeover 35: was `g > 150 && r < 150`,
-        // an encoded-space threshold no linear-light mix meets (r = 188).
+        // blending space, rounded either way when stored — never a
+        // darker green (blended twice).
         let want: [f64; 3] = std::array::from_fn(|c| space.over([0, 204, 0][c], 0.5, 255));
         assert!(
             tiles

@@ -1,7 +1,7 @@
 //! Store-local immutable named F reuse. Capture roots and P/G never enter this cache.
 
 use std::collections::VecDeque;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::{Arc, Weak};
 
 use iced_animate::transform::{Affine, Matrix3d};
@@ -16,8 +16,7 @@ pub(crate) use crate::glass_graph::NAMED_F_BYTE_LIMIT as BYTE_LIMIT;
 
 #[derive(Clone)]
 pub(crate) struct Key {
-    digest: u64,
-    exact: Arc<[u8]>,
+    exact: glass_graph::ExactVersion,
     owners: Vec<Weak<crate::snapshot::Pixels>>,
     pub(crate) origin: (i32, i32),
     input: Tile,
@@ -29,8 +28,7 @@ impl Key {
     }
 
     fn same(&self, other: &Self) -> bool {
-        self.digest == other.digest
-            && self.exact == other.exact
+        self.exact == other.exact
             && self.owners.len() == other.owners.len()
             && self
                 .owners
@@ -221,6 +219,7 @@ fn key_with_limits(
         // Existing prepared reads and clip/near-plane coverage require their
         // own equivalence proof. They continue through the full evaluator.
         if named.sample_read.is_some()
+            || named.mip.is_some()
             || named.source_clip.is_some()
             || named.destination_clip.is_some()
             || glass.reader.clip.is_some()
@@ -312,10 +311,8 @@ fn key_with_limits(
             .then_after(reader_map);
         normalized.0.map(f64::to_bits).hash(&mut exact);
     }
-    let digest = exact.finish();
     Some(Key {
-        digest,
-        exact: exact.exact.into(),
+        exact: exact.version(),
         owners,
         origin,
         input,
@@ -458,7 +455,6 @@ mod tests {
         plane.glass = Some(crate::glass_graph::GlassPlane {
             identity: identity.id(),
             root: root.id(),
-            authored_scope: None,
             backdrop: GlassBackdrop::Named(crate::node::NamedGlassSource {
                 source: source.id(),
                 cache: source.clone(),
@@ -473,6 +469,7 @@ mod tests {
                 sample_family: 0,
                 sample_owned: None,
                 sample_read: None,
+                mip: None,
                 snapshot: Some(sampling.clone()),
                 source_clip: None,
                 destination_clip: None,
@@ -487,7 +484,7 @@ mod tests {
             publication: None,
             frost: crate::Frost {
                 radius: 0.0,
-                corners: iced_core::border::Radius::default(),
+                corners: iced_animate::Corners::ZERO,
                 filter: FilterList::new([Filter::Invert(1.0)]),
             },
             mirror: false,

@@ -192,7 +192,7 @@ pub(crate) fn placing() -> bool {
 /// the textures it composites are placed: the capture is no new placement of
 /// them. Noted, a texture source drawn into its reader's snapshot was placed
 /// inside that snapshot, so the next snapshot read it from there — moved by
-/// the snapshot's own offset each frame (D11).
+/// the snapshot's own offset each frame.
 pub(crate) fn without_placing<T>(f: impl FnOnce() -> T) -> T {
     struct Resume;
     impl Drop for Resume {
@@ -222,7 +222,7 @@ pub(super) struct Entries<T> {
     /// surface: the cache read instead of each key, and for each read key the
     /// frames since it was last read.
     flattened: Mutex<Flattened>,
-    /// The source snapshots of this store's renderers (D19, D22): freed
+    /// The source snapshots of this store's renderers: freed
     /// with the store.
     pub(super) snapshots: crate::SnapshotStore,
     pub(super) reader: Mutex<ReaderRecords>,
@@ -439,22 +439,7 @@ impl<T: Texture> Entries<T> {
         Recording { entries: self, id }
     }
 
-    fn trace_reader_provenance() -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("LUMINATE_TRACE_READER_PROVENANCE").is_some())
-    }
-
     pub(super) fn mark_reader(&self) {
-        if Self::trace_reader_provenance() {
-            eprintln!(
-                "READER_PROVENANCE mark active={:?}",
-                self.nesting()
-                    .recording
-                    .iter()
-                    .map(|(id, _)| id)
-                    .collect::<Vec<_>>()
-            );
-        }
         if let Some(active) = self.reader().active.last_mut() {
             *active = true;
         }
@@ -469,9 +454,6 @@ impl<T: Texture> Entries<T> {
 
     pub(super) fn set_reader(&self, id: Id, enabled: bool) {
         let epoch = self.epoch(id);
-        if Self::trace_reader_provenance() {
-            eprintln!("READER_PROVENANCE commit id={id:?} epoch={epoch:?} enabled={enabled}");
-        }
         let mut reader = self.reader();
         reader.sampling.remove(&id);
         reader.versions.remove(&id);
@@ -483,9 +465,6 @@ impl<T: Texture> Entries<T> {
     pub(super) fn reader_derived(&self, id: Id) -> bool {
         let epoch = self.epoch(id);
         let marked = self.reader().versions.get(&id).copied();
-        if Self::trace_reader_provenance() {
-            eprintln!("READER_PROVENANCE query id={id:?} epoch={epoch:?} marked={marked:?}");
-        }
         epoch.is_some() && marked == epoch
     }
 
@@ -706,6 +685,11 @@ pub(crate) fn next_epoch() -> u64 {
     NEXT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many nested renderers a pool keeps: an `iced_wgpu` renderer holds a
+/// glyph atlas and a worker thread, so a deep nesting met once must not
+/// keep one per level for the life of the window.
+const POOL_CAP: usize = 4;
+
 /// Nested renderers, one per nesting depth, reused across records.
 pub(crate) struct Pool<R>(Mutex<Vec<R>>);
 
@@ -731,10 +715,15 @@ impl<R> Pool<R> {
     }
 
     pub(crate) fn return_renderer(&self, renderer: R) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(renderer);
+        let mut pool = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if pool.len() < POOL_CAP {
+            pool.push(renderer);
+        } else {
+            // Deep nesting once does not pin a renderer per level for
+            // ever: past the cap, the renderer is dropped.
+            drop(pool);
+            drop(renderer);
+        }
     }
 
     #[cfg(all(test, feature = "tiny-skia"))]

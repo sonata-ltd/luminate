@@ -1,5 +1,5 @@
 //! An independent backend consuming the paints produced by `GradientLayer`.
-use iced_animate::dither::Storage;
+use iced_animate::__internal::dither::Storage;
 use iced_animate::gradient::{Encoding, Gradient, GradientMix, LineOffset, Side};
 use iced_core::{
     Background, Color, Element, Layout, Point, Rectangle, Size, Transformation, image, layout,
@@ -51,6 +51,7 @@ impl GradientRenderer for Frame {
             2.0,
             [-3.0, 1.0],
             [6, 4, 18, 16],
+            self.gradient_encoding(),
             self.storage,
             |rect, pixels| {
                 let [left, top, right, bottom] = rect.map(|v| usize::try_from(v).unwrap());

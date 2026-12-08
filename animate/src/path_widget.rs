@@ -881,9 +881,7 @@ where
         }
 
         let dt = state.last_frame.replace(Some(*now)).map_or(0.0, |last| {
-            now.saturating_duration_since(last)
-                .as_secs_f32()
-                .min(crate::engine::MAX_FRAME)
+            now.saturating_duration_since(last).as_secs_f32()
         });
         driver.tick(dt);
         shell.request_redraw();
@@ -959,6 +957,7 @@ where
             };
             let mut mesh = state.mesh.borrow_mut();
             if mesh.as_ref().map(|cache| cache.key) != Some(flat_key) {
+                #[cfg(any(test, feature = "testing"))]
                 crate::testing::note_path_geometry_build();
                 *mesh = Some(MeshCache {
                     key: flat_key,
@@ -969,6 +968,7 @@ where
             }
             if let Some(cache) = mesh.as_mut() {
                 if cache.projected.as_ref().map(|(key, _)| *key) != Some(key) {
+                    #[cfg(any(test, feature = "testing"))]
                     crate::testing::note_path_mesh_projection();
                     cache.projected = Some((
                         key,
@@ -1003,6 +1003,7 @@ where
         let geometry = state
             .cache
             .draw_with_bounds(renderer, frame_bounds, |frame| {
+                #[cfg(any(test, feature = "testing"))]
                 crate::testing::note_path_geometry_build();
                 path_render::draw_geometry(frame, &plan(), projector.as_ref());
             });

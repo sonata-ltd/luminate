@@ -1,12 +1,11 @@
 //! Snapping, morphs, warps, local/outer transform projections,
 //! `inverse_viewport`, and unified [`VisualEffects`] / [`Picture`] construction.
 
-use iced_animate::filter::FilterList;
 use iced_animate::transform::scene::TransformStyle;
 use iced_animate::transform::{
     Affine, Homography, Matrix3d, Transform, TransformList, TransformOrigin,
 };
-use iced_core::{Point, Rectangle, Size, Vector, border, renderer};
+use iced_core::{Point, Rectangle, Size, Vector, renderer};
 
 use crate::filter::FilterQuality;
 use crate::geometry;
@@ -44,19 +43,16 @@ pub(super) fn inverse_viewport(
             let Some(inv) = affine.inverse() else {
                 return empty;
             };
-            let rect = inv.bounds_of(viewport);
-            if geometry::is_finite(rect) {
-                rect
-            } else {
+            let Some(rect) = inv.map_bounds(viewport) else {
                 return empty;
-            }
+            };
+            rect
         }
     } else {
         let Some(inv) = map.inverse() else {
             return empty;
         };
-        let rect = inv.bounds_of(viewport);
-        if geometry::is_finite(rect) {
+        if let Some(rect) = inv.map_bounds(viewport) {
             rect
         } else {
             let clipped = crate::clip::ClipPolygon::mapped_rect(map, bounds).and_then(|poly| {
@@ -120,12 +116,10 @@ pub(super) fn inverse_viewport(
             let Some(inv) = affine.inverse() else {
                 return empty;
             };
-            let rect = inv.bounds_of(local);
-            if geometry::is_finite(rect) {
-                local = rect;
-            } else {
+            let Some(rect) = inv.map_bounds(local) else {
                 return empty;
-            }
+            };
+            local = rect;
         }
     }
 
@@ -145,19 +139,19 @@ pub(super) const BLEED: u32 = 2;
 /// shape — straight edges included — whenever any corner is round: a radius
 /// far below a device pixel makes it cut a square frame exactly. A skew too
 /// slight to show across the frame leaves the clip exact enough.
-fn morph_corners(morph: MorphFrame, transform: Affine, scale: f32) -> border::Radius {
+fn morph_corners(morph: MorphFrame, transform: Affine, scale: f32) -> iced_animate::Corners {
     const SQUARE: f32 = 1e-3;
     let corners = morph.corners();
     if geometry::nearly_axis_aligned(transform, morph.frame, scale) || has_corners(corners) {
         corners
     } else {
-        border::Radius::from(SQUARE)
+        iced_animate::Corners::from(SQUARE)
     }
 }
 
 /// Whether `corners` round anything at all.
-pub(crate) fn has_corners(corners: border::Radius) -> bool {
-    <[f32; 4]>::from(corners).iter().any(|radius| *radius > 0.0)
+pub(crate) fn has_corners(corners: iced_animate::Corners) -> bool {
+    crate::geometry::rounds(corners.radii())
 }
 
 impl<Message, Theme, Renderer> Layer<'_, Message, Theme, Renderer>
@@ -231,7 +225,7 @@ where
             filter: effects.filter.get(),
             backdrop: (!backdrop_list.is_none())
                 .then_some((backdrop_list, effects.backdrop.clone())),
-            corners: effects.corners,
+            corners: effects.corners.get(),
             warp: self.warp(),
             morph: self.is_morphing(),
             opacity,
@@ -270,7 +264,7 @@ where
     /// visibly across the content at `bounds`.
     ///
     /// Two answers: the tier the geometry is snapped by, and the quality
-    /// the composite reads with (D54, D55.1). An explicit `Snap` (the
+    /// the composite reads with. An explicit `Snap` (the
     /// widget's own, or `read` being `Snap`: the app-wide override) reads
     /// the nearest texel wherever it lands; the automatic `Snap` (`tier`
     /// `Snap` but `read` not) snaps the same geometry and reads bilinearly.
@@ -330,11 +324,18 @@ where
                 Matrix3d::with_translation(carried.x, carried.y, 0.0) * matrix
             }
         };
-        let filter_list = self.filter_list();
-        let backdrop = {
-            let list = self.backdrop_filter_list();
-            (!list.is_none()).then(|| (list, self.backdrop_config()))
-        };
+        // The effects as authored (`visual_effects`, which hit testing and
+        // live drawing read too); what applies as the picture is composited
+        // is taken from the composite actually drawn (a morph's frame has
+        // its own corners).
+        let VisualEffects {
+            filter: filter_list,
+            backdrop,
+            corners: _,
+            warp: _,
+            morph: _,
+            opacity: _,
+        } = self.visual_effects();
         let corners = self.corners_radius();
         let preserves = self.preserves();
         let grouped = self.grouped();
@@ -364,7 +365,7 @@ where
                 composite: composite
                     .clone()
                     .transform(Transform::from(carry(composite.transform.to_matrix()))),
-                // A flat layer's members are flattened into its plane (D29); a
+                // A flat layer's members are flattened into its plane; a
                 // 3D context keeps their depth.
                 children: carry(if preserves {
                     children
@@ -383,7 +384,7 @@ where
 
         let Some(user_transform) = flat.to_affine() else {
             // Under perspective nothing snaps; an explicit `Snap` still
-            // reads the nearest texel (D45), the automatic one bilinearly.
+            // reads the nearest texel, the automatic one bilinearly.
             let filter = {
                 let filter = self.policy.quality.unwrap_or(tiers.0);
                 let minifies = (warp.is_live() || self.is_morphing()) && !filter.snaps();
@@ -404,7 +405,7 @@ where
                     let corners = if has_corners(corners) {
                         corners
                     } else {
-                        border::Radius::from(1e-3)
+                        iced_animate::Corners::from(1e-3)
                     };
                     (
                         morph.crop,
@@ -560,7 +561,7 @@ where
     /// [`transform_style`](Self::transform_style). The used style, derived
     /// each frame: the authored one is kept as it is. A backdrop filter
     /// other than `none` — an identity such as `invert(0)` included —
-    /// makes it flat (D16), and so does a `filter` other than `none` (D18:
+    /// makes it flat, and so does a `filter` other than `none` (
     /// a list that changes nothing groups nothing, but flattens); neither
     /// identity makes the layer a group.
     pub(super) fn preserves(&self) -> bool {
@@ -598,7 +599,9 @@ where
         match self.morph_frame(composite.content_bounds) {
             // A uniform scale and a translation: the image of a rectangle is
             // the rectangle its corners span.
-            Some(morph) => Affine::from(morph.transform()).bounds_of(composite.cache_bounds),
+            Some(morph) => Affine::from(morph.transform())
+                .map_bounds(composite.cache_bounds)
+                .unwrap_or(composite.cache_bounds),
             None => composite.cache_bounds,
         }
     }
@@ -621,7 +624,7 @@ where
     /// perspective may be drawn as an affine map is judged over all of it:
     /// judged over the layout box alone, a morph that grows the picture
     /// would be drawn unforeshortened where the box never reached. The
-    /// padding is `BLEED` made whole texels at rest (D104), with the snap's
+    /// padding is `BLEED` made whole texels at rest, with the snap's
     /// half device pixel: within `BLEED + 1` but for scales below 1.
     fn drawn_extent(&self, bounds: Rectangle, scale: f32) -> Rectangle {
         let snap = if scale > 0.0 && scale.is_finite() {
@@ -642,12 +645,6 @@ where
     /// content is drawn through perspective.
     pub(super) fn affine(&self, bounds: Rectangle, scale: f32) -> Option<Affine> {
         self.flat_map(bounds, scale).to_affine()
-    }
-
-    fn filter_list(&self) -> FilterList {
-        self.effects
-            .as_deref()
-            .map_or_else(FilterList::none, |e| e.filter.get())
     }
 
     fn filter_animating(&self) -> bool {

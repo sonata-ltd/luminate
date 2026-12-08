@@ -1,9 +1,10 @@
-// Static GPU gradient shader for CPU-baked premultiplied ramps (linear-sRGB
-// under gamma correction, sRGB-encoded under `iced/web-colors`).
+// The gradient shader: evaluates the terms `gradient/ramp.rs` packs (baked
+// premultiplied ramps: linear light under gamma correction, sRGB-encoded
+// under `iced/web-colors`). `ramp.rs` runs the same arithmetic in Rust for
+// the software backend: change both together.
 //
-// Single-call-site structure: one `eval_all` call in `fs_main`, one
-// `integrate_line` call in `eval_term`, and one `integral_clamped` call in
-// `integrate_line` so driver compilers (ANV/RADV/LLVM) compile in milliseconds.
+// The heavy helpers (`eval_term`, `integrate_line`) have one call site each,
+// so drivers inline them once and compile the shader in milliseconds.
 
 struct Params {
     quad: vec4<f32>,              // tight quad in device px: [l, t, r, b]
@@ -19,19 +20,19 @@ struct Params {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var snapshot_tex: texture_2d<f32>;
 
-//@STORE_BINDING
+@group(1) @binding(0) var<storage, read> store: array<vec4<f32>>;
 @group(1) @binding(1) var blue_noise: texture_2d<f32>;
 
-const TEXTURE_WIDTH: u32 = 1024u;
 const TERM_HEADER_LEN: u32 = 6u;
 const SEG_LEN: u32 = 4u;
 const DEGREES: f32 = 57.29577951308232;
 const OPAQUE: f32 = 0.999755859375;
 const DIAGONAL: f32 = 0.70710677;
 const SQUARE_CORNER: f32 = 0.00000095367431640625;
+const BEND: f32 = 0.00390625; // 1/256: an output level, over the sRGB encode's slope at the value
 
 fn fetch(index: u32) -> vec4<f32> {
-    //@STORE_FETCH
+    return store[index];
 }
 
 struct VertexOut { @builtin(position) position: vec4<f32> }
@@ -89,22 +90,23 @@ fn corner_cut(x: vec2<f32>, y: vec2<f32>, edge: vec2<f32>, rad: vec2<f32>) -> f3
         + band_area(y, centre.y, rad.y, x, edge.x, rad.x);
 }
 
+// The share of the box p ± half inside the rectangle r ([l, t, r, b]).
+fn rect_coverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>) -> f32 {
+    return clamp((min(p.x + half.x, r.z) - max(p.x - half.x, r.x)) / (2.0 * half.x), 0.0, 1.0)
+        * clamp((min(p.y + half.y, r.w) - max(p.y - half.y, r.y)) / (2.0 * half.y), 0.0, 1.0);
+}
+
 fn shape_coverage(p: vec2<f32>, half: vec2<f32>) -> f32 {
     let dims = 2.0 * half;
-    let r = params.rect;
-    let straight = clamp((min(p.x + half.x, r.z) - max(p.x - half.x, r.x)) / dims.x, 0.0, 1.0)
-        * clamp((min(p.y + half.y, r.w) - max(p.y - half.y, r.y)) / dims.y, 0.0, 1.0);
+    let straight = rect_coverage(p, half, params.rect);
     if straight <= 0.0 || (params.info.z & 8u) == 0u { return straight; }
     let cr = params.corners_rect;
-    var cover = clamp((min(p.x + half.x, cr.z) - max(p.x - half.x, cr.x)) / dims.x, 0.0, 1.0)
-        * clamp((min(p.y + half.y, cr.w) - max(p.y - half.y, cr.y)) / dims.y, 0.0, 1.0);
+    var cover = rect_coverage(p, half, cr);
     if cover <= 0.0 { return 0.0; }
     let min_dim = min(dims.x, dims.y) * SQUARE_CORNER;
     let inv_area = 1.0 / (dims.x * dims.y);
-    let xp = vec2<f32>(p.x - half.x, p.x + half.x);
-    let xn = vec2<f32>(-(p.x + half.x), -(p.x - half.x));
-    let yp = vec2<f32>(p.y - half.y, p.y + half.y);
-    let yn = vec2<f32>(-(p.y + half.y), -(p.y - half.y));
+    let xp = vec2<f32>(p.x - half.x, p.x + half.x); let xn = vec2<f32>(-(p.x + half.x), -(p.x - half.x));
+    let yp = vec2<f32>(p.y - half.y, p.y + half.y); let yn = vec2<f32>(-(p.y + half.y), -(p.y - half.y));
     let tl = params.radii01.xy;
     if min(tl.x, tl.y) > min_dim { cover -= corner_cut(xp, yp, vec2<f32>(cr.x, cr.y), tl) * inv_area; }
     let tr = params.radii01.zw;
@@ -281,6 +283,17 @@ fn sample_snapshot(t: Term, p_rel: vec2<f32>) -> vec4<f32> {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
+// Where q (box pixels from the reference) is on a radial or conic term's
+// line. Radial: its radius less the reference's own, r0, as
+// (|d + q|^2 - |d|^2) / (|d + q| + |d|), which keeps its precision however
+// far the centre (|d + q| alone rounds to f32's spacing at the radius); at
+// the centre itself (0 / 0), 0. Conic: its angle, the turn nearest tc.
+fn line_pos(t: Term, q: vec2<f32>, tc: f32) -> f32 {
+    let d = vec2<f32>(t.geom.x, t.geom.y * t.geom.z); let p = vec2<f32>(q.x, q.y * t.geom.z);
+    if t.kind == 1u { return (2.0 * dot(d, p) + dot(p, p)) / max(length(d + p) + t.geom.w, 1e-30); }
+    let a = conic_angle(t.geom.xy + q * t.geom.w, t.geom.z) - tc; return tc + (a - 360.0 * floor(a / 360.0 + 0.5));
+}
+
 fn eval_term(t: Term, p_rel: vec2<f32>, half_dev: vec2<f32>) -> Eval {
     if t.kind == 3u { return Eval(t.before, true); }
     if t.kind == 5u { return Eval(sample_snapshot(t, p_rel), false); }
@@ -289,13 +302,12 @@ fn eval_term(t: Term, p_rel: vec2<f32>, half_dev: vec2<f32>) -> Eval {
     let h_box = half_dev * inv_scale;
     let full_px = half_dev.x > 0.25;
 
-    var tc = 0.0;
-    var major = 0.0;
-    var minor = 0.0;
-    var n_slices = 1u;
-    var clamp_zero = false;
-    var is_conic = false;
-    var is_fold = false;
+    var tc = 0.0; var major = 0.0; var minor = 0.0; var n_slices = 1u;
+    var clamp_zero = false; var is_conic = false;
+    // An oblique radial or conic footprint is sliced into strips along its
+    // major axis (ring_ax, the unit vector along it; zero otherwise), each
+    // measured where it is: the rings' and rays' curvature is kept.
+    var is_fold = false; var ring_ax = vec2<f32>(0.0);
 
     if t.kind == 0u {
         let dir = t.geom.xy;
@@ -317,11 +329,11 @@ fn eval_term(t: Term, p_rel: vec2<f32>, half_dev: vec2<f32>) -> Eval {
         let g = select(vec2<f32>(1.0, 0.0), vec2<f32>(e.x, e.y * ratio) / r, r > 1e-12);
         let gx = abs(g.x) * (2.0 * h_box.x);
         let gy = abs(g.y) * (2.0 * h_box.y);
-        tc = r;
+        tc = line_pos(t, p_box, 0.0);
         major = max(gx, gy);
         minor = min(gx, gy);
         clamp_zero = true;
-        if full_px && minor > 1e-4 * max(major, 1e-6) { n_slices = 4u; }
+        if full_px && minor > 1e-4 * max(major, 1e-6) { n_slices = 4u; ring_ax = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), gx >= gy); }
     } else {
         // kind == 4u: Conic
         is_conic = true;
@@ -344,7 +356,7 @@ fn eval_term(t: Term, p_rel: vec2<f32>, half_dev: vec2<f32>) -> Eval {
                 major = 360.0;
                 minor = 0.0;
             } else if full_px && minor > 1e-4 * max(major, 1e-6) {
-                n_slices = 4u;
+                n_slices = 4u; ring_ax = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), gx >= gy);
             }
         }
     }
@@ -364,75 +376,108 @@ fn eval_term(t: Term, p_rel: vec2<f32>, half_dev: vec2<f32>) -> Eval {
         }
     }
 
-    let inv_slices = 1.0 / f32(n_slices);
     var acc = vec4<f32>(0.0);
     var flat = true;
+    // An oblique footprint is integrated across its minor axis by the
+    // trapezoid rule over n strips: n + 1 lines, the outer two on the
+    // pixel's sides (a sliver at a corner always meets one of them). Where
+    // the 4-strip integral may be off by more than an output level once
+    // encoded (a stop, a seam or a clamp cuts the lines: the 2-strip one
+    // over lines 0, 2, 4 minus it bounds its error, about twice it at a
+    // kink, and a smooth ramp keeps it small) the pixel is taken again with
+    // 16 (error as 1/n^2).
+    loop {
+        let inv_slices = 1.0 / f32(n_slices); let lines = select(n_slices + 1u, 1u, n_slices == 1u);
+        acc = vec4<f32>(0.0); flat = true; var bend = vec4<f32>(0.0);
+        for (var s = 0u; s < lines; s = s + 1u) {
+            let frac = select(f32(s) * inv_slices - 0.5, 0.0, lines == 1u);
+            let center = tc + frac * minor;
+            var slice = vec4<f32>(0.0);
+            let halves = select(1u, 2u, n_slices == 16u && ring_ax.x + ring_ax.y > 0.0);
+            for (var hf = 0u; hf < halves; hf = hf + 1u) {
+                var lo0 = center - 0.5 * major; var hi0 = center + 0.5 * major; var w0 = 1.0;
+                var lo1 = 0.0; var hi1 = 0.0; var w1 = 0.0; var n_parts = 1u;
 
-    for (var s = 0u; s < n_slices; s = s + 1u) {
-        let off = select(0.0, (f32(s) + 0.5 - 0.5 * f32(n_slices)) * inv_slices * minor, n_slices > 1u);
-        var center = tc + off;
-        if is_conic && n_slices > 1u {
-            center = center - 360.0 * floor(center / 360.0);
-            if center >= 360.0 || center < 0.0 { center = 0.0; }
-        }
-        var lo0 = center - 0.5 * major;
-        var hi0 = center + 0.5 * major;
-        var w0 = 1.0;
-        var lo1 = 0.0;
-        var hi1 = 0.0;
-        var w1 = 0.0;
-        var n_parts = 1u;
+                if ring_ax.x + ring_ax.y > 0.0 && n_slices > 1u {
+                    // Line s across the minor axis, measured at its ends and its
+                    // middle. The position bends along it: as a parabola through the
+                    // three, its mean is the ends' mean less 2/3 of their mean's
+                    // excess over the middle, so the interval is moved by that much
+                    // (the strip's box filter of a linear ramp is then exact to
+                    // second order). A conic strip is then moved by whole turns to
+                    // centre it in [0, 360). Refined, each half of the line is
+                    // taken apart (end to middle), moved by a quarter of the bow:
+                    // a stop's place along a curved line errs 4 times less.
+                    let qm = p_box + (1.0 - ring_ax) * (frac * (2.0 * h_box));
+                    var ra = line_pos(t, qm - ring_ax * h_box, tc); var rb = line_pos(t, qm + ring_ax * h_box, tc); let rm = line_pos(t, qm, tc);
+                    var bow = (2.0 / 3.0) * (0.5 * (ra + rb) - rm);
+                    if halves == 2u { ra = select(ra, rm, hf == 1u); rb = select(rm, rb, hf == 1u); bow = 0.25 * bow; }
+                    lo0 = min(ra, rb) - bow; hi0 = max(ra, rb) - bow;
+                    if is_conic { let k = 360.0 * floor(0.5 * (lo0 + hi0) / 360.0); lo0 = lo0 - k; hi0 = hi0 - k; }
+                }
 
-        if is_fold {
-            if lo0 >= 0.0 {
-                // strictly positive side
-            } else if hi0 <= 0.0 {
-                let tmp = -hi0; hi0 = -lo0; lo0 = tmp;
-            } else {
-                let inv_w = 1.0 / max(hi0 - lo0, 1e-12);
-                let neg = -lo0;
-                let pos = hi0;
-                lo0 = 0.0; hi0 = neg; w0 = neg * inv_w;
-                lo1 = 0.0; hi1 = pos; w1 = pos * inv_w;
-                n_parts = 2u;
+                if is_fold {
+                    // Wholly on the positive side: as it is.
+                    if lo0 < 0.0 && hi0 <= 0.0 {
+                        let tmp = -hi0; hi0 = -lo0; lo0 = tmp;
+                    } else if lo0 < 0.0 {
+                        let inv_w = 1.0 / max(hi0 - lo0, 1e-12);
+                        let neg = -lo0; let pos = hi0;
+                        lo0 = 0.0; hi0 = neg; w0 = neg * inv_w;
+                        lo1 = 0.0; hi1 = pos; w1 = pos * inv_w;
+                        n_parts = 2u;
+                    }
+                } else if clamp_zero {
+                    // The centre: radius 0, -r0 from the reference's.
+                    lo0 = max(lo0, -t.geom.w);
+                    hi0 = max(hi0, lo0);
+                } else if is_conic {
+                    if major >= 360.0 {
+                        lo0 = 0.0; hi0 = 360.0;
+                    } else if lo0 < 0.0 {
+                        let s1 = -lo0; let s2 = hi0;
+                        let inv_w = 1.0 / max(s1 + s2, 1e-12);
+                        lo0 = 360.0 - s1; hi0 = 360.0; w0 = s1 * inv_w;
+                        lo1 = 0.0;        hi1 = s2;    w1 = s2 * inv_w;
+                        n_parts = 2u;
+                    } else if hi0 > 360.0 {
+                        let s1 = 360.0 - lo0; let s2 = hi0 - 360.0;
+                        let inv_w = 1.0 / max(s1 + s2, 1e-12);
+                        lo0 = lo0; hi0 = 360.0; w0 = s1 * inv_w;
+                        lo1 = 0.0; hi1 = s2;    w1 = s2 * inv_w;
+                        n_parts = 2u;
+                    }
+                }
+
+                for (var p = 0u; p < n_parts; p = p + 1u) {
+                    let a = select(lo0, lo1, p == 1u); let b = select(hi0, hi1, p == 1u); let wt = select(w0, w1, p == 1u);
+                    let e = integrate_line(t, a, b);
+                    slice += e.color * (wt / f32(halves));
+                    flat = flat && n_parts == 1u && e.flat;
+                }
             }
-        } else if clamp_zero {
-            lo0 = max(lo0, 0.0);
-            hi0 = max(hi0, lo0);
-        } else if is_conic {
-            if major >= 360.0 {
-                lo0 = 0.0; hi0 = 360.0;
-            } else if lo0 < 0.0 {
-                let s1 = -lo0;
-                let s2 = hi0;
-                let inv_w = 1.0 / max(major, 1e-12);
-                lo0 = 360.0 - s1; hi0 = 360.0; w0 = s1 * inv_w;
-                lo1 = 0.0;        hi1 = s2;    w1 = s2 * inv_w;
-                n_parts = 2u;
-            } else if hi0 > 360.0 {
-                let s1 = 360.0 - lo0;
-                let s2 = hi0 - 360.0;
-                let inv_w = 1.0 / max(major, 1e-12);
-                lo0 = lo0; hi0 = 360.0; w0 = s1 * inv_w;
-                lo1 = 0.0; hi1 = s2;    w1 = s2 * inv_w;
-                n_parts = 2u;
-            }
+            acc += slice * select(select(1.0, 0.5, s == 0u || s == n_slices) * inv_slices, 1.0, lines == 1u);
+            bend += slice * select(select(0.25, -0.25, (s & 1u) == 1u), 0.125, s == 0u || s == 4u);
         }
-
-        for (var p = 0u; p < n_parts; p = p + 1u) {
-            let a = select(lo0, lo1, p == 1u);
-            let b = select(hi0, hi1, p == 1u);
-            let wt = select(w0, w1, p == 1u);
-            let e = integrate_line(t, a, b);
-            acc += e.color * (wt * inv_slices);
-            flat = flat && n_parts == 1u && e.flat;
-        }
+        let slope = min(vec4<f32>(12.92), 0.43958 * pow(max(abs(acc), vec4<f32>(1e-6)), vec4<f32>(-0.58333)));
+        if n_slices != 4u || all(abs(bend) * slope <= vec4<f32>(BEND)) { break; }
+        n_slices = 16u;
     }
     return Eval(acc, flat);
 }
 
-fn needs_supersample(p_rel: vec2<f32>, cover: f32) -> bool {
-    if cover < 1.0 { return true; }
+// A repeating linear or radial term whose period is under four of an 8x8
+// grid's sub-pixels (half a pixel): a pixel an arc cuts is sampled 16x16.
+fn fine_period() -> bool {
+    for (var i = 0u; i < params.info.x; i = i + 1u) {
+        let t = load_term(i);
+        if (t.kind == 0u || t.kind == 1u) && t.span.w > 0.5 && t.span.z < 0.5 * params.ref_scale_opacity.z { return true; }
+    }
+    return false;
+}
+
+// Near a radial or conic centre the footprint is no band: sampled 4x4.
+fn needs_supersample(p_rel: vec2<f32>) -> bool {
     let inv_scale = params.ref_scale_opacity.z;
     let p_box = p_rel * inv_scale;
     for (var i = 0u; i < params.info.x; i = i + 1u) {
@@ -466,36 +511,39 @@ fn noise_ch(uv: vec2<i32>, ch: i32) -> f32 {
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let p_rel = floor(in.position.xy) + vec2<f32>(0.5) - params.ref_scale_opacity.xy;
+    let sides = rect_coverage(p_rel, vec2<f32>(0.5), params.rect);
     let cover = shape_coverage(p_rel, vec2<f32>(0.5));
     if cover <= 0.0 { discard; }
 
-    let grid = select(1u, 4u, needs_supersample(p_rel, cover));
+    // Each term box-filtered over the pixel (4x4 sub-samples near a radial
+    // or conic centre), its footprint cut to the shape's straight sides (the
+    // box filter over the part inside), times the share of it covered. A
+    // pixel a corner's arc cuts (cover < sides) is the mean of its 8x8 (16x16)
+    // sub-pixels' colours, each times the share of it the shape covers.
+    // `ramp.rs` runs the same arithmetic.
+    let arc = cover < sides;
+    let grid = select(select(1u, 4u, needs_supersample(p_rel)), select(8u, 16u, fine_period()), arc);
     let total = grid * grid;
     let inv_grid = 1.0 / f32(grid);
     let sub_half = vec2<f32>(0.5 * inv_grid);
-    let sub_area = inv_grid * inv_grid;
 
     var acc = vec4<f32>(0.0);
     var flat = true;
     for (var idx = 0u; idx < total; idx = idx + 1u) {
-        let sx = f32(idx % grid);
-        let sy = f32(idx / grid);
+        let sx = f32(idx % grid); let sy = f32(idx / grid);
         let sp = p_rel + (vec2<f32>(sx, sy) + vec2<f32>(0.5) - vec2<f32>(0.5 * f32(grid))) * inv_grid;
-        let sc = select(1.0, shape_coverage(sp, sub_half), cover < 1.0);
-        if sc > 0.0 {
-            var sample_col = vec4<f32>(0.0);
-            for (var ti = 0u; ti < params.info.x; ti = ti + 1u) {
-                let term = load_term(ti);
-                let eval_pos = select(sp, p_rel, term.kind == 5u && cover >= 1.0);
-                let e = eval_term(term, eval_pos, sub_half);
-                sample_col += e.color * term.weight;
-                flat = flat && e.flat;
-            }
-            acc += sample_col * (sc * sub_area);
+        let sc = select(1.0, select(rect_coverage(sp, sub_half, params.rect), shape_coverage(sp, sub_half), arc), cover < 1.0); if sc <= 0.0 { continue; }
+        let blo = max(sp - sub_half, params.rect.xy); let bhi = min(sp + sub_half, params.rect.zw);
+        for (var ti = 0u; ti < params.info.x; ti = ti + 1u) {
+            let term = load_term(ti);
+            let eval_pos = select(0.5 * (blo + bhi), p_rel, term.kind == 5u);
+            let e = eval_term(term, eval_pos, 0.5 * (bhi - blo));
+            acc += e.color * (term.weight * sc);
+            flat = flat && e.flat;
         }
     }
 
-    let c = acc * params.ref_scale_opacity.w;
+    let c = (acc * (inv_grid * inv_grid)) * params.ref_scale_opacity.w;
     let a_raw = clamp(c.a, 0.0, 1.0);
     if a_raw <= 0.0 { return vec4<f32>(0.0); }
     let flags = params.info.z;

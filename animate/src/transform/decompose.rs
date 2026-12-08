@@ -18,6 +18,7 @@ use super::affine::Affine;
 /// [`interpolate`](Self::interpolate) (§11.2.2) and put back together by
 /// [`recompose`](Self::recompose) (§11.2.3).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Decomposed {
     /// Where the origin goes.
     pub translation: Vector,

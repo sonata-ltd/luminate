@@ -7,9 +7,12 @@
 //! without anti-aliasing, so a rotated, skewed or mirrored composite, or a
 //! Catmull-Rom one, is resampled here and handed to it as an image that
 //! lands one texel per device pixel. The arithmetic is the composite
-//! shader's (`shader/composite.wgsl`) in Rust — the same kernels, the same
-//! clamping, the same edge and corner ramps — so the two backends agree;
-//! keep them in step.
+//! shader's (`shader/composite.wgsl`) in Rust: the same kernels, the same
+//! clamping, the same edge and corner ramps; keep them in step. The two
+//! backends still differ by design: the GPU filters decoded (linear)
+//! texels, while this filters the stored sRGB-encoded bytes, as
+//! `iced_tiny_skia` blends. Parity tests allow 8 levels per channel on
+//! filtered and edge pixels and 1 px of geometric drift.
 //!
 //! Nothing here touches a renderer: the kernels and the raster loop are
 //! plain functions over byte slices, tested below.
@@ -23,7 +26,7 @@ use crate::filter::FilterQuality;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Kernel {
     /// The texel the point falls in, transparent outside the grid: a
-    /// nearest read (D45; `Composite::nearest`), never picked by
+    /// nearest read (`Composite::nearest`), never picked by
     /// [`Kernel::for_filter`].
     Nearest,
     /// One bilinear tap, as a GPU sampler's.
@@ -36,7 +39,7 @@ impl Kernel {
     /// The kernel `filter` composites with: the GPU's, whatever the map.
     ///
     /// [`FilterQuality::Snap`] reads the nearest texel under any map, as
-    /// the GPU's `Snap` does (D45, D54): an automatic `Snap` is resolved to
+    /// the GPU's `Snap` does: an automatic `Snap` is resolved to
     /// `Bilinear` before a composite is built
     /// (`TextureRenderer::read_quality`), so only an explicit one gets here.
     pub(crate) fn for_filter(filter: FilterQuality) -> Self {
@@ -114,28 +117,15 @@ impl Texels<'_> {
         if self.size.width == 0 || self.size.height == 0 {
             return [0.0; 4];
         }
-        let shifted = |columns: &[(i64, f32)], rows: &[(i64, f32)]| {
-            let columns: Vec<(i64, f32)> = columns
-                .iter()
-                .map(|&(x, w)| {
-                    (
-                        x.checked_sub(offset.0)
-                            .expect("source column address overflow"),
-                        w,
-                    )
-                })
-                .collect();
-            let rows: Vec<(i64, f32)> = rows
-                .iter()
-                .map(|&(y, w)| {
-                    (
-                        y.checked_sub(offset.1)
-                            .expect("source row address overflow"),
-                        w,
-                    )
-                })
-                .collect();
-            self.blend(&columns, &rows)
+        // Taps in texture addresses, in place: no allocation per pixel.
+        let shifted = |mut columns: [(i64, f32); 4], mut rows: [(i64, f32); 4], taps: usize| {
+            for (x, _) in &mut columns[..taps] {
+                *x = x.saturating_sub(offset.0);
+            }
+            for (y, _) in &mut rows[..taps] {
+                *y = y.saturating_sub(offset.1);
+            }
+            self.blend(&columns[..taps], &rows[..taps])
         };
         match kernel {
             Kernel::Nearest => self.nearest_in_domain(x, y, offset, grid, origin),
@@ -159,8 +149,19 @@ impl Texels<'_> {
                 let (fx, fy) = (x - x0, y - y0);
                 let (x0, y0) = (x0 as i64, y0 as i64);
                 shifted(
-                    &[(x0, 1.0 - fx), (x0 + 1, fx)],
-                    &[(y0, 1.0 - fy), (y0 + 1, fy)],
+                    [
+                        (x0, 1.0 - fx),
+                        (x0.saturating_add(1), fx),
+                        (0, 0.0),
+                        (0, 0.0),
+                    ],
+                    [
+                        (y0, 1.0 - fy),
+                        (y0.saturating_add(1), fy),
+                        (0, 0.0),
+                        (0, 0.0),
+                    ],
+                    2,
                 )
             }
             Kernel::CatmullRom => {
@@ -182,14 +183,8 @@ impl Texels<'_> {
                     Some(grid) => (
                         origin.0,
                         origin.1,
-                        origin
-                            .0
-                            .checked_add(last(grid.0))
-                            .expect("source grid overflow"),
-                        origin
-                            .1
-                            .checked_add(last(grid.1))
-                            .expect("source grid overflow"),
+                        origin.0.saturating_add(last(grid.0)),
+                        origin.1.saturating_add(last(grid.1)),
                     ),
                     None => (i64::MIN, i64::MIN, i64::MAX, i64::MAX),
                 };
@@ -209,15 +204,16 @@ impl Texels<'_> {
                     );
                 }
                 shifted(
-                    &clamped(weights(cx, near_x), first_x, last_x),
-                    &clamped(weights(cy, near_y), first_y, last_y),
+                    clamped(weights(cx, near_x), first_x, last_x),
+                    clamped(weights(cy, near_y), first_y, last_y),
+                    4,
                 )
             }
         }
     }
 
     /// A point on a texel boundary belongs to the next texel, including at
-    /// negative coordinates. Outside the grid or recorded texture (D45),
+    /// negative coordinates. Outside the grid or recorded texture,
     /// the shader's nearest branch in `reconstruct_at` reads transparent.
     fn nearest_in_domain(
         &self,
@@ -232,33 +228,22 @@ impl Texels<'_> {
             Some(grid) => (
                 origin,
                 (
-                    origin
-                        .0
-                        .checked_add(grid.0.ceil() as i64)
-                        .expect("source grid overflow"),
-                    origin
-                        .1
-                        .checked_add(grid.1.ceil() as i64)
-                        .expect("source grid overflow"),
+                    origin.0.saturating_add(grid.0.ceil() as i64),
+                    origin.1.saturating_add(grid.1.ceil() as i64),
                 ),
             ),
             None => (
                 offset,
                 (
-                    offset.0 + i64::from(self.size.width),
-                    offset.1 + i64::from(self.size.height),
+                    offset.0.saturating_add(i64::from(self.size.width)),
+                    offset.1.saturating_add(i64::from(self.size.height)),
                 ),
             ),
         };
         if tx < first.0 || ty < first.1 || tx >= end.0 || ty >= end.1 {
             return [0.0; 4];
         }
-        self.texel(
-            tx.checked_sub(offset.0)
-                .expect("source column address overflow"),
-            ty.checked_sub(offset.1)
-                .expect("source row address overflow"),
-        )
+        self.texel(tx.saturating_sub(offset.0), ty.saturating_sub(offset.1))
     }
 
     fn texel(&self, x: i64, y: i64) -> [f32; 4] {
@@ -347,7 +332,7 @@ pub(crate) fn weights(coord: f32, near: bool) -> [(i64, f32); 4] {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Corners {
     pub(crate) shape: Rectangle,
-    pub(crate) radii: [f32; 4],
+    pub(crate) radii: crate::geometry::Radii,
 }
 
 /// A pane a raster is also cut to, laid out in a space of its own: the pane
@@ -362,8 +347,8 @@ pub(crate) struct Pane {
     pub(crate) to_shape: Homography,
     /// The pane in those units.
     pub(crate) shape: Rectangle,
-    /// Its corners, in those units, iced's order.
-    pub(crate) radii: [f32; 4],
+    /// Its corners `[rx, ry]`, in those units, iced's order.
+    pub(crate) radii: crate::geometry::Radii,
     /// For a pane drawn under perspective, the largest `w` of `to_shape` at
     /// a device pixel the pane covers: `1 / near_cut` of the pane's map
     /// (see `Homography::near_cut`), so the pane ends where its hit test
@@ -386,7 +371,7 @@ impl Pane {
             (local, crate::geometry::jacobian(self.to_shape, device))
         };
         let shape = self.shape;
-        crate::geometry::rounded_coverage(
+        crate::geometry::rounded_coverage_corners(
             Point::new(local.x - shape.x, local.y - shape.y),
             shape.size(),
             self.radii,
@@ -405,7 +390,7 @@ pub(crate) struct Resample {
     pub(crate) to_local: Homography,
     /// The other way, local units to device pixels, composed in `f64` from
     /// the same `f32` maps: what the read object a pixel finds its texel
-    /// through is built from (`read::ReadMap`, D44 R2), as on the GPU.
+    /// through is built from (`read::ReadMap`), as on the GPU.
     pub(crate) to_device: crate::read::Map64,
     /// The kernel.
     pub(crate) kernel: Kernel,
@@ -582,7 +567,7 @@ impl Resample {
             return 1.0;
         };
         let shape = corners.shape;
-        crate::geometry::rounded_coverage(
+        crate::geometry::rounded_coverage_corners(
             Point::new(local.x - shape.x, local.y - shape.y),
             shape.size(),
             corners.radii,
@@ -632,7 +617,7 @@ mod tests {
     use crate::geometry::edge_scale;
     use iced_core::{Degrees, Vector};
 
-    /// D57's precision contract, point 2, on the software backend: the
+    /// The precision contract on the software backend: the
     /// straight-alpha RGBA a resample hands `iced_tiny_skia` (which
     /// premultiplies it back, `ColorU8::premultiply`) is an exact round trip
     /// at full coverage — every premultiplied colour `c <= a`, every alpha —
@@ -891,7 +876,7 @@ mod tests {
             edge: edge_scale(to_local),
             corners: Some(Corners {
                 shape: bounds,
-                radii: [5.0; 4],
+                radii: [[5.0; 2]; 4],
             }),
             pane: None,
             clip: crate::clip::Planes::default(),
@@ -928,7 +913,7 @@ mod tests {
                 w_limit: 0.0,
                 to_shape: eighth.inverse().expect("invertible").into(),
                 shape: Rectangle::new(Point::new(offset, offset), Size::new(side, side)),
-                radii: [0.0; 4],
+                radii: [[0.0; 2]; 4],
             }),
             clip: crate::clip::Planes::default(),
             owned: None,

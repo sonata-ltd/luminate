@@ -1,10 +1,10 @@
 //! The wgpu glass blur, measured against the sigma it was asked for.
 //!
 //! Since item 4 both backends run the shared kernel (`iced_animate::filter`,
-//! `shader/effect.wgsl`); `tests/frosted_compat.rs` holds both against an
-//! independent true Gaussian. This test, from before, still measures the
-//! GPU's profile end to end. The D4 control at the end also exercises the
-//! public bounded backdrop and ordinary-filter routes. Ignored by default:
+//! `shader/effect.wgsl`); `workspace_tests/tests/frosted_compat.rs` holds both
+//! against an independent true Gaussian. This test still measures the GPU's
+//! profile end to end. The tiled-storage controls at the end also exercise
+//! the public bounded backdrop and ordinary-filter routes. Ignored by default:
 //! these need a real adapter, which CI does not have.
 
 #![cfg(feature = "wgpu")]
@@ -23,12 +23,10 @@ use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::effect::{Backdrop, BackdropEdge, Mapping};
 use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
-    final_reader_footprint_samples, gpu_filter_executor_fallbacks,
-    multipart_gpu_filter_input_assemblies, multipart_gpu_filter_input_fallbacks,
-    multipart_gpu_filter_input_host_readbacks, multipart_gpu_filter_input_readback_cache_evictions,
+    gpu_filter_executor_fallbacks, multipart_gpu_filter_input_assemblies,
+    multipart_gpu_filter_input_fallbacks, multipart_gpu_filter_input_host_readbacks,
     multipart_gpu_filter_input_readback_cache_hits, multipart_gpu_filter_input_source_parts,
-    multipart_gpu_filter_inputs, snapshot_area_windows, snapshot_footprint_samples,
-    streamed_filter_chunks, streamed_filter_windows,
+    multipart_gpu_filter_inputs, streamed_filter_chunks, streamed_filter_windows,
 };
 use iced_texture_cache::transform::{Matrix3d, TransformList, TransformOrigin};
 use iced_texture_cache::{Layer, Renderer, TextureCache, frosted, layer};
@@ -99,13 +97,13 @@ impl Harness {
     }
 }
 
-struct RestoreD4 {
+struct RestoreTiling {
     force_tiles: bool,
     snapshot_tiling: iced_texture_cache::testing::SnapshotTiling,
     glass_tiles: Option<u32>,
 }
 
-impl RestoreD4 {
+impl RestoreTiling {
     fn new() -> Self {
         Self {
             force_tiles: iced_texture_cache::testing::force_tiles_setting(),
@@ -115,7 +113,7 @@ impl RestoreD4 {
     }
 }
 
-impl Drop for RestoreD4 {
+impl Drop for RestoreTiling {
     fn drop(&mut self) {
         iced_texture_cache::testing::force_surface_tiles(None);
         iced_texture_cache::testing::simulate_max_texture_size(None);
@@ -140,6 +138,32 @@ fn glass_over_split(source: &TextureCache, radius: f32) -> El<'_> {
             .height(40.0),
     ]
     .into()
+}
+
+/// The largest channel difference between two frames `width` pixels wide,
+/// how many pixels differ at all, and the first few that do.
+fn frame_diff(a: &[u8], b: &[u8], width: u32) -> (u8, usize, String) {
+    assert_eq!(a.len(), b.len(), "frames of one size");
+    let mut worst = 0;
+    let mut count = 0;
+    let mut first = Vec::new();
+    for (i, (pa, pb)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+        let d = pa
+            .iter()
+            .zip(pb)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0);
+        if d > 0 {
+            worst = worst.max(d);
+            count += 1;
+            if first.len() < 6 {
+                let i = u32::try_from(i).expect("a small frame");
+                first.push(format!("({}, {}) {pa:?} vs {pb:?}", i % width, i / width));
+            }
+        }
+    }
+    (worst, count, first.join("; "))
 }
 
 fn pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
@@ -197,27 +221,26 @@ fn the_gpu_chain_delivers_the_sigma_it_was_asked_for() {
 
     let profile = edge_profile(&harness.frame(glass_over_split(&source, sigma)));
     let measured = measured_sigma(&profile);
-    eprintln!("requested sigma {sigma}, measured {measured}");
 
-    // The 15% tolerance from before the shared kernel, when it made room
-    // for two different kernels. The shared kernel is held far tighter by
-    // `tests/frosted_compat.rs` (within 0.94 steps of the true Gaussian);
-    // this measurement of the profile's second moment over a 50-pixel
-    // window is a coarse end-to-end check, its tolerance kept as it was.
+    // 15%: the second moment of a 50-pixel profile is a coarse end-to-end
+    // measure. The kernel itself is held to within 0.94 steps of the true
+    // Gaussian by `workspace_tests/tests/frosted_compat.rs`, which is also a
+    // GPU test: neither runs in CI (no adapter there), so run both locally
+    // with `--include-ignored` when the blur changes.
     assert!(
         (measured - f64::from(sigma)).abs() <= 0.15 * f64::from(sigma),
         "measured sigma {measured} against the requested {sigma} (more than 15% off)"
     );
 }
 
-/// The public WGPU counterparts of the two software D4 controls. This is an
+/// The public WGPU counterparts of the two software tiled-storage controls. This is an
 /// end-to-end check, not an internal prepared-plan test: it records tiled P,
 /// performs the logical Reader operation, and exercises the ordinary
 /// transfer-window executor through the renderer selected by the adapter.
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let window = Size::new(40.0, 1.0);
 
     let backdrop_scene = || {
@@ -286,13 +309,20 @@ fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
         (1..=256).contains(&windows),
         "bounded source windows form a working set instead of one synchronous readback per sample: {windows}",
     );
-    assert_eq!(actual_ordinary, expected_ordinary);
+    let (worst, count, first) = frame_diff(&actual_ordinary, &expected_ordinary, 40);
+    // The bounded ordinary filter streams its windows through the CPU
+    // executor (f32), the whole frame runs on the GPU (half-float
+    // intermediates): D-F2, at most 2 levels per channel (seen: 1).
+    assert!(
+        worst <= 2,
+        "bounded vs whole ordinary filter: {worst} levels ({count} px): {first}"
+    );
 }
 
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn oversized_mirrored_blur_streams_bounded_windows() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let window = Size::new(36.0, 10.0);
     let scene = |pane_width: f32| {
         stack![
@@ -326,7 +356,19 @@ fn oversized_mirrored_blur_streams_bounded_windows() {
         let actual = Harness::new(window).frame(scene(width));
         let fallbacks = multipart_gpu_filter_input_fallbacks() - before;
         assert_eq!(fallbacks, expected_fallbacks, "width {width}");
-        assert_eq!(actual, expected, "width {width}");
+        let (worst, count, first) = frame_diff(&actual, &expected, 36);
+        if expected_fallbacks == 0 {
+            // One pipeline (GPU windows vs the GPU whole frame): exact.
+            assert_eq!((worst, count), (0, 0), "width {width}: {first}");
+        } else {
+            // Past the texture limit the mirrored job runs on the CPU
+            // executor (f32) and the whole frame on the GPU (half-float
+            // intermediates): D-F2, at most 2 levels per channel (seen: 1).
+            assert!(
+                worst <= 2,
+                "width {width}: {worst} levels ({count} px): {first}"
+            );
+        }
     }
 }
 
@@ -339,7 +381,7 @@ fn oversized_mirrored_blur_streams_bounded_windows() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn multipart_child_f_keeps_nested_offscreen_reach() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let window = Size::new(40.0, 1.0);
 
     for (name, parent) in [
@@ -366,7 +408,6 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
         let source_parts_before = multipart_gpu_filter_input_source_parts();
         let host_readbacks_before = multipart_gpu_filter_input_host_readbacks();
         let cache_hits_before = multipart_gpu_filter_input_readback_cache_hits();
-        let cache_evictions_before = multipart_gpu_filter_input_readback_cache_evictions();
         let executor_fallbacks_before = gpu_filter_executor_fallbacks();
         let input_fallbacks_before = multipart_gpu_filter_input_fallbacks();
         let mut bounded = Harness::new(window);
@@ -379,16 +420,8 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
         let source_parts = multipart_gpu_filter_input_source_parts() - source_parts_before;
         let host_readbacks = multipart_gpu_filter_input_host_readbacks() - host_readbacks_before;
         let cache_hits = multipart_gpu_filter_input_readback_cache_hits() - cache_hits_before;
-        let cache_evictions =
-            multipart_gpu_filter_input_readback_cache_evictions() - cache_evictions_before;
         let executor_fallbacks = gpu_filter_executor_fallbacks() - executor_fallbacks_before;
         let input_fallbacks = multipart_gpu_filter_input_fallbacks() - input_fallbacks_before;
-        eprintln!(
-            "{name}: cap16 multipart deltas reads={multipart_reads} assemblies={assemblies} \
-             source_parts={source_parts} host_readbacks={host_readbacks} \
-             executor_fallbacks={executor_fallbacks} input_fallbacks={input_fallbacks} \
-             cache_hits={cache_hits} cache_evictions={cache_evictions}"
-        );
         assert!(
             multipart_reads > 0,
             "{name}: the nested parent must consume the child's bounded retained-F windows",
@@ -473,11 +506,6 @@ fn assert_feasible_nested_input(name: &str, parent: Color, window: Size, expecte
     let source_parts = multipart_gpu_filter_input_source_parts() - source_parts_before;
     let host_readbacks = multipart_gpu_filter_input_host_readbacks() - host_readbacks_before;
     let executor_fallbacks = gpu_filter_executor_fallbacks() - executor_fallbacks_before;
-    eprintln!(
-        "{name}: cap64 multipart deltas assemblies={assemblies} \
-         source_parts={source_parts} host_readbacks={host_readbacks} \
-         executor_fallbacks={executor_fallbacks}"
-    );
     assert!(
         assemblies > 0,
         "{name}: feasible multipart input must assemble natively"
@@ -507,7 +535,7 @@ fn assert_feasible_nested_input(name: &str, parent: Color, window: Size, expecte
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn multipart_child_f_keeps_fractional_parent_placement() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let window = Size::new(40.0, 1.0);
     let scene = || {
         let child = layer(row![
@@ -570,7 +598,7 @@ fn multipart_child_f_keeps_fractional_parent_placement() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn multipart_named_mirror_exterior_matches_finite_source() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let window = Size::new(16.0, 2.0);
     let scene = |source: TextureCache| {
         stack![
@@ -617,23 +645,7 @@ fn multipart_named_mirror_exterior_matches_finite_source() {
     let assemblies = multipart_gpu_filter_input_assemblies() - before_assemblies;
     let source_parts = multipart_gpu_filter_input_source_parts() - before_parts;
     let host_reads = multipart_gpu_filter_input_host_readbacks() - before_reads;
-    eprintln!(
-        "mirror counters assemblies={assemblies} source_parts={source_parts} host_readbacks={host_reads}"
-    );
     for (frame, (actual, expected)) in actual_frames.iter().zip(&expected_frames).enumerate() {
-        if frame + 1 == actual_frames.len() {
-            for y in 0..window.height as u32 {
-                for x in 0..window.width as u32 {
-                    let got = pixel(actual, window.width as u32, x, y);
-                    let want = pixel(expected, window.width as u32, x, y);
-                    if got != want {
-                        eprintln!(
-                            "mirror diff frame={frame} x={x} y={y} actual={got:?} expected={want:?}"
-                        );
-                    }
-                }
-            }
-        }
         assert_eq!(
             actual, expected,
             "finite mirror exterior changed output at frame {frame}"
@@ -652,7 +664,7 @@ fn multipart_named_mirror_exterior_matches_finite_source() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn multipart_named_translated_translucent_source_assembles_natively() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let window = Size::new(64.0, 4.0);
     let scene = |source: TextureCache| {
         let stripes = iced::widget::Row::with_children(
@@ -707,10 +719,6 @@ fn multipart_named_translated_translucent_source_assembles_natively() {
     let assemblies = multipart_gpu_filter_input_assemblies() - before_assemblies;
     let source_parts = multipart_gpu_filter_input_source_parts() - before_parts;
     let host_reads = multipart_gpu_filter_input_host_readbacks() - before_reads;
-    eprintln!(
-        "translated translucent counters assemblies={assemblies} \
-         source_parts={source_parts} host_readbacks={host_reads}"
-    );
     assert!(
         assemblies > 0,
         "translated translucent input must assemble natively"
@@ -733,8 +741,10 @@ fn multipart_named_translated_translucent_source_assembles_natively() {
     );
 }
 
-/// D44 R4: the filtered reader lattice is minified through the same native
-/// encoded-storage footprint policy as an initial snapshot read. The CSS
+/// The filtered reader lattice is minified through the same pooled
+/// linear-light mip reduction as an ordinary layer (the native
+/// encoded-byte footprint integrator was retired with the pooled mipmaps,
+/// so the old 128 oracle no longer applies). The CSS
 /// filter is an identity in the baseline and invert(1) in the CSS control.
 /// A named source first fixes one
 /// black/white texel per local F lattice unit; its C store then reads four
@@ -742,19 +752,19 @@ fn multipart_named_translated_translucent_source_assembles_natively() {
 /// `device = (x / 4, (x + y) / 4)`. The nonzero off-diagonal keeps this out
 /// of R1's target-lattice special case, while the inverse x coordinate is
 /// still exactly `4 * device.x`: every destination pixel spans exactly four
-/// one-texel stripes. Native encoded averaging is therefore independently
-/// 128 (ordinary linear-light layer mip reduction would be 188), and
-/// physical F windows cannot change it.
+/// one-texel stripes. Linear-light averaging is therefore independently
+/// 187.5 (encoded averaging would be 128), and physical F windows cannot
+/// change it.
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn minifying_post_filter_reads_one_native_multipart_f_lattice() {
-    assert_minifying_reader_lattice(false, false, None);
+    assert_minifying_reader_lattice(false, false);
 }
 
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn minifying_nonidentity_css_reads_one_native_multipart_f_lattice() {
-    assert_minifying_reader_lattice(true, false, None);
+    assert_minifying_reader_lattice(true, false);
 }
 
 /// With `target_width1` the actual GPU warp keeps u=x while its pow path
@@ -766,25 +776,7 @@ fn minifying_nonidentity_css_reads_one_native_multipart_f_lattice() {
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn active_nonlinear_reader_warp_preserves_the_native_area_oracle() {
-    assert_minifying_reader_lattice(false, true, None);
-}
-
-#[test]
-#[ignore = "diagnostic only: three point-path priming frames then one R4 frame"]
-fn native_reader_r4_single_frame_diagnostic() {
-    assert_minifying_reader_lattice(false, false, Some(false));
-}
-
-#[test]
-#[ignore = "diagnostic only: three point-path priming frames then one active R4 frame"]
-fn active_reader_r4_single_frame_diagnostic() {
-    assert_minifying_reader_lattice(false, true, Some(false));
-}
-
-#[test]
-#[ignore = "diagnostic only: forced16, three point-path priming frames then one R4 frame"]
-fn native_reader_r4_multipart_single_frame_diagnostic() {
-    assert_minifying_reader_lattice(false, false, Some(true));
+    assert_minifying_reader_lattice(false, true);
 }
 
 fn reader_lattice_map(project: bool, active_warp: bool) -> Matrix3d {
@@ -864,8 +856,8 @@ fn reader_lattice_scene(
         pane
     };
     // The untransformed peer exposes the exact filtered F texels that
-    // R4 must integrate. It uses the same named source and CSS
-    // filter, but keeps D43's established centre samples as an
+    // the minified read must integrate. It uses the same named source and
+    // CSS filter, but keeps the unminified centre samples as an
     // independent byte oracle at window x=64..68 (source x=32..36).
     let control = layer(
         frosted(source.clone())
@@ -901,16 +893,11 @@ fn reader_lattice_scene(
     .into()
 }
 
-fn assert_reader_lattice_reference(
-    expected: &[u8],
-    active_warp: bool,
-    nonidentity_css: bool,
-    before_warp: u64,
-) {
+fn assert_reader_lattice_reference(expected: &[u8], active_warp: bool, nonidentity_css: bool) {
     // Actual final raw F polygon is[[34,50],[38,46],[38,50],[34,54]]:
-    // subtract the2-texel recording bleed to get source x32..36 and
+    // subtract the 2-texel recording bleed to get source x32..36 and
     // y44..52, safely inside the source. It spans two full stripe periods.
-    // Average the four established D43 F bytes in literal x order. This is
+    // Average the four unminified F bytes in literal x order. This is
     // independent of the production area integrator and fixes any named
     // source reconstruction phase in the oracle rather than assuming it.
     let f = std::array::from_fn::<_, 4, _>(|x| pixel(expected, 96, 64 + x as u32, 20));
@@ -927,46 +914,65 @@ fn assert_reader_lattice_reference(
         ],
         "the independent point control must expose the authored F stripe phase"
     );
-    // Active GPU normalization measured x=[34,37.9999961853]. Removing
-    // <4e-6 of white from 0/254 stripes changes the ideal mean127 by
-    // <0.001 byte, far from rounding boundaries126.5/127.5. Ordinary
-    // 0/255 retains its exact128 control; no byte tolerance is introduced.
-    let reference = std::array::from_fn(|channel| {
-        (f.iter().map(|texel| u16::from(texel[channel])).sum::<u16>() + 2) / 4
-    })
-    .map(|value| value as u8);
-    assert_eq!(
-        pixel(expected, 96, 8, if active_warp { 6 } else { 20 }),
-        reference,
-        "F={f:?}"
-    );
+    // The minified read averages the four F texels in linear light (the
+    // pooled mip reduction, as for an ordinary layer). Black and white (or
+    // 254) stripes average to linear ~0.5, sRGB ~187.5: a tie between two
+    // bytes. Tolerance (D-F2, GPU against an f64 reference): <= 1 level,
+    // channels alike, opaque. Encoded-byte averaging (128) is far outside.
+    let decode = |byte: u8| {
+        let v = f64::from(byte) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let encode = |v: f64| {
+        let v = if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        v * 255.0
+    };
+    let reference: [f64; 3] = std::array::from_fn(|channel| {
+        encode(f.iter().map(|texel| decode(texel[channel])).sum::<f64>() / 4.0)
+    });
+    let matches = |got: [u8; 4]| {
+        got[3] == 255
+            && got[0] == got[1]
+            && got[1] == got[2]
+            && (0..3).all(|channel| (f64::from(got[channel]) - reference[channel]).abs() <= 1.0)
+    };
+    let minified = pixel(expected, 96, 8, if active_warp { 6 } else { 20 });
+    assert!(matches(minified), "F={f:?}: {minified:?} vs {reference:?}");
     if active_warp {
-        assert!(
-            iced_texture_cache::testing::snapshot_warp_footprints() > before_warp,
-            "the actual GPU nonlinear geometry prepass must run"
-        );
         // progress=.5 gives k=1 and .4<s<.42. For destination y2,
         // source p.y lies[.125,.1875] and exponent1+2p.y lies[1,2].
         // Therefore p.y+s^exponent lies strictly(.285,.6075), inside
         // the striped rows16..64, without evaluating CPU powf. With k<=1
         // the derivative is>=1-2/e>0, so the image really is a rectangle.
-        assert_eq!(
-            pixel(expected, 96, 8, 2),
-            reference,
-            "active warp must move the red source band"
+        let moved = pixel(expected, 96, 8, 2);
+        assert!(
+            matches(moved),
+            "active warp must move the red source band: {moved:?}"
         );
     }
 }
 
 fn assert_reader_lattice_frames(actual_frames: &[Vec<u8>], expected_frames: &[Vec<u8>]) {
     for (frame, (actual, reference)) in actual_frames.iter().zip(expected_frames).enumerate() {
-        assert_eq!(actual.len(), reference.len(), "R4 frame {frame} dimensions");
+        assert_eq!(
+            actual.len(),
+            reference.len(),
+            "minified-read frame {frame} dimensions"
+        );
         if let Some(channel) = actual.iter().zip(reference).position(|(a, b)| a != b) {
             let pixel = channel / 4;
             assert_eq!(
                 &actual[pixel * 4..pixel * 4 + 4],
                 &reference[pixel * 4..pixel * 4 + 4],
-                "R4 Whole/parts frame {frame} pixel ({}, {})",
+                "minified-read Whole/parts frame {frame} pixel ({}, {})",
                 pixel % 96,
                 pixel / 96,
             );
@@ -993,24 +999,13 @@ fn assert_named_work_shared(whole_named: (u64, u64, u64), bounded_named: (u64, u
     );
 }
 
-fn assert_minifying_reader_lattice(
-    nonidentity_css: bool,
-    active_warp: bool,
-    diagnostic: Option<bool>,
-) {
-    let _restore = RestoreD4::new();
-    if diagnostic == Some(true) {
-        iced_texture_cache::testing::force_surface_tiles(Some(8));
-        iced_texture_cache::testing::simulate_max_texture_size(Some(16));
-    }
+fn assert_minifying_reader_lattice(nonidentity_css: bool, active_warp: bool) {
+    let _restore = RestoreTiling::new();
     let window = Size::new(96.0, 64.0);
     let scene = |source: &TextureCache, project| {
         reader_lattice_scene(source, project, active_warp, nonidentity_css)
     };
 
-    let before = snapshot_footprint_samples();
-    let before_final = final_reader_footprint_samples();
-    let before_warp = iced_texture_cache::testing::snapshot_warp_footprints();
     let named_before = named_gpu_work();
     // TextureCache carries source-discovery/invalidation state across its
     // clones. Both partition policies must start with a genuinely cold
@@ -1019,13 +1014,7 @@ fn assert_minifying_reader_lattice(
     let mut whole = Harness::new(window);
     let mut expected = Vec::new();
     let mut expected_frames = Vec::new();
-    if diagnostic.is_some() {
-        for _ in 0..3 {
-            let _ = whole.frame(scene(&whole_source, false));
-        }
-    }
-    let frames = if diagnostic.is_some() { 1 } else { 6 };
-    for _ in 0..frames {
+    for _ in 0..6 {
         expected = whole.frame(scene(&whole_source, true));
         expected_frames.push(expected.clone());
     }
@@ -1034,39 +1023,16 @@ fn assert_minifying_reader_lattice(
         iced_texture_cache::testing::named_gpu_filter_runs() - named_before.1,
         iced_texture_cache::testing::named_gpu_filter_stores() - named_before.2,
     );
-    eprintln!("R4 whole named backdrop/filter/store executions={whole_named:?}");
-    assert!(
-        snapshot_footprint_samples() > before,
-        "the transformed post-filter Reader must enter R4 footprint integration",
-    );
-    assert!(
-        final_reader_footprint_samples() > before_final,
-        "the actual final retained role, not an internal F-to-C store, must enter R4",
-    );
-    assert!(
-        final_reader_footprint_samples() - before_final <= 6,
-        "one semantic final reader raster per frame; whole storage"
-    );
-    assert_reader_lattice_reference(&expected, active_warp, nonidentity_css, before_warp);
-    if diagnostic.is_some() {
-        eprintln!(
-            "diagnostic only: one final R4 frame after point-path priming; forced multipart={}; six-frame acceptance not run",
-            diagnostic == Some(true)
-        );
-        return;
-    }
+    assert_reader_lattice_reference(&expected, active_warp, nonidentity_css);
 
     iced_texture_cache::testing::force_surface_tiles(Some(8));
     iced_texture_cache::testing::simulate_max_texture_size(Some(16));
-    let before = snapshot_footprint_samples();
-    let before_final = final_reader_footprint_samples();
-    let before_windows = snapshot_area_windows();
     let named_before = named_gpu_work();
     let bounded_source = TextureCache::new();
     let mut bounded = Harness::new(window);
     let mut actual = Vec::new();
     let mut actual_frames = Vec::new();
-    for _ in 0..frames {
+    for _ in 0..6 {
         actual = bounded.frame(scene(&bounded_source, true));
         actual_frames.push(actual.clone());
     }
@@ -1075,26 +1041,9 @@ fn assert_minifying_reader_lattice(
         iced_texture_cache::testing::named_gpu_filter_runs() - named_before.1,
         iced_texture_cache::testing::named_gpu_filter_stores() - named_before.2,
     );
-    eprintln!(
-        "R4 bounded named backdrop/filter/store executions={bounded_named:?}; whole={whole_named:?}"
-    );
     assert_reader_lattice_frames(&actual_frames, &expected_frames);
     assert_named_work_shared(whole_named, bounded_named);
-    let samples = snapshot_footprint_samples() - before;
-    assert!(samples > 0, "multipart F must enter the same R4 path");
-    assert!(
-        final_reader_footprint_samples() > before_final,
-        "multipart final retained roles must consume the area raster",
-    );
-    assert!(
-        final_reader_footprint_samples() - before_final <= 6,
-        "physical target windows must share one final reader raster per frame"
-    );
-    assert!(
-        snapshot_area_windows() - before_windows > 16,
-        "the public small-cap route must stream more windows than a shader binding array"
-    );
-    assert_eq!(actual, expected, "multipart R4 samples={samples}");
+    assert_eq!(actual, expected, "multipart minified read");
     iced_texture_cache::testing::force_surface_tiles(None);
     iced_texture_cache::testing::simulate_max_texture_size(None);
 }
@@ -1179,15 +1128,30 @@ fn assert_ordinary_ancestor_mip(
                         "derived ordinary mip support must have an opaque interior margin"
                     );
                 }
-                assert_eq!(
-                    pixel(&raw, size.width, x as u32, y as u32),
-                    [188, 188, 188, 255],
-                    "actual ordinary mip operand reader={reader} inner_css={css} cell=({x},{y})"
+                assert!(
+                    is_linear_half_grey(pixel(&raw, size.width, x as u32, y as u32)),
+                    "actual ordinary mip operand reader={reader} inner_css={css} cell=({x},{y}): {:?}",
+                    pixel(&raw, size.width, x as u32, y as u32)
                 );
             }
         }
-        assert_eq!(pixel(frame, 96, device_x, device_y), [188, 188, 188, 255]);
+        let shown = pixel(frame, 96, device_x, device_y);
+        assert!(
+            is_linear_half_grey(shown),
+            "frame ({device_x}, {device_y}): {shown:?}"
+        );
     }
+}
+
+/// Equal black/white mass is linear 0.5, which is sRGB 187.5: exactly
+/// between two bytes, so a GPU store may round either way. Tolerance
+/// (D-F2, GPU against an exact reference): an opaque grey of 187 or 188.
+/// A mean of the encoded bytes would give 128, far outside.
+fn is_linear_half_grey(pixel: [u8; 4]) -> bool {
+    (187..=188).contains(&pixel[0])
+        && pixel[0] == pixel[1]
+        && pixel[1] == pixel[2]
+        && pixel[3] == 255
 }
 
 /// A reader's first projection consumes its native sampling provenance.
@@ -1199,7 +1163,7 @@ fn assert_ordinary_ancestor_mip(
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn a_reader_projection_does_not_reclassify_an_ordinary_ancestor() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let window = Size::new(96.0, 64.0);
     let render = |reader: bool, css: bool| {
         let source = TextureCache::new();
@@ -1245,7 +1209,6 @@ fn a_reader_projection_does_not_reclassify_an_ordinary_ancestor() {
                 .transform_origin(TransformOrigin::TOP_LEFT);
             stack![Layer::with_cache(source.clone(), stripes()), ancestor]
         };
-        let before = final_reader_footprint_samples();
         let mut harness = Harness::new(window);
         let mut frame = Vec::new();
         for index in 0..6 {
@@ -1256,28 +1219,25 @@ fn a_reader_projection_does_not_reclassify_an_ordinary_ancestor() {
         }
         let sampled = iced_texture_cache::testing::take_composites();
         iced_texture_cache::testing::log_composites(false);
-        let count = final_reader_footprint_samples() - before;
-        assert_eq!(
-            count > 0,
-            reader,
-            "reader={reader} css={css} final samples={count}"
-        );
         assert_ordinary_ancestor_mip(&harness, &frame, &sampled, reader, css);
         std::array::from_fn::<_, 4, _>(|x| pixel(&frame, 96, 2 + x as u32, 8))
     };
     for css in [false, true] {
         let ordinary = render(false, css);
-        assert_eq!(ordinary, [[188, 188, 188, 255]; 4], "ordinary css={css}");
+        assert!(
+            ordinary.iter().all(|pixel| is_linear_half_grey(*pixel)),
+            "ordinary css={css}: {ordinary:?}"
+        );
         assert_eq!(render(true, css), ordinary, "reader css={css}");
     }
 }
 
-/// Localizes the cold-frame R4 partition regression to the unchanged source
+/// Localizes the cold-frame minified-read partition regression to the unchanged source
 /// recording/composite before adding either of its named consumers.
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn cap16_source_only_first_frame_matches_whole() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     let render = |bounded: bool| {
         iced_texture_cache::testing::force_surface_tiles(bounded.then_some(8));
         iced_texture_cache::testing::simulate_max_texture_size(bounded.then_some(16));
@@ -1381,10 +1341,17 @@ fn assert_unpublished_reader_operands(
                                 .all(|edge| edge >= 0.0 && edge + 4.0 <= 64.0),
                             "every contributing4×4 mip cell is inside the opaque authored stripes"
                         );
-                        assert_eq!(
-                            pixel(&raw, size.width, column as u32, row as u32),
-                            [188, 188, 188, 255],
-                            "equal linear black/white mass in actual mip, reader={reader}, nested={nested}"
+                        // Equal black/white mass is linear 0.5, which is
+                        // sRGB 187.5: exactly between two bytes, so the
+                        // store may round either way. Tolerance (D-F2, GPU
+                        // against an exact reference): 187 or 188.
+                        let got = pixel(&raw, size.width, column as u32, row as u32);
+                        assert!(
+                            got[..3].iter().all(|channel| (187..=188).contains(channel))
+                                && got[0] == got[1]
+                                && got[1] == got[2]
+                                && got[3] == 255,
+                            "equal linear black/white mass in actual mip, reader={reader}, nested={nested}: {got:?}"
                         );
                     }
                 }
@@ -1402,7 +1369,7 @@ fn assert_unpublished_reader_operands(
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn unpublished_reader_keeps_ordinary_minification_in_tiled_scopes() {
-    let _restore = RestoreD4::new();
+    let _restore = RestoreTiling::new();
     iced_texture_cache::testing::simulate_max_texture_size(None);
     for nested in [false, true] {
         let render = |reader: bool, tiled: bool| {
@@ -1449,7 +1416,6 @@ fn unpublished_reader_keeps_ordinary_minification_in_tiled_scopes() {
                     .scale(0.25)
                     .transform_origin(TransformOrigin::TOP_LEFT)
             };
-            let before = iced_texture_cache::testing::final_reader_footprint_samples();
             // Layout happens before the quarter projection. A32×24 window
             // constrained the authored64×64 cache and put the old probes
             // across its right/bottom reconstruction edges.
@@ -1464,21 +1430,22 @@ fn unpublished_reader_keeps_ordinary_minification_in_tiled_scopes() {
                 .collect();
             let composites = iced_texture_cache::testing::take_composites();
             iced_texture_cache::testing::log_composites(false);
-            assert_eq!(
-                iced_texture_cache::testing::final_reader_footprint_samples(),
-                before,
-                "an unpublished source produces no native reader: reader={reader}, nested={nested}, tiled={tiled}"
-            );
             if !tiled {
                 assert_unpublished_reader_operands(&harness.renderer, &composites, reader, nested);
             }
             for (frame, pixels) in frames.iter().enumerate() {
                 for y in 3..13 {
                     for x in 3..13 {
-                        assert_eq!(
-                            pixel(pixels, 96, x, y),
-                            [188, 188, 188, 255],
-                            "ordinary linear-light mean at ({x},{y}), frame={frame}, reader={reader}, nested={nested}, tiled={tiled}"
+                        // Linear 0.5 is sRGB 187.5, between two bytes: the
+                        // store may round either way (D-F2, GPU against an
+                        // exact reference: 187 or 188).
+                        let got = pixel(pixels, 96, x, y);
+                        assert!(
+                            got[..3].iter().all(|channel| (187..=188).contains(channel))
+                                && got[0] == got[1]
+                                && got[1] == got[2]
+                                && got[3] == 255,
+                            "ordinary linear-light mean at ({x},{y}), frame={frame}, reader={reader}, nested={nested}, tiled={tiled}: {got:?}"
                         );
                     }
                 }

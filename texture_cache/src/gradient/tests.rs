@@ -19,6 +19,11 @@ fn solid(color: Color) -> Gradient {
     Gradient::linear(Side::Right).stop(color)
 }
 
+/// Pixel `(x, y)` alone, as the software backend stores it (sRGB).
+fn shade(device: &Device, terms: &[(f32, PaintTerm)], x: i32, y: i32) -> [u8; 4] {
+    device.shade_rect(terms, [x, y, x + 1, y + 1], Encoding::Srgb)[0]
+}
+
 #[test]
 fn invalid_and_empty_paint_is_not_drawable() {
     let resolved = Arc::new(solid(Color::BLACK).resolve(Size::new(10.0, 10.0)).unwrap());
@@ -40,7 +45,7 @@ fn a_snapshot_keeps_its_first_usable_box_across_resizes() {
     let bounds = Rectangle::with_size(Size::new(4.0, 4.0));
     let paint = |size, area| {
         layer(size)
-            .paint(area, &bounds, Encoding::Srgb)
+            .paint(area, &bounds)
             .and_then(|inputs| inputs.resolve(&state))
     };
     assert!(paint(Size::new(0.0, 4.0), bounds).is_none());
@@ -49,7 +54,7 @@ fn a_snapshot_keeps_its_first_usable_box_across_resizes() {
     let PaintTerm::Snapshot(raster) = &first.terms()[0].1 else {
         panic!("expected a snapshot");
     };
-    let grid = raster.grid(1.0);
+    let grid = raster.grid(1.0, Encoding::Srgb);
     assert_eq!((grid.width, grid.height), (4, 4));
     assert!(paint(Size::ZERO, bounds).is_none());
     let resized = paint(Size::new(3.0, 2.0), bounds).unwrap();
@@ -60,7 +65,7 @@ fn a_snapshot_keeps_its_first_usable_box_across_resizes() {
 }
 
 #[test]
-fn parallel_raster_matches_each_pixels_local_square() {
+fn a_raster_is_the_same_bytes_whole_or_pixel_by_pixel() {
     let size = Size::new(270.0, 270.0);
     for (side, dither, storage) in [
         (Side::Right, true, dither::Storage::AsComputed),
@@ -85,15 +90,17 @@ fn parallel_raster_matches_each_pixels_local_square() {
         let rect = [-9, 230, 261, 253];
         let expected: Vec<_> = (rect[1]..rect[3])
             .flat_map(|y| (rect[0]..rect[2]).map(move |x| (x, y)))
-            .map(|(x, y)| device.shade(paint.terms(), x, y))
+            .map(|(x, y)| shade(&device, paint.terms(), x, y))
             .collect();
-        assert_eq!(device.shade_rect(paint.terms(), rect), expected);
+        // Exact: each pixel is measured from its own cell, whatever is asked.
+        assert_eq!(
+            device.shade_rect(paint.terms(), rect, Encoding::Srgb),
+            expected
+        );
     }
 }
 
-/// The device placement covers whole pixels outwards, and fractional
-/// edges are covered exactly.
-/// Review round 5, finding 2: the dither's anchor is the phase of the
+/// The dither's anchor is the phase of the
 /// gradient box's rounded device origin in the noise's 64-pixel period,
 /// exact for every finite origin (an `f32` that large is a whole number),
 /// never a saturated `i32`.
@@ -119,6 +126,8 @@ fn the_dither_anchor_is_the_box_origins_phase() {
     }
 }
 
+/// The device placement covers whole pixels outwards, and fractional
+/// edges are covered exactly (asserted exactly: coverage × 255, rounded).
 #[test]
 fn fractional_edges_are_covered_exactly() {
     let resolved = Arc::new(solid(Color::BLACK).resolve(Size::new(10.0, 10.0)).unwrap());
@@ -129,39 +138,29 @@ fn fractional_edges_are_covered_exactly() {
     .with_dither(false);
     let device = paint.device(1.0, [0.0, 0.0]).unwrap();
     assert_eq!(device.pixels, [0, 0, 11, 10]);
-    assert_eq!(device.shade(paint.terms(), 0, 5), [0, 0, 0, 191]);
-    assert_eq!(device.shade(paint.terms(), 5, 5), [0, 0, 0, 255]);
-    assert_eq!(device.shade(paint.terms(), 10, 5), [0, 0, 0, 64]);
+    assert_eq!(shade(&device, paint.terms(), 0, 5), [0, 0, 0, 191]);
+    assert_eq!(shade(&device, paint.terms(), 5, 5), [0, 0, 0, 255]);
+    assert_eq!(shade(&device, paint.terms(), 10, 5), [0, 0, 0, 64]);
 }
 
+/// One resolution draws in either encoding (the bake follows the
+/// renderer): opaque mid-grey stores 128 as sRGB-encoded bytes either way
+/// (exact: the linear-light path re-encodes the decoded value).
 #[test]
-fn verify_encoding_accepts_matching_encoding() {
+fn one_paint_draws_in_either_encoding() {
     let size = Size::new(10.0, 10.0);
-    let bounds = Rectangle::with_size(size);
-    let linear = Arc::new(solid(Color::BLACK).resolve(size).unwrap());
-    assert_eq!(linear.encoding(), Encoding::Linear);
-    GradientPaint::new(linear, bounds).verify_encoding(Encoding::Linear);
-
-    let srgb = Arc::new(
-        solid(Color::BLACK)
-            .resolve_for(size, Encoding::Srgb)
-            .unwrap(),
-    );
-    assert_eq!(srgb.encoding(), Encoding::Srgb);
-    GradientPaint::new(srgb, bounds).verify_encoding(Encoding::Srgb);
-}
-
-#[cfg(debug_assertions)]
-#[test]
-#[should_panic(expected = "GradientPaint was resolved for Srgb, but this renderer expects Linear")]
-fn verify_encoding_catches_srgb_passed_to_linear_renderer() {
-    let size = Size::new(10.0, 10.0);
-    let srgb = Arc::new(
-        solid(Color::BLACK)
-            .resolve_for(size, Encoding::Srgb)
-            .unwrap(),
-    );
-    GradientPaint::new(srgb, Rectangle::with_size(size)).verify_encoding(Encoding::Linear);
+    let paint = GradientPaint::new(
+        solid(Color::from_rgb8(128, 128, 128)),
+        Rectangle::with_size(size),
+    )
+    .with_dither(false);
+    let mut device = paint.device(1.0, [0.0, 0.0]).unwrap();
+    device.storage = dither::Storage::AsComputed;
+    let srgb = device.shade_rect(paint.terms(), [5, 5, 6, 6], Encoding::Srgb);
+    device.storage = dither::Storage::Srgb;
+    let linear = device.shade_rect(paint.terms(), [5, 5, 6, 6], Encoding::Linear);
+    assert_eq!(srgb, [[128, 128, 128, 255]]);
+    assert_eq!(linear, srgb);
 }
 
 #[cfg(feature = "tiny-skia")]
@@ -197,7 +196,7 @@ mod software_tests {
             .into()
     }
 
-    /// Review finding 1: what a fill tells its layer — when it changes and
+    /// What a fill tells its layer — when it changes and
     /// when it is removed — is where it was painted in the layer's own
     /// space, the scroll between them included: (10, 30) here, not its
     /// unscrolled layout position (10, 1 410).
@@ -492,8 +491,8 @@ mod software_tests {
     #[test]
     fn a_hard_stop_is_filtered_on_the_software_backend() {
         let g = Gradient::linear(Side::Right)
-            .stop_at(Color::BLACK, LineOffset::amount(10.25))
-            .stop_at(Color::WHITE, LineOffset::amount(10.25));
+            .stop_at(Color::BLACK, LineOffset::px(10.25))
+            .stop_at(Color::WHITE, LineOffset::px(10.25));
         let mut harness: Harness<'_, ()> =
             Harness::new(Size::new(20.0, 4.0), gradient(g).dither(false));
         harness.frame(Instant::now());
@@ -521,6 +520,17 @@ mod software_tests {
         let _ = Position::center();
     }
 
+    /// Pixel `p`'s colour before quantisation, as `device_bytes` draws it.
+    fn unquantised(g: &Gradient, size: Size, p: [i32; 2]) -> [f32; 4] {
+        let paint = GradientPaint::new(g.clone(), Rectangle::with_size(size));
+        let device = paint.device(1.0, [0.0, 0.0]).unwrap();
+        let draw = device.draw(paint.terms(), Encoding::Srgb, [0.0, 0.0]);
+        let p_rel = [p[0] as f32 + 0.5, p[1] as f32 + 0.5];
+        draw.store
+            .shade(&draw.params, p_rel, &mut |_| [0.0; 4])
+            .map_or([0.0; 4], |(color, _)| color)
+    }
+
     fn device_bytes(
         g: &Gradient,
         size: Size,
@@ -535,7 +545,7 @@ mod software_tests {
         let mut out = Vec::new();
         for y in t..b {
             for x in l..r {
-                out.push(device.shade(paint.terms(), x, y));
+                out.push(shade(&device, paint.terms(), x, y));
             }
         }
         (out, device.pixels)
@@ -570,13 +580,14 @@ mod software_tests {
                     // Against the unquantised mean, which rounding alone
                     // misses by up to half a byte; dithering must be closer.
                     let _ = mean(&plain);
-                    let resolved = ramp.resolve(size).unwrap();
                     let mut exact = 0.0;
                     for y in 0..8 {
                         for x in 0..8 {
-                            let p = [(bx * 8 + x) as f32 + 0.5, (by * 8 + y) as f32 + 0.5];
-                            exact +=
-                                f64::from(resolved.pixel(p, [[1.0, 0.0], [0.0, 1.0]])[c]) * 255.0;
+                            let p = [
+                                i32::try_from(bx * 8 + x).unwrap(),
+                                i32::try_from(by * 8 + y).unwrap(),
+                            ];
+                            exact += f64::from(unquantised(&ramp, size, p)[c]) * 255.0;
                         }
                     }
                     let exact = exact / 64.0;
@@ -668,7 +679,7 @@ mod software_tests {
     }
 }
 
-/// Review round 8's lines: the reviewer's `red −1e9px, blue 0, green
+/// Lines measured far from their stops: `red −1e9px, blue 0, green
 /// 100px` with a hint and a hard stop, and stops through 1 100 units after
 /// it; a repeat whose first stop is 2³⁰ units away; hinted stripes 1e9
 /// from theirs; and a ring (measured from its centre, which cannot move).
@@ -681,33 +692,32 @@ fn distant_lines() -> Vec<(&'static str, Gradient)> {
     );
     let colours = [green, blue, Color::WHITE, Color::BLACK, red];
     let mut long = Gradient::linear(Side::Right)
-        .stop_at(red, At::amount(-1e9))
-        .stop_at(blue, At::amount(0.0))
-        .hint(At::amount(30.0))
-        .stop_at(Color::WHITE, At::amount(55.0))
-        .stop_at(Color::BLACK, At::amount(55.0))
-        .stop_at(green, At::amount(100.0));
+        .stop_at(red, At::px(-1e9))
+        .stop_at(blue, At::px(0.0))
+        .hint(At::px(30.0))
+        .stop_at(Color::WHITE, At::px(55.0))
+        .stop_at(Color::BLACK, At::px(55.0))
+        .stop_at(green, At::px(100.0));
     for k in 1..11_u8 {
         let x = f32::from(k) * 100.0;
         long = long
-            .stop_at(colours[usize::from(k) % 5], At::amount(x + 37.0))
-            .stop_at(colours[usize::from(k + 1) % 5], At::amount(x + 37.0))
-            .hint(At::amount(x + 60.0));
+            .stop_at(colours[usize::from(k) % 5], At::px(x + 37.0))
+            .stop_at(colours[usize::from(k + 1) % 5], At::px(x + 37.0))
+            .hint(At::px(x + 60.0));
     }
     let first = -(2f32.powi(30));
-    let mut repeat =
-        Gradient::linear(iced_core::Degrees(100.0)).stop_at(colours[0], At::amount(first));
+    let mut repeat = Gradient::linear(iced_core::Degrees(100.0)).stop_at(colours[0], At::px(first));
     for k in 1..15 {
         repeat = repeat.stop(colours[k % 5]);
     }
     let repeat = repeat
-        .stop_at(colours[0], At::amount(first + 128.0))
+        .stop_at(colours[0], At::px(first + 128.0))
         .with_repeating(true);
     let stripes = Gradient::linear(Side::Right)
-        .stop_at(Color::BLACK, At::amount(-1e9))
-        .stop_at(Color::BLACK, At::amount(-1e9 + 64.0))
-        .hint(At::amount(-1e9 + 80.0))
-        .stop_at(Color::WHITE, At::amount(-1e9 + 128.0))
+        .stop_at(Color::BLACK, At::px(-1e9))
+        .stop_at(Color::BLACK, At::px(-1e9 + 64.0))
+        .hint(At::px(-1e9 + 80.0))
+        .stop_at(Color::WHITE, At::px(-1e9 + 128.0))
         .with_repeating(true);
     let ring = Gradient::radial(iced_animate::gradient::RadialShape::circle(
         iced_animate::gradient::CircleSize::Radius(iced_animate::values::LengthPercentage::px(
@@ -715,8 +725,8 @@ fn distant_lines() -> Vec<(&'static str, Gradient)> {
         )),
     ))
     .stop(Color::BLACK)
-    .stop_at(Color::WHITE, At::amount(100.0))
-    .stop_at(red, At::amount(100.0))
+    .stop_at(Color::WHITE, At::px(100.0))
+    .stop_at(red, At::px(100.0))
     .with_repeating(true);
     vec![
         ("the reviewer's, with stops after", long),
@@ -726,19 +736,17 @@ fn distant_lines() -> Vec<(&'static str, Gradient)> {
     ]
 }
 
-/// Review round 8, origin independence on the device: a 1 200×40 paint
-/// (its box from 700 units left of it, dithered and not) measured from
-/// points anywhere from 5 000 pixels left of it to 4 000 right — the
-/// point a draw is measured from, moved — draws every pixel within a level
-/// of the CPU raster's own (each 256-pixel square from its centre), and
-/// that raster is the same whole or split anywhere (its squares are
-/// anchored to the box): no seam where squares meet, nor where a raster
-/// is split.
+/// Origin independence: a 1 200×40 paint (its box from 700 units left of
+/// it, dithered and not) measured from points anywhere from 5 000 pixels
+/// left of it to 4 000 right draws every pixel within a level of the
+/// software raster's own (`f32` rounding of a colour measured from
+/// elsewhere may flip one rounding); and that raster is the same bytes
+/// whole or split anywhere (exact: each pixel is measured from its own
+/// cell).
 #[test]
 fn moving_the_point_a_paint_is_measured_from_keeps_its_pixels() {
     let shape = Rectangle::with_size(Size::new(1200.0, 40.0));
     let gradient_box = Rectangle::new(Point::new(-700.0, 0.0), Size::new(4000.0, 40.0));
-    let (mut worst, mut differing, mut total) = (0, 0, 0);
     for (name, g) in distant_lines() {
         for dither in [false, true] {
             let resolved = Arc::new(g.resolve(gradient_box.size()).unwrap());
@@ -746,11 +754,11 @@ fn moving_the_point_a_paint_is_measured_from_keeps_its_pixels() {
                 .with_gradient_box(gradient_box)
                 .with_dither(dither);
             let device = paint.device(1.0, [0.0, 0.0]).unwrap();
-            let whole = device.shade_rect(paint.terms(), [0, 0, 1200, 40]);
+            let whole = device.shade_rect(paint.terms(), [0, 0, 1200, 40], Encoding::Srgb);
             // Split anywhere: the same bytes.
             for cut in [1, 255, 256, 517, 1199] {
-                let left = device.shade_rect(paint.terms(), [0, 0, cut, 40]);
-                let right = device.shade_rect(paint.terms(), [cut, 0, 1200, 40]);
+                let left = device.shade_rect(paint.terms(), [0, 0, cut, 40], Encoding::Srgb);
+                let right = device.shade_rect(paint.terms(), [cut, 0, 1200, 40], Encoding::Srgb);
                 for y in 0..40_usize {
                     let w = cut as usize;
                     let row = [
@@ -772,17 +780,22 @@ fn moving_the_point_a_paint_is_measured_from_keeps_its_pixels() {
                 [1199.0, 39.0],
                 [4000.0, -3000.0],
             ] {
-                let local = device.localise(paint.terms(), near);
+                let draw = device.draw(paint.terms(), Encoding::Srgb, near);
                 for y in [0, 7, 20, 39] {
                     for x in 0..1200 {
-                        let got = device.shade_local(&local, x, y);
+                        let p_rel = [
+                            (f64::from(x) + 0.5 - near[0]) as f32,
+                            (f64::from(y) + 0.5 - near[1]) as f32,
+                        ];
+                        let got = match draw.store.shade(&draw.params, p_rel, &mut |_| [0.0; 4]) {
+                            None => [0; 4],
+                            Some((color, flat)) => {
+                                let noise = (device.dither && !flat).then(|| device.noise(x, y));
+                                dither::quantise(color, noise, device.storage)
+                            }
+                        };
                         let want = whole[y as usize * 1200 + x as usize];
                         let most = (0..4).map(|c| got[c].abs_diff(want[c])).max().unwrap_or(0);
-                        worst = worst.max(most);
-                        total += 1;
-                        if most > 0 {
-                            differing += 1;
-                        }
                         assert!(
                             most <= 1,
                             "{name} (dither {dither}) from {near:?}: pixel ({x}, {y}) {got:?} vs {want:?}"
@@ -792,7 +805,6 @@ fn moving_the_point_a_paint_is_measured_from_keeps_its_pixels() {
             }
         }
     }
-    eprintln!("moved origins: worst {worst} level, {differing} of {total} pixels differ");
 }
 
 #[test]
@@ -847,9 +859,5 @@ fn state_resolve_handles_invalid_gradient_without_panicking() {
     let state = State::default();
     let invalid = Gradient::linear(Side::Right); // no stops -> Err(Invalid::NoStops)
     let mix = GradientMix::single(invalid);
-    assert!(
-        state
-            .resolve(&mix, Size::new(100.0, 50.0), Encoding::Linear)
-            .is_none()
-    );
+    assert!(state.resolve(&mix, Size::new(100.0, 50.0)).is_none());
 }

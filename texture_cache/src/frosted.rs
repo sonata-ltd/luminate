@@ -8,7 +8,7 @@ use iced_animate::transform::Transform;
 use iced_animate::{Anim, Tier};
 use iced_core::layout::{self, Layout};
 use iced_core::widget::{Tree, Widget, tree};
-use iced_core::{Element, Length, Rectangle, Size, border, mouse, renderer};
+use iced_core::{Element, Length, Rectangle, Size, mouse, renderer};
 
 use crate::record::SnapshotRenderer;
 use crate::texture_cache::TextureCache;
@@ -61,6 +61,10 @@ type Generics<Message, Theme, Renderer> = fn() -> (Message, Theme, Renderer);
 /// order the widgets use. Before the source has completed a publishable frame,
 /// the read is transparent; it never falls back to the mutable live texture.
 ///
+/// So the pane shows the source's content as of the previous frame: when the
+/// source's content changes, the pane follows one frame later. Its placement
+/// is current, so moving the source or the pane does not lag.
+///
 /// # Degenerate cases
 ///
 /// A source that was never recorded, one too large to cache, and one that
@@ -87,7 +91,7 @@ pub struct Frosted<Message, Theme = iced_core::Theme, Renderer = crate::Renderer
     radius: f32,
     filter: iced_animate::filter::FilterList,
     opacity: Anim<f32>,
-    corners: border::Radius,
+    corners: Anim<iced_animate::Corners>,
     width: Length,
     height: Length,
     // `fn() -> (...)` rather than `(...)`: `Frosted` owns none of these
@@ -134,7 +138,7 @@ impl<Message, Theme, Renderer> std::fmt::Debug for Frosted<Message, Theme, Rende
             .field("radius", &self.radius)
             .field("filter", &self.filter)
             .field("opacity", &self.opacity)
-            .field("corners", &self.corners)
+            .field("corners", &self.corners.get())
             .field("width", &self.width)
             .field("height", &self.height)
             .finish_non_exhaustive()
@@ -161,7 +165,7 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
             radius: 0.0,
             filter: iced_animate::filter::FilterList::none(),
             opacity: Anim::constant(1.0),
-            corners: border::Radius::default(),
+            corners: Anim::constant(iced_animate::Corners::default()),
             width: Length::Fill,
             height: Length::Fill,
             marker: PhantomData,
@@ -190,7 +194,7 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
             let px = length.to_px();
             if px.is_finite() && px > 0.0 {
                 return crate::Frost::new(px)
-                    .with_corners(self.corners)
+                    .with_corners(self.corners.get())
                     .with_filter(if rest.is_empty() {
                         FilterList::none()
                     } else {
@@ -199,7 +203,7 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
             }
         }
         crate::Frost::new(radius)
-            .with_corners(self.corners)
+            .with_corners(self.corners.get())
             .with_filter(self.filter.clone())
     }
 
@@ -267,6 +271,8 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
     }
 
     /// Rounds the corners of the pane. Zero (the default) is a rectangle.
+    /// Each corner may be elliptical ([`Corners`](iced_animate::Corners)), and
+    /// the radii animate (an [`Anim`]), redrawing without re-blurring.
     ///
     /// This is the pane's own shape, not the backdrop's. It is needed even
     /// when the source is already rounded, because a blur spreads outwards:
@@ -287,8 +293,9 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
     ///     frosted(page).radius(12.0).border_radius(24.0).into();
     /// ```
     #[must_use]
-    pub fn border_radius(mut self, radius: impl Into<border::Radius>) -> Self {
+    pub fn border_radius(mut self, radius: impl Into<Anim<iced_animate::Corners>>) -> Self {
         self.corners = radius.into();
+        self.corners.mark_tier(Tier::Composite);
         self
     }
 

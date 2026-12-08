@@ -1,6 +1,5 @@
 use iced::font::Weight;
 use iced::{Length, Padding};
-use iced_luminate::descriptor::Button;
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::theme::typography::{TextSize, TextStyle, styled_text};
 use iced_luminate::widget::Space;
@@ -57,7 +56,7 @@ impl Page for TablePage {
 
     fn update(&mut self, message: Message) -> Action<Message> {
         match message {
-            Message::ActionPressed => eprintln!("table: action pressed"),
+            Message::ActionPressed => log::info!("table: action pressed"),
             Message::Selected(id) => self.selected = Some(id),
         }
 
@@ -75,7 +74,7 @@ impl Page for TablePage {
                 "A virtualized selectable table",
                 Space::new(),
             )
-            .showcase(luminate.button(Button::new("Action").on_press(Message::ActionPressed)))
+            .showcase(luminate.button("Action").on_press(Message::ActionPressed))
             .view(),
             container(example(luminate, &self.users, self.selected))
                 .padding(Padding::from(luminate.theme().spacing.xl))

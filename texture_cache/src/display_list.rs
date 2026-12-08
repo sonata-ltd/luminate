@@ -106,11 +106,10 @@ impl std::fmt::Debug for DisplayList {
 }
 
 impl DisplayList {
-    /// Keeps a complete recording. Use a backend-specific payload type so
-    /// another renderer can recognize an incompatible list before drawing.
+    /// Keeps a complete recording. A backend-specific payload type lets
+    /// another renderer recognize an incompatible list before drawing.
     /// Cloning a list shares the payload.
-    #[must_use]
-    pub fn from_payload<T: 'static>(payload: T) -> Self {
+    pub(crate) fn from_payload<T: 'static>(payload: T) -> Self {
         Self {
             payload: Some(Rc::new(payload)),
             direct_reader: false,
@@ -119,8 +118,7 @@ impl DisplayList {
 
     /// A capture encountered an operation it could not retain. Replaying
     /// this list must leave the destination untouched.
-    #[must_use]
-    pub fn unreplayable() -> Self {
+    pub(crate) fn unreplayable() -> Self {
         Self {
             payload: None,
             direct_reader: false,
@@ -129,8 +127,7 @@ impl DisplayList {
 
     /// Borrows a complete recording of the requested type. Returns
     /// `None` for an incomplete recording or an incompatible payload.
-    #[must_use]
-    pub fn payload<T: 'static>(&self) -> Option<&T> {
+    pub(crate) fn payload<T: 'static>(&self) -> Option<&T> {
         self.payload.as_ref()?.downcast_ref()
     }
 

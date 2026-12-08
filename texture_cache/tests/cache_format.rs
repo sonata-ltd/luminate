@@ -125,12 +125,14 @@ mod gpu {
 
         // A filter chain: a blur that halves, and colour functions.
         let filtered = TextureCache::new();
-        let plan = FilterList::new([
-            Filter::Blur(Length::px(3.0)),
-            Filter::Saturate(1.7),
-            Filter::Opacity(0.8),
-        ])
-        .plan(1.0);
+        let plan = iced_texture_cache::effect::Plan::new(
+            &FilterList::new([
+                Filter::Blur(Length::px(3.0)),
+                Filter::Saturate(1.7),
+                Filter::Opacity(0.8),
+            ]),
+            1.0,
+        );
         let job = FilterJob::new(Arc::new(plan), (0, 0), SIDE, 1.0, None);
         assert!(
             renderer.filter_texture(&source, &filtered, &job),

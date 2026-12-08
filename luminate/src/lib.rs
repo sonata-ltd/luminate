@@ -1,18 +1,17 @@
 #![doc = include_str!("../README.md")]
 
-pub mod descriptor;
+pub mod kit;
 pub mod theme;
 pub mod widget;
 
 mod app;
-mod luminate;
 
 pub use app::{application, daemon};
 pub use iced;
 pub use iced_animate as animate;
 pub use iced_page_router as router;
 pub use iced_texture_cache as texture;
-pub use luminate::Luminate;
+pub use kit::Luminate;
 pub use theme::Theme;
 
 /// The renderer every Luminate element is drawn by: `iced_texture_cache`'s,

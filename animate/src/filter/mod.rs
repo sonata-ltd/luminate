@@ -1,9 +1,10 @@
 //! CSS filter effects as backend-free arithmetic (Filter Effects 1): the
 //! `filter` functions — `blur()`, `brightness()`, `contrast()`,
 //! `drop-shadow()`, `grayscale()`, `hue-rotate()`, `invert()`,
-//! `opacity()`, `saturate()`, `sepia()` — as a [`FilterList`], resolved for
-//! one texel grid into a [`Plan`] that both of `iced_texture_cache`'s
-//! backends run: the CPU directly, the GPU through a shader that mirrors it.
+//! `opacity()`, `saturate()`, `sepia()` — as a [`FilterList`] of used
+//! values, and their animation. `iced_texture_cache` resolves a list for a
+//! texel grid and runs it, on the CPU directly and on the GPU through a
+//! shader that mirrors it.
 //!
 //! - **Colour.** Every function works on gamma-encoded sRGB, the values
 //!   luminate stores, premultiplied (Filter Effects 1 §5: "Filter Functions
@@ -11,16 +12,9 @@
 //!   functions act on unpremultiplied values and clamp after each function
 //!   (§9.1, §9.6, §9.7); blur and drop-shadow are linear in premultiplied
 //!   values.
-//! - **Fusion.** A run of colour matrices runs as one [`MatrixPass`]; the
-//!   clamp between two of them is dropped only where it is provably an
-//!   identity ([`matrix`]). Identity functions are dropped.
-//! - **Blur.** One Gaussian kernel, computed here in `f64` and rounded to
-//!   `f32` once, which both backends multiply by: box-shaped texels in and
-//!   out ([`kernel`]). Large blurs run on a reduced grid with a measured
-//!   error bound.
-//! - **Extents.** What a chain draws outside its input ([`Plan::extent`]),
-//!   what it reads ([`Plan::input_for`]) and what a change damages
-//!   ([`Plan::damage`]), exact on the texel grid.
+//! - **Used values.** A list holds its functions at their used values
+//!   (negative amounts at 0, the four "UAs must clamp" amounts at 1,
+//!   colours in range), so every list is one a backend can run.
 //! - **Animation.** A [`FilterList`] animates function by function
 //!   (§14.1), every number its own spring or ease ([`motion`]).
 //!
@@ -28,32 +22,23 @@
 //! `docs/design/filter.md`, with every extension and departure listed
 //! there.
 
-pub mod chain;
-pub mod kernel;
-pub mod matrix;
 pub mod motion;
-pub mod run;
 
 #[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
 mod tests;
 
-pub use chain::{
-    GaussianPass, IntermediatePrecision, MatrixPass, Pass, Plan, ShadowPass, TexelRect,
-};
-pub use kernel::{Accuracy, Axis, Taps};
-pub use matrix::ColorMatrix;
 pub use motion::FilterAnimation;
-pub use run::{AlphaImage, Image, blur_alpha, try_blur_alpha};
 
 use std::sync::Arc;
 
-use iced_core::{Color, Degrees, Rectangle, Vector};
+use iced_core::{Color, Degrees, Vector};
 
-use crate::transform::Interpolate;
+use crate::color::{self, HueMethod, Interpolation, StopColor};
+use crate::structured::{self, ColorAnimation};
 use crate::values::Length;
-use crate::{Anim, track};
+use crate::{Anim, Interpolate, InterpolateContext, track};
 
 /// One CSS filter function.
 ///
@@ -186,6 +171,51 @@ impl Filter {
         }
     }
 
+    /// The function's kind and the bits of every argument, in a fixed
+    /// order: the identity [`exact_eq`](Self::exact_eq) and
+    /// [`hash_exact`](Self::hash_exact) compare.
+    fn bits(&self) -> (FilterKind, [u32; 7]) {
+        let one = |a: f32| [a.to_bits(), 0, 0, 0, 0, 0, 0];
+        let bits = match *self {
+            Self::Blur(length) => one(length.to_px()),
+            Self::Brightness(a)
+            | Self::Contrast(a)
+            | Self::Grayscale(a)
+            | Self::Invert(a)
+            | Self::Opacity(a)
+            | Self::Saturate(a)
+            | Self::Sepia(a) => one(a),
+            Self::HueRotate(angle) => one(angle.0),
+            Self::DropShadow(shadow) => [
+                shadow.offset.x.to_bits(),
+                shadow.offset.y.to_bits(),
+                shadow.blur.to_px().to_bits(),
+                shadow.color.r.to_bits(),
+                shadow.color.g.to_bits(),
+                shadow.color.b.to_bits(),
+                shadow.color.a.to_bits(),
+            ],
+        };
+        (self.kind(), bits)
+    }
+
+    /// Whether two functions are the same kind with bitwise-equal
+    /// arguments: an equivalence relation (unlike `==` on floats), which a
+    /// cache key needs. `0.0` and `-0.0` differ.
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        self.bits() == other.bits()
+    }
+
+    /// Feeds the kind and every argument's bits to `state`, consistently
+    /// with [`exact_eq`](Self::exact_eq). Every variant is matched here, in
+    /// the crate that defines them, so a new function cannot be left out of
+    /// a key.
+    pub fn hash_exact<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash;
+        self.bits().hash(state);
+    }
+
     /// Whether every number is finite.
     fn is_finite(&self) -> bool {
         match self {
@@ -246,7 +276,10 @@ impl DropShadow {
         self.blur
     }
 
-    /// With a blur of standard deviation `std_deviation`.
+    /// With a blur of standard deviation `std_deviation`: CSS's
+    /// `drop-shadow()` length is the Gaussian's σ, unlike `box-shadow`'s
+    /// and `text-shadow`'s blur radius, which is 2σ (a radius of `r` is
+    /// `with_blur(r / 2)`).
     #[must_use]
     pub fn with_blur(mut self, std_deviation: Length) -> Self {
         self.blur = std_deviation;
@@ -385,6 +418,28 @@ impl FilterList {
         &self.0
     }
 
+    /// Whether two lists hold the same functions with bitwise-equal
+    /// arguments ([`Filter::exact_eq`]).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.len() == other.0.len()
+                && self
+                    .0
+                    .iter()
+                    .zip(other.0.iter())
+                    .all(|(a, b)| a.exact_eq(b)))
+    }
+
+    /// Feeds the list to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_usize(self.0.len());
+        for filter in self.0.iter() {
+            filter.hash_exact(state);
+        }
+    }
+
     /// Whether this is `none`.
     #[must_use]
     pub fn is_none(&self) -> bool {
@@ -396,52 +451,6 @@ impl FilterList {
     #[must_use]
     pub fn is_identity(&self) -> bool {
         self.0.iter().all(Filter::is_identity)
-    }
-
-    /// The passes that run the list on a texel grid of `scale` texels per
-    /// logical pixel (lengths are in the filtered element's local space;
-    /// the grid is that space times its texture scale), capped at the
-    /// real-time work budget ([`chain::DEFAULT_MAX_WORK`]).
-    #[must_use]
-    pub fn plan(&self, scale: f32) -> Plan {
-        Plan::new(self, scale)
-    }
-
-    /// Like [`plan`](Self::plan), but allows blurs to escalate up to the exact
-    /// work ceiling (2 049 multiplications per output texel per axis) when
-    /// later high-gain matrices require exact accuracy to meet
-    /// [`chain::ERROR_BUDGET`].
-    #[must_use]
-    pub fn plan_exact(&self, scale: f32) -> Plan {
-        Plan::with_max_work(self, scale, chain::MAX_EXACT_WORK)
-    }
-
-    /// Like [`plan`](Self::plan), with an explicit per-axis multiplication
-    /// cap `max_work` for automatic blur-accuracy escalation.
-    #[must_use]
-    pub fn plan_with_max_work(&self, scale: f32, max_work: usize) -> Plan {
-        Plan::with_max_work(self, scale, max_work)
-    }
-
-    /// What the list draws for content within `bounds` (logical pixels,
-    /// on a grid of `scale` texels per pixel): `bounds` grown by every
-    /// blur's reach and every shadow's offset and reach (Filter Effects 1's
-    /// ink overflow). Conservative: rounded outward to whole texels, plus
-    /// one for the grid's unknown phase.
-    #[must_use]
-    pub fn extent(&self, bounds: Rectangle, scale: f32) -> Rectangle {
-        self.plan(scale).extent_of(bounds, scale)
-    }
-
-    /// What the list reads to draw its output within `bounds` (logical
-    /// pixels, on a grid of `scale` texels per pixel): `bounds` grown the
-    /// other way from [`extent`](Self::extent) — a shadow offset to the
-    /// right reads what lies to its left — by every blur's reach and every
-    /// shadow's offset and reach. Conservative as `extent` is. What a
-    /// backdrop filter must capture to draw its pane.
-    #[must_use]
-    pub fn input_for(&self, bounds: Rectangle, scale: f32) -> Rectangle {
-        self.plan(scale).input_of(bounds, scale)
     }
 }
 
@@ -588,39 +597,32 @@ pub(crate) fn corresponds(a: &[Filter], b: &[Filter]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.kind() == y.kind())
 }
 
-/// A colour premultiplied, in `f64`.
-fn premultiplied(c: Color) -> [f64; 4] {
-    let a = f64::from(c.a);
-    [
-        f64::from(c.r) * a,
-        f64::from(c.g) * a,
-        f64::from(c.b) * a,
-        a,
-    ]
-}
-
 /// Two functions of one kind, `t` of the way (§6.4): numbers as numbers,
-/// a shadow's colour premultiplied in gamma-encoded sRGB.
-fn blend(a: Filter, b: Filter, t: f32) -> Filter {
+/// a shadow's colour as `colors` says (by default premultiplied in
+/// gamma-encoded sRGB, CSS Color 4's rule for two legacy colours).
+fn blend(a: Filter, b: Filter, t: f32, colors: ColorAnimation) -> Filter {
     match (a, b) {
         (Filter::DropShadow(a), Filter::DropShadow(b)) => {
-            let (pa, pb) = (premultiplied(a.color), premultiplied(b.color));
+            let space = structured::leaf_space(colors, true, true);
+            let method = match colors {
+                ColorAnimation::In(Interpolation::Polar(_, method)) => method,
+                _ => HueMethod::Shorter,
+            };
+            let (pa, pb) = color::pair(
+                &color::convert(&StopColor::from(a.color), space.space),
+                &color::convert(&StopColor::from(b.color), space.space),
+                space.space,
+                method,
+            );
             let t64 = f64::from(t);
-            let p: [f64; 4] = std::array::from_fn(|i| pa[i] + (pb[i] - pa[i]) * t64);
-            let alpha = p[3];
-            let plain = |v: f64| if alpha > 0.0 { (v / alpha) as f32 } else { 0.0 };
+            let p: [f32; 4] = std::array::from_fn(|i| (pa[i] + (pb[i] - pa[i]) * t64) as f32);
             Filter::DropShadow(DropShadow {
                 offset: Vector::new(
                     track::lerp(a.offset.x, b.offset.x, t),
                     track::lerp(a.offset.y, b.offset.y, t),
                 ),
                 blur: Length::px(track::lerp(a.blur.to_px(), b.blur.to_px(), t)),
-                color: Color {
-                    r: plain(p[0]),
-                    g: plain(p[1]),
-                    b: plain(p[2]),
-                    a: alpha as f32,
-                },
+                color: motion::read_color(space, p),
             })
         }
         (a, b) => with_number(a.kind(), track::lerp(number(&a), number(&b), t)),
@@ -632,11 +634,10 @@ impl Interpolate for FilterList {
     /// function by function where one list's kinds are a prefix of the
     /// other's (the shorter padded with identities, `none` as all
     /// identities), otherwise discrete: `self` before `t = 0.5`, `to` from
-    /// it. Shadow colours blend premultiplied in gamma-encoded sRGB
-    /// (CSS Color 4's default for two legacy colours). The result holds
-    /// used values: an overshoot clamps. At exactly 0 or 1 it preserves the
+    /// it. Shadow colours blend as `cx.colors` says. The result holds used
+    /// values: an overshoot clamps. At exactly 0 or 1 it preserves the
     /// authored endpoint, including its list length.
-    fn interpolate(&self, to: &Self, t: f32) -> Self {
+    fn interpolate(&self, to: &Self, t: f32, cx: &InterpolateContext) -> Self {
         if t == 0.0 {
             return self.clone();
         }
@@ -657,7 +658,7 @@ impl Interpolate for FilterList {
                     .get(i)
                     .copied()
                     .unwrap_or_else(|| from[i].kind().identity());
-                used(blend(start, stop, t))
+                used(blend(start, stop, t, cx.colors))
             })
             .collect();
         Self::from_used(blended)

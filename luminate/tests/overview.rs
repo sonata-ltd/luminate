@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use iced_luminate::descriptor::{Button, ButtonHierarchy, Card, Sidebar};
 use iced_luminate::iced::advanced::Renderer as _;
 use iced_luminate::iced::advanced::widget::{Operation, operation};
 use iced_luminate::iced::advanced::{clipboard, renderer};
@@ -12,6 +11,7 @@ use iced_luminate::iced::theme::Base;
 use iced_luminate::iced::time::Instant;
 use iced_luminate::iced::widget::{row, text};
 use iced_luminate::iced::{Event, Length, Rectangle, Size, mouse, window};
+use iced_luminate::kit::ButtonHierarchy;
 use iced_luminate::router::{Action, Key, Lifecycle, Page, Registry, RouteMessage};
 use iced_luminate::texture::TextureCache;
 use iced_luminate::texture::testing::headless_tiny_skia;
@@ -59,11 +59,11 @@ impl Page for Home {
     }
 
     fn view(&self) -> Element<'_, ()> {
-        self.luminate.card(
-            Card::new("Home")
-                .content(text("home body"))
-                .header_cache(self.header.clone()),
-        )
+        self.luminate
+            .card("Home")
+            .content(text("home body"))
+            .header_cache(self.header.clone())
+            .into()
     }
 }
 
@@ -96,11 +96,11 @@ impl Page for About {
     }
 
     fn view(&self) -> Element<'_, ()> {
-        self.luminate.card(
-            Card::new("About")
-                .content(text("about body"))
-                .header_cache(self.header.clone()),
-        )
+        self.luminate
+            .card("About")
+            .content(text("about body"))
+            .header_cache(self.header.clone())
+            .into()
     }
 }
 
@@ -141,16 +141,16 @@ impl App {
             .router
             .pages()
             .map(|info| {
-                luminate.button(
-                    Button::new(info.name)
-                        .width(Length::Fill)
-                        .hierarchy(if info.is_current {
-                            ButtonHierarchy::Secondary
-                        } else {
-                            ButtonHierarchy::Tertiary
-                        })
-                        .on_press(Message::Navigate(info.index)),
-                )
+                luminate
+                    .button(info.name)
+                    .width(Length::Fill)
+                    .hierarchy(if info.is_current {
+                        ButtonHierarchy::Secondary
+                    } else {
+                        ButtonHierarchy::Tertiary
+                    })
+                    .on_press(Message::Navigate(info.index))
+                    .into()
             })
             .collect();
         let page = self
@@ -159,7 +159,7 @@ impl App {
             .expect("a page is current")
             .map(Message::Route);
         luminate.host(row![
-            luminate.sidebar(Sidebar::new(items).width(200).height(Length::Fill)),
+            luminate.sidebar(items).width(200).height(Length::Fill),
             page,
         ])
     }

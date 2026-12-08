@@ -1,5 +1,5 @@
-//! The wgpu filter shader (`Rgba16Float` + `R16Float` shadows + standard FMA)
-//! against the software `f32` executor: perceptual parity (`<= 1–2` LSB) across
+//! The wgpu filter shader (half- or full-float intermediates, as the plan
+//! asks) against the software `f32` executor: within 2 levels across
 //! every pass kind (`fs_taps`, `fs_halve`, `fs_reconstruct`, `fs_line`,
 //! `fs_broadcast`, `fs_matrix`, `fs_taps_r`/`fs_halve_r`/`fs_reconstruct_r` +
 //! `fs_shadow`) on adversarial inputs.
@@ -7,12 +7,10 @@
 // Test images are a few dozen texels across.
 #![allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
 
-use iced_animate::filter::{
-    DropShadow, Filter, FilterList, Image, IntermediatePrecision, Plan, TexelRect,
-};
+use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::values::Length;
 use iced_core::{Color, Degrees, Vector};
-use iced_texture_cache::Backend;
+use iced_texture_cache::effect::{Image, Pass, Plan, TexelRect};
 
 /// A deterministic generator (64-bit LCG), uniform in `[0, 1)`.
 struct Lcg(u64);
@@ -120,8 +118,11 @@ fn run_cpu(plan: &Plan, input: &Image, output: TexelRect, mirror: Option<TexelRe
 #[ignore = "needs a GPU adapter"]
 fn one_axis_mean_and_periodic_blur_match_cpu_in_an_offset_output_window() {
     let input = inputs().remove(0).1;
-    let plan = FilterList::new([blur(20.0), Filter::Brightness(0.75)]).plan(1.0);
-    let iced_animate::filter::Pass::Blur(blur) = &plan.passes()[0] else {
+    let plan = Plan::new(
+        &FilterList::new([blur(20.0), Filter::Brightness(0.75)]),
+        1.0,
+    );
+    let Pass::Blur(blur) = &plan.passes()[0] else {
         panic!("expected a blur");
     };
     assert!(blur.x().mirrored_mean(7));
@@ -146,22 +147,18 @@ fn one_axis_mean_and_periodic_blur_match_cpu_in_an_offset_output_window() {
     }
 }
 
-/// Every plan on every input, on the GPU within perceptual parity (<= 1 LSB,
-/// or <= 2 LSB under extreme 300x post-blur gain) of the CPU `f32` executor.
+/// Every plan on every input, on the GPU within 2 levels of the CPU `f32`
+/// executor (tolerance policy: GPU output against the reference).
 #[test]
 #[ignore = "needs a GPU adapter"]
 fn gpu_filters_match_the_executor_within_perceptual_parity() {
     let mut adapter = String::new();
     let mut wrong = Vec::new();
     for (plan_name, list, mirrored) in plans() {
-        let plan = FilterList::new(list).plan(1.0);
+        let plan = Plan::new(&FilterList::new(list), 1.0);
         let mirror = mirrored.then_some(TexelRect::new(6, 5, 33, 31));
         let output = mirror.unwrap_or(TexelRect::new(-30, -30, SIZE + 30, SIZE + 30));
-        let max_steps = if plan_name.contains("contrast 10") {
-            2.0_f32
-        } else {
-            1.0_f32
-        };
+        let max_steps = 2.0_f32;
         for (input_name, input) in inputs() {
             let cpu = run_cpu(&plan, &input, output, mirror);
             let (name, gpu) =
@@ -187,52 +184,52 @@ fn gpu_filters_match_the_executor_within_perceptual_parity() {
             }
             let total = usize::try_from(output.x1 - output.x0).unwrap()
                 * usize::try_from(output.y1 - output.y0).unwrap();
-            eprintln!(
-                "parity: {plan_name} on {input_name}: {over} of {total} texels > {max_steps} LSB, worst {worst:e} ({:.6} steps){}",
-                worst * 255.0,
-                first.map_or(String::new(), |f| format!(", first {f:?}"))
-            );
             if over > 0 {
                 wrong.push(format!(
-                    "{plan_name} on {input_name}: {over} texels (worst {:.4} steps)",
+                    "{plan_name} on {input_name}: {over} of {total} texels (worst {:.4} steps, first {first:?})",
                     worst * 255.0
                 ));
             }
         }
     }
-    eprintln!("parity: adapter {adapter}");
     assert!(
         wrong.is_empty(),
         "{adapter}: the shader exceeds perceptual parity with the executor: {wrong:?}"
     );
 }
 
-/// Issue #8: opaque gray `204/255 = 0.8` through `brightness(0.625).contrast(200)`
-/// on the real `wgpu` adapter (`Rgba16Float` intermediates). `fs_load` rounds
-/// `0.8` to `1638/2048 = 0.7998046875`, yielding `~0.4755859375` instead of
-/// CPU's `0.5` — error `0.0244140625` (> 6 8-bit steps), far exceeding the
-/// `Float32` `Plan::error_bound()` (`~0.0002653`) while staying strictly inside
-/// `Plan::error_bound_for(IntermediatePrecision::Float16)` with
-/// `meets_budget_for(IntermediatePrecision::Float16) == false`.
+/// Whether the adapter `gpu_filter_f32` picks (same backends and power
+/// preference) may render into `Rgba32Float`, which the filter pipelines
+/// probe for their precise plans.
+fn renders_full_floats() -> bool {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+        ..Default::default()
+    });
+    let adapter = iced_test::futures::futures::executor::block_on(instance.request_adapter(
+        &wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        },
+    ))
+    .expect("a GPU adapter");
+    adapter
+        .get_texture_format_features(wgpu::TextureFormat::Rgba32Float)
+        .allowed_usages
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+}
+
+/// Opaque gray `204/255 = 0.8` through `brightness(0.625) contrast(200)`
+/// (a gain of 125) on the real adapter. A half-float input would round `0.8`
+/// to `0.7998046875` and the gain turn that into about 6 steps; the plan
+/// asks for full-float intermediates instead, so the GPU gives the CPU's
+/// `0.5`: within 2 levels (GPU against the reference, tolerance policy).
 #[test]
 #[ignore = "needs a GPU adapter"]
-fn high_gain_matrix_gpu_error_stays_within_float16_bound() {
-    assert_eq!(
-        Backend::Wgpu.filter_precision(),
-        IntermediatePrecision::Float16
-    );
-    assert_eq!(
-        Backend::TinySkia.filter_precision(),
-        IntermediatePrecision::Float32
-    );
-
-    let plan = FilterList::none()
-        .brightness(0.625)
-        .contrast(200.0)
-        .plan(1.0);
-    assert!(plan.meets_budget());
-    assert!(plan.meets_budget_for(Backend::TinySkia.filter_precision()));
-    assert!(!plan.meets_budget_for(Backend::Wgpu.filter_precision()));
+fn high_gain_matrix_chains_run_on_full_floats() {
+    let plan = Plan::new(&FilterList::none().brightness(0.625).contrast(200.0), 1.0);
+    assert!(plan.precise(), "a gain of 125 asks for full floats");
 
     let rect = TexelRect::new(0, 0, 4, 4);
     let mut input = Image::new(rect);
@@ -246,33 +243,20 @@ fn high_gain_matrix_gpu_error_stays_within_float16_bound() {
     let cpu = plan.run(&input, rect);
     let (adapter, gpu) = iced_texture_cache::testing::gpu_filter_f32(&plan, &input, rect, None)
         .expect("a GPU adapter");
-
-    let f32_bound = plan.error_bound_for(IntermediatePrecision::Float32);
-    let f16_bound = plan.error_bound_for(IntermediatePrecision::Float16);
-    let mut worst_diff = 0.0_f64;
+    // Full floats: within 2 levels (D-F2, GPU against the reference). An
+    // adapter that cannot render 32-bit floats (GL/GLES: wgpu's downlevel
+    // format rules) runs the chain on half floats: 0.8's rounding (1.95e-4)
+    // times the gain of 125 is 6.2 levels, within D-F2's cross-backend 8.
+    let tolerance = if renders_full_floats() { 2.0 } else { 8.0 };
     for y in rect.y0..rect.y1 {
         for x in rect.x0..rect.x1 {
             let (c, g) = (cpu.at(x, y), gpu.at(x, y));
-            for ch in 0..3 {
-                assert!((f64::from(c[ch]) - 0.5).abs() < 1e-6, "cpu={c:?}");
-                worst_diff = worst_diff.max((f64::from(g[ch]) - f64::from(c[ch])).abs());
+            for ch in 0..4 {
+                assert!(
+                    (f64::from(g[ch]) - f64::from(c[ch])).abs() * 255.0 <= tolerance,
+                    "{adapter}: gpu {g:?} cpu {c:?} (at most {tolerance} levels)"
+                );
             }
-            assert!((f64::from(g[3]) - 1.0).abs() <= f16_bound, "alpha={g:?}");
         }
     }
-    eprintln!(
-        "issue #8 ({adapter}): worst_diff={worst_diff:.10} ({:.4} steps), \
-         f32_bound={f32_bound:.7} ({:.4} steps), f16_bound={f16_bound:.7} ({:.4} steps)",
-        worst_diff * 255.0,
-        f32_bound * 255.0,
-        f16_bound * 255.0,
-    );
-    assert!(
-        worst_diff > f32_bound,
-        "{adapter}: expected Rgba16Float quantisation error ({worst_diff}) to exceed f32 bound ({f32_bound})"
-    );
-    assert!(
-        worst_diff <= f16_bound,
-        "{adapter}: GPU error ({worst_diff}) exceeded Float16 bound ({f16_bound})"
-    );
 }

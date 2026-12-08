@@ -11,7 +11,7 @@ use iced::{
 use iced_animate::curves::STRUCTURAL;
 use iced_animate::{Anim, AnimLength, Motion, MotionKey, Tier};
 
-use crate::descriptor::Axis;
+use super::Axis;
 
 use super::{compute_layout, icons};
 
@@ -38,6 +38,27 @@ pub(super) struct Paint {
     pub inner_edge_shadow: Option<Color>,
 }
 
+/// The gap between children: one value, or one per layout axis (what the
+/// Luminate kit sets from its tokens, so the bar keeps the right gap
+/// whichever axis the application picks afterwards).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Spacing {
+    Fixed(f32),
+    PerAxis { column: f32, row: f32 },
+}
+
+impl Spacing {
+    /// The gap along `axis`, sanitised to a finite non-negative value.
+    pub(super) fn along(self, axis: Axis) -> f32 {
+        let gap = match (self, axis) {
+            (Self::Fixed(gap), _) => gap,
+            (Self::PerAxis { column, .. }, Axis::Vertical) => column,
+            (Self::PerAxis { row, .. }, Axis::Horizontal) => row,
+        };
+        if gap.is_finite() { gap.max(0.0) } else { 0.0 }
+    }
+}
+
 /// The mechanics shared by [`Sidebar`](super::sidebar::Sidebar) and
 /// [`Header`](super::header::Header).
 pub(super) struct Core<'a, Message, Theme, Renderer> {
@@ -48,7 +69,7 @@ pub(super) struct Core<'a, Message, Theme, Renderer> {
     pub header_size: f32,
     pub icon_size: f32,
     pub padding: Padding,
-    pub spacing: f32,
+    pub spacing: Spacing,
     pub collapsed: bool,
     pub show_toggle: bool,
     pub axis: Axis,
@@ -138,7 +159,7 @@ where
             header_size: DEFAULT_HEADER_SIZE,
             icon_size: DEFAULT_ICON_SIZE,
             padding: DEFAULT_PADDING,
-            spacing: DEFAULT_SPACING,
+            spacing: Spacing::Fixed(DEFAULT_SPACING),
             collapsed: false,
             show_toggle: false,
             axis,
@@ -258,6 +279,9 @@ where
             return;
         }
 
+        // Children overflowing a collapsing bar are clipped, not removed:
+        // past the bar's edge the pointer is not theirs.
+        let inner = inside(cursor, layout.bounds());
         for ((child, tree), layout) in self
             .children
             .iter_mut()
@@ -265,7 +289,7 @@ where
             .zip(layout.children())
         {
             child.as_widget_mut().update(
-                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+                tree, event, layout, inner, renderer, clipboard, shell, viewport,
             );
         }
 
@@ -395,6 +419,7 @@ where
             );
         }
 
+        let inner = inside(cursor, layout.bounds());
         let draw_children = |renderer: &mut Renderer| {
             for ((child, tree), layout) in self
                 .children
@@ -405,7 +430,7 @@ where
             {
                 child
                     .as_widget()
-                    .draw(tree, renderer, theme, style, layout, cursor, &visible);
+                    .draw(tree, renderer, theme, style, layout, inner, &visible);
             }
         };
 
@@ -431,6 +456,7 @@ where
             return mouse::Interaction::Pointer;
         }
 
+        let inner = inside(cursor, layout.bounds());
         self.children
             .iter()
             .zip(&tree.children)
@@ -438,7 +464,7 @@ where
             .map(|((child, tree), layout)| {
                 child
                     .as_widget()
-                    .mouse_interaction(tree, layout, cursor, viewport, renderer)
+                    .mouse_interaction(tree, layout, inner, viewport, renderer)
             })
             .max()
             .unwrap_or_default()
@@ -495,5 +521,14 @@ where
                 .bottom_left(r.bottom_left)
                 .bottom_right(r.bottom_right),
         }
+    }
+}
+
+/// `cursor` where it is over `bounds`, unavailable elsewhere.
+fn inside(cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Cursor {
+    if cursor.is_over(bounds) {
+        cursor
+    } else {
+        mouse::Cursor::Unavailable
     }
 }

@@ -168,7 +168,7 @@ fn close(got: [u8; 4], want: [u8; 3], tolerance: u8) -> bool {
 }
 
 /// Whether `got` is, channel by channel, a store of the opaque `colour`
-/// drawn with `weight` over the opaque `under` in `space` (D62: wgpu blends
+/// drawn with `weight` over the opaque `under` in `space` (wgpu blends
 /// in linear light, tiny-skia in encoded bytes; `space::composite`).
 fn holds_over(space: Space, got: [u8; 4], colour: [u8; 3], weight: f64, under: [u8; 3]) -> bool {
     (0..3).all(|i| {
@@ -210,9 +210,8 @@ fn assert_a_member_moves_without_re_recording(renderer: Renderer) {
 
 /// A faded parent composites its member with its own plane, once: the member
 /// shows as red at half opacity over white, and nothing re-records when it
-/// moves. Exact in the backend's own space (D62): the group's surface holds
-/// the opaque red and blue exactly, its composite at ½ stores once (until
-/// takeover 38: `[255, 128, 128]` within 4, an encoded-space value).
+/// moves. Exact in the backend's own space: the group's surface holds the
+/// opaque red and blue exactly, its composite at ½ stores once.
 fn assert_a_faded_parent_groups_its_member(renderer: Renderer) {
     let (outer, inner) = (TextureCache::new(), TextureCache::new());
     let space = Space::of(&renderer);
@@ -344,8 +343,7 @@ fn assert_the_card_in_front_takes_the_click(renderer: Renderer) {
 
 /// A half-transparent card nearer the viewer blends over an opaque one
 /// behind it, whatever their order in the tree: exactly red at ½ over blue
-/// in the backend's own space (D62; until takeover 38 `[128, 0, 128]`
-/// within 6, an encoded-space value).
+/// in the backend's own space.
 fn assert_translucent_planes_blend_by_depth(renderer: Renderer) {
     let card = |colour: Color, depth: f32, opacity: f32| -> El<'static> {
         layer(block(40.0, colour))
@@ -408,9 +406,8 @@ fn assert_perspective_foreshortens_a_flat_member(renderer: Renderer) {
 }
 
 /// Two 30×60 panels folded like a book's open pages about the edge they
-/// share at x = 40: no background shows along the fold, where each sample
-/// belongs to exactly one panel.
-fn folded() -> El<'static> {
+/// share, at `x = 10 + left + 30`.
+fn folded(left: f32) -> El<'static> {
     use iced_texture_cache::transform::{Offset, TransformOrigin};
     let panel = |colour: Color, turn: f32, hinge: f32| -> El<'static> {
         layer(shape().width(30.0).height(60.0).fill(colour))
@@ -426,16 +423,23 @@ fn folded() -> El<'static> {
             panel(RED, 35.0, 1.0),
             panel(BLUE, -35.0, 0.0)
         ])
-        .padding(iced::Padding::default().left(10.0).top(10.0)),
+        .padding(iced::Padding::default().left(10.0 + left).top(10.0)),
     )
     .perspective(150.0)
     .transform_style(TransformStyle::Preserve3d)
     .into()
 }
 
+/// Two planes meeting along an edge each anti-alias it on their own (their
+/// edges are `Original`, not cuts of one plane), as browsers do: on a
+/// pixel boundary nothing shows between them (within 8 levels: two ramps
+/// rounding), and across a pixel at most a quarter of the background shows
+/// (`(1 - a)·a` at `a = ½`), stated in the backend's own space (within 8
+/// levels).
 fn assert_no_seam_along_a_shared_edge(renderer: Renderer) {
+    let space = Space::of(&renderer);
     let mut harness = Harness::new(renderer);
-    let shot = harness.frame(folded());
+    let shot = harness.frame(folded(0.0));
     for y in 15..65 {
         for x in 38..42 {
             let p = pixel(&shot, x, y);
@@ -444,6 +448,16 @@ fn assert_no_seam_along_a_shared_edge(renderer: Renderer) {
                 "({x}, {y}) shows the background: {p:?}"
             );
         }
+    }
+    // The fold at x = 40.5, through the middle of column 40.
+    let shot = harness.frame(folded(0.5));
+    let quarter = space.over(255, 0.25, 0) + 8.0;
+    for y in 15..65 {
+        let p = pixel(&shot, 40, y);
+        assert!(
+            f64::from(p[1]) <= quarter,
+            "(40, {y}) shows more than a quarter of the background: {p:?}"
+        );
     }
 }
 
@@ -532,7 +546,7 @@ fn style_root<'a>(content: impl Into<El<'a>>, style: TransformStyle) -> El<'a> {
     layer(content).transform_style(style).into()
 }
 
-/// Finding 1: a member inside a 20 px-high scrollable is clipped to it, in
+/// A member inside a 20 px-high scrollable is clipped to it, in
 /// drawing and in hit testing, flat or kept in 3D.
 fn assert_a_clip_between_members_applies(renderer: Renderer, style: TransformStyle) {
     let view = || {
@@ -566,7 +580,7 @@ fn assert_a_clip_between_members_applies(renderer: Renderer, style: TransformSty
     );
 }
 
-/// Finding 2: changing a context's perspective inside a faded layer shows
+/// Changing a context's perspective inside a faded layer shows
 /// the new picture, as a fresh tree does.
 fn assert_a_perspective_change_reaches_an_enclosing_surface(renderer: Renderer) {
     let view = |distance: f32| -> El<'static> {
@@ -600,7 +614,7 @@ fn assert_a_perspective_change_reaches_an_enclosing_surface(renderer: Renderer) 
     assert_eq!(differing, 0, "{differing} pixels show the old perspective");
 }
 
-/// Finding 3: a member's morph is drawn inside a 3D context as it is flat.
+/// A member's morph is drawn inside a 3D context as it is flat.
 fn assert_a_morph_survives_a_context(renderer: Renderer, style: TransformStyle) {
     let morph = iced_texture_cache::Morph {
         target: Rectangle::new(iced::Point::new(50.0, 0.0), Size::new(20.0, 20.0)),
@@ -627,7 +641,7 @@ fn assert_a_morph_survives_a_context(renderer: Renderer, style: TransformStyle) 
     );
 }
 
-/// Finding 4: a parent off screen does not cull a member that is on it.
+/// A parent off screen does not cull a member that is on it.
 fn assert_an_offscreen_parent_keeps_its_member(renderer: Renderer) {
     let view =
         layer(container(layer(block(20.0, RED)).translate(Vector::new(100.0, 0.0))).width(20))
@@ -688,7 +702,7 @@ fn assert_a_context_plane_matches_a_flat_one(renderer: Renderer, case: usize) {
     );
 }
 
-/// Finding 8: glass reads a preserve-3d layer's whole picture.
+/// Glass reads a preserve-3d layer's whole picture.
 fn assert_glass_reads_a_context(renderer: Renderer) {
     use iced_texture_cache::frosted;
     let (source, member) = (TextureCache::new(), TextureCache::new());
@@ -958,6 +972,9 @@ fn pager_element_constructors_composite_the_same_sliding_pages() {
         };
         let mut harness = Harness::new(headless_tiny_skia());
         harness.frame(view(0));
+        // The switch is declared in the next frame's build, at that frame's
+        // time: every run slides alike, however long it takes.
+        iced_animate::testing::declare_at(&motion, Some(harness.now + FRAME));
         let mut shot = Vec::new();
         for _ in 0..4 {
             shot = harness.frame(view(1));
@@ -1250,14 +1267,10 @@ fn turned_clip_only_scene() -> El<'static> {
 
 /// The turned clip's coverage on each backend is the EXACT area of the
 /// pixel the turned clip polygon covers (`space::clip::area`): every pixel
-/// red at that coverage over white, in the backend's own space (D62).
-/// Finish pass RUNSON (D77, D93): composition runs (on here) cut a plane to
-/// its clip by area; the earlier model was the centre ramps' product
+/// red at that coverage over white, in the backend's own space.
+/// Composition runs cut a plane to its clip by area; the earlier model was the centre ramps' product
 /// (`clip::coverage`), which reads 1 where a pixel's corner still lies
 /// outside a 25° edge (at (21, 0): ramp 1, area 0.996, stored 1 not 0).
-/// Until takeover 38 this compared the two backends' pictures of
-/// [`turned_clip_scene`] (within 12 levels, fewer than 40 pixels), which
-/// their spaces part by up to 73.
 fn assert_the_clip_covers_as_its_rule_says(renderer: Renderer) {
     let space = Space::of(&renderer);
     let shot = Harness::new(renderer).frame(turned_clip_only_scene());

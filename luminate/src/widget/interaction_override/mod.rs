@@ -28,14 +28,14 @@ use iced::{Element, Event, Length, Rectangle, Size, Vector};
 ///
 /// ```
 /// use iced_luminate::widget::button;
-/// use iced_luminate::iced::{Element, Theme};
+/// use iced_luminate::Element;
 /// use iced_luminate::widget::interaction_override::interaction_override;
 ///
 /// // Still presses; no longer shows the pointer cursor.
-/// let quiet: Element<'_, (), Theme, iced_luminate::Renderer> =
+/// let quiet: Element<'_, ()> =
 ///     interaction_override(button("press me")).into();
 /// ```
-pub struct InteractionOverride<'a, Message, Theme = iced::Theme, Renderer = crate::Renderer> {
+pub struct InteractionOverride<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     interaction: mouse::Interaction,
 }
@@ -221,12 +221,12 @@ mod tests {
 
     use super::*;
 
-    type TestElement<'a> = Element<'a, Message, iced::Theme, crate::Renderer>;
+    type TestElement<'a> = Element<'a, Message, crate::Theme, crate::Renderer>;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct Message;
 
-    fn simulator(root: TestElement<'_>) -> Simulator<'_, Message, iced::Theme, crate::Renderer> {
+    fn simulator(root: TestElement<'_>) -> Simulator<'_, Message, crate::Theme, crate::Renderer> {
         Simulator::with_size(iced::Settings::default(), Size::new(200.0, 100.0), root)
     }
 
@@ -316,7 +316,7 @@ mod tests {
         let root: TestElement<'_> = interaction_override(text("content")).into();
         let mut ui = simulator(root);
 
-        let _ = ui.snapshot(&iced::Theme::Light).expect("drawn");
+        let _ = ui.snapshot(&crate::Theme::LIGHT).expect("drawn");
     }
 
     #[test]

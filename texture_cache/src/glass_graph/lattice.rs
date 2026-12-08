@@ -1,12 +1,9 @@
-//! A CPU glass evaluator over one lattice (design v4 §7, phase 4): planes
-//! with linear depth over the lattice, a coverage per texel, a uniform
-//! premultiplied picture; glass with an opacity and a separable binomial
-//! filter (`[1, 2, 1] / 4`, `passes` times, reach `passes`). Point-sampled
-//! per texel: what the exact run operator does in a region of one covering
-//! set, with the coverage as given (the D71 partition supplies areas).
-//! Every value is dyadic in the tests, so the evaluation is exact in `f64`
-//! whatever the order of evaluation (traversal-order independence is then
-//! a byte comparison).
+//! A CPU glass evaluator over one lattice, the oracle for the glass plan:
+//! planes with linear depth, a coverage per texel, a uniform premultiplied
+//! picture; glass with an opacity and a separable binomial filter
+//! (`[1, 2, 1] / 4`, `passes` times, reach `passes`). Point-sampled per
+//! texel. Every value is dyadic in the tests, so the evaluation is exact in
+//! `f64` whatever the order of evaluation.
 
 use super::{CachedPictureBytes, GlassScene, GlassSet, Tile};
 
@@ -136,8 +133,6 @@ pub(crate) struct Scene {
     pub(crate) elements: Vec<Element>,
     /// Glass identities `0..glass`.
     pub(crate) glass: usize,
-    /// Evaluate tiles in reverse (traversal-order tests).
-    pub(crate) reverse_tiles: bool,
 }
 
 /// `over(s, d)`.
@@ -186,7 +181,7 @@ impl Scene {
 
     /// Whether element `e` (index `i`) lies behind glass `x` at `(px, py)`:
     /// nearer `x` by depth, a tie by painting order; never `x`'s own pieces.
-    fn behind(&self, i: usize, e: &Element, x: usize, px: i32, py: i32) -> bool {
+    fn lies_behind(&self, i: usize, e: &Element, x: usize, px: i32, py: i32) -> bool {
         let Some((xi, xe)) = self.glass_params(x) else {
             return false;
         };
@@ -201,7 +196,7 @@ impl Scene {
 
     /// The run operator at `(px, py)`: back to front over the background,
     /// restricted to what lies behind `x` (when given), every glass in
-    /// `excluded` omitted (picture included, D113), every other glass
+    /// `excluded` left out whole (its picture too), every other glass
     /// replacing with `nested`'s filtered picture.
     #[allow(clippy::many_single_char_names)] // the design's own names
     pub(crate) fn fold(
@@ -223,7 +218,7 @@ impl Scene {
         let mut s = (self.background)(px, py);
         for (_, i) in order {
             let e = &self.elements[i];
-            if x.is_some_and(|x| !self.behind(i, e, x, px, py)) {
+            if x.is_some_and(|x| !self.lies_behind(i, e, x, px, py)) {
                 continue;
             }
             let chi = e.shape.coverage(px, py);
@@ -231,7 +226,7 @@ impl Scene {
                 continue;
             }
             match e.glass {
-                // D113: omitted whole, its picture included.
+                // Left out whole, as if not painted yet.
                 Some(g) if excluded.contains(g.id) => {}
                 Some(g) => {
                     let f = nested(g.id).unwrap_or([0.0; 4]);
@@ -308,9 +303,18 @@ pub(crate) fn binomial(image: &Image, passes: u32, out: Tile) -> Image {
     cut
 }
 
-impl Scene {
-    fn behind_in(&self, x: usize, tile: Tile) -> Vec<usize> {
+impl GlassScene for Scene {
+    fn glass_count(&self) -> usize {
+        self.glass
+    }
+
+    /// Exact on texel centres over `x`'s input region: depth is linear and
+    /// coverage given.
+    fn behind(&self, x: usize) -> GlassSet {
         let mut found = GlassSet::default();
+        let Some((_, input)) = self.regions(x) else {
+            return found;
+        };
         for (i, e) in self.elements.iter().enumerate() {
             let Some(g) = e.glass else {
                 continue;
@@ -318,36 +322,20 @@ impl Scene {
             if g.id == x || found.contains(g.id) {
                 continue;
             }
-            // Exact on texel centres: depth is linear and coverage given.
-            'tile: for py in tile.y0..tile.y1 {
-                for px in tile.x0..tile.x1 {
-                    if e.shape.coverage(px, py) > 0.0 && self.behind(i, e, x, px, py) {
+            'texels: for py in input.y0..input.y1 {
+                for px in input.x0..input.x1 {
+                    if e.shape.coverage(px, py) > 0.0 && self.lies_behind(i, e, x, px, py) {
                         found.insert(g.id);
-                        break 'tile;
+                        break 'texels;
                     }
                 }
             }
         }
-        found.iter().collect()
-    }
-}
-
-impl GlassScene for Scene {
-    fn glass_count(&self) -> usize {
-        self.glass
+        found
     }
 
-    fn for_each_tile(&self, x: usize, mut visit: impl FnMut(Tile, &[usize])) {
-        let Some((_, input)) = self.regions(x) else {
-            return;
-        };
-        let mut tiles: Vec<_> = Tile::grid(input).collect();
-        if self.reverse_tiles {
-            tiles.reverse();
-        }
-        for tile in tiles {
-            visit(tile, &self.behind_in(x, tile));
-        }
+    fn painting(&self, x: usize) -> usize {
+        self.glass_params(x).map_or(usize::MAX, |(i, _)| i)
     }
 }
 
@@ -374,35 +362,29 @@ impl CachedPictureBytes for Image {
 pub(crate) struct Evaluate<'a>(pub(crate) &'a Scene);
 
 impl Evaluate<'_> {
+    /// `x`'s backdrop over its input region: what lies behind it, without
+    /// the glass in `excluded`, each other glass behind it drawn from
+    /// `nested`.
     pub(crate) fn backdrop<'n>(
         &mut self,
         x: usize,
         excluded: &GlassSet,
-        tiles: &[(Tile, Vec<usize>)],
         nested: &'n dyn Fn(usize) -> Option<&'n Image>,
-    ) -> (Image, u64) {
+    ) -> Image {
         let scene = self.0;
         let Some((_, input)) = scene.regions(x) else {
-            return (Image::transparent(Tile::new(0, 0, 0, 0)), 0);
+            return Image::transparent(Tile::new(0, 0, 0, 0));
         };
         let mut image = Image::transparent(input);
-        let mut texels = 0_u64;
-        for (tile, behind) in tiles {
-            for py in tile.y0..tile.y1 {
-                for px in tile.x0..tile.x1 {
-                    let value = scene.fold(px, py, Some(x), excluded, &|g| {
-                        // Only the glass the plan found behind `x` here.
-                        if !behind.contains(&g) {
-                            return None;
-                        }
-                        nested(g).map(|image| image.at(px, py))
-                    });
-                    image.set(px, py, value);
-                    texels += 1;
-                }
+        for py in input.y0..input.y1 {
+            for px in input.x0..input.x1 {
+                let value = scene.fold(px, py, Some(x), excluded, &|g| {
+                    nested(g).map(|image| image.at(px, py))
+                });
+                image.set(px, py, value);
             }
         }
-        (image, texels)
+        image
     }
 
     pub(crate) fn filter(&mut self, x: usize, backdrop: &Image) -> Image {

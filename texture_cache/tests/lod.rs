@@ -59,8 +59,6 @@ impl Window {
     }
 
     fn frame(&mut self, root: El<'_>) -> Vec<u8> {
-        let trace = std::env::var_os("LUMINATE_LOD_TRACE").is_some();
-        iced_texture_cache::testing::log_composites(trace);
         self.now += Duration::from_millis(16);
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
@@ -84,71 +82,6 @@ impl Window {
         self.cache = Some(ui.into_cache());
         let physical = Size::new(WINDOW.width as u32, WINDOW.height as u32);
         let shot = self.renderer.screenshot(physical, 1.0, Color::WHITE);
-        if trace {
-            use blending::resample::{Kernel, Texture, apply, invert};
-            for c in iced_texture_cache::testing::take_composites() {
-                let Some((edges, _, scale)) = c.owned else {
-                    continue;
-                };
-                let inverse = invert(c.to_device);
-                let local = |x, y| {
-                    let (u, v, _) = apply(inverse, (x, y));
-                    (u, v)
-                };
-                let (x, y) = local(48.5, 40.5);
-                let corners = [
-                    local(48., 40.),
-                    local(49., 40.),
-                    local(48., 41.),
-                    local(49., 41.),
-                ];
-                let min = |axis: usize| {
-                    corners
-                        .iter()
-                        .map(|p| if axis == 0 { p.0 } else { p.1 })
-                        .fold(f64::INFINITY, f64::min)
-                };
-                let max = |axis: usize| {
-                    corners
-                        .iter()
-                        .map(|p| if axis == 0 { p.0 } else { p.1 })
-                        .fold(f64::NEG_INFINITY, f64::max)
-                };
-                if max(0) < f64::from(edges[0])
-                    || min(0) > f64::from(edges[2])
-                    || max(1) < f64::from(edges[1])
-                    || min(1) > f64::from(edges[3])
-                {
-                    continue;
-                }
-                let Some((size, bytes)) =
-                    iced_texture_cache::testing::texture_bytes(&self.renderer, c.texture)
-                else {
-                    continue;
-                };
-                let texture = Texture {
-                    width: size.width as usize,
-                    height: size.height as usize,
-                    texels: bytes.as_chunks::<4>().0.to_vec(),
-                };
-                let tx = (x - f64::from(c.bounds.x)) * f64::from(scale);
-                let ty = (y - f64::from(c.bounds.y)) * f64::from(scale);
-                let owns = x >= f64::from(edges[0])
-                    && x < f64::from(edges[2])
-                    && y >= f64::from(edges[1])
-                    && y < f64::from(edges[3]);
-                eprintln!(
-                    "LOD sample center=({x},{y}) scale={scale} owns={owns} edges={edges:?} bounds={:?} localtexel=({tx},{ty}) sample={:?}",
-                    c.bounds,
-                    texture.sample(
-                        blending::Space::of(&self.renderer),
-                        Kernel::Bilinear,
-                        tx,
-                        ty
-                    )
-                );
-            }
-        }
         crate::digest::note(shot)
     }
 }
@@ -184,13 +117,6 @@ fn disagreements_away_from_edges(shot: &[u8], reference: &[u8]) -> usize {
             let uniform = (y - 1..=y + 1)
                 .all(|yy| (x - 1..=x + 1).all(|xx| at(reference, w, xx, yy) == colour));
             if uniform && at(shot, w, x, y) != colour {
-                if std::env::var_os("LUMINATE_LOD_TRACE").is_some() {
-                    eprintln!(
-                        "LOD ({x}, {y}): got {:?}, expected {:?}",
-                        at(shot, w, x, y),
-                        colour
-                    );
-                }
                 count += 1;
             }
         }
@@ -401,9 +327,7 @@ fn assert_a_far_group_under_perspective_is_one_group(renderer: fn() -> Renderer)
     let difference = worst(&tiled, &reference);
     assert_eq!(difference, 0, "differs by {difference}");
     // The member's green (204) at the group's half opacity over the white
-    // page, once, as the backend stores it in its own blending space (D62;
-    // takeover 37: was `p[1] > 150 && p[0] < 150`, encoded bytes, which
-    // linear light puts at red 187.5).
+    // page, once, as the backend stores it in its own blending space.
     let member = [0_u8, 204, 0].map(|c| space.over(c, 0.5, 255));
     assert!(
         tiled
@@ -675,7 +599,7 @@ fn assert_a_member_in_a_coarse_surface_is_prefiltered(renderer: fn() -> Renderer
     is_area_filtered(&tiled).unwrap();
 }
 
-/// The tiled analogue of review finding 2: a tiled group's surface tiles
+/// A tiled group's surface tiles
 /// follow a change of its perspective (and its origin), which its members
 /// are seen through, like any change of what they show.
 fn assert_a_tiled_group_follows_its_perspective(renderer: fn() -> Renderer) {

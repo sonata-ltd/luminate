@@ -2,7 +2,7 @@
 //! job a backend runs to filter a layer's picture into a texture of its
 //! own, and the parts both backends share.
 //!
-//! The arithmetic is `iced_animate::filter`'s: a [`Plan`] resolved for the
+//! The arithmetic is the executor here: a [`Plan`] resolved for the
 //! picture's texel grid, run on its premultiplied texels with `f32`
 //! intermediates. The software backend runs it directly
 //! ([`Plan::run`]); the wgpu backend runs a shader that mirrors it step for
@@ -19,7 +19,6 @@ pub use crate::publication::PublicationScope;
 pub use mapping::{Anchor, DesktopOrigins, Fit, FitAlign, Mapping, Publisher, SourceMapping};
 
 /// Analytic IEC 61966-2-1 sRGB decode (encoded `0..=1` to linear).
-#[cfg(any(feature = "wgpu", test))]
 #[must_use]
 pub(crate) fn srgb_to_linear(encoded: f32) -> f32 {
     let c = encoded.clamp(0.0, 1.0);
@@ -31,7 +30,6 @@ pub(crate) fn srgb_to_linear(encoded: f32) -> f32 {
 }
 
 /// Analytic IEC 61966-2-1 sRGB encode (linear `0..=1` to encoded).
-#[cfg(any(feature = "wgpu", test))]
 #[must_use]
 pub(crate) fn linear_to_srgb(linear: f32) -> f32 {
     let c = linear.clamp(0.0, 1.0);
@@ -47,7 +45,6 @@ pub(crate) fn linear_to_srgb(linear: f32) -> f32 {
 /// premultiplied encoded-sRGB working space analytically, keeping full
 /// floating-point precision at low alphas without quantising to 8-bit
 /// working bytes.
-#[cfg(any(feature = "wgpu", test))]
 #[must_use]
 pub(crate) fn cache_to_working(texel: [u8; 4]) -> [f32; 4] {
     let a = f32::from(texel[3]) / 255.0;
@@ -64,7 +61,6 @@ pub(crate) fn cache_to_working(texel: [u8; 4]) -> [f32; 4] {
 /// Converts a premultiplied encoded-sRGB filter working value into a
 /// [`CACHE_FORMAT`](crate::CACHE_FORMAT) (linear-light premultiplied,
 /// sRGB-encoded) RGBA8 texel analytically.
-#[cfg(any(feature = "wgpu", test))]
 #[must_use]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn working_to_cache(texel: [f32; 4]) -> [u8; 4] {
@@ -90,128 +86,257 @@ pub(crate) fn working_to_cache(texel: [f32; 4]) -> [u8; 4] {
     ]
 }
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use iced_animate::filter::Plan;
-use iced_animate::filter::chain::TexelRect;
-use iced_core::Size;
+use iced_animate::filter::FilterList;
+use iced_core::{Rectangle, Size};
+
+/// The filter executor: a list resolved for a texel grid ([`Plan`]), its
+/// blur kernel, matrices and CPU run. Public for the workspace's reference
+/// tests only, not part of the API.
+#[doc(hidden)]
+pub mod chain;
+#[doc(hidden)]
+pub mod kernel;
+#[doc(hidden)]
+pub mod matrix;
+#[doc(hidden)]
+pub mod run;
+
+#[cfg(test)]
+mod executor_tests;
+
+#[doc(hidden)]
+pub use chain::{
+    GaussianPass, MAX_MATRIX_STAGES, MatrixPass, PRECISE_GAIN, Pass, Plan, STORED_GAIN,
+    STORED_PASSES, ShadowPass, TexelRect,
+};
+#[doc(hidden)]
+pub use kernel::{Accuracy, Axis, Taps};
+#[doc(hidden)]
+pub use matrix::ColorMatrix;
+#[doc(hidden)]
+pub use run::{AlphaImage, Image, blur_alpha, try_blur_alpha};
+
+/// How many resolved plans [`plan`] keeps: every filtered layer of a frame,
+/// with room (a plan is a few hundred bytes to a few kilobytes).
+const PLAN_CACHE: usize = 128;
+
+/// Recently resolved plans: `(hash, list, scale bits, plan, last use)`.
+type PlanCache = Vec<(u64, FilterList, u32, Arc<Plan>, u64)>;
+
+static PLANS: Mutex<(PlanCache, u64)> = Mutex::new((Vec::new(), 0));
+
+/// `list` resolved for a grid of `scale` texels per logical pixel, shared:
+/// the same list (bitwise, [`FilterList::exact_eq`]) at the same scale
+/// returns the same plan without resolving it again, so the many callers a
+/// filtered layer has in a frame (its extent, damage, input and job) pay for
+/// one resolution between them.
+pub(crate) fn plan(list: &FilterList, scale: f32) -> Arc<Plan> {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    list.hash_exact(&mut hasher);
+    scale.to_bits().hash(&mut hasher);
+    let hash = hasher.finish();
+    let find = |cache: &mut (PlanCache, u64)| {
+        cache.1 += 1;
+        let now = cache.1;
+        cache
+            .0
+            .iter_mut()
+            .find(|(h, l, s, _, _)| *h == hash && *s == scale.to_bits() && l.exact_eq(list))
+            .map(|entry| {
+                entry.4 = now;
+                Arc::clone(&entry.3)
+            })
+    };
+    let lock = || {
+        PLANS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(found) = find(&mut lock()) {
+        return found;
+    }
+    // Resolved outside the lock: two threads may both resolve one list,
+    // which costs time, never correctness.
+    let resolved = Arc::new(Plan::new(list, scale));
+    let mut cache = lock();
+    if let Some(found) = find(&mut cache) {
+        return found;
+    }
+    let now = cache.1;
+    if cache.0.len() >= PLAN_CACHE
+        && let Some(oldest) = cache
+            .0
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.4)
+            .map(|(at, _)| at)
+    {
+        cache.0.swap_remove(oldest);
+    }
+    cache.0.push((
+        hash,
+        list.clone(),
+        scale.to_bits(),
+        Arc::clone(&resolved),
+        now,
+    ));
+    resolved
+}
+
+/// What `list` draws for content within `bounds` (logical pixels, on a grid
+/// of `scale` texels per pixel): `bounds` grown by every blur's reach and
+/// every shadow's offset and reach (Filter Effects 1's ink overflow).
+/// Conservative: rounded outward to whole texels, plus one for the grid's
+/// unknown phase.
+pub(crate) fn extent(list: &FilterList, bounds: Rectangle, scale: f32) -> Rectangle {
+    layout_region(list, bounds, scale, Plan::extent)
+}
+
+/// What `list` reads to draw its output within `bounds` (logical pixels, on a
+/// grid of `scale` texels per pixel): `bounds` grown the other way from
+/// [`extent`] (a shadow offset to the right reads what lies to its left).
+/// Conservative as `extent` is. What a backdrop filter must capture to draw
+/// its pane.
+pub(crate) fn input_for(list: &FilterList, bounds: Rectangle, scale: f32) -> Rectangle {
+    layout_region(list, bounds, scale, Plan::input_for)
+}
+
+/// `bounds` (logical pixels) carried through `region` on the texel grid of
+/// `scale`, conservatively: rounded outward to whole texels, plus one for
+/// the grid's unknown phase, and the result's bounding box.
+fn layout_region(
+    list: &FilterList,
+    bounds: Rectangle,
+    scale: f32,
+    region: fn(&Plan, &[TexelRect]) -> Vec<TexelRect>,
+) -> Rectangle {
+    let s = if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        1.0
+    };
+    let plan = plan(list, s as f32);
+    if plan.is_identity() {
+        return bounds;
+    }
+    let (x, y) = (f64::from(bounds.x), f64::from(bounds.y));
+    let (right, bottom) = (x + f64::from(bounds.width), y + f64::from(bounds.height));
+    if !x.is_finite() || !y.is_finite() || !right.is_finite() || !bottom.is_finite() {
+        return bounds;
+    }
+    let texels = TexelRect::new(
+        ((x * s).floor() as i64).saturating_sub(1),
+        ((y * s).floor() as i64).saturating_sub(1),
+        ((right * s).ceil() as i64).saturating_add(1),
+        ((bottom * s).ceil() as i64).saturating_add(1),
+    );
+    let Some(out) = region(&plan, &[texels])
+        .into_iter()
+        .filter(|r| !r.is_empty())
+        .reduce(|a, b| {
+            TexelRect::new(
+                a.x0.min(b.x0),
+                a.y0.min(b.y0),
+                a.x1.max(b.x1),
+                a.y1.max(b.y1),
+            )
+        })
+    else {
+        return bounds;
+    };
+    let (x0, y0) = (out.x0 as f64 / s, out.y0 as f64 / s);
+    let (x1, y1) = (out.x1 as f64 / s, out.y1 as f64 / s);
+    let max = f64::from(f32::MAX);
+    Rectangle {
+        x: x0.clamp(-max, max) as f32,
+        y: y0.clamp(-max, max) as f32,
+        width: (x1 - x0).clamp(0.0, max) as f32,
+        height: (y1 - y0).clamp(0.0, max) as f32,
+    }
+}
+
+/// The coarsest reduction of `list` at `scale`, in texels: `2^halvings` of
+/// its most reduced blur; 1 when nothing halves. A part of a picture
+/// filtered on its own agrees with the whole when it starts on a multiple of
+/// it (the reductions are anchored at the lattice's origin).
+pub(crate) fn reduction_block(list: &FilterList, scale: f32) -> u64 {
+    plan_block(&plan(list, scale))
+}
+
+fn plan_block(plan: &Plan) -> u64 {
+    plan.passes()
+        .iter()
+        .flat_map(|pass| match pass {
+            Pass::Blur(blur) => [Some(blur.x()), Some(blur.y())],
+            Pass::Shadow(shadow) => [Some(shadow.x()), Some(shadow.y())],
+            Pass::Matrix(_) => [None, None],
+        })
+        .flatten()
+        .map(Axis::downscale)
+        .fold(1, u64::max)
+}
 
 /// Frames a derived texture of a pane of glass ([`Frost`](crate::Frost)) may
 /// go unused before it is released — about a second at 60 Hz.
 #[cfg(feature = "wgpu")]
 pub(crate) const DERIVED_IDLE_FRAMES: u32 = 60;
 
-/// Which derived texture of a pane of glass: its source, and the chain and
-/// scale it was filtered with (hashed).
+/// Which derived texture of a pane of glass: its source, and the chain
+/// (compared bitwise) and scale it was filtered with.
 #[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone)]
 pub(crate) struct FrostKey {
     source: crate::TextureCacheId,
-    exact: Arc<[ExactFilter]>,
+    list: FilterList,
     scale: u32,
 }
 
-/// Bitwise identity of one used filter function. `Filter` deliberately uses
-/// floating-point `PartialEq`; retained pixel caches require an equivalence
-/// relation, including signed zero/NaN payload bits, not a digest or Debug
-/// rendering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ExactFilter {
-    Blur(u32),
-    Amount(u8, u32),
-    DropShadow([u32; 7]),
-}
-
-fn exact_filter(filter: iced_animate::filter::Filter) -> ExactFilter {
-    use iced_animate::filter::Filter;
-    match filter {
-        Filter::Blur(length) => ExactFilter::Blur(length.to_px().to_bits()),
-        Filter::Brightness(value) => ExactFilter::Amount(0, value.to_bits()),
-        Filter::Contrast(value) => ExactFilter::Amount(1, value.to_bits()),
-        Filter::Grayscale(value) => ExactFilter::Amount(2, value.to_bits()),
-        Filter::HueRotate(value) => ExactFilter::Amount(3, value.0.to_bits()),
-        Filter::Invert(value) => ExactFilter::Amount(4, value.to_bits()),
-        Filter::Opacity(value) => ExactFilter::Amount(5, value.to_bits()),
-        Filter::Saturate(value) => ExactFilter::Amount(6, value.to_bits()),
-        Filter::Sepia(value) => ExactFilter::Amount(7, value.to_bits()),
-        Filter::DropShadow(shadow) => {
-            let offset = shadow.offset();
-            let color = shadow.color();
-            ExactFilter::DropShadow([
-                offset.x.to_bits(),
-                offset.y.to_bits(),
-                shadow.blur().to_px().to_bits(),
-                color.r.to_bits(),
-                color.g.to_bits(),
-                color.b.to_bits(),
-                color.a.to_bits(),
-            ])
-        }
-        _ => panic!("a new filter kind needs an exact retained-cache key"),
+#[cfg(test)]
+impl PartialEq for FrostKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.source == other.source && self.scale == other.scale && self.list.exact_eq(&other.list)
     }
 }
 
-/// Adds the authored Frost program to an exact semantic key. This is typed,
-/// bitwise data—not `Debug` text and not the compact diagnostic chain hash.
+#[cfg(test)]
+impl Eq for FrostKey {}
+
+/// Adds the authored Frost program to an exact semantic key: typed, bitwise
+/// data ([`FilterList::hash_exact`]), not a digest or `Debug` text.
 pub(crate) fn hash_frost<H: std::hash::Hasher>(frost: &crate::Frost, state: &mut H) {
     use std::hash::Hash;
     frost.radius.to_bits().hash(state);
-    for corner in [
-        frost.corners.top_left,
-        frost.corners.top_right,
-        frost.corners.bottom_right,
-        frost.corners.bottom_left,
-    ] {
+    for corner in frost.corners.radii().as_flattened() {
         corner.to_bits().hash(state);
     }
-    let filters = frost.filter.filters();
-    filters.len().hash(state);
-    for filter in filters.iter().copied() {
-        exact_filter(filter).hash(state);
-    }
-}
-
-/// Adds an authored CSS filter program to an exact retained semantic key.
-/// The compact resolved plan hash is deliberately not an equality token.
-pub(crate) fn hash_filter_list<H: std::hash::Hasher>(
-    filter: &iced_animate::filter::FilterList,
-    state: &mut H,
-) {
-    use std::hash::Hash;
-    let filters = filter.filters();
-    filters.len().hash(state);
-    for filter in filters.iter().copied() {
-        exact_filter(filter).hash(state);
-    }
+    frost.filter.hash_exact(state);
 }
 
 /// A pane of glass's filter, resolved against its source's texel scale: the
 /// plan the source's texture is filtered with whole (a derivative over the
-/// source grown by the chain's reach, D13, at full resolution: Q6), how far
-/// it reads, and the block
-/// its reductions are anchored to.
+/// source grown by the chain's reach, at full resolution), and how far it
+/// reads.
 #[derive(Debug, Clone)]
 pub(crate) struct FrostPlan {
     plan: Arc<Plan>,
-    #[cfg(test)]
-    chain: u64,
-    #[cfg(test)]
-    exact: Arc<[ExactFilter]>,
-    #[cfg(test)]
-    scale: u32,
+    /// The chain: the frost's blur, then its filter.
+    #[cfg_attr(not(test), allow(dead_code))]
+    list: FilterList,
+    #[cfg_attr(not(test), allow(dead_code))]
+    scale: f32,
     reach: i64,
-    #[cfg(test)]
-    block: i64,
 }
 
 impl FrostPlan {
     /// `frost`'s chain at `scale` texels per logical pixel: its blur
     /// (`radius`, a standard deviation in logical pixels) first, then its
     /// filter. `None` when it draws nothing: a radius that is negative or not
-    /// finite, or no blur and no filter at all (as before the shared
-    /// kernel).
+    /// finite, or no blur and no filter at all.
     pub(crate) fn resolve(frost: &crate::Frost, scale: f32) -> Option<Self> {
-        use iced_animate::filter::{Filter, FilterList};
+        use iced_animate::filter::Filter;
         use iced_animate::values::Length;
         if !frost.radius.is_finite() || frost.radius < 0.0 || !scale.is_finite() || scale <= 0.0 {
             return None;
@@ -224,21 +349,9 @@ impl FrostPlan {
         if functions.is_empty() {
             return None;
         }
-        #[cfg(test)]
-        let exact: Arc<[ExactFilter]> = functions.iter().copied().map(exact_filter).collect();
         let list = FilterList::new(functions);
-        #[cfg(test)]
-        let scale_bits = scale.to_bits();
-        let plan = list.plan(scale);
-        #[cfg(test)]
-        let chain = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            exact.hash(&mut hasher);
-            scale_bits.hash(&mut hasher);
-            hasher.finish()
-        };
-        // How far an output texel reads, and the coarsest reduction block.
+        let plan = plan(&list, scale);
+        // How far an output texel reads.
         let input = plan.input_for(&[TexelRect::new(0, 0, 1, 1)]);
         let reach = input.iter().fold(0, |reach, rect| {
             reach
@@ -247,32 +360,11 @@ impl FrostPlan {
                 .max(rect.y0.saturating_neg())
                 .max(rect.y1.saturating_sub(1))
         });
-        #[cfg(test)]
-        let block = {
-            let mut block = 1_u64;
-            for pass in plan.passes() {
-                let axes = match pass {
-                    iced_animate::filter::chain::Pass::Blur(blur) => [blur.x(), blur.y()],
-                    iced_animate::filter::chain::Pass::Shadow(shadow) => [shadow.x(), shadow.y()],
-                    iced_animate::filter::chain::Pass::Matrix(_) => continue,
-                };
-                for axis in axes {
-                    block = block.max(axis.downscale());
-                }
-            }
-            block
-        };
         Some(Self {
-            plan: Arc::new(plan),
-            #[cfg(test)]
-            chain,
-            #[cfg(test)]
-            exact,
-            #[cfg(test)]
-            scale: scale_bits,
+            plan,
+            list,
+            scale,
             reach,
-            #[cfg(test)]
-            block: i64::try_from(block).unwrap_or(i64::MAX),
         })
     }
 
@@ -281,15 +373,9 @@ impl FrostPlan {
     pub(crate) fn key(&self, source: crate::TextureCacheId) -> FrostKey {
         FrostKey {
             source,
-            exact: Arc::clone(&self.exact),
-            scale: self.scale,
+            list: self.list.clone(),
+            scale: self.scale.to_bits(),
         }
-    }
-
-    /// The chain's hash.
-    #[cfg(test)]
-    pub(crate) fn chain(&self) -> u64 {
-        self.chain
     }
 
     /// The job filtering a source into a derivative over `rect` (source
@@ -328,12 +414,11 @@ impl FrostPlan {
         self.plan.input_for(&[output])
     }
 
-    /// The coarsest reduction block of the chain, in texels: a part of a
-    /// picture filtered on its own agrees with the whole when it starts on
-    /// a multiple of it (the reductions are anchored at the part's corner).
+    /// The coarsest reduction block of the chain, in texels
+    /// ([`reduction_block`]).
     #[cfg(test)]
-    pub(crate) fn block(&self) -> i64 {
-        self.block
+    pub(crate) fn block(&self) -> u64 {
+        plan_block(&self.plan)
     }
 
     /// Matrix passes read only the texel at their relative output coordinate.
@@ -344,7 +429,7 @@ impl FrostPlan {
         self.plan
             .passes()
             .iter()
-            .all(|pass| matches!(pass, iced_animate::filter::chain::Pass::Matrix(_)))
+            .all(|pass| matches!(pass, Pass::Matrix(_)))
     }
 }
 
@@ -523,18 +608,18 @@ impl Backdrop {
     /// filter reaches ([`BackdropEdge::Surrounding`]), shared and cached as
     /// glass is: moving the layer costs no filtering.
     ///
-    /// With [`BackdropEdge::Mirror`] (D5), a grouped (translucent) layer, a
-    /// filtered layer or a non-rectangular clip (D6), the source is mapped
+    /// With [`BackdropEdge::Mirror`], a grouped (translucent) layer, a
+    /// filtered layer or a non-rectangular clip, the source is mapped
     /// into the layer's own coordinates and filtered exactly as a backdrop
     /// root is: mirrored at the layer's box, the backdrop and the layer's
     /// content combined in one group surface, the opacity applied once and
     /// the clip's true shape kept. This path is not shared or cached
     /// between layers. Either way the filter reads what lies past the
     /// source as transparent and draws its spill past the source alike
-    /// (D13): adding corners, opacity or members to the layer changes its
+    /// adding corners, opacity or members to the layer changes its
     /// shape and compositing, not where its filter draws.
     ///
-    /// **Snapshot reads (D8, D11, D19, D20).** Every named read uses the
+    /// **Snapshot reads.** Every named read uses the
     /// source's immutable frame-boundary snapshot: the source as the latest
     /// completed frame left it, over its whole drawable extent, shared by
     /// `Backdrop::of` and [`Frosted`](crate::Frosted) and by every reader in
@@ -544,7 +629,7 @@ impl Backdrop {
     /// frame — the layer's content still draws — and the next frame is
     /// asked for. While a snapshot changes the layer asks for the next
     /// frame; it stops once the snapshots settle and nothing else is
-    /// pending (D12). Feedback that changes forever keeps running.
+    /// pending. Feedback that changes forever keeps running.
     #[must_use]
     pub fn of(source: crate::TextureCache) -> NamedBackdrop {
         NamedBackdrop {
@@ -651,7 +736,7 @@ impl FilterJob {
     }
 
     /// The job run in a lattice whose texel `anchor` is the source's texel
-    /// `(0, 0)` (D44 point 3, D57.0): every reduction (a blur's halvings) is
+    /// `(0, 0)`: every reduction (a blur's halvings) is
     /// anchored at the lattice's origin, not at the source's corner, so two
     /// sources of the same picture placed differently in one lattice — glass's
     /// source, a pane's capture of it — are reduced over the same texels.
@@ -688,7 +773,7 @@ impl FilterJob {
 
     /// The plan run as a backdrop filter: cut to `bounds` (source texels),
     /// its blurs mirrored at the box's edges
-    /// ([`Plan::run_mirrored`](iced_animate::filter::Plan::run_mirrored)).
+    /// ([`Plan::run_mirrored`]).
     #[must_use]
     pub fn with_mirror(mut self, bounds: TexelRect) -> Self {
         self.mirror = Some(bounds);
@@ -794,8 +879,9 @@ impl FilterJob {
 pub struct CornerMask {
     /// `[x0, y0, x1, y1]`, texels.
     rect: [f64; 4],
-    /// Top-left, top-right, bottom-right, bottom-left, texels.
-    radii: [f64; 4],
+    /// Top-left, top-right, bottom-right, bottom-left, texels: `[rx, ry]`
+    /// each (equal for a circle).
+    radii: [[f64; 2]; 4],
     /// The texel of `rect`'s lattice that this mask's texel `(0, 0)` is
     /// ([`translated`](Self::translated)): whole texels, applied to the
     /// texel's index, never to the geometry, so a moved mask cuts every
@@ -809,8 +895,8 @@ impl CornerMask {
         for v in self.rect {
             crate::node::hash_f64(v, hasher);
         }
-        for v in self.radii {
-            crate::node::hash_f64(v, hasher);
+        for v in self.radii.as_flattened() {
+            crate::node::hash_f64(*v, hasher);
         }
         self.shift.hash(hasher);
     }
@@ -819,19 +905,26 @@ impl CornerMask {
     /// bottom-right, bottom-left), all in texels.
     #[must_use]
     pub fn new(rect: [f32; 4], radii: [f32; 4]) -> Self {
+        Self::elliptical(rect, radii.map(|r| [r, r]))
+    }
+
+    /// [`new`](Self::new) with elliptical corners `[rx, ry]`, clamped as
+    /// the composite clamps them ([`clamp_corners`](crate::geometry::clamp_corners)).
+    #[must_use]
+    pub(crate) fn elliptical(rect: [f32; 4], radii: crate::geometry::Radii) -> Self {
         let size = iced_core::Size::new(rect[2] - rect[0], rect[3] - rect[1]);
-        let radii = crate::geometry::clamp_radii(size, radii);
+        let radii = crate::geometry::clamp_corners(size, radii);
         Self {
             rect: rect.map(f64::from),
-            radii: radii.map(f64::from),
+            radii: radii.map(|pair| pair.map(f64::from)),
             shift: (0, 0),
         }
     }
 
     /// The same cut for a texture whose texel `(0, 0)` is this mask's texel
     /// `(dx, dy)`: texel `(x, y)` of the result keeps exactly the coverage
-    /// texel `(x + dx, y + dy)` keeps here (D75: a part of a picture cut as
-    /// the whole picture is cut, bit for bit, with no coordinate recomputed).
+    /// texel `(x + dx, y + dy)` keeps here: a part of a picture is cut as the
+    /// whole picture is, bit for bit, with no coordinate recomputed.
     #[cfg(test)]
     #[must_use]
     pub(crate) fn translated(mut self, dx: i64, dy: i64) -> Self {
@@ -852,9 +945,9 @@ impl CornerMask {
         ]
     }
 
-    /// The clamped radii, texels.
+    /// The clamped radii `[rx, ry]`, texels.
     #[must_use]
-    pub fn radii(&self) -> [f64; 4] {
+    pub fn radii(&self) -> [[f64; 2]; 4] {
         self.radii
     }
 
@@ -893,37 +986,66 @@ impl CornerMask {
     fn corner_squares(&self) -> [Option<Span>; 4] {
         let [x0, y0, x1, y1] = self.rect;
         let [tl, tr, br, bl] = self.radii;
-        let span = |r: f64, ax: f64, ay: f64| {
-            (r > 0.0).then(|| Span {
+        let span = |[rx, ry]: [f64; 2], ax: f64, ay: f64| {
+            (rx > 0.0 && ry > 0.0).then(|| Span {
                 x0: ax.floor() as i64,
                 y0: ay.floor() as i64,
-                x1: (ax + r).ceil() as i64,
-                y1: (ay + r).ceil() as i64,
+                x1: (ax + rx).ceil() as i64,
+                y1: (ay + ry).ceil() as i64,
             })
         };
         [
             span(tl, x0, y0),
-            span(tr, x1 - tr, y0),
-            span(br, x1 - br, y1 - br),
-            span(bl, x0, y1 - bl),
+            span(tr, x1 - tr[0], y0),
+            span(br, x1 - br[0], y1 - br[1]),
+            span(bl, x0, y1 - bl[1]),
         ]
     }
 
-    /// Rectangle `[x0, y0, x1, y1]` relative to `origin` (in mask texels) and
-    /// clamped corner radii `[tl, tr, br, bl]`, as `f32` for analytic WGSL
-    /// evaluation.
+    /// The mask for analytic WGSL evaluation over a texture whose texel
+    /// `(0, 0)` is mask texel `origin`: the rectangle `[x0, y0, x1, y1]`
+    /// and the clamped horizontal corner radii `[tl, tr, br, bl]` as `f32`,
+    /// and the whole-texel offset the shader adds to a texel's index.
+    ///
+    /// The rectangle is measured from a fixed lattice texel (its own
+    /// top-left, rounded down), never from `origin`: a part of a picture
+    /// (a tile, a chunk) and the whole picture then hand the shader the
+    /// same `f32` rectangle and the same exact integer texel positions,
+    /// so they cut every texel with the same arithmetic, bit for bit.
     #[cfg(any(feature = "wgpu", test))]
     #[must_use]
-    pub(crate) fn relative_to(&self, origin: (i64, i64)) -> ([f32; 4], [f32; 4]) {
-        let ox = self.shift.0.saturating_add(origin.0) as f64;
-        let oy = self.shift.1.saturating_add(origin.1) as f64;
+    pub(crate) fn relative_to(&self, origin: (i64, i64)) -> ([f32; 4], [f32; 4], [i32; 2]) {
+        // Whole lattice texels: exact in f64 for any rectangle a texture
+        // can hold.
+        let anchor = (self.rect[0].floor(), self.rect[1].floor());
+        // Clamped far past any texture: a texel that far off is outside the
+        // rectangle either way.
+        let offset = |shift: i64, origin: i64, anchor: f64| {
+            let offset = i128::from(shift) + i128::from(origin) - anchor as i128;
+            offset.clamp(-(1 << 30), 1 << 30) as i32
+        };
         let rect = [
-            (self.rect[0] - ox) as f32,
-            (self.rect[1] - oy) as f32,
-            (self.rect[2] - ox) as f32,
-            (self.rect[3] - oy) as f32,
+            (self.rect[0] - anchor.0) as f32,
+            (self.rect[1] - anchor.1) as f32,
+            (self.rect[2] - anchor.0) as f32,
+            (self.rect[3] - anchor.1) as f32,
         ];
-        (rect, self.radii.map(|r| r as f32))
+        (
+            rect,
+            self.radii.map(|[x, _]| x as f32),
+            [
+                offset(self.shift.0, origin.0, anchor.0),
+                offset(self.shift.1, origin.1, anchor.1),
+            ],
+        )
+    }
+
+    /// The clamped vertical radii `[tl, tr, br, bl]` as `f32`, beside the
+    /// horizontal ones [`relative_to`](Self::relative_to) gives.
+    #[cfg(any(feature = "wgpu", test))]
+    #[must_use]
+    pub(crate) fn vertical_radii(&self) -> [f32; 4] {
+        self.radii.map(|[_, y]| y as f32)
     }
 
     /// Whether `(x, y)` falls in one of the four corner squares.
@@ -966,8 +1088,8 @@ impl CornerMask {
             (br, x1, y1, 1.0, 1.0),
             (bl, x0, y1, -1.0, 1.0),
         ];
-        for (r, ex, ey, sx, sy) in corners {
-            if r <= 0.0 {
+        for ([rx, ry], ex, ey, sx, sy) in corners {
+            if rx <= 0.0 || ry <= 0.0 {
                 continue;
             }
             // The texel in (u, v): u = sx·(x − cx) with the arc's centre
@@ -975,15 +1097,24 @@ impl CornerMask {
             // of two nearby coordinates first, so a large radius keeps the
             // texel's position exact rather than rounding it at r's scale
             // (review r1 #11) — then cut to the corner's square [0, r]².
-            let (u_a, u_b) = order(sx * (tx0 - ex) + r, sx * (tx1 - ex) + r);
-            let (v_a, v_b) = order(sy * (ty0 - ey) + r, sy * (ty1 - ey) + r);
-            let (ua, ub) = (u_a.max(0.0), u_b.min(r));
-            let (va, vb) = (v_a.max(0.0), v_b.min(r));
+            let (u_a, u_b) = order(sx * (tx0 - ex) + rx, sx * (tx1 - ex) + rx);
+            let (v_a, v_b) = order(sy * (ty0 - ey) + ry, sy * (ty1 - ey) + ry);
+            let (ua, ub) = (u_a.max(0.0), u_b.min(rx));
+            let (va, vb) = (v_a.max(0.0), v_b.min(ry));
             if ub <= ua || vb <= va {
                 continue;
             }
             let square = (ub - ua) * (vb - va);
-            area -= square - disc_part(r, ua, ub, va, vb);
+            // An ellipse is a circle of radius `ry` stretched along `u` by
+            // `rx / ry`: its area is the circle's over `u` scaled by
+            // `ry / rx`, divided back. A circle takes the circle as is.
+            let inside = if rx == ry {
+                disc_part(rx, ua, ub, va, vb)
+            } else {
+                let s = ry / rx;
+                disc_part(ry, ua * s, ub * s, va, vb) / s
+            };
+            area -= square - inside;
         }
         area.clamp(0.0, 1.0)
     }
@@ -1125,8 +1256,11 @@ pub(crate) fn run_software(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> V
         pixels,
         size,
         job,
-        |[b, g, r, a]| [r, g, b, a].map(|v| f32::from(v) / 255.0),
-        |[r, g, b, a]| [b, g, r, a].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8),
+        |[b, g, r, a]| decode_rgba([r, g, b, a]),
+        |texel| {
+            let [r, g, b, a] = encode_rgba(texel);
+            [b, g, r, a]
+        },
     )
 }
 
@@ -1138,7 +1272,6 @@ fn run_image(
     load: impl Fn([u8; 4]) -> [f32; 4],
     store: impl Fn([f32; 4]) -> [u8; 4],
 ) -> Vec<u8> {
-    use iced_animate::filter::Image;
     let (width, height) = (i64::from(size.width), i64::from(size.height));
     // In the job's lattice (`FilterJob::with_anchor`): the source moved by
     // the anchor, the target and the mirror's box with it.
@@ -1177,92 +1310,117 @@ fn run_image(
     bytes
 }
 
-/// The software backend's exact unmirrored run of `job` over a finite
-/// logical source supplied texel by texel as premultiplied BGRA8. Unlike
-/// [`run_software`], this never materialises the source rectangle as one 2D
-/// image; callers may assemble it from immutable storage windows.
-#[cfg(feature = "tiny-skia")]
-pub(crate) fn run_software_streamed(
-    source: TexelRect,
-    job: &FilterJob,
-    sample: impl Fn(i64, i64) -> [u8; 4],
-) -> Vec<u8> {
-    // RGBA from BGRA, and back.
-    const ORDER: [usize; 4] = [2, 1, 0, 3];
-    debug_assert!(
-        job.mirror.is_none(),
-        "mirrored B uses its dedicated streamed executor"
-    );
-    let source_lattice = job.in_lattice(source);
-    let (ax, ay) = job.anchor;
-    let input = |x: i64, y: i64| {
-        let (sx, sy) = (x.saturating_sub(ax), y.saturating_sub(ay));
-        let texel = sample(sx, sy);
-        let cut = job.corners.map_or(1.0, |mask| mask.coverage(sx, sy));
-        std::array::from_fn(|channel| f32::from(texel[ORDER[channel]]) / 255.0 * cut)
-    };
-    let output = job
-        .plan
-        .run_streamed(source_lattice, job.in_lattice(job.target_rect()), input);
-    let target = job.size;
-    let mut bytes = vec![0_u8; target.width as usize * target.height as usize * 4];
-    for (index, texel) in output.texels().iter().enumerate() {
-        let at = index * 4;
-        for channel in 0..4 {
-            bytes[at + ORDER[channel]] = (texel[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
-    }
-    bytes
+/// Premultiplied RGBA8 as working texels (`byte / 255`).
+pub(crate) fn decode_rgba(texel: [u8; 4]) -> [f32; 4] {
+    texel.map(|v| f32::from(v) / 255.0)
 }
 
-/// Backend-independent exact run over one finite logical source supplied as
-/// canonical premultiplied encoded-RGBA bytes. This is the transport-space
-/// form of [`run_software_streamed`]: both backends export bounded cache
-/// windows to this representation, the filter executes once in its authored
-/// working space, and the imported result crosses the backend boundary once.
-/// The complete source rectangle is never materialised.
-pub(crate) fn run_transfer_streamed(
+/// Working texels as premultiplied RGBA8, rounded to nearest.
+pub(crate) fn encode_rgba(texel: [f32; 4]) -> [u8; 4] {
+    texel.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+/// Runs `job` over one finite logical source supplied texel by texel
+/// (`sample` gives its bytes, `decode` makes them working texels, `encode`
+/// makes the result bytes again), cut by the job's corners and mirrored at
+/// its box when it has one, returning the bytes of the job's target. The
+/// source is never materialised whole: each backend's oversized and
+/// multipart paths read bounded windows of it through `sample`.
+pub(crate) fn run_streamed_bytes(
     source: TexelRect,
     job: &FilterJob,
     sample: impl Fn(i64, i64) -> [u8; 4],
+    decode: impl Fn([u8; 4]) -> [f32; 4],
+    encode: impl Fn([f32; 4]) -> [u8; 4],
 ) -> Vec<u8> {
-    let source_lattice = job.in_lattice(source);
     let (ax, ay) = job.anchor;
     let input = |x: i64, y: i64| {
         let (sx, sy) = (x.saturating_sub(ax), y.saturating_sub(ay));
-        let texel = sample(sx, sy);
         let cut = job.corners.map_or(1.0, |mask| mask.coverage(sx, sy));
-        std::array::from_fn(|channel| f32::from(texel[channel]) / 255.0 * cut)
+        decode(sample(sx, sy)).map(|v| v * cut)
     };
     let target = job.in_lattice(job.target_rect());
     let output = match job.mirror {
         Some(bounds) => job
             .plan
             .run_mirrored_streamed(job.in_lattice(bounds), target, input),
-        None => job.plan.run_streamed(source_lattice, target, input),
+        None => job.plan.run_streamed(job.in_lattice(source), target, input),
     };
-    let mut bytes = vec![0_u8; job.size.width as usize * job.size.height as usize * 4];
-    for (index, texel) in output.texels().iter().enumerate() {
-        let at = index * 4;
-        for channel in 0..4 {
-            bytes[at + channel] = (texel[channel].clamp(0.0, 1.0) * 255.0).round() as u8;
+    output
+        .texels()
+        .iter()
+        .flat_map(|&texel| encode(texel))
+        .collect()
+}
+
+/// The software backend's run of `job` over a finite logical source
+/// supplied texel by texel as premultiplied BGRA8 ([`run_streamed_bytes`]).
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn run_software_streamed(
+    source: TexelRect,
+    job: &FilterJob,
+    sample: impl Fn(i64, i64) -> [u8; 4],
+) -> Vec<u8> {
+    run_streamed_bytes(
+        source,
+        job,
+        sample,
+        |[b, g, r, a]| decode_rgba([r, g, b, a]),
+        |texel| {
+            let [r, g, b, a] = encode_rgba(texel);
+            [b, g, r, a]
+        },
+    )
+}
+
+/// The run of `job` over a finite logical source supplied as premultiplied
+/// encoded RGBA8 ([`run_streamed_bytes`]): the software glass's multipart
+/// filter input (`glass_graph::soft::filter_inputs`). A source in another
+/// encoding goes through [`run_transfer_streamed_in`].
+#[cfg(any(feature = "tiny-skia", test))]
+pub(crate) fn run_transfer_streamed(
+    source: TexelRect,
+    job: &FilterJob,
+    sample: impl Fn(i64, i64) -> [u8; 4],
+) -> Vec<u8> {
+    run_streamed_bytes(source, job, sample, decode_rgba, encode_rgba)
+}
+
+/// `run_transfer_streamed` in `encoding`, for a source sampled and a
+/// result imported in that encoding: a wgpu cache's own bytes
+/// (`LinearPremultipliedEncodedSrgbRgba8`) go through the working space in
+/// `f32` (`cache_to_working`/`working_to_cache`, what the wgpu shader's
+/// load and store do), so the streamed result is stored as the whole
+/// texture's would be. Converting through 8-bit premultiplied encoded sRGB
+/// instead rounds a colour to its alpha's steps: at an alpha of 3/255 that
+/// is 3 levels off once stored (red 28 where the whole run stores 25).
+pub(crate) fn run_transfer_streamed_in(
+    source: TexelRect,
+    job: &FilterJob,
+    encoding: crate::TransferEncoding,
+    sample: impl Fn(i64, i64) -> [u8; 4],
+) -> Vec<u8> {
+    match encoding {
+        crate::TransferEncoding::EncodedSrgbPremultipliedRgba8 => {
+            run_streamed_bytes(source, job, sample, decode_rgba, encode_rgba)
+        }
+        crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8 => {
+            run_streamed_bytes(source, job, sample, cache_to_working, working_to_cache)
         }
     }
-    bytes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// D4: the callback executor used by multipart C/B preserves every
-    /// working-value bit of the ordinary image executor across reduced blur
-    /// levels. This lives here as well as the animate property control so the
-    /// texture-cache build exercises the production dependency even when
-    /// unrelated widget tests prevent an `iced_animate --lib` test build.
+    /// The streamed executor (what the multipart and oversized paths run)
+    /// gives every bit the whole-image executor gives, across reduced blur
+    /// levels.
     #[test]
     fn streamed_filter_executor_matches_the_whole_image() {
-        use iced_animate::filter::{Filter, FilterList, Image};
+        use crate::effect::Image;
+        use iced_animate::filter::{Filter, FilterList};
         use iced_animate::values::Length;
 
         let rect = TexelRect::new(-7, 3, 14, 16);
@@ -1282,7 +1440,7 @@ mod tests {
                 );
             }
         }
-        let plan = FilterList::new([Filter::Blur(Length::px(30.0))]).plan(1.0);
+        let plan = Plan::new(&FilterList::new([Filter::Blur(Length::px(30.0))]), 1.0);
         let output = TexelRect::new(-3, 6, 5, 11);
         let whole = plan.run(&input, output);
         let streamed = plan.run_streamed(rect, output, |x, y| input.at(x, y));
@@ -1299,7 +1457,8 @@ mod tests {
 
     #[test]
     fn streamed_transfer_job_matches_whole_encoded_rgba_storage() {
-        use iced_animate::filter::{Filter, FilterList, Image};
+        use crate::effect::Image;
+        use iced_animate::filter::{Filter, FilterList};
         use iced_animate::values::Length;
 
         let source = TexelRect::new(0, 0, 40, 1);
@@ -1308,7 +1467,10 @@ mod tests {
             let alpha = u8::try_from(80 + index * 4).unwrap_or(255);
             texel.copy_from_slice(&[alpha, alpha / 3, alpha / 5, alpha]);
         }
-        let plan = Arc::new(FilterList::new([Filter::Blur(Length::px(20.0))]).plan(1.0));
+        let plan = Arc::new(Plan::new(
+            &FilterList::new([Filter::Blur(Length::px(20.0))]),
+            1.0,
+        ));
         let job = FilterJob::new(Arc::clone(&plan), (-1, 0), Size::new(18, 1), 1.0, None)
             .with_anchor((0, 0));
         let mut image = Image::new(source);
@@ -1348,7 +1510,10 @@ mod tests {
         for texel in bgra[..8 * 4].as_chunks_mut::<4>().0.iter_mut() {
             texel.copy_from_slice(&[0, 0, 255, 255]);
         }
-        let plan = Arc::new(FilterList::new([Filter::Blur(Length::px(20.0))]).plan(1.0));
+        let plan = Arc::new(Plan::new(
+            &FilterList::new([Filter::Blur(Length::px(20.0))]),
+            1.0,
+        ));
         // The simulated 32-texel planner uses 16-texel owned cells plus a
         // one-texel reconstruction gutter. This is the cell containing the
         // fixture's visible origin; its finite read is all 40 source texels.
@@ -1364,22 +1529,17 @@ mod tests {
         assert_eq!(streamed, whole);
     }
 
-    /// A pane of glass's chain resolved: the reach and block for a few
-    /// radii (printed), and nothing to draw without blur or filter.
+    /// A pane of glass's chain resolved: a positive reach and block for a
+    /// few radii, and nothing to draw without blur or filter.
     #[test]
     fn frost_plans_resolve() {
         let frost = |radius: f32| crate::Frost {
             radius,
-            corners: iced_core::border::Radius::default(),
+            corners: iced_animate::Corners::ZERO,
             filter: iced_animate::filter::FilterList::none(),
         };
         for radius in [1.0, 3.0, 6.0, 12.0, 40.0] {
             let plan = FrostPlan::resolve(&frost(radius), 1.0).expect("a blur");
-            eprintln!(
-                "frost σ {radius}: reach {}, block {}",
-                plan.reach(),
-                plan.block()
-            );
             assert!(plan.reach() > 0 && plan.block() >= 1);
         }
         assert!(FrostPlan::resolve(&frost(0.0), 1.0).is_none());
@@ -1387,31 +1547,38 @@ mod tests {
         assert!(FrostPlan::resolve(&frost(f32::NAN), 1.0).is_none());
     }
 
-    /// A compact chain digest is diagnostic only: even an injected digest
-    /// collision cannot make two different resolved filter programs share a
-    /// retained derivative.
+    /// A retained derivative's key is the exact filter program: different
+    /// arguments differ (even `0.0` against `-0.0`), equal ones agree.
     #[test]
-    fn frost_keys_compare_the_exact_filter_program_not_its_digest() {
+    fn frost_keys_compare_the_exact_filter_program() {
         use iced_animate::filter::{Filter, FilterList};
 
         let frost = |filter| crate::Frost {
             radius: 0.0,
-            corners: iced_core::border::Radius::default(),
+            corners: iced_animate::Corners::ZERO,
             filter: FilterList::new([filter]),
         };
-        let a =
-            FrostPlan::resolve(&frost(Filter::Brightness(0.25)), 1.25).expect("brightness filter");
-        let mut b =
-            FrostPlan::resolve(&frost(Filter::Brightness(0.75)), 1.25).expect("brightness filter");
-        b.chain = a.chain;
+        let key = |filter| {
+            FrostPlan::resolve(&frost(filter), 1.25)
+                .expect("a filter")
+                .key(crate::TextureCache::new().id())
+        };
         let source = crate::TextureCache::new().id();
-
-        assert_eq!(a.chain(), b.chain(), "the test injects a digest collision");
+        let resolve = |filter| FrostPlan::resolve(&frost(filter), 1.25).expect("a filter");
         assert_ne!(
-            a.key(source),
-            b.key(source),
-            "retained derivative equality is the exact filter program"
+            resolve(Filter::Brightness(0.25)).key(source),
+            resolve(Filter::Brightness(0.75)).key(source)
         );
+        assert_eq!(
+            resolve(Filter::Brightness(0.25)).key(source),
+            resolve(Filter::Brightness(0.25)).key(source)
+        );
+        assert_ne!(
+            resolve(Filter::HueRotate(iced_core::Degrees(0.0))).key(source),
+            resolve(Filter::HueRotate(iced_core::Degrees(-0.0))).key(source)
+        );
+        // Another source is another derivative.
+        assert_ne!(key(Filter::Sepia(0.5)), key(Filter::Sepia(0.5)));
     }
 
     /// Exact area: a square texel fully in, fully out, halved by an edge,
@@ -1438,7 +1605,30 @@ mod tests {
         assert!((sum - want).abs() < 1e-5, "{sum} vs {want}");
     }
 
-    /// D75: a translated mask cuts each texel bit for bit as the original
+    /// An elliptical corner keeps the quarter ellipse's area, `π·rx·ry/4`,
+    /// over its texels, and the texels outside its `rx × ry` box are whole.
+    /// Tolerance: the summed `f32` coverages, 1e-5 as above.
+    #[test]
+    fn an_elliptical_corner_keeps_the_quarter_ellipse() {
+        let (rx, ry) = (7.5_f32, 3.25_f32);
+        let mask = CornerMask::elliptical(
+            [0.0, 0.0, 20.0, 20.0],
+            [[rx, ry], [0.0; 2], [0.0; 2], [0.0; 2]],
+        );
+        let mut sum = 0.0_f64;
+        for y in 0..4 {
+            for x in 0..8 {
+                sum += f64::from(mask.coverage(x, y));
+            }
+        }
+        let box_area = 8.0 * 4.0 - f64::from(rx * ry);
+        let want = box_area + f64::from(rx * ry) * std::f64::consts::FRAC_PI_4;
+        assert!((sum - want).abs() < 1e-5, "{sum} vs {want}");
+        assert_eq!(mask.coverage(8, 0), 1.0);
+        assert_eq!(mask.coverage(0, 4), 1.0);
+    }
+
+    /// A translated mask cuts each texel bit for bit as the original
     /// cuts the texel it stands for (fractional rectangles and radii, every
     /// corner, shifts small and large), and gives the GPU the same data for
     /// the same texels.
@@ -1456,10 +1646,41 @@ mod tests {
                     );
                 }
             }
-            let (moved_rect, moved_radii) = moved.relative_to((-2 - dx, -2 - dy));
-            let (orig_rect, orig_radii) = mask.relative_to((-2, -2));
+            let (moved_rect, moved_radii, moved_offset) = moved.relative_to((-2 - dx, -2 - dy));
+            let (orig_rect, orig_radii, orig_offset) = mask.relative_to((-2, -2));
             assert_eq!(moved_rect.map(f32::to_bits), orig_rect.map(f32::to_bits));
             assert_eq!(moved_radii.map(f32::to_bits), orig_radii.map(f32::to_bits));
+            assert_eq!(moved_offset, orig_offset);
         }
+    }
+
+    /// A tile of a picture and the whole picture give the shader the same
+    /// rectangle and, for the same lattice texel, the same position: the
+    /// texture's origin only moves the whole-texel offset. Far from the
+    /// origin, a rectangle measured from the texture's own origin rounds
+    /// differently in `f32` per tile (a filtered tile differed from one
+    /// texture by a level on its corner arcs).
+    #[test]
+    fn a_tile_and_the_whole_picture_give_the_shader_the_same_mask() {
+        let mask = CornerMask::new([28.3, 30.0, 2431.7, 2457.15], [24.0, 24.0, 24.0, 24.0]);
+        let (whole_rect, whole_radii, whole_offset) = mask.relative_to((-2, -2));
+        for origin in [(2074, 30), (2048, 2048), (-6, 1000), (17, -3)] {
+            let (rect, radii, offset) = mask.relative_to(origin);
+            assert_eq!(rect.map(f32::to_bits), whole_rect.map(f32::to_bits));
+            assert_eq!(radii.map(f32::to_bits), whole_radii.map(f32::to_bits));
+            // Texel `at` of the tile is texel `at + origin + 2` of the whole.
+            assert_eq!(
+                [
+                    i64::from(offset[0]) - origin.0,
+                    i64::from(offset[1]) - origin.1
+                ],
+                [
+                    i64::from(whole_offset[0]) + 2,
+                    i64::from(whole_offset[1]) + 2
+                ]
+            );
+        }
+        // The rectangle starts within a texel of the shader's origin.
+        assert!((0.0..1.0).contains(&whole_rect[0]) && (0.0..1.0).contains(&whole_rect[1]));
     }
 }

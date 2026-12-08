@@ -9,7 +9,7 @@
 use iced_animate::filter::FilterList;
 use iced_animate::transform::Matrix3d;
 use iced_animate::transform::scene::BackfaceVisibility;
-use iced_core::{Point, Rectangle, Size, Transformation, border};
+use iced_core::{Point, Rectangle, Size, Transformation};
 
 use crate::effect::Backdrop;
 use crate::geometry::CompositeGeometry;
@@ -57,9 +57,11 @@ impl InkOutset {
         bottom: 0.0,
     };
 
-    /// Whether every side is zero.
+    /// Whether no side reaches out: every side zero, negative or NaN (which
+    /// `expand_rect` reads as zero).
     pub(crate) fn is_zero(self) -> bool {
-        self.left <= 0.0 && self.top <= 0.0 && self.right <= 0.0 && self.bottom <= 0.0
+        let reaches = |side: f32| side > 0.0;
+        !reaches(self.left) && !reaches(self.top) && !reaches(self.right) && !reaches(self.bottom)
     }
 
     /// Component-wise maximum of two outsets.
@@ -105,7 +107,7 @@ pub(crate) struct VisualEffects {
     /// Its CSS backdrop filter, if any: the list and how it reads.
     pub(crate) backdrop: Option<(FilterList, Backdrop)>,
     /// Rounded corners applied to the composited layer.
-    pub(crate) corners: border::Radius,
+    pub(crate) corners: iced_animate::Corners,
     /// Non-affine warp applied when compositing.
     pub(crate) warp: Warp,
     /// Whether an active morph crop is applied this frame.
@@ -119,7 +121,7 @@ impl Default for VisualEffects {
         Self {
             filter: FilterList::none(),
             backdrop: None,
-            corners: border::Radius::default(),
+            corners: iced_animate::Corners::ZERO,
             warp: Warp::None,
             morph: false,
             opacity: 1.0,
@@ -130,9 +132,7 @@ impl Default for VisualEffects {
 impl VisualEffects {
     /// Whether `corners` round any corner at all.
     pub(crate) fn has_corners(&self) -> bool {
-        <[f32; 4]>::from(self.corners)
-            .iter()
-            .any(|radius| *radius > 0.0)
+        crate::geometry::rounds(self.corners.radii())
     }
 
     /// The isolation scope established by these effects (CSS Filter Effects 2 §3).
@@ -160,12 +160,6 @@ impl VisualEffects {
     /// Whether these effects establish a backdrop root / isolation boundary.
     pub(crate) fn requires_isolation(&self) -> bool {
         self.isolation_scope() != IsolationScope::None
-    }
-
-    /// Whether these effects establish an active compositing effect backdrop
-    /// root (as opposed to a passive identity filter).
-    pub(crate) fn is_effect_backdrop_root(&self) -> bool {
-        self.isolation_scope() == IsolationScope::EffectGroup
     }
 
     /// Whether a grouping property requires this layer and its members to be
@@ -215,7 +209,7 @@ impl VisualEffects {
             return own;
         }
         let probe = Rectangle::new(Point::ORIGIN, Size::ZERO);
-        let grown = self.filter.extent(probe, scale);
+        let grown = crate::effect::extent(&self.filter, probe, scale);
         let filter_outset = InkOutset {
             left: (-grown.x).max(0.0),
             top: (-grown.y).max(0.0),
@@ -240,7 +234,7 @@ impl VisualEffects {
         if !self.has_corners() {
             return true;
         }
-        crate::geometry::point_in_rounded_rect(point, bounds, self.corners.into())
+        crate::geometry::point_in_corners(point, bounds, self.corners.radii())
     }
 
     /// Whether rounded corners are clipped in destination space by the GPU
@@ -259,6 +253,57 @@ impl VisualEffects {
         backend == crate::renderer::Backend::Wgpu
             && self.warp.is_live()
             && self.filter.is_identity()
+    }
+}
+
+/// One stage a layer and its members pass through as one picture, before
+/// that picture is composited into the parent: the group stage of the
+/// effect pipeline (CSS Compositing 1 §3, Filter Effects 1 §5, Filter
+/// Effects 2 §3), in paint order.
+///
+/// `render` folds these in order; an effect that groups (a mask, a
+/// clip-path, a blend mode, a box shadow under the content) becomes a
+/// variant here, and the exhaustive `match` there is a compile error until
+/// it is drawn. What applies as the picture is composited (opacity, corners,
+/// a warp, a morph's crop) is the composite's (`Picture::composite`), not a
+/// stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupOp {
+    /// `backdrop-filter`: the backdrop under it read, filtered and painted,
+    /// with it and its members (one picture, filtered by its CSS `filter`
+    /// if it has one) over it: a composition run. Groups whatever follows.
+    Backdrop,
+    /// Its CSS `filter`, over it and its members as one picture.
+    Filter,
+    /// A grouping property: it and its members as one picture.
+    Group,
+}
+
+impl VisualEffects {
+    /// The group stages these effects put a layer through, in order:
+    /// `grouped` when a grouping property applies, `members` when it has
+    /// any. A layer with none is drawn plane by plane.
+    pub(crate) fn group_ops(&self, grouped: bool, members: bool) -> impl Iterator<Item = GroupOp> {
+        let Self {
+            filter,
+            backdrop,
+            // Applied at the composite.
+            corners: _,
+            warp: _,
+            morph: _,
+            opacity: _,
+        } = self;
+        // In order; no allocation, as every node asks every frame.
+        let ops = if backdrop.is_some() {
+            // The run draws the group and its filter itself.
+            [Some(GroupOp::Backdrop), None]
+        } else {
+            [
+                (!filter.is_identity()).then_some(GroupOp::Filter),
+                (grouped && members).then_some(GroupOp::Group),
+            ]
+        };
+        ops.into_iter().flatten()
     }
 }
 
@@ -358,6 +403,7 @@ pub(crate) enum Strategy {
     Tiled,
 }
 
+/// Whether `a` and `b` draw the same: [`same_content`], placed the same.
 pub(super) fn same_picture(a: &Picture, b: &Picture) -> bool {
     a.composite == b.composite && a.children == b.children && same_content(a, b)
 }
@@ -365,23 +411,58 @@ pub(super) fn same_picture(a: &Picture, b: &Picture) -> bool {
 /// [`same_picture`] but for where and how the picture is composited
 /// (`Picture::composite`: its transform, opacity, clip, warp, quality; and
 /// `children`, the same placement its members are carried by in its
-/// parent's space): what its own content and a filter of it depend on
-/// (D102). The texture's geometry (scale, extent, grid) stays: the content
-/// is recorded on it; and a group surface holds its members in the layer's
-/// own layout space, which neither placement moves.
+/// parent's space): what its own content and a filter of it depend on. The
+/// texture's geometry (scale, extent, grid) stays: the content is recorded
+/// on it; and a group surface holds its members in the layer's own layout
+/// space, which neither placement moves.
+///
+/// Both pictures are destructured without `..`: a field added to `Picture`
+/// or `VisualEffects` is a compile error here until it is compared (or
+/// named as a placement only).
 pub(super) fn same_content(a: &Picture, b: &Picture) -> bool {
-    a.geometry == b.geometry
-        && a.content == b.content
-        && a.crop == b.crop
-        && a.perspective == b.perspective
-        && a.preserves == b.preserves
-        && a.grouped == b.grouped
-        && a.backface == b.backface
-        && a.hidden == b.hidden
-        // What a layer's filter and backdrop filter draw is its picture
-        // too: a change reaches every surface built from its version.
-        && a.effects.filter == b.effects.filter
-        && a.effects.backdrop == b.effects.backdrop
+    let Picture {
+        // Placement only: where the layout box is, how it is composited,
+        // how its members are carried, and a surface grid's anchor.
+        layout_origin: _,
+        geometry,
+        content,
+        crop,
+        composite: _,
+        children: _,
+        perspective,
+        preserves,
+        grouped,
+        backface,
+        hidden,
+        grown_from: _,
+        effects,
+    } = a;
+    *geometry == b.geometry
+        && *content == b.content
+        && *crop == b.crop
+        && *perspective == b.perspective
+        && *preserves == b.preserves
+        && *grouped == b.grouped
+        && *backface == b.backface
+        && *hidden == b.hidden
+        && same_drawn_effects(effects, &b.effects)
+}
+
+/// Whether two layers' effects draw their picture the same, before it is
+/// composited: what a layer's filter and backdrop filter draw is its
+/// picture too, so a change reaches every surface built from its version.
+fn same_drawn_effects(a: &VisualEffects, b: &VisualEffects) -> bool {
+    let VisualEffects {
+        filter,
+        backdrop,
+        // Applied at the composite (`Picture::composite`), which carries
+        // them; the morph by the picture's crop.
+        corners: _,
+        warp: _,
+        morph: _,
+        opacity: _,
+    } = a;
+    *filter == b.filter && *backdrop == b.backdrop
 }
 
 #[cfg(test)]
@@ -395,7 +476,6 @@ mod tests {
         let fx = VisualEffects::default();
         assert_eq!(fx.isolation_scope(), IsolationScope::None);
         assert!(!fx.requires_isolation());
-        assert!(!fx.is_effect_backdrop_root());
         assert!(!fx.forces_grouped());
         assert!(!fx.flattens_3d());
         assert!(fx.supports_live_draw());
@@ -412,7 +492,6 @@ mod tests {
         };
         assert_eq!(fx.isolation_scope(), IsolationScope::PassiveRoot);
         assert!(fx.requires_isolation());
-        assert!(!fx.is_effect_backdrop_root());
         assert!(!fx.forces_grouped());
         assert!(fx.flattens_3d());
         assert!(fx.supports_live_draw());
@@ -431,7 +510,7 @@ mod tests {
         assert!(!faded.supports_live_draw());
 
         let rounded = VisualEffects {
-            corners: border::Radius::from(8.0),
+            corners: iced_animate::Corners::from(8.0),
             ..VisualEffects::default()
         };
         // Corners group and flatten 3D, and disallow live draw, but are NOT a backdrop root.
@@ -505,7 +584,7 @@ mod tests {
         // Circle of radius 20 on a 40×40 box: corners at (2, 2) are clipped,
         // centre at (20, 20) and interior points within radius 20 hit.
         let circle = VisualEffects {
-            corners: border::Radius::from(20.0),
+            corners: iced_animate::Corners::from(20.0),
             ..VisualEffects::default()
         };
         assert!(!circle.hit_test_local(bounds, Point::new(2.0, 2.0)));
@@ -520,7 +599,7 @@ mod tests {
 
         // Oversized radii are normalised per CSS Backgrounds 3 (clamped to 20).
         let oversized = VisualEffects {
-            corners: border::Radius::from(100.0),
+            corners: iced_animate::Corners::from(100.0),
             ..VisualEffects::default()
         };
         assert!(!oversized.hit_test_local(bounds, Point::new(2.0, 2.0)));
@@ -529,7 +608,7 @@ mod tests {
 
         // Infinite radius normalises to a circle/capsule rather than NaN.
         let infinite = VisualEffects {
-            corners: border::Radius::from(f32::INFINITY),
+            corners: iced_animate::Corners::from(f32::INFINITY),
             ..VisualEffects::default()
         };
         assert!(!infinite.hit_test_local(bounds, Point::new(2.0, 2.0)));
@@ -537,18 +616,30 @@ mod tests {
 
         // Asymmetric radii: only top-left is rounded (radius 40 covers whole box).
         let top_left_only = VisualEffects {
-            corners: border::Radius {
+            corners: iced_core::border::Radius {
                 top_left: 40.0,
                 top_right: 0.0,
                 bottom_right: 0.0,
                 bottom_left: 0.0,
-            },
+            }
+            .into(),
             ..VisualEffects::default()
         };
         assert!(!top_left_only.hit_test_local(bounds, Point::new(2.0, 2.0)));
         assert!(top_left_only.hit_test_local(bounds, Point::new(38.0, 2.0)));
         assert!(top_left_only.hit_test_local(bounds, Point::new(2.0, 38.0)));
         assert!(top_left_only.hit_test_local(bounds, Point::new(38.0, 38.0)));
+
+        // Elliptical: 20 wide, 10 tall. (3, 3) lies outside that ellipse
+        // (((20-3)/20)^2 + ((10-3)/10)^2 = 1.21), (8, 6) inside (0.52), and
+        // (4, 12) is below the arc altogether. Exact geometry, no tolerance.
+        let oval = VisualEffects {
+            corners: iced_animate::Corners::uniform(20.0, 10.0),
+            ..VisualEffects::default()
+        };
+        assert!(!oval.hit_test_local(bounds, Point::new(3.0, 3.0)));
+        assert!(oval.hit_test_local(bounds, Point::new(8.0, 6.0)));
+        assert!(oval.hit_test_local(bounds, Point::new(4.0, 12.0)));
     }
 
     #[test]
@@ -560,7 +651,7 @@ mod tests {
         let open_genie = Warp::Genie(Genie::new(1.0, GenieShape::default()));
 
         let unfiltered_live = VisualEffects {
-            corners: border::Radius::from(40.0),
+            corners: iced_animate::Corners::from(40.0),
             warp: live_genie,
             ..VisualEffects::default()
         };
@@ -570,7 +661,7 @@ mod tests {
         // Non-identity CSS filter bakes corners in source space before warping.
         let filtered_live = VisualEffects {
             filter: FilterList::new([Filter::Blur(Length::px(4.0))]),
-            corners: border::Radius::from(40.0),
+            corners: iced_animate::Corners::from(40.0),
             warp: live_genie,
             ..VisualEffects::default()
         };
@@ -580,7 +671,7 @@ mod tests {
         // Identity filter still warps unfiltered corners in destination space on Wgpu.
         let identity_filtered_live = VisualEffects {
             filter: FilterList::new([Filter::Invert(0.0)]),
-            corners: border::Radius::from(40.0),
+            corners: iced_animate::Corners::from(40.0),
             warp: live_genie,
             ..VisualEffects::default()
         };
@@ -588,10 +679,29 @@ mod tests {
 
         // Open genie is not live -> source space.
         let open = VisualEffects {
-            corners: border::Radius::from(40.0),
+            corners: iced_animate::Corners::from(40.0),
             warp: open_genie,
             ..VisualEffects::default()
         };
         assert!(!open.clips_corners_in_warp_destination(Backend::Wgpu));
+    }
+
+    #[test]
+    fn group_ops_follow_css_order() {
+        use super::GroupOp;
+        let plain = VisualEffects::default();
+        assert_eq!(plain.group_ops(false, true).count(), 0);
+        assert!(plain.group_ops(true, true).eq([GroupOp::Group]));
+        // A group with no members is its own plane alone.
+        assert_eq!(plain.group_ops(true, false).count(), 0);
+        let blurred = VisualEffects {
+            filter: FilterList::new([Filter::Invert(1.0)]),
+            ..VisualEffects::default()
+        };
+        assert!(
+            blurred
+                .group_ops(true, true)
+                .eq([GroupOp::Filter, GroupOp::Group])
+        );
     }
 }

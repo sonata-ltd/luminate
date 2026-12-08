@@ -6,13 +6,22 @@ use iced_core::{Point, Radians, Rectangle, Transformation, Vector};
 
 use super::decompose::Decomposed;
 
-/// Determinants closer to zero than this are treated as singular: the map
-/// collapses the plane onto a line (or a point) and has no inverse.
-///
-/// The square of the scale threshold `iced_texture_cache` has always used for
-/// a near-zero `Cached::scale`, so a uniform scale of `1e-4` is singular
-/// here exactly as it is there.
-pub(super) const SINGULAR: f32 = 1e-8;
+/// The smallest axis-aligned rectangle containing `points`; `None` for no
+/// points, or when a point or the size is not finite (`f32::min` and
+/// `f32::max` would drop a NaN and leave a point out).
+pub(super) fn enclosing(points: &[Point]) -> Option<Rectangle> {
+    let first = *points.first()?;
+    if !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let (mut min, mut max) = (first, first);
+    for p in &points[1..] {
+        min = Point::new(min.x.min(p.x), min.y.min(p.y));
+        max = Point::new(max.x.max(p.x), max.y.max(p.y));
+    }
+    let size = iced_core::Size::new(max.x - min.x, max.y - min.y);
+    (size.width.is_finite() && size.height.is_finite()).then(|| Rectangle::new(min, size))
+}
 
 /// A 2D affine map: CSS's `matrix(a, b, c, d, e, f)`.
 ///
@@ -131,27 +140,30 @@ impl Affine {
         self.to_array().iter().all(|value| value.is_finite())
     }
 
-    /// Whether the map collapses the plane, so that it has no inverse.
-    /// Also `true` for a map with a non-finite coefficient.
+    /// Whether the map has no [inverse](Self::inverse): it collapses the
+    /// plane onto a line or a point (determinant exactly zero), has a
+    /// non-finite coefficient, or its inverse is past `f32`. However small,
+    /// a map that can be undone is not singular: CSS falls back to a
+    /// discrete blend only for a matrix with no inverse.
     #[must_use]
     pub fn is_singular(self) -> bool {
-        !self.is_finite() || self.wide_determinant().abs() < f64::from(SINGULAR)
+        self.inverse().is_none()
     }
 
-    /// The map that undoes this one; `None` when it is
-    /// [singular](Self::is_singular), and when the inverse cannot be held
-    /// in `f32`: a coefficient past `f32::MAX`, or so small that it
-    /// rounds away and leaves a map that undoes nothing.
+    /// The map that undoes this one; `None` when the determinant is zero or
+    /// a coefficient is not finite, and when the inverse cannot be held in
+    /// `f32`: a coefficient past `f32::MAX`, or so small that it rounds away
+    /// and leaves a map that undoes nothing.
     ///
     /// Solved in `f64`, so a map as large as `scale(1e20)` (whose
     /// determinant overflows `f32`) still finds its exact inverse.
     #[must_use]
     pub fn inverse(self) -> Option<Self> {
-        if self.is_singular() {
+        let det = self.wide_determinant();
+        if !self.is_finite() || det == 0.0 || !det.is_finite() {
             return None;
         }
         let [a, b, c, d, e, f] = self.to_array().map(f64::from);
-        let det = self.wide_determinant();
         let (ia, ib, ic, id) = (d / det, -b / det, -c / det, a / det);
         let ie = -(ia * e + ic * f);
         let i_f = -(ib * e + id * f);
@@ -198,31 +210,12 @@ impl Affine {
         .map(|corner| self.map_point(corner))
     }
 
-    /// The smallest axis-aligned rectangle containing `rect` mapped.
-    ///
-    /// When a corner lands at a non-finite point — the map overflowed `f32`
-    /// on finite input, or was not finite to begin with — so does the
-    /// rectangle, every field NaN: `f32::min` and `f32::max` would otherwise
-    /// drop the NaN and report finite bounds that leave a corner out.
-    /// Callers that hand the result on check it.
+    /// The smallest axis-aligned rectangle containing `rect` mapped; `None`
+    /// when a corner lands at a non-finite point (the map overflowed `f32`
+    /// on finite input, or was not finite to begin with).
     #[must_use]
-    pub fn bounds_of(self, rect: Rectangle) -> Rectangle {
-        let quad = self.map_quad(rect);
-        if quad
-            .iter()
-            .any(|corner| !(corner.x.is_finite() && corner.y.is_finite()))
-        {
-            return Rectangle::new(
-                Point::new(f32::NAN, f32::NAN),
-                iced_core::Size::new(f32::NAN, f32::NAN),
-            );
-        }
-        let (mut min, mut max) = (quad[0], quad[0]);
-        for corner in &quad[1..] {
-            min = Point::new(min.x.min(corner.x), min.y.min(corner.y));
-            max = Point::new(max.x.max(corner.x), max.y.max(corner.y));
-        }
-        Rectangle::new(min, iced_core::Size::new(max.x - min.x, max.y - min.y))
+    pub fn map_bounds(self, rect: Rectangle) -> Option<Rectangle> {
+        enclosing(&self.map_quad(rect))
     }
 
     /// Whether the linear part is exactly the identity: the map only moves
@@ -443,7 +436,11 @@ mod tests {
     #[test]
     fn a_collapsed_or_broken_map_has_no_inverse() {
         assert_eq!(Affine::with_scale(0.0, 1.0).inverse(), None);
-        assert_eq!(Affine::with_scale(1e-5, 1e-5).inverse(), None);
+        // Tiny but invertible: CSS falls back only for no inverse at all.
+        assert!(Affine::with_scale(5e-5, 5e-5).inverse().is_some());
+        assert!(Affine::with_scale(1e-20, 1e-20).inverse().is_some());
+        // An inverse past `f32`.
+        assert_eq!(Affine::with_scale(1e-39, 1.0).inverse(), None);
         // Rank one: both columns parallel.
         assert_eq!(Affine::new(1.0, 2.0, 2.0, 4.0, 0.0, 0.0).inverse(), None);
         assert_eq!(
@@ -495,7 +492,9 @@ mod tests {
     #[test]
     fn the_bounds_of_a_square_turned_by_45_degrees() {
         let square = Rectangle::new(Point::new(-10.0, -10.0), Size::new(20.0, 20.0));
-        let bounds = Affine::with_rotation(Degrees(45.0)).bounds_of(square);
+        let bounds = Affine::with_rotation(Degrees(45.0))
+            .map_bounds(square)
+            .expect("finite");
         let half = 10.0 * std::f32::consts::SQRT_2;
         assert!((bounds.x + half).abs() < 1e-4);
         assert!((bounds.y + half).abs() < 1e-4);
@@ -575,8 +574,7 @@ mod tests {
         let rect = Rectangle::new(Point::ORIGIN, Size::new(4e18, 40.0));
         // `x` lands past `f32::MAX`.
         assert!(!huge.map_point(Point::new(4e18, 0.0)).x.is_finite());
-        let bounds = huge.bounds_of(rect);
-        assert!(!(bounds.x.is_finite() && bounds.width.is_finite()));
+        assert_eq!(huge.map_bounds(rect), None);
         assert_eq!(huge.deviation_from(Affine::IDENTITY, rect), f32::INFINITY);
 
         // Two maps that both overflow at a corner: `inf - inf` is NaN.

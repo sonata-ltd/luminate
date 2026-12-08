@@ -39,7 +39,7 @@ iced = { workspace = true, features = ["selector", "canvas"] }
 # with this crate's `canvas`; tests and examples also opt into `internal-testing`.
 iced_texture_cache = { workspace = true, features = ["canvas", "internal-testing"] }
 # The overview's motion and SVG toolset pages draw with `animate::widget::path`.
-iced_animate = { workspace = true, features = ["geometry", "svg-path"] }
+iced_animate = { workspace = true, features = ["geometry", "svg-path", "testing"] }
 iced_test.workspace = true
 luminate_examples_support = { workspace = true, features = ["texture"] }
 # The version iced 0.14's text stack resolves (Cargo.lock: 0.23.0);
@@ -48,8 +48,6 @@ fontdb = "0.23"
 # The example installs a logger so `RUST_LOG=info` shows the adapter and
 # surface-format choice.
 env_logger = "0.11"
-# Stock-only startup diagnostic; the wrapper changes only the requested MSAA.
-iced_wgpu.workspace = true
 # `benches/widget_cost.rs` drives `UserInterface` directly to time the diff,
 # layout and draw passes; `iced` does not re-export it.
 iced_runtime.workspace = true
@@ -93,20 +91,14 @@ all-features = true
 [[example]]
 name = "overview"
 path = "examples/overview/main.rs"
-# Opens a window (`wgpu` backend) and registers the bundled Inter faces; all
-# three are default features, so a plain `cargo run --example overview` works.
+# Opens a window (`wgpu` backend) and registers the bundled Inter faces (both
+# default features); two pages tick with `iced::time::every`, which needs
+# `tokio`: `cargo run --example overview --features canvas,tokio`.
 # What the `canvas` feature would add comes from `[dev-dependencies]`. Cargo
 # only compiles an example by default; `test = true` also runs the geometry
 # unit tests inside it.
 required-features = ["wgpu", "bundled-font", "tokio"]
 test = true
-
-[[example]]
-name = "settling_probe"
-# D35: settling in iced's real run loop, two windows of a daemon, self
-# checking; run it under a display (`xvfb-run -a cargo run -p
-# iced_luminate --example settling_probe`). The tick is `iced::time::every`.
-required-features = ["tokio"]
 
 [[bench]]
 name = "widget_cost"

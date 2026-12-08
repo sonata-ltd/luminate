@@ -27,7 +27,7 @@ fn large_corners_keep_their_coverage() {
     ] {
         let side = 2.0 * radius + 4.0;
         let mask = CornerMask::new([0.0, 0.0, side, side], [radius, 0.0, 0.0, 0.0]);
-        let r = mask.radii()[0];
+        let r = mask.radii()[0][0];
         let [x0, y0, x1, y1] = mask.rect();
         let mut texels = vec![(29_289_321, 29_289_321)];
         for degrees in [
@@ -77,9 +77,5 @@ fn large_corners_keep_their_coverage() {
             }
         }
     }
-    eprintln!(
-        "corner coverage: worst {:e} at radius {}, texel ({}, {}); f64 area worst {worst64:e}",
-        worst.0, worst.1, worst.2, worst.3
-    );
     assert!(failures.is_empty(), "{failures:#?}");
 }

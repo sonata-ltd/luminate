@@ -15,7 +15,7 @@ use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::{Color, Degrees, Event, Rectangle, Size, Transformation, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
-use iced_texture_cache::iced_animate::dither::Storage;
+use iced_texture_cache::iced_animate::__internal::dither::Storage;
 use iced_texture_cache::iced_animate::gradient::{
     CircleSize, ColorSpace, Component, EllipseSize, Encoding, Extent, Gradient, GradientMix,
     HueMethod, Interpolation, LineOffset, MixTerm, PolarSpace, Position, RadialShape,
@@ -153,17 +153,24 @@ impl GradientRenderer for CpuLinearSrgb {
             i32::try_from(self.width).unwrap_or(i32::MAX),
             i32::try_from(self.height).unwrap_or(i32::MAX),
         ];
-        paint.rasterize(scale, offset, clip, Storage::Srgb, |rect, tile| {
-            let [l, top, r, b] = rect.map(|v| v as usize);
-            let tw = r - l;
-            for y in top..b {
-                for x in l..r {
-                    let src = tile[(y - top) * tw + (x - l)];
-                    let idx = y * self.width + x;
-                    self.pixels[idx] = over_linear_srgb(src, self.pixels[idx]);
+        paint.rasterize(
+            scale,
+            offset,
+            clip,
+            Encoding::Linear,
+            Storage::Srgb,
+            |rect, tile| {
+                let [l, top, r, b] = rect.map(|v| v as usize);
+                let tw = r - l;
+                for y in top..b {
+                    for x in l..r {
+                        let src = tile[(y - top) * tw + (x - l)];
+                        let idx = y * self.width + x;
+                        self.pixels[idx] = over_linear_srgb(src, self.pixels[idx]);
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 }
 
@@ -295,9 +302,15 @@ fn fields(repeating: bool) -> Vec<(&'static str, Gradient)> {
 }
 
 fn stops(g: Gradient, repeating: bool) -> Gradient {
+    let conic = matches!(
+        g.shape(),
+        iced_texture_cache::iced_animate::gradient::Shape::Conic { .. }
+    );
     let lengths = |a: f32| {
-        if repeating {
-            LineOffset::amount(a)
+        if repeating && conic {
+            LineOffset::deg(a)
+        } else if repeating {
+            LineOffset::px(a)
         } else {
             LineOffset::fraction(a / 40.0)
         }
@@ -372,11 +385,8 @@ fn cases() -> Vec<(String, GradientMix)> {
         GradientMix::with_terms([(0.4, snapshot), (0.6, MixTerm::Gradient(term(2, false, 7)))]),
     ));
     let far = |g: Gradient| {
-        g.stop_at(Color::from_rgb(0.9, 0.2, 0.2), LineOffset::amount(1e8))
-            .stop_at(
-                Color::from_rgb(0.2, 0.2, 0.9),
-                LineOffset::amount(1e8 + 7.0),
-            )
+        g.stop_at(Color::from_rgb(0.9, 0.2, 0.2), LineOffset::px(1e8))
+            .stop_at(Color::from_rgb(0.2, 0.2, 0.9), LineOffset::px(1e8 + 7.0))
             .with_repeating(true)
     };
     out.push((
@@ -393,10 +403,10 @@ fn cases() -> Vec<(String, GradientMix)> {
         "repeating conic, 15° stripes".to_owned(),
         GradientMix::single(
             Gradient::conic(Degrees(0.0), Position::center())
-                .stop_at(Color::BLACK, LineOffset::amount(0.0))
-                .stop_at(Color::BLACK, LineOffset::amount(15.0))
-                .stop_at(Color::WHITE, LineOffset::amount(15.0))
-                .stop_at(Color::WHITE, LineOffset::amount(30.0))
+                .stop_at(Color::BLACK, LineOffset::deg(0.0))
+                .stop_at(Color::BLACK, LineOffset::deg(15.0))
+                .stop_at(Color::WHITE, LineOffset::deg(15.0))
+                .stop_at(Color::WHITE, LineOffset::deg(30.0))
                 .with_repeating(true),
         ),
     ));
@@ -422,7 +432,6 @@ fn static_shader_covers_all_15_spaces_and_shapes_matching_cpu() {
     let mut gpu = headless_wgpu();
     let mut failures = Vec::new();
     let mut max_interior_diff = 0_u8;
-    let start = std::time::Instant::now();
 
     for (name, mix) in cases() {
         for scale in [1.0_f32, 1.5] {
@@ -475,9 +484,5 @@ fn static_shader_covers_all_15_spaces_and_shapes_matching_cpu() {
             }
         }
     }
-    eprintln!(
-        "all 15 spaces + shapes verified in {:?} (max smooth diff {max_interior_diff} LSB)",
-        start.elapsed()
-    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

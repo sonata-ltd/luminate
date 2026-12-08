@@ -166,7 +166,7 @@ fn bar(width: f32, height: f32, colour: Color) -> El<'static> {
     shape().width(width).height(height).fill(colour).into()
 }
 
-/// D71 §3.5: a context is geometry, not an extra quantising surface.
+/// A context is geometry, not an extra quantising surface.
 /// The identity outer layer has the same own recording in both cases;
 /// switching its transform style must introduce no subtree store.
 #[test]
@@ -576,8 +576,10 @@ fn assert_live_warp_keeps_one_run_and_the_same_context_stores(make: impl Fn() ->
             bare.0[0] != bare.0[1],
             "the warp progress control must change pixels"
         );
+        // Two shaders (the context's and the composite's) resample the warp:
+        // within 8 levels, the bound for filtered pixels drawn two ways.
         assert!(
-            max_diffs.iter().all(|&d| d <= 2),
+            max_diffs.iter().all(|&d| d <= 8),
             "a context diverged from bare live warp by {max_diffs:?} LSB"
         );
     }
@@ -591,6 +593,10 @@ fn assert_live_warp_keeps_one_run_and_the_same_context_stores(make: impl Fn() ->
 /// overlap, G-only spill, and neither sequence. The following row reaches
 /// the Reader's rounded bottom-left corner and proves that the Reader mask
 /// is not inferred from G alpha.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one fixture: the rounded group, its settled frame and its square, wider and moved controls"
+)]
 fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> Renderer) {
     use iced::Vector;
     use iced_animate::filter::{Filter, FilterList};
@@ -638,28 +644,44 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
 
     // At y=1 the vertical warp's inverse reads source y ~= 0.599. That is
     // farther than radius 1.5 from both Reader corners, so m=r=1 inside the
-    // Reader and m=1,r=0 in the spill. F is opaque black; post-filter G is
+    // Reader. The spill member (x=2) lies outside the layer's 2-wide content
+    // box: the authored corners round the composited picture, which cuts
+    // what overflows that box (C's input mask, as an ordinary rounded
+    // composite cuts its overflow; tiny-skia leaves x=2 blue too), so the
+    // rounded group leaves x=2 blue. The square control below holds the
+    // spill: m=1,r=0 there. F is opaque black; post-filter G is
     // stored as linear-premultiplied red/alpha [156,0,0,85]. Derive the
     // native sRGB target stores independently from IEC 61966-2-1 rather
     // than borrowing the software backend's encoded-space bytes.
     let store_colour = |linear: f64| (blending::encode(linear) * 255.0 + 0.5).floor() as u8;
-    let store_alpha = |linear: f64| (linear * 255.0 + 0.5).floor() as u8;
     let g_red = blending::decode(156.0 / 255.0);
     let g_alpha = 85.0 / 255.0;
+    // Root backdrop: the Reader replaces what was painted, the white clear
+    // included, and the result lies over the clear (GLASS's replace rule,
+    // as frosted.rs `composition_run_post_filter_keeps_reader_replace_and_
+    // spill_over` holds for the same group on tiny-skia): the translucent
+    // Reader pixels, alpha `0.5·G + 0.5`, are over white.
+    let clear = 1.0 - (0.5 * g_alpha + 0.5);
+    let spill = [
+        store_colour(0.5 * g_red),
+        0,
+        store_colour(1.0 - 0.5 * g_alpha),
+        255,
+    ];
     let expected = [
-        [0, 0, store_colour(0.5), store_alpha(0.5 * g_alpha + 0.5)],
         [
-            store_colour(0.5 * g_red),
-            0,
-            store_colour(0.5),
-            store_alpha(0.5 * g_alpha + 0.5),
-        ],
-        [
-            store_colour(0.5 * g_red),
-            0,
-            store_colour(1.0 - 0.5 * g_alpha),
+            store_colour(clear),
+            store_colour(clear),
+            store_colour(0.5 + clear),
             255,
         ],
+        [
+            store_colour(0.5 * g_red + clear),
+            store_colour(clear),
+            store_colour(0.5 + clear),
+            255,
+        ],
+        [0, 0, 255, 255],
         [0, 0, 255, 255],
     ];
     assert_eq!(
@@ -691,6 +713,11 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
     assert!(
         (0..8).any(|y| (0..4).any(|x| pixel(&first, x, y) != pixel(&square, x, y))),
         "rounded and square Reader masks produced identical warped bytes",
+    );
+    assert_eq!(
+        pixel(&square, 2, 1),
+        spill,
+        "the square group keeps its G-only spill outside the Reader",
     );
 
     // Moving only an overflowing member changes P/G allocation and spill,
@@ -1180,8 +1207,7 @@ fn edge_on_parent_preserves_visible_child() {
     assert_edge_on_parent_preserves_visible_child(headless_tiny_skia);
 }
 
-/// The `Matrix3d::flattened` investigation (D21 v2, a prerequisite for
-/// D15; D29): CSS flattens a flat layer's members into its plane before
+/// `Matrix3d::flattened`: CSS flattens a flat layer's members into its plane before
 /// the layer's own transform applies (CSS Transforms 2, `transform-style:
 /// flat`), so a member's `translateZ` under a flat parent turned in 3D
 /// moves nothing: the picture is the one without it, byte for byte. Were
@@ -1190,7 +1216,7 @@ fn edge_on_parent_preserves_visible_child() {
 /// same parent with `preserve-3d` draws: checked here to draw the member
 /// and to differ, so the comparison tells the two apart.
 ///
-/// Before the fix (takeover 16) the depth was kept through a flat parent's
+/// Before the fix, the depth was kept through a flat parent's
 /// turn, and under iced's `Stack` the member, moved out of the parent's
 /// plane, was cut away whole (0 red texels against 152).
 fn assert_a_flat_parent_flattens_its_members_depth(renderer: fn() -> Renderer) {
@@ -1296,7 +1322,7 @@ fn turned_context(
     )
 }
 
-/// A 3D context inside a flat parent turned in 3D (D29's class): CSS orders
+/// A 3D context inside a flat parent turned in 3D: CSS orders
 /// the context in its own space, then flattens it into the parent's plane.
 /// Without perspective of its own, the context's picture is its planes seen
 /// straight on, so lifting the front plane further moves nothing, byte for
@@ -1380,7 +1406,7 @@ fn assert_extreme_placements_are_survived(renderer: Renderer) {
     assert!(is_red(pixel(&shot, 30, 40)));
 }
 
-/// Review finding 5: whether perspective may be drawn as an affine map is
+/// Whether perspective may be drawn as an affine map is
 /// judged over what is drawn, not over the layout box. A 1×1 widget at
 /// (20, 20) morphed out to a 40×40 frame there turns about its own centre
 /// (20.5, 20.5); the frame's right edge, 39.5 px from that centre, swings
@@ -1412,7 +1438,7 @@ fn assert_a_morph_is_judged_where_it_is_drawn(renderer: Renderer) {
     assert!(is_white(pixel(&shot, 48, 30)), "{:?}", pixel(&shot, 48, 30));
 }
 
-/// Review 2, finding 6: a homogeneous matrix scaled by any positive factor
+/// A homogeneous matrix scaled by any positive factor
 /// is the same map, and draws the same rounded card on both backends,
 /// however small or large the factor.
 fn assert_a_scaled_matrix_draws_the_same_card(renderer: Renderer) {
@@ -1443,7 +1469,7 @@ fn assert_a_scaled_matrix_draws_the_same_card(renderer: Renderer) {
     }
 }
 
-/// Review 5, finding 2: what is drawn is what is hit, at the eye's plane
+/// What is drawn is what is hit, at the eye's plane
 /// too. Over random homographies whose `w` crosses zero inside the box —
 /// scaled so the cut in front of the eye lands in the window — every pixel
 /// away from a genuine edge is drawn exactly when the hit test finds a
@@ -1565,22 +1591,12 @@ fn assert_the_reviewed_diagonal_cut_is_drawn_as_hit(renderer: Renderer) {
         0.0, 0.0, 1.0, 0.0, //
         0.0, 0.0, 0.0, 1.0,
     ]);
-    let trace = std::env::var_os("LUMINATE_DIAGONAL_TRACE").is_some();
-    iced_texture_cache::testing::log_composites(trace);
     let mut harness = Harness::new(renderer);
     let shot = harness.frame(
         Layer::with_cache(TextureCache::new(), bar(2.0, 2.0, RED))
             .transform(TransformList::new().matrix_3d(h))
             .transform_origin(TransformOrigin::TOP_LEFT),
     );
-    if trace {
-        for composite in iced_texture_cache::testing::take_composites() {
-            eprintln!(
-                "diagonal composite {composite:?}, pixels {:?}",
-                iced_texture_cache::testing::texture_bytes(&harness.renderer, composite.texture)
-            );
-        }
-    }
     // The texture: the content and its two pixels of padding.
     let texture = Rectangle::new(Point::new(-2.0, -2.0), Size::new(6.0, 6.0));
     let placed = Transform::from(h);
@@ -1615,9 +1631,7 @@ fn assert_the_reviewed_diagonal_cut_is_drawn_as_hit(renderer: Renderer) {
 /// A perspective card — red and blue halves, an 8 px radius,
 /// `perspective(120px) rotateY(35deg) rotateX(-20deg)` about its centre —
 /// against an independent reference, every pixel, in the backend's own
-/// blending space (D62; takeover 36: replaces
-/// `gpu::the_backends_agree_under_perspective`, CPU vs GPU within 8, which
-/// the spaces broke by 74). The reference (`space::resample`): the CSS
+/// blending space. The reference (`space::resample`): the CSS
 /// matrices typed from CSS Transforms 2 and seen on the plane z = 0, each
 /// device pixel's centre mapped back through their inverse into the
 /// `Cached`'s 44 × 44 texture, the kernel, the quad's edge ramp and the
@@ -1741,6 +1755,145 @@ fn a_flat_parent_flattens_its_members_depth() {
 #[test]
 fn a_context_in_a_flat_parent_is_ordered_then_flattened() {
     assert_a_context_in_a_flat_parent_is_ordered_then_flattened(headless_tiny_skia);
+}
+
+fn red_texels(shot: &[u8]) -> usize {
+    shot.chunks(4)
+        .filter(|px| is_red([px[0], px[1], px[2], px[3]]))
+        .count()
+}
+
+/// A flat layer in a context with a red member, the layer turned by
+/// `layer_turn` with `layer_back`, the member by `member_turn` with
+/// `member_back`.
+fn flat_layer_in_context(
+    layer_turn: f32,
+    layer_back: iced_animate::transform::scene::BackfaceVisibility,
+    member_turn: f32,
+    member_back: iced_animate::transform::scene::BackfaceVisibility,
+) -> El<'static> {
+    use iced_animate::transform::scene::TransformStyle;
+    let member = Layer::with_cache(TextureCache::new(), bar(30.0, 30.0, RED))
+        .transform(TransformList::new().rotate_y(Degrees(member_turn)))
+        .backface_visibility(member_back);
+    let flat = Layer::with_cache(TextureCache::new(), container(member).padding(5))
+        .transform(TransformList::new().rotate_y(Degrees(layer_turn)))
+        .backface_visibility(layer_back);
+    at_20(
+        Layer::with_cache(TextureCache::new(), container(flat))
+            .transform_style(TransformStyle::Preserve3d),
+    )
+}
+
+/// CSS paints a flat layer's members into its plane: when that plane is
+/// culled as a hidden back, they go with it; and a member's own back is
+/// judged in that plane, not through the flattening (which keeps no depth).
+/// Red texel counts are categorical: zero, or a whole card (> 400 of 900).
+fn assert_backs_are_judged_in_the_flat_plane(renderer: fn() -> Renderer) {
+    use iced_animate::transform::scene::BackfaceVisibility::{Hidden, Visible};
+    let shot = |view: fn() -> El<'static>| {
+        let mut harness = Harness::new(renderer());
+        let _ = harness.frame(view());
+        harness.frame(view())
+    };
+    // Controls: the backs shown.
+    assert!(
+        red_texels(&shot(|| flat_layer_in_context(
+            180.0, Visible, 0.0, Visible
+        ))) > 400
+    );
+    assert!(
+        red_texels(&shot(|| flat_layer_in_context(
+            0.0, Visible, 180.0, Visible
+        ))) > 400
+    );
+    assert_eq!(
+        red_texels(&shot(|| flat_layer_in_context(180.0, Hidden, 0.0, Visible))),
+        0,
+        "the member of a culled flat layer is drawn"
+    );
+    assert_eq!(
+        red_texels(&shot(|| flat_layer_in_context(0.0, Visible, 180.0, Hidden))),
+        0,
+        "a hidden back flattened into a flat layer is drawn"
+    );
+    // The member's own front faces the viewer in the layer's plane: drawn,
+    // mirrored with the layer, though on screen its back shows; and its
+    // own back stays hidden though the layer's turn shows its front.
+    assert!(red_texels(&shot(|| flat_layer_in_context(180.0, Visible, 0.0, Hidden))) > 400);
+    assert_eq!(
+        red_texels(&shot(|| flat_layer_in_context(
+            180.0, Visible, 180.0, Hidden
+        ))),
+        0,
+        "a member's back is judged in its flat layer's plane"
+    );
+}
+
+#[test]
+fn backs_are_judged_in_the_flat_plane() {
+    assert_backs_are_judged_in_the_flat_plane(headless_tiny_skia);
+}
+
+/// A context with perspective: a 60×60 blue plane at `translateZ(40)`,
+/// painted first, then a red 20×20 member at `translateZ(80)`, inside a
+/// scrollable when `clips`: 30 high over 60 of content, so that it scrolls
+/// and clips (one whose content fits draws it unclipped), cutting the
+/// member's lower half off (a clip that cuts nothing of it does not
+/// group). iced's own
+/// `container(..).clip(true)` only narrows the viewport its content is
+/// drawn in, and opens no clip.
+fn clipped_member_in_context(clips: bool) -> El<'static> {
+    use iced_animate::transform::scene::TransformStyle;
+    let blue = Layer::with_cache(TextureCache::new(), bar(60.0, 60.0, BLUE))
+        .transform(TransformList::new().translate_z(40.0));
+    let red = Layer::with_cache(TextureCache::new(), bar(20.0, 20.0, RED))
+        .transform(TransformList::new().translate_z(80.0));
+    let inner = container(red).padding(20);
+    let scroller: El<'static> = if clips {
+        iced::widget::scrollable(inner)
+            .width(60.0)
+            .height(30.0)
+            .into()
+    } else {
+        inner.into()
+    };
+    container(
+        Layer::with_cache(
+            TextureCache::new(),
+            iced_texture_cache::stack![blue, scroller]
+                .width(60.0)
+                .height(60.0),
+        )
+        .perspective(400.0)
+        .transform_style(TransformStyle::Preserve3d),
+    )
+    .padding(10)
+    .into()
+}
+
+/// A clipping box between a `preserve-3d` layer and its member is a grouping
+/// property: the member is flattened into the clip's plane (`z = 0`), so the
+/// blue plane at `z = 40` covers it. Unclipped, the member keeps its depth
+/// and is in front. Categorical colour checks in the member's upper half, which shows.
+fn assert_a_clip_flattens_the_member_into_its_plane(renderer: fn() -> Renderer) {
+    let centre = |clips: bool| {
+        let mut harness = Harness::new(renderer());
+        let _ = harness.frame(clipped_member_in_context(clips));
+        pixel(&harness.frame(clipped_member_in_context(clips)), 40, 34)
+    };
+    let kept = centre(false);
+    assert!(is_red(kept), "unclipped, the member is in front: {kept:?}");
+    let clipped = centre(true);
+    assert!(
+        is_blue(clipped),
+        "clipped, the member is flattened behind: {clipped:?}"
+    );
+}
+
+#[test]
+fn a_clip_flattens_the_member_into_its_plane() {
+    assert_a_clip_flattens_the_member_into_its_plane(headless_tiny_skia);
 }
 
 /// Issue #4 regression: a deep (>64-plane) `preserve-3d` stack with a shared
@@ -2070,6 +2223,61 @@ fn preserve_3d_child_keeps_filter_chain_past_texture_limit() {
     assert_preserve_3d_child_keeps_filter_chain_past_texture_limit(headless_tiny_skia);
 }
 
+/// Issue #7: an `8×8` child with a wide blur (`blur(250)` / `blur(100)`) inside
+/// a `preserve-3d` parent in a `32×32` viewport must divert to bounded
+/// viewport-windowed chunks (`filter_runs == 0`), matching the flat equivalent
+/// pixel-for-pixel without filtering the full `1508×1508` surface.
+fn assert_preserve_3d_child_wide_blur_uses_bounded_window(make: impl Fn() -> Renderer) {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    let size = Size::new(32.0, 32.0);
+    for sigma in [100.0_f32, 250.0_f32] {
+        let filter = FilterList::new([Filter::Blur(sigma.into())]);
+
+        let mut flat_harness = Harness::sized(make(), size);
+        let flat_root: El<'static> = Layer::new(shape().width(8.0).height(8.0).fill(RED))
+            .filter(filter.clone())
+            .into();
+        let flat_pixels = flat_harness.frame(flat_root);
+
+        let runs_before = iced_texture_cache::testing::filter_runs();
+        let chunks_before = iced_texture_cache::testing::planned_filter_chunks();
+        let start = std::time::Instant::now();
+
+        let mut p3d_harness = Harness::sized(make(), size);
+        let p3d_child: El<'static> = Layer::new(shape().width(8.0).height(8.0).fill(RED))
+            .filter(filter)
+            .into();
+        let p3d_root: El<'static> = Layer::new(p3d_child)
+            .transform_style(TransformStyle::Preserve3d)
+            .into();
+        let p3d_pixels = p3d_harness.frame(p3d_root);
+
+        let elapsed = start.elapsed();
+        let runs_delta = iced_texture_cache::testing::filter_runs() - runs_before;
+        let chunks_delta = iced_texture_cache::testing::planned_filter_chunks() - chunks_before;
+
+        assert_eq!(
+            runs_delta, 0,
+            "sigma={sigma}: preserve-3d blur in 32×32 viewport must not run full-extent single-texture filter"
+        );
+        assert!(
+            chunks_delta > 0 && chunks_delta <= 4,
+            "sigma={sigma}: preserve-3d blur must use bounded windowed chunks (got {chunks_delta})"
+        );
+        assert_eq!(
+            p3d_pixels, flat_pixels,
+            "sigma={sigma}: preserve-3d windowed blur must match flat equivalent pixel-for-pixel (elapsed={elapsed:?})"
+        );
+    }
+}
+
+#[test]
+fn preserve_3d_child_wide_blur_uses_bounded_window_on_cpu() {
+    assert_preserve_3d_child_wide_blur_uses_bounded_window(headless_tiny_skia);
+}
+
 // --- wgpu (ignored without an adapter) -------------------------------------
 
 mod gpu {
@@ -2267,7 +2475,7 @@ mod gpu {
         assert_extreme_placements_are_survived(headless_wgpu());
     }
 
-    /// The perspective card, exactly, in linear light (takeover 36).
+    /// The perspective card, exactly, in linear light.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn perspective_matches_the_reference() {
@@ -2296,6 +2504,12 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn preserve_3d_child_keeps_filter_chain_past_texture_limit() {
         assert_preserve_3d_child_keeps_filter_chain_past_texture_limit(headless_wgpu);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn preserve_3d_child_wide_blur_uses_bounded_window_on_gpu() {
+        assert_preserve_3d_child_wide_blur_uses_bounded_window(headless_wgpu);
     }
 }
 

@@ -154,11 +154,14 @@ impl Registry {
 /// require the same. A poisoned lock is recovered
 /// ([`PoisonError::into_inner`]), never propagated.
 ///
-/// Locks are not re-entrant: holding a guard while constructing a page that
-/// locks the same value deadlocks. Prefer the guard-free helpers
-/// ([`get`](Self::get), [`set`](Self::set), [`with`](Self::with),
-/// [`update`](Self::update)) and never hold a guard across a call into the
-/// router.
+/// Locks are not re-entrant: touching the same value again while a guard is
+/// held (directly, or by constructing a page that reads it) deadlocks.
+/// [`get`](Self::get) and [`set`](Self::set) take the lock and release it
+/// before returning. [`with`](Self::with) and [`update`](Self::update) hold
+/// it for exactly as long as their closure runs, so the closure must not
+/// touch the same `Shared` (nor call into the router). Never hold a guard
+/// from [`read`](Self::read) or [`write`](Self::write) across a call into
+/// the router either.
 ///
 /// ```
 /// use iced_page_router::Shared;
@@ -204,12 +207,14 @@ impl<T> Shared<T> {
         self.read().clone()
     }
 
-    /// Runs `f` on a shared borrow of the value.
+    /// Runs `f` on a shared borrow of the value. The read lock is held while
+    /// `f` runs: `f` must not write to the same value.
     pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
         f(&self.read())
     }
 
-    /// Runs `f` on an exclusive borrow of the value.
+    /// Runs `f` on an exclusive borrow of the value. The write lock is held
+    /// while `f` runs: `f` must not touch the same value at all.
     pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         f(&mut self.write())
     }

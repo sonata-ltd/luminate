@@ -11,8 +11,9 @@ use iced::advanced::layout::{Limits, Node, flex};
 use iced::advanced::widget::Tree;
 use iced::{Alignment, Length, Size, Vector};
 
+use super::Axis;
 use super::core::{Core, State};
-use crate::descriptor::Axis;
+use crate::widget::sanitize::non_negative as sanitize_non_negative;
 
 /// Linear interpolation from `full` (progress 0) to `collapsed` (progress 1).
 pub(super) fn interpolate(full: f32, collapsed: f32, progress: f32) -> f32 {
@@ -37,14 +38,6 @@ fn collapse_of(axis: Axis, size: Size) -> f32 {
 
 fn sanitize_limit(value: f32) -> f32 {
     if value.is_nan() { 0.0 } else { value.max(0.0) }
-}
-
-fn sanitize_non_negative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
 }
 
 /// Limits for the flex body: `header` subtracted along the flex main axis
@@ -164,7 +157,7 @@ where
             width,
             height,
             bar.padding,
-            bar.spacing,
+            bar.spacing.along(axis),
             align,
             &mut bar.children,
             &mut tree.children,

@@ -744,7 +744,8 @@ pub(crate) fn is_powerless(space: ColorSpace, c: [f64; 3]) -> bool {
     match space {
         ColorSpace::Oklch => c[1] <= OKLCH_CHROMA_EPSILON,
         ColorSpace::Lch => c[1] <= LCH_CHROMA_EPSILON,
-        ColorSpace::Hsl => c[1] <= pct_eps || c[2] <= pct_eps || c[2] >= 100.0 - pct_eps,
+        // CSS Color 4: the hue is powerless only when the saturation is 0%.
+        ColorSpace::Hsl => c[1] <= pct_eps,
         ColorSpace::Hwb => c[1] + c[2] >= 100.0 - pct_eps,
         _ => false,
     }
@@ -1120,8 +1121,10 @@ pub(crate) fn fix_hues(a: f64, b: f64, method: HueMethod) -> (f64, f64) {
 
 /// The two ends of one interpolation, ready to interpolate: in the space,
 /// missing components filled from the other end (both missing: 0), hues
-/// fixed up, premultiplied (polar spaces premultiply all but the hue; a
-/// missing alpha premultiplies nothing). `[c0, c1, c2, alpha]`.
+/// fixed up, premultiplied (polar spaces premultiply all but the hue).
+/// An alpha missing at one end is taken from the other; missing at both,
+/// the colours are left as they are and the alpha is 0, CSS's value for
+/// `none`, so the result is fully transparent. `[c0, c1, c2, alpha]`.
 pub(crate) fn pair(
     a: &InSpace,
     b: &InSpace,
@@ -1332,7 +1335,6 @@ impl Decoder {
 
 /// `f32` constants of the per-sample colour decoding code.
 pub(crate) const RADIANS: f32 = std::f32::consts::PI / 180.0;
-pub(crate) const DEGREES: f32 = 180.0 / std::f32::consts::PI;
 const KAPPA: f32 = 24_389.0 / 27.0;
 const EPSILON: f32 = 216.0 / 24_389.0;
 const SIXTEEN_116: f32 = 16.0 / 116.0;
@@ -1341,17 +1343,6 @@ const INV_2_4: f32 = 1.0 / 2.4;
 const A98_GAMMA: f32 = 563.0 / 256.0;
 const PROPHOTO_KNEE: f32 = 16.0 / 512.0;
 const THIRD: f32 = 1.0 / 3.0;
-#[allow(clippy::excessive_precision)] // the fit's coefficients, as printed
-const ATAN: [f32; 8] = [
-    0.999_999_46,
-    -0.333_301_07,
-    0.199_485_09,
-    -0.139_158_03,
-    0.096_562_564,
-    -0.056_063_175,
-    0.021_946_611,
-    -0.004_073_309_2,
-];
 
 fn sign_powf(v: f32, e: f32) -> f32 {
     if v == 0.0 {
@@ -1572,36 +1563,6 @@ pub(crate) fn gamut_map(rgb: [f32; 3]) -> [f32; 3] {
         last = intersection;
     }
     current.map(|v| v.clamp(0.0, 1.0))
-}
-
-/// `atan2(y, x)` in degrees from the `+x` axis towards `+y`, in
-/// `(-180, 180]`, from correctly-rounded operations and one division only:
-/// WGSL's `atan2` may be off by 4096 ULP, so the shader uses this same
-/// polynomial (odd, degree 15, error below 1.5e-7 rad in `f32`).
-#[must_use]
-pub(crate) fn atan2_degrees(y: f32, x: f32) -> f32 {
-    let (ax, ay) = (x.abs(), y.abs());
-    let big = ax.max(ay);
-    if big == 0.0 {
-        return 0.0;
-    }
-    let a = ax.min(ay) / big;
-    let s = a * a;
-    let mut h = ATAN[7];
-    for c in ATAN[..7].iter().rev() {
-        h = h * s + c;
-    }
-    let mut r = h * a;
-    if ay > ax {
-        r = std::f32::consts::FRAC_PI_2 - r;
-    }
-    if x < 0.0 {
-        r = std::f32::consts::PI - r;
-    }
-    if y < 0.0 {
-        r = -r;
-    }
-    r * DEGREES
 }
 
 #[cfg(test)]

@@ -2,12 +2,12 @@
 
 use iced_core::{Point, Radians, Rectangle, Size};
 
-use super::Interpolate;
 use super::affine::Affine;
 use super::matrix3d::Matrix3d;
 use crate::structured::{Leaf, Leaves, Reader, Structure};
 pub use crate::values::Offset;
 use crate::values::{Length, LengthPercentage};
+use crate::{Interpolate, InterpolateContext};
 
 /// The point a transform turns, scales and skews about, in the box it
 /// transforms: CSS `transform-origin`.
@@ -82,11 +82,18 @@ impl Default for TransformOrigin {
     }
 }
 
-impl super::Interpolate for TransformOrigin {
-    fn interpolate(&self, to: &Self, t: f32) -> Self {
+impl Interpolate for TransformOrigin {
+    /// Each offset as a `<length-percentage>`, the depth as a length.
+    fn interpolate(&self, to: &Self, t: f32, cx: &InterpolateContext) -> Self {
+        if t == 0.0 {
+            return self.clone();
+        }
+        if t == 1.0 {
+            return to.clone();
+        }
         Self {
-            x: self.x.interpolate(&to.x, t),
-            y: self.y.interpolate(&to.y, t),
+            x: self.x.interpolate(&to.x, t, cx),
+            y: self.y.interpolate(&to.y, t, cx),
             z: Length::px(crate::track::lerp(self.z.to_px(), to.z.to_px(), t)),
         }
     }
@@ -405,7 +412,9 @@ impl TransformFunction {
     pub(super) fn pair(&self, to: &Self, t: f32) -> Pairing {
         // In `f64`, saturated: see `track::lerp`.
         let lerp = |a: f32, b: f32| crate::track::lerp(a, b, t);
-        let mix = |a: &LengthPercentage, b: &LengthPercentage| a.interpolate(b, t);
+        let mix = |a: &LengthPercentage, b: &LengthPercentage| {
+            a.interpolate(b, t, &InterpolateContext::DEFAULT)
+        };
         let depth = |a: Length, b: Length| Length::px(lerp(a.to_px(), b.to_px()));
         let angle = |a: Radians, b: Radians| Radians(lerp(a.0, b.0));
         let both_2d = self.is_2d() && to.is_2d();
@@ -541,18 +550,26 @@ mod tests {
     #[test]
     fn a_3d_origin_animates_component_by_component() {
         use crate::testing::FrameClock;
-        use crate::{Curve, Easing, Motion, key};
+        use crate::{Curve, Motion, TimingFunction, key};
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let k = key!();
-        let curve = Curve::ease(Easing::Linear, std::time::Duration::from_millis(100));
+        let curve = Curve::ease(
+            TimingFunction::Linear,
+            std::time::Duration::from_millis(100),
+        );
         let _ = m.to(k, &curve, TransformOrigin::TOP_LEFT);
         let end = TransformOrigin::new(Offset::with_px(10.0), Offset::with_fraction(1.0)).z(40.0);
         let origin = m.to(k, &curve, end.clone());
         let _ = clock.run_until_settled();
         assert_eq!(origin.get(), end);
         assert_eq!(
-            crate::transform::Interpolate::interpolate(&TransformOrigin::TOP_LEFT, &end, 0.5),
+            crate::Interpolate::interpolate(
+                &TransformOrigin::TOP_LEFT,
+                &end,
+                0.5,
+                &crate::InterpolateContext::DEFAULT
+            ),
             TransformOrigin::new(Offset::with_px(5.0), Offset::with_fraction(0.5)).z(20.0)
         );
     }

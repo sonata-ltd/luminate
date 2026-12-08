@@ -85,25 +85,12 @@ impl crate::value::Animatable for Length {
     }
 }
 
-impl crate::transform::Interpolate for Length {
-    fn interpolate(&self, to: &Self, t: f32) -> Self {
-        if t == 0.0 {
-            return *self;
-        }
-        if t == 1.0 {
-            return *to;
-        }
-        // In `f64`, saturated: see `track::lerp`.
-        Self(crate::track::lerp(self.0, to.0, t))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::Length;
-    use crate::transform::Interpolate;
+    use crate::Interpolate as _;
 
-    /// Review round 6: ends so far apart that `b − a` is past `f32` blend
+    /// Ends so far apart that `b − a` is past `f32` blend
     /// in `f64`, rounded once, and an overshoot past `f32` saturates at
     /// `±f32::MAX` (it was `Length(inf)` at `t = 0.5`).
     #[test]
@@ -117,7 +104,8 @@ mod tests {
             (-max, max, -0.5, -max),
             (2.0, 4.0, 0.5, 3.0),
         ] {
-            let got = Length::px(a).interpolate(&Length::px(b), t);
+            let got =
+                Length::px(a).interpolate(&Length::px(b), t, &crate::InterpolateContext::DEFAULT);
             assert_eq!(got.to_px(), want, "{a} → {b} at {t}");
         }
     }

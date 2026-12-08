@@ -169,7 +169,6 @@ fn assert_a_pane_larger_than_one_texture_reads_a_tiled_layer(renderer: fn() -> R
     assert_eq!(unread, 0, "unread pixels after the source completes");
     for (frame, (shot, expected)) in tiled.iter().zip(&reference).enumerate() {
         let (difference, pixels) = worst(shot, expected);
-        eprintln!("GLASS frame {frame}: max {difference}, {pixels} px differ");
         assert_eq!(
             (difference, pixels),
             (0, 0),

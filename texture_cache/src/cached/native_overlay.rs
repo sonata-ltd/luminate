@@ -425,7 +425,7 @@ impl GenieWarp {
             };
             if self
                 .genie
-                .contains_destination_corners(self.frame, radius, point)
+                .contains_destination_corners(self.frame, radius.into(), point)
             {
                 return Some(point);
             }
@@ -480,6 +480,108 @@ impl GenieWarp {
         let mid_far = 0.5 * far;
         if mid_far > py0 && mid_far < py1 {
             consider(mid_far);
+        }
+        best
+    }
+
+    /// Searches the genie's surviving destination band for a point whose image
+    /// under `after` lies inside `stage_poly` AND every exact mask in
+    /// `stage_masks`, returning the closest surviving image to `target` (or
+    /// `None` if no point simultaneously survives the genie destination corners,
+    /// `stage_poly`, and all masks).
+    fn find_joint_destination_point(
+        self,
+        rect: Rectangle,
+        corners: [f32; 4],
+        after: Homography,
+        stage_poly: &ClipPolygon,
+        stage_masks: &[(RoundedMask, Homography, Homography)],
+        target: Option<Point>,
+    ) -> Option<Point> {
+        const ROW_SAMPLES: usize = 32;
+        const COL_SAMPLES: usize = 16;
+        let (u0, u1, py0, py1) = self.anchor_row_bounds(rect)?;
+        let anchor_radii = self.genie.anchor_corners(corners);
+        let far = self.genie.far_edge();
+        let (flip_x, flip_y) = self.genie.flips();
+        let radius = iced_core::border::Radius {
+            top_left: corners[0],
+            top_right: corners[1],
+            bottom_right: corners[2],
+            bottom_left: corners[3],
+        };
+        let mut best: Option<Point> = None;
+        let mut best_score = f64::INFINITY;
+        let mut test_candidate = |p_genie: Point| {
+            if !self
+                .genie
+                .contains_destination_corners(self.frame, radius.into(), p_genie)
+            {
+                return;
+            }
+            let Some(p_after) = after.map_point(p_genie) else {
+                return;
+            };
+            if !stage_poly.contains(p_after) {
+                return;
+            }
+            let masks_ok = stage_masks.iter().all(|&(mask, to_mask, _)| {
+                to_mask.map_point(p_after).is_some_and(|pm| {
+                    crate::geometry::point_in_rounded_rect(pm, mask.frame, mask.radii)
+                })
+            });
+            if !masks_ok {
+                return;
+            }
+            let score = match target {
+                Some(t) => {
+                    let dx = f64::from(p_after.x) - f64::from(t.x);
+                    let dy = f64::from(p_after.y) - f64::from(t.y);
+                    dx * dx + dy * dy
+                }
+                None => f64::from(p_after.y) * 1e6 + f64::from(p_after.x),
+            };
+            if score < best_score {
+                best_score = score;
+                best = Some(p_after);
+            }
+        };
+        let target_genie = target.and_then(|t| after.inverse().and_then(|inv| inv.map_point(t)));
+        let mut consider_row = |py: f32| {
+            let Some((width_px, mask_lo, mask_hi)) =
+                self.destination_row_span(py, anchor_radii, far)
+            else {
+                return;
+            };
+            let lo = (u0 * width_px).max(mask_lo);
+            let hi = (u1 * width_px).min(mask_hi);
+            if hi <= lo + 1e-4 {
+                return;
+            }
+            let (dx0, dx1) = if flip_x {
+                (
+                    self.frame.x + (1.0 - hi / self.frame.width) * self.frame.width,
+                    self.frame.x + (1.0 - lo / self.frame.width) * self.frame.width,
+                )
+            } else {
+                (self.frame.x + lo, self.frame.x + hi)
+            };
+            let gy = self.frame.y + (if flip_y { 1.0 - py } else { py }) * self.frame.height;
+            if let Some(tg) = target_genie {
+                test_candidate(Point::new(tg.x.clamp(dx0, dx1), gy));
+            }
+            for col in 0..=COL_SAMPLES {
+                let s = col as f32 / COL_SAMPLES as f32;
+                test_candidate(Point::new(dx0 + (dx1 - dx0) * s, gy));
+            }
+        };
+        for i in 0..=ROW_SAMPLES {
+            let t = i as f32 / ROW_SAMPLES as f32;
+            consider_row(py0 + (py1 - py0) * t);
+        }
+        let mid_far = 0.5 * far;
+        if mid_far > py0 && mid_far < py1 {
+            consider_row(mid_far);
         }
         best
     }
@@ -655,21 +757,124 @@ fn polygon_intersects_rounded_rect(
     true
 }
 
-/// Clamps `target` onto `clipped ∩ rounded_rect(frame, radii)`, assuming
-/// `polygon_intersects_rounded_rect(clipped, frame, radii)` is already true.
-fn clamp_point_to_polygon_rounded_rect(
-    clipped: &ClipPolygon,
+/// Builds a convex circumscribed tangent polygon around the rounded rectangle
+/// `(frame, radii)` using 16 tangent segments per rounded quarter-arc. Every
+/// straight edge is exact and the polygon is strictly a convex superset of the
+/// true rounded rectangle, so intersecting it with a clip polygon never
+/// falsely rejects a visible pixel.
+fn circumscribed_rounded_rect(frame: Rectangle, radii: [f32; 4]) -> Option<ClipPolygon> {
+    const ARC_SEGMENTS: usize = 16;
+    let radii = crate::geometry::clamp_radii(frame.size(), radii);
+    if radii == [0.0; 4] {
+        return ClipPolygon::rect(frame);
+    }
+    let x0 = f64::from(frame.x);
+    let y0 = f64::from(frame.y);
+    let x1 = x0 + f64::from(frame.width);
+    let y1 = y0 + f64::from(frame.height);
+    let [tl, tr, br, bl] = radii;
+    let delta = std::f64::consts::FRAC_PI_2 / ARC_SEGMENTS as f64;
+    let sec_half = 1.0 / (0.5 * delta).cos();
+    let corners = [
+        (
+            x0 + f64::from(tl),
+            y0 + f64::from(tl),
+            f64::from(tl),
+            std::f64::consts::PI,
+            Point::new(frame.x, frame.y),
+        ),
+        (
+            x1 - f64::from(tr),
+            y0 + f64::from(tr),
+            f64::from(tr),
+            1.5 * std::f64::consts::PI,
+            Point::new(frame.x + frame.width, frame.y),
+        ),
+        (
+            x1 - f64::from(br),
+            y1 - f64::from(br),
+            f64::from(br),
+            0.0,
+            Point::new(frame.x + frame.width, frame.y + frame.height),
+        ),
+        (
+            x0 + f64::from(bl),
+            y1 - f64::from(bl),
+            f64::from(bl),
+            std::f64::consts::FRAC_PI_2,
+            Point::new(frame.x, frame.y + frame.height),
+        ),
+    ];
+    let mut pts = Vec::with_capacity(4 * ARC_SEGMENTS);
+    for (cx, cy, r, start_angle, sharp) in corners {
+        if r <= 0.0 {
+            pts.push(sharp);
+            continue;
+        }
+        let radius_ext = r * sec_half;
+        for step in 0..ARC_SEGMENTS {
+            let angle = start_angle + (step as f64 + 0.5) * delta;
+            let px = (cx + radius_ext * angle.cos()).clamp(x0, x1) as f32;
+            let py = (cy + radius_ext * angle.sin()).clamp(y0, y1) as f32;
+            let pt = Point::new(px, py);
+            if pts.last().copied() != Some(pt) {
+                pts.push(pt);
+            }
+        }
+    }
+    if pts.len() >= 2 && pts.first() == pts.last() {
+        let _ = pts.pop();
+    }
+    ClipPolygon::new(&pts)
+}
+
+/// Whether `point` lies inside the rounded rectangle `(frame, radii)` with
+/// each rounded corner's radius tightened by `shrink` (`0.0` matches
+/// [`crate::geometry::point_in_rounded_rect`] exactly).
+fn point_in_rounded_rect_margin(
+    point: Point,
     frame: Rectangle,
     radii: [f32; 4],
-    target: Point,
+    shrink: f64,
+) -> bool {
+    if !frame.contains(point) {
+        return false;
+    }
+    let radii = crate::geometry::clamp_radii(frame.size(), radii);
+    if radii == [0.0; 4] {
+        return true;
+    }
+    let left = f64::from(point.x) - f64::from(frame.x);
+    let top = f64::from(point.y) - f64::from(frame.y);
+    let right = f64::from(frame.width) - left;
+    let bottom = f64::from(frame.height) - top;
+    [(left, top), (right, top), (right, bottom), (left, bottom)]
+        .into_iter()
+        .zip(radii.map(f64::from))
+        .all(|((x, y), r)| {
+            if r <= 0.0 {
+                return true;
+            }
+            let limit = (r - shrink.min(r * 0.25)).max(0.0);
+            x >= r || y >= r || (r - x).hypot(r - y) <= limit
+        })
+}
+
+/// Euclidean projection of `point` onto the rounded rectangle `(frame, radii)`
+/// with rounded corner radii tightened by `shrink`.
+fn project_onto_rounded_rect(
+    point: Point,
+    frame: Rectangle,
+    radii: [f32; 4],
+    shrink: f64,
 ) -> Point {
-    let pts = clipped.points();
-    let clamped = if clipped.contains(target) {
-        target
-    } else {
-        nearest_point_on_polygon(pts, target)
-    };
-    if crate::geometry::point_in_rounded_rect(clamped, frame, radii) {
+    let x0 = frame.x;
+    let y0 = frame.y;
+    let x1 = frame.x + frame.width;
+    let y1 = frame.y + frame.height;
+    let clamped = Point::new(point.x.clamp(x0, x1), point.y.clamp(y0, y1));
+    let radii = crate::geometry::clamp_radii(frame.size(), radii);
+    if radii == [0.0; 4] {
         return clamped;
     }
     for (center, radius, [qx0, qy0, qx1, qy1]) in rounded_corners(frame, radii) {
@@ -686,58 +891,126 @@ fn clamp_point_to_polygon_rounded_rect(
         let cx = f64::from(center.x);
         let cy = f64::from(center.y);
         let r64 = f64::from(radius);
+        let target_r = (r64 - shrink.min(r64 * 0.25)).max(0.0);
         let vx = f64::from(clamped.x) - cx;
         let vy = f64::from(clamped.y) - cy;
         let dist = vx.hypot(vy);
-        if dist <= r64 {
-            continue;
+        if dist > target_r && dist > 0.0 {
+            let px = (cx + vx / dist * target_r).clamp(f64::from(x0), f64::from(x1)) as f32;
+            let py = (cy + vy / dist * target_r).clamp(f64::from(y0), f64::from(y1)) as f32;
+            return Point::new(px, py);
         }
-        // First try radial projection onto the quarter-circle arc.
-        let radial = Point::new((cx + vx / dist * r64) as f32, (cy + vy / dist * r64) as f32);
-        if clipped.contains(radial) {
-            return radial;
-        }
-        // Otherwise intersect each polygon edge with the corner disk and take
-        // the closest surviving point to `target`.
-        let tx = f64::from(target.x);
-        let ty = f64::from(target.y);
-        let mut best: Option<Point> = None;
-        let mut best_d2 = f64::INFINITY;
-        for idx in 0..pts.len() {
-            let edge_start = pts[idx];
-            let edge_end = pts[(idx + 1) % pts.len()];
-            let (ax, ay) = (f64::from(edge_start.x), f64::from(edge_start.y));
-            let (dx, dy) = (f64::from(edge_end.x) - ax, f64::from(edge_end.y) - ay);
-            let qa = dx * dx + dy * dy;
-            if qa <= 0.0 {
-                continue;
-            }
-            let fx = ax - cx;
-            let fy = ay - cy;
-            let qb = 2.0 * (fx * dx + fy * dy);
-            let qc = fx * fx + fy * fy - r64 * r64;
-            let disc = qb * qb - 4.0 * qa * qc;
-            if disc < 0.0 {
-                continue;
-            }
-            let sqrt_d = disc.sqrt();
-            let t_lo = ((-qb - sqrt_d) / (2.0 * qa)).max(0.0);
-            let t_hi = ((-qb + sqrt_d) / (2.0 * qa)).min(1.0);
-            if t_lo > t_hi {
-                continue;
-            }
-            let param = (((tx - ax) * dx + (ty - ay) * dy) / qa).clamp(t_lo, t_hi);
-            let px = ax + dx * param;
-            let py = ay + dy * param;
-            let d2 = (tx - px) * (tx - px) + (ty - py) * (ty - py);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best = Some(Point::new(px as f32, py as f32));
-            }
-        }
-        return best.unwrap_or_else(|| nearest_point_on_polygon(pts, center));
     }
     clamped
+}
+
+/// Vertex centroid of a convex polygon (strictly interior whenever the polygon
+/// has positive area).
+fn polygon_centroid(poly: &ClipPolygon) -> Point {
+    let pts = poly.points();
+    let n = pts.len().max(1) as f64;
+    let (sx, sy) = pts.iter().fold((0.0_f64, 0.0_f64), |(ax, ay), p| {
+        (ax + f64::from(p.x), ay + f64::from(p.y))
+    });
+    Point::new((sx / n) as f32, (sy / n) as f32)
+}
+
+/// Jointly intersects `visible` with every rounded mask in `masks` (each tuple
+/// is `(mask, to_mask, from_mask)` mapping between `visible`'s coordinate space
+/// and `mask`'s own coordinate space).
+///
+/// 1. Intersects `visible` with every mask's circumscribed convex tangent
+///    polygon, rejecting disjoint mask pairs immediately.
+/// 2. Runs alternating projections (POCS) onto `joint` and the exact rounded
+///    boundary of every mask to verify a non-empty joint interior and pull
+///    `preferred` into the joint intersection.
+/// 3. Returns `Some((joint, anchor))` ONLY when `visible.contains(anchor)` AND
+///    `point_in_rounded_rect(to_mask(anchor), mask.frame, mask.radii)` holds
+///    for EVERY mask in `masks`.
+fn resolve_joint_rounded_masks(
+    visible: &ClipPolygon,
+    masks: &[(RoundedMask, Homography, Homography)],
+    preferred: Option<Point>,
+) -> Option<(ClipPolygon, Point)> {
+    const POCS_ITERS: usize = 32;
+    const FEASIBLE_SHRINK: f64 = 1e-5;
+    const ANCHOR_SHRINK: f64 = 1e-6;
+
+    if masks.is_empty() {
+        let anchor =
+            preferred
+                .filter(|p| visible.contains(*p))
+                .unwrap_or_else(|| match preferred {
+                    Some(t) => nearest_point_on_polygon(visible.points(), t),
+                    None => top_left_vertex(visible.points()),
+                });
+        return Some((visible.clone(), anchor));
+    }
+
+    let mut joint = visible.clone();
+    for &(mask, to_mask, from_mask) in masks {
+        let mask_poly = circumscribed_rounded_rect(mask.frame, mask.radii)?;
+        let joint_in_mask = joint.map_homography(to_mask)?;
+        let clipped = joint_in_mask.intersect(&mask_poly)?;
+        if !polygon_intersects_rounded_rect(&clipped, mask.frame, mask.radii) {
+            return None;
+        }
+        joint = clipped.map_homography(from_mask)?;
+    }
+
+    let satisfies_all = |p: Point, margin: f64| -> bool {
+        visible.contains(p)
+            && masks.iter().all(|&(mask, to_mask, _)| {
+                to_mask.map_point(p).is_some_and(|pm| {
+                    point_in_rounded_rect_margin(pm, mask.frame, mask.radii, margin)
+                })
+            })
+    };
+
+    let pocs = |start: Point, shrink: f64, verify_margin: f64| -> Option<Point> {
+        let mut p = start;
+        for _ in 0..POCS_ITERS {
+            if !joint.contains(p) {
+                p = nearest_point_on_polygon(joint.points(), p);
+            }
+            let mut moved = false;
+            for &(mask, to_mask, from_mask) in masks {
+                let pm = to_mask.map_point(p)?;
+                if !point_in_rounded_rect_margin(pm, mask.frame, mask.radii, shrink) {
+                    let proj = project_onto_rounded_rect(pm, mask.frame, mask.radii, shrink);
+                    p = from_mask.map_point(proj)?;
+                    moved = true;
+                }
+            }
+            if !moved && satisfies_all(p, verify_margin) {
+                return Some(p);
+            }
+        }
+        satisfies_all(p, verify_margin).then_some(p)
+    };
+
+    let seed_pref = preferred
+        .filter(|p| joint.contains(*p))
+        .unwrap_or_else(|| match preferred {
+            Some(t) => nearest_point_on_polygon(joint.points(), t),
+            None => top_left_vertex(joint.points()),
+        });
+    if satisfies_all(seed_pref, FEASIBLE_SHRINK) {
+        return Some((joint, seed_pref));
+    }
+
+    // Prove the exact joint intersection has positive interior (starting from
+    // the strictly interior centroid of the narrowed convex envelope).
+    let centroid = polygon_centroid(&joint);
+    let feasible = pocs(centroid, FEASIBLE_SHRINK, FEASIBLE_SHRINK)?;
+
+    // Pull the preferred target into the verified joint intersection when
+    // possible; otherwise fall back to the verified interior point.
+    if satisfies_all(seed_pref, 0.0) {
+        return Some((joint, seed_pref));
+    }
+    let anchor = pocs(seed_pref, ANCHOR_SHRINK, 0.0).unwrap_or(feasible);
+    satisfies_all(anchor, 0.0).then_some((joint, anchor))
 }
 
 /// Bit-exact cache key for a [`Projection`], allowing [`Layer`](crate::Layer)
@@ -825,91 +1098,59 @@ impl Projection {
             );
         }
 
-        // Non-warped path with one or more source-space rounded masks: check
-        // the combined intersection of `clip ∩ mapped_rect(rect)` inside every
-        // mask's own coordinate space so scroll/viewport clips and rounded
-        // corners compose accurately.
+        // Non-warped path with one or more source-space rounded masks: evaluate
+        // the joint intersection of `visible` with EVERY mask simultaneously so
+        // nested opposing rounded corners that jointly hide the owner are
+        // rejected instead of passing independent single-mask checks.
         if self.warps.is_empty() {
             let visible = clip.intersect(&ClipPolygon::mapped_rect(self.map, rect)?)?;
             let inv_map = self.map.inverse()?;
-            for mask in &self.rounded_masks {
+            let mut masks = Vec::with_capacity(self.rounded_masks.len());
+            for &mask in &self.rounded_masks {
                 let to_mask = mask.to_mask * inv_map;
-                let poly_in_mask = visible.map_homography(to_mask)?;
-                let clipped_in_mask = poly_in_mask.intersect(&ClipPolygon::rect(mask.frame)?)?;
-                if !polygon_intersects_rounded_rect(&clipped_in_mask, mask.frame, mask.radii) {
-                    return None;
-                }
+                let from_mask = to_mask.inverse()?;
+                masks.push((mask, to_mask, from_mask));
             }
             let at = self.map.map_point(rect.position());
-            let mut anchor = at
-                .filter(|at| clip.contains(*at))
-                .unwrap_or_else(|| match at {
-                    Some(at) => nearest_point_on_polygon(visible.points(), at),
-                    None => top_left_vertex(visible.points()),
-                });
-            for mask in &self.rounded_masks {
-                let to_mask = mask.to_mask * inv_map;
-                let p_mask = to_mask.map_point(anchor)?;
-                if !crate::geometry::point_in_rounded_rect(p_mask, mask.frame, mask.radii) {
-                    let poly_in_mask = visible.map_homography(to_mask)?;
-                    let clipped_in_mask =
-                        poly_in_mask.intersect(&ClipPolygon::rect(mask.frame)?)?;
-                    let clamped = clamp_point_to_polygon_rounded_rect(
-                        &clipped_in_mask,
-                        mask.frame,
-                        mask.radii,
-                        p_mask,
-                    );
-                    anchor = to_mask.inverse()?.map_point(clamped)?;
-                }
-            }
+            let (_, anchor) = resolve_joint_rounded_masks(&visible, &masks, at)?;
             return Some(anchor);
         }
 
         self.resolve_anchor_warped(rect, clip)
     }
 
+    fn masks_at_depth(&self, depth: usize) -> Option<Vec<(RoundedMask, Homography, Homography)>> {
+        let mut out = Vec::new();
+        for &mask in self.rounded_masks.iter().filter(|m| m.warp_depth == depth) {
+            out.push((mask, mask.to_mask, mask.to_mask.inverse()?));
+        }
+        Some(out)
+    }
+
     /// Warped anchor resolution: advances through source-space masks and each
-    /// GPU genie stage (including destination-space genie rounded corners).
+    /// GPU genie stage (including destination-space genie rounded corners),
+    /// evaluating all masks at each coordinate space jointly.
     fn resolve_anchor_warped(&self, rect: Rectangle, clip: &ClipPolygon) -> Option<Point> {
         let total_warps = self.warps.len();
+        let mut cur_poly = ClipPolygon::rect(rect)?;
         let mut cur_at = Some(rect.position());
-        for mask in self
-            .rounded_masks
-            .iter()
-            .filter(|m| m.warp_depth == total_warps)
-        {
-            let clipped_in_mask = ClipPolygon::mapped_rect(mask.to_mask, rect)?
-                .intersect(&ClipPolygon::rect(mask.frame)?)?;
-            if !polygon_intersects_rounded_rect(&clipped_in_mask, mask.frame, mask.radii) {
-                return None;
-            }
-            if let Some(at) = cur_at
-                && let Some(p_mask) = mask.to_mask.map_point(at)
-                && !crate::geometry::point_in_rounded_rect(p_mask, mask.frame, mask.radii)
-            {
-                let clamped = clamp_point_to_polygon_rounded_rect(
-                    &clipped_in_mask,
-                    mask.frame,
-                    mask.radii,
-                    p_mask,
-                );
-                cur_at = mask
-                    .to_mask
-                    .inverse()
-                    .and_then(|inv| inv.map_point(clamped));
-            }
+
+        let source_masks = self.masks_at_depth(total_warps)?;
+        if !source_masks.is_empty() {
+            let (narrowed, anchor) = resolve_joint_rounded_masks(&cur_poly, &source_masks, cur_at)?;
+            cur_poly = narrowed;
+            cur_at = Some(anchor);
         }
 
         let mut cur_rect = if self.map == Homography::IDENTITY {
-            rect
+            polygon_bounds(&cur_poly)?
         } else {
-            polygon_bounds(&ClipPolygon::mapped_rect(self.map, rect)?)?
+            polygon_bounds(&cur_poly.map_homography(self.map)?)?
         };
         cur_at = cur_at.and_then(|p| self.map.map_point(p));
 
-        let mut window_poly = None;
         for (idx, stage) in self.warps.iter().enumerate() {
+            let remaining = total_warps - 1 - idx;
             let warped = stage.genie.map_rect_with_corners(cur_rect, stage.corners)?;
             let mapped_at = cur_at.and_then(|p| stage.genie.map_point(p));
             cur_at = if stage.corners == [0.0; 4] {
@@ -919,63 +1160,68 @@ impl Projection {
                     .genie
                     .clamp_destination_point_with_corners(cur_rect, stage.corners, mapped_at)
             };
-            let stage_poly = ClipPolygon::mapped_rect(stage.after, warped)?;
+            let mut stage_poly = ClipPolygon::mapped_rect(stage.after, warped)?;
             cur_at = cur_at.and_then(|p| stage.after.map_point(p));
 
-            let remaining = total_warps - 1 - idx;
-            for mask in self
-                .rounded_masks
-                .iter()
-                .filter(|m| m.warp_depth == remaining)
-            {
-                let clipped_in_mask = stage_poly
-                    .map_homography(mask.to_mask)?
-                    .intersect(&ClipPolygon::rect(mask.frame)?)?;
-                if !polygon_intersects_rounded_rect(&clipped_in_mask, mask.frame, mask.radii) {
-                    return None;
-                }
-                if let Some(at) = cur_at
-                    && let Some(p_mask) = mask.to_mask.map_point(at)
-                    && !crate::geometry::point_in_rounded_rect(p_mask, mask.frame, mask.radii)
-                {
-                    let clamped = clamp_point_to_polygon_rounded_rect(
-                        &clipped_in_mask,
-                        mask.frame,
-                        mask.radii,
-                        p_mask,
-                    );
-                    cur_at = mask
-                        .to_mask
+            if remaining == 0 {
+                stage_poly = clip.intersect(&stage_poly)?;
+            }
+
+            let stage_masks = self.masks_at_depth(remaining)?;
+            if !stage_masks.is_empty() {
+                let (narrowed, anchor) =
+                    resolve_joint_rounded_masks(&stage_poly, &stage_masks, cur_at)?;
+                stage_poly = narrowed;
+                cur_at = Some(anchor);
+            } else if remaining == 0 {
+                cur_at =
+                    Some(cur_at.filter(|at| stage_poly.contains(*at)).unwrap_or_else(
+                        || match cur_at {
+                            Some(at) => nearest_point_on_polygon(stage_poly.points(), at),
+                            None => top_left_vertex(stage_poly.points()),
+                        },
+                    ));
+            }
+
+            if stage.corners != [0.0; 4] {
+                let radius = iced_core::border::Radius {
+                    top_left: stage.corners[0],
+                    top_right: stage.corners[1],
+                    bottom_right: stage.corners[2],
+                    bottom_left: stage.corners[3],
+                };
+                let dest_ok = cur_at.is_some_and(|at| {
+                    stage
+                        .after
                         .inverse()
-                        .and_then(|inv| inv.map_point(clamped));
+                        .and_then(|inv| inv.map_point(at))
+                        .is_some_and(|p_genie| {
+                            stage.genie.genie.contains_destination_corners(
+                                stage.genie.frame,
+                                radius.into(),
+                                p_genie,
+                            )
+                        })
+                });
+                if !dest_ok {
+                    cur_at = Some(stage.genie.find_joint_destination_point(
+                        cur_rect,
+                        stage.corners,
+                        stage.after,
+                        &stage_poly,
+                        &stage_masks,
+                        cur_at,
+                    )?);
                 }
             }
 
             if remaining == 0 {
-                window_poly = Some(stage_poly);
-            } else {
-                cur_rect = polygon_bounds(&stage_poly)?;
+                return cur_at.filter(|anchor| clip.contains(*anchor));
             }
+            cur_rect = polygon_bounds(&stage_poly)?;
         }
 
-        let window_poly = window_poly?;
-        if let Some(at) = cur_at
-            && clip
-                .half_planes()
-                .iter()
-                .all(|[a, b, c]| a * at.x + b * at.y + c > 1e-4)
-        {
-            return Some(at);
-        }
-        let visible = clip.intersect(&window_poly)?;
-        Some(
-            cur_at
-                .filter(|at| clip.contains(*at))
-                .unwrap_or_else(|| match cur_at {
-                    Some(at) => nearest_point_on_polygon(visible.points(), at),
-                    None => top_left_vertex(visible.points()),
-                }),
-        )
+        None
     }
 
     pub(super) fn layout(
@@ -1169,8 +1415,12 @@ pub(super) fn place<T>(
         }),
         _ => None,
     };
+    // Overlay placement treats each corner as a circle of its larger radius:
+    // that circle cuts at least what the ellipse cuts (each `(r - d) / r`
+    // grows with `r`), so a point kept here is inside the drawn shape.
     let clamped_corners =
-        crate::geometry::clamp_radii(picture.content.size(), picture.composite.corners.into());
+        crate::geometry::clamp_corners(picture.content.size(), picture.composite.corners.radii())
+            .map(|[x, y]| x.max(y));
     let has_corners = clamped_corners != [0.0; 4];
     let destination_warp_corners = genie.is_some()
         && has_corners
@@ -1822,7 +2072,7 @@ mod tests {
             let mut pic = test_picture(layer_rect, Warp::None, Matrix3d::IDENTITY, radius > 0.0);
             let r = iced_core::border::Radius::from(radius);
             pic.composite = pic.composite.corners(r);
-            pic.effects.corners = r;
+            pic.effects.corners = r.into();
             place(
                 &pic,
                 &Node::new(TextureCache::new()),
@@ -1879,7 +2129,7 @@ mod tests {
         let mut outer = test_picture(layer_rect, Warp::None, Matrix3d::IDENTITY, true);
         let r = iced_core::border::Radius::from(40.0);
         outer.composite = outer.composite.corners(r);
-        outer.effects.corners = r;
+        outer.effects.corners = r.into();
 
         let inner = test_picture(layer_rect, Warp::None, Matrix3d::IDENTITY, false);
         let inner_root = layout::Node::with_children(
@@ -1947,7 +2197,7 @@ mod tests {
             let mut pic = test_picture(layer_rect, warp, Matrix3d::IDENTITY, true);
             let r = iced_core::border::Radius::from(radius);
             pic.composite = pic.composite.corners(r);
-            pic.effects.corners = r;
+            pic.effects.corners = r.into();
             assert!(pic.effects.clips_corners_in_warp_destination(Backend::Wgpu));
             place(
                 &pic,
@@ -1989,5 +2239,171 @@ mod tests {
             "center control inside genie must remain visible, got {:?}",
             kids_40[1]
         );
+    }
+
+    #[test]
+    fn opposing_rounded_masks_with_empty_joint_intersection_reject_anchor() {
+        let clip = ClipPolygon::rect(Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0)))
+            .expect("valid viewport clip");
+        let owner = Rectangle::new(Point::ORIGIN, Size::new(20.0, 20.0));
+
+        // Mask A: top-left corner radius 40 on [0, 80]^2 (center (40, 40), r=40).
+        // Individually overlaps `owner` near (20, 20).
+        let mask_a = RoundedMask {
+            frame: Rectangle::new(Point::ORIGIN, Size::new(80.0, 80.0)),
+            radii: [40.0, 0.0, 0.0, 0.0],
+            to_mask: Homography::IDENTITY,
+            warp_depth: 0,
+        };
+        // Mask B: bottom-right corner radius 40 on [-60, 20]^2 (center (-20, -20), r=40).
+        // Individually overlaps `owner` near (0, 0), but center distance is
+        // hypot(60, 60) = 84.85 > 80 so mask_a ∩ mask_b = ∅!
+        let mask_b_disjoint = RoundedMask {
+            frame: Rectangle::new(Point::new(-60.0, -60.0), Size::new(80.0, 80.0)),
+            radii: [0.0, 0.0, 40.0, 0.0],
+            to_mask: Homography::IDENTITY,
+            warp_depth: 0,
+        };
+
+        let disjoint = Projection {
+            map: Homography::IDENTITY,
+            warps: Vec::new(),
+            rounded_masks: vec![mask_a, mask_b_disjoint],
+            clip: Some(clip.clone()),
+            shift: Vector::ZERO,
+            outside: Point::new(-500.0, -500.0),
+        };
+        assert_eq!(
+            disjoint.resolve_anchor(owner, &clip),
+            None,
+            "two opposing rounded masks with empty joint intersection must reject the anchor"
+        );
+
+        // Shift Mask B to [-50, 30]^2 (center (-10, -10), r=40): center distance
+        // is hypot(50, 50) = 70.71 < 80, overlapping inside `owner` around (15, 15).
+        let mask_b_overlap = RoundedMask {
+            frame: Rectangle::new(Point::new(-50.0, -50.0), Size::new(80.0, 80.0)),
+            radii: [0.0, 0.0, 40.0, 0.0],
+            to_mask: Homography::IDENTITY,
+            warp_depth: 0,
+        };
+        let overlapping = Projection {
+            map: Homography::IDENTITY,
+            warps: Vec::new(),
+            rounded_masks: vec![mask_a, mask_b_overlap],
+            clip: Some(clip.clone()),
+            shift: Vector::ZERO,
+            outside: Point::new(-500.0, -500.0),
+        };
+        let anchor = overlapping
+            .resolve_anchor(owner, &clip)
+            .expect("jointly overlapping rounded masks must resolve a valid anchor");
+        assert!(clip.contains(anchor), "anchor {anchor:?} outside clip");
+        assert!(
+            crate::geometry::point_in_rounded_rect(anchor, mask_a.frame, mask_a.radii),
+            "anchor {anchor:?} outside mask_a"
+        );
+        assert!(
+            crate::geometry::point_in_rounded_rect(
+                anchor,
+                mask_b_overlap.frame,
+                mask_b_overlap.radii
+            ),
+            "anchor {anchor:?} outside mask_b_overlap"
+        );
+    }
+
+    #[test]
+    fn warped_genie_jointly_evaluates_opposing_rounded_masks() {
+        use crate::warp::GenieShape;
+
+        let clip = ClipPolygon::rect(Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0)))
+            .expect("valid viewport clip");
+        let owner = Rectangle::new(Point::ORIGIN, Size::new(20.0, 20.0));
+        let stage = WarpStage {
+            genie: GenieWarp {
+                genie: Genie::new(0.4, GenieShape::default()),
+                frame: Rectangle::new(Point::ORIGIN, Size::new(80.0, 80.0)),
+            },
+            corners: [40.0, 0.0, 0.0, 0.0],
+            after: Homography::IDENTITY,
+        };
+
+        // 1. Source-space opposing rounded masks inside a genie (`warp_depth == 1`).
+        let src_a = RoundedMask {
+            frame: Rectangle::new(Point::ORIGIN, Size::new(80.0, 80.0)),
+            radii: [40.0, 0.0, 0.0, 0.0],
+            to_mask: Homography::IDENTITY,
+            warp_depth: 1,
+        };
+        let src_b_disjoint = RoundedMask {
+            frame: Rectangle::new(Point::new(-60.0, -60.0), Size::new(80.0, 80.0)),
+            radii: [0.0, 0.0, 40.0, 0.0],
+            to_mask: Homography::IDENTITY,
+            warp_depth: 1,
+        };
+        let proj_src_disjoint = Projection {
+            map: Homography::IDENTITY,
+            warps: vec![stage],
+            rounded_masks: vec![src_a, src_b_disjoint],
+            clip: Some(clip.clone()),
+            shift: Vector::ZERO,
+            outside: Point::new(-500.0, -500.0),
+        };
+        assert_eq!(
+            proj_src_disjoint.resolve_anchor(owner, &clip),
+            None,
+            "disjoint source-space rounded masks inside a warped genie must return None"
+        );
+
+        // 2. Destination-space genie corners (TL r=40 on [0,80]^2) + outer mask
+        //    (BR r=40 on [-60,20]^2) whose joint intersection with the warped
+        //    owner is empty.
+        let outer_disjoint = RoundedMask {
+            frame: Rectangle::new(Point::new(-60.0, -60.0), Size::new(80.0, 80.0)),
+            radii: [0.0, 0.0, 40.0, 0.0],
+            to_mask: Homography::IDENTITY,
+            warp_depth: 0,
+        };
+        let proj_dest_disjoint = Projection {
+            map: Homography::IDENTITY,
+            warps: vec![stage],
+            rounded_masks: vec![outer_disjoint],
+            clip: Some(clip.clone()),
+            shift: Vector::ZERO,
+            outside: Point::new(-500.0, -500.0),
+        };
+        assert_eq!(
+            proj_dest_disjoint.resolve_anchor(owner, &clip),
+            None,
+            "genie destination corners and an opposing outer mask with empty joint overlap must return None"
+        );
+
+        // 3. When the outer mask jointly overlaps the surviving genie interior,
+        //    resolve_anchor returns a point inside clip, outer mask, AND genie corners.
+        let outer_overlap = RoundedMask {
+            frame: Rectangle::new(Point::ORIGIN, Size::new(80.0, 80.0)),
+            radii: [0.0, 0.0, 40.0, 0.0],
+            to_mask: Homography::IDENTITY,
+            warp_depth: 0,
+        };
+        let proj_dest_overlap = Projection {
+            map: Homography::IDENTITY,
+            warps: vec![stage],
+            rounded_masks: vec![outer_overlap],
+            clip: Some(clip.clone()),
+            shift: Vector::ZERO,
+            outside: Point::new(-500.0, -500.0),
+        };
+        let center_owner = Rectangle::new(Point::new(20.0, 20.0), Size::new(40.0, 40.0));
+        let anchor = proj_dest_overlap
+            .resolve_anchor(center_owner, &clip)
+            .expect("jointly overlapping genie destination corners and outer mask must resolve");
+        assert!(clip.contains(anchor));
+        assert!(crate::geometry::point_in_rounded_rect(
+            anchor,
+            outer_overlap.frame,
+            outer_overlap.radii
+        ));
     }
 }

@@ -127,7 +127,7 @@ mod tests {
         }
     }
 
-    /// Review round 6: a `t` outside `[0, 1]` (a bouncy spring's, an
+    /// A `t` outside `[0, 1]` (a bouncy spring's, an
     /// overshooting easing's) extrapolates, saturated at `±f32::MAX` where
     /// the blend is past `f32`, exact where it is not.
     #[test]

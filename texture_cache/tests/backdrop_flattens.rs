@@ -1,4 +1,4 @@
-//! D16 (item 4): a `preserve-3d` layer with a backdrop filter other than
+//! A `preserve-3d` layer with a backdrop filter other than
 //! `none` — an identity such as `invert(0)` or `blur(0)` included — has a
 //! used `transform-style` of `flat`, as Chromium draws it (an
 //! interoperability decision: `backdrop-filter` is not in CSS Transforms 2
@@ -16,16 +16,16 @@
 //! shows `255 − c` under `invert(1)` and `c` under an identity or a blur of
 //! that solid colour.
 //!
-//! Finding 9 (review round 1: a 3D root's own backdrop was lost): the
-//! `preserve-3d` layer with the backdrop filter is itself the root, so the
-//! inverted backdrop around its members is the regression check.
+//! Finding 9 (a 3D root keeps its own backdrop): the `preserve-3d` layer
+//! with the backdrop filter is itself the root, so the inverted backdrop
+//! around its members is checked.
 //!
 //! The scenes are drawn four frames each; every frame must equal the first.
 //! The transitions are animated (`Motion`) both ways, `none` → `invert(1)`
 //! → `none`: every frame must equal a fresh renderer drawing the frame's
 //! value, flat exactly while the value is not `none`.
 //!
-//! D18: the same for CSS `filter`. Any value other than `none`, identities
+//! The same holds for CSS `filter`. Any value other than `none`, identities
 //! included, forces a used `flat` (CSS Transforms 2 §7.1 lists `filter`
 //! "other than none"; Chromium and Firefox draw `filter: invert(0)` flat).
 //! Each scene runs once with the list as the layer's `backdrop_filter` and
@@ -186,7 +186,8 @@ fn blur(sigma: f32) -> FilterList {
     FilterList::new([Filter::Blur(Length::px(sigma))])
 }
 
-/// Which of the layer's properties holds the list: D16's or D18's.
+/// Which of the layer's properties holds the list: `backdrop-filter` or
+/// `filter`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Property {
     BackdropFilter,
@@ -323,7 +324,8 @@ fn check_root_colours(
     }
 }
 
-/// The backdrop filters D16 flattens: identities and real filters.
+/// The backdrop filters that flatten a `preserve-3d` layer: identities and
+/// real filters.
 fn flattening() -> Vec<(&'static str, FilterList)> {
     vec![
         ("invert(1)", invert(1.0)),
@@ -601,7 +603,10 @@ fn assert_transitions_under(
     let first_on = seen.iter().position(|value| !value.is_none());
     let last_on = seen.iter().rposition(|value| !value.is_none());
     println!("{property:?} transitions: filtered from frame {first_on:?} to {last_on:?}");
-    let entered = seen[3].is_none() && first_on == Some(4);
+    // Animation time is real time: the frame that declares `invert(1)`
+    // (frame 3) has moved by however long it took when its value is read,
+    // which may be nothing yet; the next frame has moved in any case.
+    let entered = seen[2].is_none() && matches!(first_on, Some(3 | 4));
     if !entered {
         failures.push(format!(
             "{property:?} transition in: first filtered frame {first_on:?}, value {:?}",
@@ -653,7 +658,7 @@ fn assert_identity_bounds_child_backdrop(renderer: fn() -> Renderer) {
 }
 
 fn assert_alternating_filter_restores_3d(renderer: fn() -> Renderer) {
-    let curve = iced_animate::Curve::ease(iced_animate::Easing::Linear, Duration::from_millis(100))
+    let curve = iced_animate::Curve::ease(iced_animate::TimingFunction::Linear, Duration::from_millis(100))
         .repeat(iced_animate::Repeat::times(2).alternate());
     for property in PROPERTIES {
         let mut window = Window::new(renderer());

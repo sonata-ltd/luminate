@@ -84,8 +84,8 @@ fn paints() -> Vec<(&'static str, Option<Gradient>)> {
             "repeating linear, 7 px",
             Some(
                 Gradient::linear(Side::Right)
-                    .stop_at(red, LineOffset::amount(0.0))
-                    .stop_at(blue, LineOffset::amount(7.0))
+                    .stop_at(red, LineOffset::px(0.0))
+                    .stop_at(blue, LineOffset::px(7.0))
                     .with_repeating(true),
             ),
         ),
@@ -93,8 +93,8 @@ fn paints() -> Vec<(&'static str, Option<Gradient>)> {
             "repeating linear, minified 0.2 px",
             Some(
                 Gradient::linear(Side::Right)
-                    .stop_at(red, LineOffset::amount(0.0))
-                    .stop_at(blue, LineOffset::amount(0.2))
+                    .stop_at(red, LineOffset::px(0.0))
+                    .stop_at(blue, LineOffset::px(0.2))
                     .with_repeating(true),
             ),
         ),
@@ -104,9 +104,9 @@ fn paints() -> Vec<(&'static str, Option<Gradient>)> {
                 Gradient::radial(RadialShape::circle(CircleSize::Extent(
                     Extent::FarthestCorner,
                 )))
-                .stop_at(red, LineOffset::amount(0.0))
-                .stop_at(blue, LineOffset::amount(7.0))
-                .stop_at(red, LineOffset::amount(14.0))
+                .stop_at(red, LineOffset::px(0.0))
+                .stop_at(blue, LineOffset::px(7.0))
+                .stop_at(red, LineOffset::px(14.0))
                 .with_repeating(true),
             ),
         ),
@@ -123,10 +123,10 @@ fn paints() -> Vec<(&'static str, Option<Gradient>)> {
             "repeating conic, 30 deg",
             Some(
                 Gradient::conic(Degrees(0.0), Position::center())
-                    .stop_at(Color::BLACK, LineOffset::amount(0.0))
-                    .stop_at(Color::BLACK, LineOffset::amount(15.0))
-                    .stop_at(Color::WHITE, LineOffset::amount(15.0))
-                    .stop_at(Color::WHITE, LineOffset::amount(30.0))
+                    .stop_at(Color::BLACK, LineOffset::deg(0.0))
+                    .stop_at(Color::BLACK, LineOffset::deg(15.0))
+                    .stop_at(Color::WHITE, LineOffset::deg(15.0))
+                    .stop_at(Color::WHITE, LineOffset::deg(30.0))
                     .with_repeating(true),
             ),
         ),
@@ -169,6 +169,136 @@ fn gradient_pass_timing() {
             ms(times[TIMED / 2]),
             ms(times[0]),
             ms(times[TIMED - 1])
+        );
+    }
+}
+
+/// GRAD-11's measurement: a cross-fade frozen into a snapshot of `n`
+/// gradients over a 600×120 box, drawn by each backend, against the same
+/// box filled solid. `frame` builds fresh widget state, so every frame
+/// rasterises the snapshot again on the CPU: the difference is the cost of
+/// one freeze. A retarget past `MAX_TERMS` freezes the oldest two or three
+/// terms; 256 is the most a snapshot holds. Printed, not asserted.
+#[test]
+#[ignore = "a measurement (GRAD-11), run on demand"]
+fn snapshot_freeze_timing() {
+    use iced_texture_cache::iced_animate::gradient::GradientMix;
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let median = |renderer: &mut Renderer, root: &dyn Fn() -> El<'static>| {
+        let mut times: Vec<Duration> = (0..TIMED).map(|_| frame(renderer, root())).collect();
+        times.sort();
+        ms(times[TIMED / 2])
+    };
+    for (name, mut renderer) in [
+        (
+            "tiny-skia",
+            iced_texture_cache::testing::headless_tiny_skia(),
+        ),
+        ("wgpu", headless_wgpu()),
+    ] {
+        let solid = median(&mut renderer, &|| {
+            shape()
+                .width(600.0)
+                .height(120.0)
+                .fill(Color::from_rgb(0.2, 0.4, 0.6))
+                .into()
+        });
+        println!("{name}: a solid 600×120 fill, median {solid:.2} ms per frame");
+        for n in [2, 3, 256] {
+            let mix = GradientMix::frozen((0..n).map(|i| {
+                let k = i as f32 / n as f32;
+                let g = Gradient::linear(Degrees(360.0 * k))
+                    .stop(Color::from_rgb(k, 0.2, 1.0 - k))
+                    .stop(Color::from_rgb(1.0 - k, k, 0.5));
+                (1.0, g)
+            }));
+            let frozen = median(&mut renderer, &|| {
+                gradient(mix.clone()).width(600.0).height(120.0).into()
+            });
+            println!(
+                "{name}: a snapshot of {n} gradients, median {frozen:.2} ms per frame \
+                 (a freeze: {:.2} ms)",
+                frozen - solid
+            );
+        }
+    }
+}
+
+/// GRAD-9's measurement: how many segments the overview's Gradients page
+/// bakes (its four samples at 600×120 in oklab), and what resolving and
+/// baking them costs once. Printed, not asserted.
+#[test]
+#[ignore = "a measurement (GRAD-9), run on demand"]
+fn baked_ramp_sizes() {
+    use iced_texture_cache::iced_animate::gradient::{
+        ColorSpace, Component, Encoding, Interpolation, RectangularSpace, StopColor,
+    };
+    use iced_texture_cache::iced_animate::values::LengthPercentage;
+    let blue = StopColor::new(
+        ColorSpace::Oklch,
+        [
+            Component::Value(0.55),
+            Component::Value(0.2),
+            Component::Value(260.0),
+        ],
+        Component::Value(1.0),
+    )
+    .expect("finite");
+    let oklab = Interpolation::Rectangular(RectangularSpace::Oklab);
+    let samples = [
+        (
+            "linear with a hint",
+            Gradient::linear(Degrees(90.0))
+                .stop(Color::from_rgb8(255, 0, 17))
+                .hint(LineOffset::fraction(0.5))
+                .stop(blue)
+                .with_interpolation(oklab),
+        ),
+        (
+            "radial",
+            Gradient::radial(
+                RadialShape::circle(CircleSize::Extent(Extent::FarthestCorner)).with_center(
+                    Position::new(
+                        LengthPercentage::fraction(0.3),
+                        LengthPercentage::fraction(0.3),
+                    ),
+                ),
+            )
+            .stop(Color::from_rgb8(7, 255, 7))
+            .stop(Color::from_rgba8(7, 255, 102, 0.4))
+            .stop(Color::TRANSPARENT),
+        ),
+        (
+            "conic",
+            Gradient::conic(Degrees(0.0), Position::center())
+                .stop(Color::from_rgb(1.0, 0.0, 0.0))
+                .stop(blue)
+                .stop(Color::from_rgb(1.0, 0.0, 0.0))
+                .with_interpolation(oklab),
+        ),
+        (
+            "stripes",
+            Gradient::linear(Side::Right)
+                .stop_between(
+                    Color::from_rgb8(30, 30, 30),
+                    LineOffset::px(0.0),
+                    LineOffset::px(12.0),
+                )
+                .stop_between(
+                    Color::from_rgb8(240, 200, 40),
+                    LineOffset::px(12.0),
+                    LineOffset::px(24.0),
+                )
+                .with_repeating(true),
+        ),
+    ];
+    for (name, g) in samples {
+        let start = Instant::now();
+        let resolved = g.resolve(Size::new(600.0, 120.0)).expect("valid");
+        let segments = resolved.baked_ramp(Encoding::Linear).segments.len();
+        println!(
+            "ramp {name}: {segments} segments, resolved and baked in {:.3} ms",
+            start.elapsed().as_secs_f64() * 1e3
         );
     }
 }

@@ -39,19 +39,48 @@ fn negligibly_different(map: Affine, simpler: Affine, extent: Rectangle, scale: 
 /// [`NEGLIGIBLE`] over `extent`: its cross terms dropped about the extent's
 /// centre move nothing visibly.
 pub(crate) fn nearly_axis_aligned(map: Affine, extent: Rectangle, scale: f32) -> bool {
-    let [a, _, _, d, _, _] = map.to_array();
-    let centre = extent.center();
-    let moved = map.map_point(centre) - centre;
-    let aligned = Affine::with_translation(moved) * Affine::with_scale(a, d).around(centre);
-    negligibly_different(map, aligned, extent, scale)
+    let [_, b, c, _, _, _] = map.to_array();
+    negligible_linear([[0.0, c], [b, 0.0]], extent, scale)
 }
 
 /// Whether `map` only moves the content, to within [`NEGLIGIBLE`] over
 /// `extent`.
 pub(crate) fn nearly_translation(map: Affine, extent: Rectangle, scale: f32) -> bool {
-    let centre = extent.center();
-    let moved = Affine::with_translation(map.map_point(centre) - centre);
-    negligibly_different(map, moved, extent, scale)
+    let [a, b, c, d, _, _] = map.to_array();
+    negligible_linear([[a - 1.0, c], [b, d - 1.0]], extent, scale)
+}
+
+/// Whether two maps that agree at `extent`'s centre and differ by the linear
+/// map `difference` (rows: `x`, `y`) stay within [`NEGLIGIBLE`] of each
+/// other over `extent` at `scale` device pixels per unit: the farthest a
+/// corner moves, about the centre, in `f64`.
+///
+/// Measured on the difference itself, not by mapping both maps' corners:
+/// far from the origin (a layer `1e31` wide) `f32` corners lose every
+/// pixel to rounding, and a plain scale would read as visibly skewed.
+fn negligible_linear(difference: [[f32; 2]; 2], extent: Rectangle, scale: f32) -> bool {
+    let half = [
+        f64::from(extent.width) * 0.5,
+        f64::from(extent.height) * 0.5,
+    ];
+    // An exact zero moves nothing over any extent, an infinite one too.
+    let term = |coefficient: f32, half: f64| {
+        if coefficient == 0.0 {
+            0.0
+        } else {
+            f64::from(coefficient) * half
+        }
+    };
+    // The corners about the centre come in opposite pairs: two to measure.
+    let moved = |sign: f64| {
+        let row = |[x, y]: [f32; 2]| term(x, half[0]) + sign * term(y, half[1]);
+        row(difference[0]).hypot(row(difference[1]))
+    };
+    // An infinite or NaN deviation compares false: never close (not
+    // `f64::max`, which would drop a NaN).
+    [moved(1.0), moved(-1.0)]
+        .iter()
+        .all(|farthest| farthest * f64::from(scale) <= f64::from(NEGLIGIBLE))
 }
 
 /// The iced transformation that draws `map` over `extent` to within
@@ -117,11 +146,7 @@ pub(crate) fn projective_clip(
     rect: Rectangle,
     viewport: &Rectangle,
 ) -> Option<Rectangle> {
-    let bounds = map.bounds_of(rect);
-    if !is_finite(bounds) {
-        return None;
-    }
-    bounds.expand(1.0).intersection(viewport)
+    map.map_bounds(rect)?.expand(1.0).intersection(viewport)
 }
 
 /// Rounds a logical coordinate onto the device-pixel grid of `scale`.
@@ -187,6 +212,10 @@ pub(crate) fn snap_transform(user_transform: Affine, origin: Point, scale: f32) 
         snap_to_grid(moved.x, scale) - moved.x,
         snap_to_grid(moved.y, scale) - moved.y,
     );
+    // An origin mapped past `f32` has no grid to land on.
+    if !(snapped.x.is_finite() && snapped.y.is_finite()) {
+        return user_transform;
+    }
     Affine::with_translation(snapped) * user_transform
 }
 
@@ -347,8 +376,7 @@ pub(crate) fn rounded_coverage(
                 let side = on_screen(to.0 - from.0, to.1 - from.1);
                 let away = on_screen(x - from.0, y - from.1);
                 // Along the side's unit direction over its length: its
-                // squared length overflows past 1.8e19 (review round 6,
-                // findings 5 and 6's class).
+                // squared length overflows past 1.8e19 (so it is never squared).
                 let length = side.0.hypot(side.1);
                 let along = if length > 0.0 {
                     ((away.0 * (side.0 / length) + away.1 * (side.1 / length)) / length)
@@ -433,7 +461,7 @@ pub(crate) fn content_shape(bounds: Rectangle, content: Rectangle) -> Rectangle 
 /// scale shrinks as `1 / R`, so each finite radius goes to 0 and each
 /// infinite one to the smallest, over the sides it meets, of the side's
 /// length over the infinite radii on it — every radius infinite is a
-/// capsule (round 7; it was NaN, and the corners square). NaN and
+/// capsule. NaN and
 /// negative radii are 0.
 pub(crate) fn clamp_radii(size: Size, radii: [f32; 4]) -> [f32; 4] {
     let radii = radii.map(|radius| radius.max(0.0));
@@ -461,9 +489,9 @@ pub(crate) fn clamp_radii(size: Size, radii: [f32; 4]) -> [f32; 4] {
         });
     }
 
-    // In `f64`, where two `f32` radii cannot sum past the range (review
-    // round 6, finding 5's class: `f32::MAX + f32::MAX` overflowed, the
-    // scale became zero and the corners square).
+    // In `f64`, where two `f32` radii cannot sum past the range (`f32::MAX +
+    // f32::MAX` would overflow, the scale become zero and the corners
+    // square).
     let limit = |available: f32, first: f32, second: f32| {
         let wanted = f64::from(first) + f64::from(second);
         let available = f64::from(available);
@@ -506,6 +534,198 @@ pub(crate) fn point_in_rounded_rect(point: Point, bounds: Rectangle, radii: [f32
         .all(|((x, y), r)| x >= r || y >= r || (r - x).hypot(r - y) <= r)
 }
 
+/// Corner radii `[rx, ry]` per corner, top-left, top-right, bottom-right,
+/// bottom-left: CSS `border-radius` with elliptical corners
+/// ([`iced_animate::Corners::radii`]).
+pub(crate) type Radii = [[f32; 2]; 4];
+
+/// The radii as circles, when every corner is one (`rx == ry`, a NaN or
+/// negative radius taken as 0): such corners go through the circular
+/// functions ([`clamp_radii`], [`rounded_coverage`],
+/// [`point_in_rounded_rect`]) bit for bit.
+pub(crate) fn circular(radii: Radii) -> Option<[f32; 4]> {
+    let radii = radii.map(|[x, y]| [x.max(0.0), y.max(0.0)]);
+    radii
+        .iter()
+        .all(|[x, y]| x == y)
+        .then(|| radii.map(|[x, _]| x))
+}
+
+/// Whether `radii` round any corner at all: a corner needs both radii
+/// above zero (CSS: either one zero makes it square).
+pub(crate) fn rounds(radii: Radii) -> bool {
+    radii.iter().any(|[x, y]| *x > 0.0 && *y > 0.0)
+}
+
+/// [`clamp_radii`] for elliptical corners (CSS Backgrounds 3,
+/// "Overlapping Curves"): the horizontal radii share the top and bottom
+/// sides, the vertical ones the left and right sides, and every radius is
+/// scaled by the same factor. A corner with either radius zero is square.
+/// Circular corners take [`clamp_radii`] itself.
+pub(crate) fn clamp_corners(size: Size, radii: Radii) -> Radii {
+    if let Some(circles) = circular(radii) {
+        return clamp_radii(size, circles).map(|radius| [radius, radius]);
+    }
+    let square = |radii: Radii| {
+        radii.map(|[x, y]| {
+            if x > 0.0 && y > 0.0 {
+                [x, y]
+            } else {
+                [0.0, 0.0]
+            }
+        })
+    };
+    let radii = square(radii.map(|[x, y]| [x.max(0.0), y.max(0.0)]));
+    let [top_left, top_right, bottom_right, bottom_left] = radii;
+    // Each side with the two radii along it.
+    let sides = [
+        (size.width, top_left[0], top_right[0]),
+        (size.width, bottom_left[0], bottom_right[0]),
+        (size.height, top_left[1], bottom_left[1]),
+        (size.height, top_right[1], bottom_right[1]),
+    ];
+    if radii
+        .iter()
+        .flatten()
+        .any(|radius| *radius == f32::INFINITY)
+    {
+        // The limit of a huge radius, as `clamp_radii` takes it.
+        let largest = sides
+            .iter()
+            .map(|&(length, first, second)| {
+                let n = u8::from(first == f32::INFINITY) + u8::from(second == f32::INFINITY);
+                if n > 0 {
+                    f64::from(length) / f64::from(n)
+                } else {
+                    f64::INFINITY
+                }
+            })
+            .fold(f64::INFINITY, f64::min) as f32;
+        return square(radii.map(|pair| {
+            pair.map(|radius| {
+                if radius == f32::INFINITY {
+                    largest
+                } else {
+                    0.0
+                }
+            })
+        }));
+    }
+    // In `f64`, as `clamp_radii`.
+    let scale = sides
+        .iter()
+        .map(|&(available, first, second)| {
+            let wanted = f64::from(first) + f64::from(second);
+            let available = f64::from(available);
+            if wanted > available {
+                available / wanted
+            } else {
+                1.0
+            }
+        })
+        .fold(1.0, f64::min);
+    radii.map(|pair| pair.map(|radius| (f64::from(radius) * scale) as f32))
+}
+
+/// [`rounded_coverage`] for elliptical corners: an arc's distance is the
+/// ellipse's implicit distance `(|q| − 1) / |∇|q||`, `q` the point over the
+/// radii from the centre, measured on screen along the gradient as the
+/// circle's is. Circular corners take [`rounded_coverage`] itself, bit for
+/// bit. The shader's `coverage` is the same arithmetic; keep the two in
+/// step.
+#[cfg(any(feature = "tiny-skia", test))]
+pub(crate) fn rounded_coverage_corners(
+    point: Point,
+    size: Size,
+    radii: Radii,
+    from_device: Affine,
+) -> f32 {
+    if let Some(circles) = circular(radii) {
+        return rounded_coverage(point, size, circles, from_device);
+    }
+    let [xx, yx, xy, yy, _, _] = from_device.to_array();
+    let determinant = xx * yy - yx * xy;
+    if determinant == 0.0 || !determinant.is_finite() {
+        return 0.0;
+    }
+    // The straight sides alone: the circular coverage with square corners,
+    // turned back into its distance.
+    let sides = rounded_coverage(point, size, [0.0; 4], from_device);
+    let mut distance = 0.5 - sides;
+    let (width, height) = (size.width, size.height);
+    let (x, y) = (point.x, point.y);
+    let [top_left, top_right, bottom_right, bottom_left] = clamp_corners(size, radii);
+    // Each corner, its arc's centre, and whether the point is in the box
+    // between the two.
+    let corners = [
+        (
+            top_left,
+            top_left[0],
+            top_left[1],
+            x < top_left[0] && y < top_left[1],
+        ),
+        (
+            top_right,
+            width - top_right[0],
+            top_right[1],
+            x > width - top_right[0] && y < top_right[1],
+        ),
+        (
+            bottom_right,
+            width - bottom_right[0],
+            height - bottom_right[1],
+            x > width - bottom_right[0] && y > height - bottom_right[1],
+        ),
+        (
+            bottom_left,
+            bottom_left[0],
+            height - bottom_left[1],
+            x < bottom_left[0] && y > height - bottom_left[1],
+        ),
+    ];
+    for ([rx, ry], centre_x, centre_y, within) in corners {
+        if rx > 0.0 && ry > 0.0 && within {
+            let (qx, qy) = ((x - centre_x) / rx, (y - centre_y) / ry);
+            let reach = qx.hypot(qy);
+            if reach > 0.0 {
+                // `∇|q|` in the shape's units.
+                let (gx, gy) = (qx / reach / rx, qy / reach / ry);
+                let gradient = gx.hypot(gy);
+                let (nx, ny) = (gx / gradient, gy / gradient);
+                let per_pixel = (xx * nx + yx * ny).hypot(xy * nx + yy * ny);
+                distance = distance.max((reach - 1.0) / gradient / per_pixel);
+            }
+        }
+    }
+    (0.5 - distance).clamp(0.0, 1.0)
+}
+
+/// [`point_in_rounded_rect`] for elliptical corners. Circular corners take
+/// [`point_in_rounded_rect`] itself.
+pub(crate) fn point_in_corners(point: Point, bounds: Rectangle, radii: Radii) -> bool {
+    if let Some(circles) = circular(radii) {
+        return point_in_rounded_rect(point, bounds, circles);
+    }
+    if !bounds.contains(point) {
+        return false;
+    }
+    let radii = clamp_corners(bounds.size(), radii);
+    let left = f64::from(point.x) - f64::from(bounds.x);
+    let top = f64::from(point.y) - f64::from(bounds.y);
+    let right = f64::from(bounds.width) - left;
+    let bottom = f64::from(bounds.height) - top;
+    [(left, top), (right, top), (right, bottom), (left, bottom)]
+        .into_iter()
+        .zip(radii.map(|pair| pair.map(f64::from)))
+        .all(|((x, y), [rx, ry])| {
+            rx == 0.0
+                || ry == 0.0
+                || x >= rx
+                || y >= ry
+                || ((rx - x) / rx).hypot((ry - y) / ry) <= 1.0
+        })
+}
+
 /// Where and how large a texture is recorded and composited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct CompositeGeometry {
@@ -522,7 +742,7 @@ pub(crate) struct CompositeGeometry {
     /// this rectangle, not on the padded one.
     pub content_bounds: Rectangle,
     /// How far, in layout units, the content lands inside the texture: the
-    /// bleed made a whole number of texels (D104), so a texture at rest at
+    /// bleed made a whole number of texels, so a texture at rest at
     /// a fractional device scale still lies on the device grid.
     pub inset: f32,
 }
@@ -621,7 +841,7 @@ pub(crate) fn composite_geometry(
     }
 }
 
-/// D104: how far, in layout units, content padded by `bleed` logical pixels
+/// How far, in layout units, content padded by `bleed` logical pixels
 /// lands inside a texture of `texture_scale` texels a unit: `bleed` made
 /// whole texels, rounded up (at 1.25, 2 logical pixels are 2.5 texels: 3,
 /// i.e. 2.4 logical), so the content's texel origin, and with an at-rest
@@ -799,10 +1019,7 @@ pub(crate) fn composite_clip(
     transform: Affine,
     viewport: &Rectangle,
 ) -> Option<Rectangle> {
-    let bounds = transform.bounds_of(cache_bounds);
-    if !is_finite(bounds) {
-        return None;
-    }
+    let bounds = transform.map_bounds(cache_bounds)?;
     let bounds = if transform.is_axis_aligned() {
         bounds
     } else {
@@ -1191,7 +1408,7 @@ mod tests {
         );
     }
 
-    /// Round 7: an infinite radius is the limit of a huge one, as CSS
+    /// An infinite radius is the limit of a huge one, as CSS
     /// draws it — the largest that fits — where it was NaN, and the
     /// corner square.
     #[test]
@@ -1568,8 +1785,6 @@ mod tests {
     fn a_singular_transform_makes_the_cursor_unavailable() {
         for transform in [
             Affine::with_scale(0.0, 0.0),
-            Affine::with_scale(SCALE_EPS / 10.0, SCALE_EPS / 10.0),
-            Affine::with_scale(-SCALE_EPS / 10.0, -SCALE_EPS / 10.0),
             Affine::with_scale(1.0, 0.0),
             Affine::new(1.0, 1.0, 1.0, 1.0, 0.0, 0.0),
         ] {
@@ -1579,6 +1794,25 @@ mod tests {
                     mouse::Cursor::Unavailable
                 ),
                 "{transform:?}"
+            );
+        }
+    }
+
+    /// However small, a scale that can be undone maps the cursor (to within
+    /// one unit: `f32` rounding of the inverse at `4e5`).
+    #[test]
+    fn a_tiny_scale_still_maps_the_cursor() {
+        for scale in [1e-5_f32, -1e-5] {
+            let mapped = map_cursor(
+                mouse::Cursor::Available(Point::new(3.0, 4.0)),
+                Affine::with_scale(scale, scale),
+            );
+            let mouse::Cursor::Available(p) = mapped else {
+                panic!("scale {scale}: {mapped:?}");
+            };
+            assert!(
+                (p.x - 3.0 / scale).abs() <= 1.0 && (p.y - 4.0 / scale).abs() <= 1.0,
+                "scale {scale}: {p:?}"
             );
         }
     }
@@ -1650,13 +1884,52 @@ mod tests {
         assert!((closest.scale_factor() / 1.414_213_6e20 - 1.0).abs() < 1e-5);
         // It is no stand-in for the map, and must not be taken for one.
         assert!(expressible(huge, bounds, 1.0).is_none());
-        assert!(!nearly_axis_aligned(huge, rect(0.0, 0.0, 4e18, 40.0), 1.0));
+        // Axis-aligned it is, though, at any size: its cross terms are
+        // exactly zero. A cross term moves the far corner past a pixel.
+        assert!(nearly_axis_aligned(huge, rect(0.0, 0.0, 4e18, 40.0), 1.0));
+        let skewed = Affine::new(1e20, 0.0, 1.0, 2e20, 0.0, 0.0);
+        assert!(!nearly_axis_aligned(
+            skewed,
+            rect(0.0, 0.0, 4e18, 40.0),
+            1.0
+        ));
+        let overflowing = Affine::new(1e20, 1e20, 1e20, 2e20, 0.0, 0.0);
+        assert!(!nearly_axis_aligned(
+            overflowing,
+            rect(0.0, 0.0, 3e38, 3e38),
+            1.0
+        ));
 
         // A map with no exact form whose centre lands past `f32::MAX` has
         // no fallback at all.
         let past = Affine::with_scale(3e38, 2e38);
         assert!(closest_transformation(past, rect(0.0, 0.0, 40.0, 40.0)).is_none());
         assert!(expressible(past, rect(0.0, 0.0, 40.0, 40.0), 1.0).is_none());
+    }
+
+    /// A plain scale and translation of content `1e31` wide is axis-aligned
+    /// (and no translation): measured on the maps' difference, not on `f32`
+    /// corners that far out, which lose every pixel to rounding (a far
+    /// layer was then drawn off the grid under `Snap`, half a pixel from
+    /// the same layer with near content). Snapping it stays finite.
+    #[test]
+    fn far_content_keeps_a_plain_scale_axis_aligned() {
+        let far = rect(0.0, 0.0, 4.063_097_6e31, 4.063_097_6e31);
+        let map = Affine::new(0.5, 0.0, 0.0, 0.5, 5.5, 10.0);
+        assert!(nearly_axis_aligned(map, far, 1.0));
+        assert!(!nearly_translation(map, far, 1.0));
+        assert!(nearly_translation(
+            Affine::with_translation(Vector::new(5.5, 10.0)),
+            far,
+            1.0
+        ));
+        let skew = Affine::new(0.5, 0.0, 1e-30, 0.5, 5.5, 10.0);
+        assert!(!nearly_axis_aligned(skew, far, 1.0));
+        let snapped = snap_transform(map, Point::new(-2.0, -2.0), 1.0);
+        assert_eq!(snapped.to_array(), [0.5, 0.0, 0.0, 0.5, 6.0, 10.0]);
+        // An origin whose image leaves `f32` is not snapped (no NaN).
+        let huge = Affine::with_scale(3e38, 3e38);
+        assert_eq!(snap_transform(huge, Point::new(2.0, 2.0), 1.0), huge);
     }
 
     #[test]
@@ -1897,7 +2170,7 @@ mod tests {
     fn a_placed_page_shows_its_content_exactly_where_the_policy_says() {
         // Ties the three rules `Pager::draw` composes together: the policy
         // places the origin, `composite_geometry` insets it by `BLEED` made
-        // whole texels (`inset`, D104), and the record puts the content
+        // whole texels (`inset`), and the record puts the content
         // `inset` back in. The snap must displace
         // the *image*; if it leaked into the recorded content instead, the
         // texture (recorded once, reused all slide) would carry a stale
@@ -1946,7 +2219,7 @@ mod tests {
         assert!(geometry.cache_bounds.width >= 34.5);
     }
 
-    /// D104: at rest (`LayoutOnly`, no supersample) the texture's first
+    /// At rest (`LayoutOnly`, no supersample) the texture's first
     /// texel and the content's origin inside it are whole device pixels at
     /// every scale, fractional ones included (1.25: a 2-logical-pixel bleed
     /// is 2.5 device pixels, made 3), with at least `bleed` logical pixels
@@ -2008,5 +2281,98 @@ mod tests {
         let half = 10.0 * std::f32::consts::SQRT_2;
         assert!((clip.x - (10.0 - half - 1.0)).abs() < 1e-3);
         assert!((clip.width - (2.0 * half + 2.0)).abs() < 1e-3);
+    }
+
+    /// Circular corners through the elliptical functions are the circular
+    /// functions bit for bit (exact: the same code runs).
+    #[test]
+    fn circular_corners_take_the_circular_path_exactly() {
+        let size = Size::new(40.0, 30.0);
+        let skew = Affine::new(1.0, 0.3, -0.2, 0.9, 0.0, 0.0);
+        for radii in [
+            [0.0; 4],
+            [10.0, 4.0, 0.0, 25.0],
+            [f32::INFINITY; 4],
+            [1e30; 4],
+        ] {
+            let pairs = radii.map(|r| [r, r]);
+            assert_eq!(
+                clamp_corners(size, pairs),
+                clamp_radii(size, radii).map(|r| [r, r])
+            );
+            for i in 0..41 {
+                for j in 0..31 {
+                    let p = Point::new(i as f32 - 0.25, j as f32 + 0.5);
+                    assert_eq!(
+                        rounded_coverage_corners(p, size, pairs, skew).to_bits(),
+                        rounded_coverage(p, size, radii, skew).to_bits()
+                    );
+                    let bounds = Rectangle::new(Point::new(2.0, 3.0), size);
+                    assert_eq!(
+                        point_in_corners(p, bounds, pairs),
+                        point_in_rounded_rect(p, bounds, radii)
+                    );
+                }
+            }
+        }
+    }
+
+    /// An ellipse 20 wide and 10 tall at the top-left: cut along the
+    /// ellipse, not a circle of either radius.
+    #[test]
+    fn an_elliptical_corner_is_cut_along_its_ellipse() {
+        let size = Size::new(40.0, 40.0);
+        let radii = [[20.0, 10.0], [0.0; 2], [0.0; 2], [0.0; 2]];
+        let at = |x: f32, y: f32| {
+            rounded_coverage_corners(Point::new(x, y), size, radii, Affine::IDENTITY)
+        };
+        // Outside the ellipse near the corner, inside past it; exact at the
+        // clamped ends of the ramp.
+        assert_eq!(at(1.0, 1.0), 0.0);
+        assert_eq!(at(20.0, 20.0), 1.0);
+        // On the ellipse at 45° in its own units: half covered (the ramp is
+        // one device pixel wide, centred on the curve; 1e-3 for rounding).
+        let (cx, cy) = (
+            20.0 - 20.0 * std::f32::consts::FRAC_1_SQRT_2,
+            10.0 - 10.0 * std::f32::consts::FRAC_1_SQRT_2,
+        );
+        assert!((at(cx, cy) - 0.5).abs() < 1e-3, "{}", at(cx, cy));
+        // The ellipse keeps (3, 8) ((17/20)² + (2/10)² < 1, 2.4 px inside),
+        // which a 20 px circle cuts (0.8 px outside, past the half-pixel ramp).
+        assert!(at(3.0, 8.0) > 0.99);
+        assert!(
+            rounded_coverage(
+                Point::new(3.0, 8.0),
+                size,
+                [20.0, 0.0, 0.0, 0.0],
+                Affine::IDENTITY
+            ) < 0.01
+        );
+        let bounds = Rectangle::with_size(size);
+        assert!(point_in_corners(Point::new(3.0, 8.0), bounds, radii));
+        assert!(!point_in_corners(Point::new(1.0, 1.0), bounds, radii));
+    }
+
+    /// CSS "Overlapping Curves" for ellipses: horizontal radii share the
+    /// top and bottom, vertical ones the sides; one factor for all. A
+    /// corner with one zero radius is square.
+    #[test]
+    fn elliptical_radii_are_scaled_together() {
+        let size = Size::new(40.0, 100.0);
+        let radii = [[30.0, 10.0], [30.0, 20.0], [0.0, 5.0], [4.0, 8.0]];
+        // Top: 30 + 30 > 40, so f = 40/60; the sides fit.
+        let f = 40.0_f64 / 60.0;
+        let scaled = |r: f32| (f64::from(r) * f) as f32;
+        assert_eq!(
+            clamp_corners(size, radii),
+            [
+                [scaled(30.0), scaled(10.0)],
+                [scaled(30.0), scaled(20.0)],
+                [0.0, 0.0],
+                [scaled(4.0), scaled(8.0)],
+            ]
+        );
+        assert!(!rounds([[0.0, 5.0], [3.0, 0.0], [0.0; 2], [f32::NAN, 2.0]]));
+        assert!(rounds(radii));
     }
 }

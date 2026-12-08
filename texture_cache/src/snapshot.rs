@@ -64,9 +64,19 @@ pub(crate) struct Sampling {
 
 static NEXT_FILTERED_VERSION: AtomicU64 = AtomicU64::new(1 << 63);
 
+/// The identity `node::id::hash_snapshot_sampling` hashes: the version and
+/// the level-zero textures, never the `Pixels` address (a freed address is
+/// reused by the next allocation of its size).
 impl PartialEq for Sampling {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.pixels, &other.pixels)
+        self.pixels.content_version == other.pixels.content_version
+            && self.pixels.level0.len() == other.pixels.level0.len()
+            && self
+                .pixels
+                .level0
+                .iter()
+                .zip(&other.pixels.level0)
+                .all(|(a, b)| a.id() == b.id())
             && self.source_clip == other.source_clip
             && self.filtered == other.filtered
     }
@@ -119,6 +129,210 @@ impl Sampling {
             filtered: true,
         })
     }
+
+    /// Exact level-zero texel bounds `[cx0, cy0, cx1, cy1]` of
+    /// `self.source_clip` clamped to `self.pixels.level_size(0)`.
+    ///
+    /// Returns `None` when no source clip is active or when the clip covers the
+    /// entire level-zero grid; returns `Some([0, 0, 0, 0])` for an empty clip.
+    pub(crate) fn source_clip_texels(&self) -> Option<[u32; 4]> {
+        let clip = self.source_clip?;
+        let full = self.pixels.level_size(0);
+        let scale = f64::from(self.pixels.grid.scale());
+        if !(scale.is_finite() && scale > 0.0 && clip.iter().all(|v| v.is_finite())) {
+            return None;
+        }
+        if clip[2] <= clip[0] || clip[3] <= clip[1] {
+            return Some([0, 0, 0, 0]);
+        }
+        let eps = 1e-4_f64;
+        let axis = |lo: f32, hi: f32, max: u32| -> (u32, u32) {
+            let a = f64::from(lo) * scale;
+            let b = f64::from(hi) * scale;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let x0 = (a + eps).floor().clamp(0.0, f64::from(max)) as u32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let x1 = (b - eps).ceil().clamp(0.0, f64::from(max)) as u32;
+            if x1 > x0 {
+                (x0, x1)
+            } else {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let f0 = a.floor().clamp(0.0, f64::from(max.saturating_sub(1))) as u32;
+                (f0, (f0 + 1).min(max))
+            }
+        };
+        let (cx0, cx1) = axis(clip[0], clip[2], full.width);
+        let (cy0, cy1) = axis(clip[1], clip[3], full.height);
+        if cx0 == 0 && cy0 == 0 && cx1 == full.width && cy1 == full.height {
+            return None;
+        }
+        Some([cx0, cy0, cx1, cy1])
+    }
+
+    /// Resolves a bounded mip window for a minified snapshot read, respecting
+    /// `self.source_clip` so exterior pixels never participate in mip reduction
+    /// or border reconstruction. Returns `(window, bounds)` where `bounds` is
+    /// the source-layout rectangle covered by `window.level_size`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_mip_window<R: SnapshotRenderer>(
+        &self,
+        renderer: &mut R,
+        read: &crate::read::ReadMap,
+        domain: (i64, i64),
+        grid: (f32, f32),
+        device_rect: Rectangle,
+        centre: (f32, f32),
+        layer: Rectangle,
+    ) -> Option<(Window, Rectangle)> {
+        self.resolve_owned_mip_window(
+            renderer,
+            read,
+            domain,
+            grid,
+            device_rect,
+            centre,
+            layer,
+            None,
+        )
+    }
+
+    /// [`resolve_mip_window`](Self::resolve_mip_window) for a draw that shows
+    /// only `owned` of the grid (level-zero texels `[x0, y0, x1, y1]`, in
+    /// the grid `grid` measures; a part of a partitioned picture): the
+    /// window is also cut to that part and [`MIP_WINDOW_HALO`] texels
+    /// around it. Under a skew or a rotation the bounding box of what the
+    /// part's device rectangle reads can be far larger than the part; cut
+    /// to it, the window stays within a part's size and fits wherever the
+    /// part does (a window past the backend's texture size fails, and the
+    /// part would then be read without its mip). A mip texel's value does
+    /// not depend on the window it is read through, so every part reads
+    /// what one texture of the whole picture reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_owned_mip_window<R: SnapshotRenderer>(
+        &self,
+        renderer: &mut R,
+        read: &crate::read::ReadMap,
+        domain: (i64, i64),
+        grid: (f32, f32),
+        device_rect: Rectangle,
+        centre: (f32, f32),
+        layer: Rectangle,
+        owned: Option<[f64; 4]>,
+    ) -> Option<(Window, Rectangle)> {
+        let full = self.pixels.level_size(0);
+        let clip = self.source_clip_texels();
+        let base_size = match clip {
+            Some([cx0, cy0, cx1, cy1]) => {
+                if cx1 <= cx0 || cy1 <= cy0 {
+                    return None;
+                }
+                Size::new(cx1 - cx0, cy1 - cy0)
+            }
+            None => full,
+        };
+        let level = mip_level_for_read(read, centre, base_size);
+        if level == 0 {
+            return None;
+        }
+        let level_size = clipped_level_size(base_size, level);
+        let mip_rect = if let Some([cx0, cy0, _, _]) = clip {
+            mip_window_for_clipped_read(
+                read,
+                device_rect,
+                (i64::from(cx0), i64::from(cy0)),
+                level,
+                level_size,
+                MIP_WINDOW_HALO,
+            )?
+        } else {
+            mip_window_for_read(read, device_rect, domain, grid, level_size, MIP_WINDOW_HALO)?
+        };
+        let mip_rect = match owned {
+            Some(owned) => {
+                let origin = clip.map_or((0, 0), |[cx0, cy0, _, _]| (cx0, cy0));
+                cut_to_owned(mip_rect, owned, origin, level, level_size)
+            }
+            None => mip_rect,
+        };
+        let mip = self
+            .pixels
+            .read_mip_window_clipped(renderer, level, mip_rect, clip)?;
+        let bounds = match clip {
+            None => layer,
+            Some([cx0, cy0, _, _]) => {
+                let step = f64::from(1_u32.checked_shl(level)?);
+                let unit_x = f64::from(layer.width) / f64::from(full.width.max(1));
+                let unit_y = f64::from(layer.height) / f64::from(full.height.max(1));
+                #[allow(clippy::cast_possible_truncation)]
+                Rectangle::new(
+                    iced_core::Point::new(
+                        (f64::from(layer.x) + f64::from(cx0) * unit_x) as f32,
+                        (f64::from(layer.y) + f64::from(cy0) * unit_y) as f32,
+                    ),
+                    Size::new(
+                        (f64::from(mip.level_size.width) * step * unit_x) as f32,
+                        (f64::from(mip.level_size.height) * step * unit_y) as f32,
+                    ),
+                )
+            }
+        };
+        Some((mip, bounds))
+    }
+}
+
+/// The part a composite's `owned` (its edges, the whole layer, texels per
+/// unit) shows, in level-zero texels of the whole layer's grid: what
+/// [`Sampling::resolve_owned_mip_window`] cuts a part's window to.
+pub(crate) fn part_texels((owned, whole, scale): ([f32; 4], Rectangle, f32)) -> [f64; 4] {
+    let at = |edge: f32, origin: f32| (f64::from(edge) - f64::from(origin)) * f64::from(scale);
+    [
+        at(owned[0], whole.x),
+        at(owned[1], whole.y),
+        at(owned[2], whole.x),
+        at(owned[3], whole.y),
+    ]
+}
+
+/// `mip_rect` (texels of mip `level`, whose texel `(0, 0)` covers level-zero
+/// texel `origin`) cut to `owned` (level-zero texels) and
+/// [`MIP_WINDOW_HALO`] texels around it, within `level_size`. Unchanged when
+/// the cut leaves nothing (the part shows nothing of the window then) or
+/// `owned` is not finite.
+fn cut_to_owned(
+    mip_rect: [u32; 4],
+    owned: [f64; 4],
+    origin: (u32, u32),
+    level: u32,
+    level_size: Size<u32>,
+) -> [u32; 4] {
+    if !owned.iter().all(|v| v.is_finite()) {
+        return mip_rect;
+    }
+    let step = f64::from(1_u32.checked_shl(level).unwrap_or(u32::MAX));
+    let halo = f64::from(MIP_WINDOW_HALO);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let at = |v: f64, origin: u32, round: fn(f64) -> f64, by: f64, size: u32| {
+        (round((v - f64::from(origin)) / step) + by).clamp(0.0, f64::from(size)) as u32
+    };
+    let cut = [
+        mip_rect[0].max(at(owned[0], origin.0, f64::floor, -halo, level_size.width)),
+        mip_rect[1].max(at(owned[1], origin.1, f64::floor, -halo, level_size.height)),
+        mip_rect[2].min(at(owned[2], origin.0, f64::ceil, halo, level_size.width)),
+        mip_rect[3].min(at(owned[3], origin.1, f64::ceil, halo, level_size.height)),
+    ];
+    if cut[0] < cut[2] && cut[1] < cut[3] {
+        cut
+    } else {
+        mip_rect
+    }
+}
+
+fn clipped_level_size(base: Size<u32>, level: u32) -> Size<u32> {
+    let divisor = 1_u32.checked_shl(level).unwrap_or(u32::MAX);
+    Size::new(
+        base.width.div_ceil(divisor).max(1),
+        base.height.div_ceil(divisor).max(1),
+    )
 }
 
 /// Logical grid of one immutable snapshot content version.
@@ -201,10 +415,12 @@ pub(crate) struct Window {
     pub(crate) level_size: Size<u32>,
 }
 
-/// Cached bounded mip-level window retained for a sparse/tiled snapshot.
+/// Cached bounded mip-level window retained for a sparse/tiled or source-clipped
+/// snapshot.
 #[derive(Debug, Clone)]
 struct CachedMipWindow {
     level: u32,
+    source_clip: Option<[u32; 4]>,
     rect: [u32; 4],
     cache: TextureCache,
     size: Size<u32>,
@@ -376,23 +592,54 @@ impl Pixels {
     /// Reads a bounded mip-`level` window `[mx0, my0, mx1, my1]` (half-open in
     /// mip-`level` texel coordinates) without ever stitching or allocating the
     /// full level-zero image for sparse/tiled snapshots.
-    ///
-    /// For single-texture whole snapshots whose mip level fits the backend and
-    /// snapshot budget, reduces directly from the single already-allocated
-    /// level-zero texture and caches the level in `self.mips`.
-    ///
-    /// For sparse or multipart snapshots, maps `[mx0, my0, mx1, my1]` to exact
-    /// `2^level`-aligned level-zero chunks, stitches only intersecting
-    /// `level0_windows` clipped to their `owned` bounds, and halves each chunk
-    /// `level` times into the bounded target window.
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn read_mip_window<R: SnapshotRenderer>(
         &self,
         renderer: &mut R,
         level: u32,
         mip_rect: [u32; 4],
     ) -> Option<Window> {
-        let level_size = self.level_size(level);
+        self.read_mip_window_clipped(renderer, level, mip_rect, None)
+    }
+
+    /// Reads a bounded mip-`level` window `[mx0, my0, mx1, my1]` restricted to
+    /// `source_clip` (level-zero `[cx0, cy0, cx1, cy1]` half-open texels) when
+    /// supplied.
+    ///
+    /// When `source_clip` is `None`, single-texture whole snapshots reuse the
+    /// unclipped `self.mips` cache. When `source_clip` is `Some`, reduction
+    /// reads strictly from texels inside `[cx0..cx1, cy0..cy1]` and caches into
+    /// `self.mip_windows` keyed by `(level, source_clip, rect)`, never touching
+    /// `self.mips`.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn read_mip_window_clipped<R: SnapshotRenderer>(
+        &self,
+        renderer: &mut R,
+        level: u32,
+        mip_rect: [u32; 4],
+        source_clip: Option<[u32; 4]>,
+    ) -> Option<Window> {
+        let full = self.level_size(0);
+        let clip = source_clip.and_then(|[x0, y0, x1, y1]| {
+            let x0 = x0.min(full.width);
+            let y0 = y0.min(full.height);
+            let x1 = x1.min(full.width);
+            let y1 = y1.min(full.height);
+            if x0 == 0 && y0 == 0 && x1 == full.width && y1 == full.height {
+                None
+            } else {
+                Some([x0, y0, x1, y1])
+            }
+        });
+        let base_size = match clip {
+            Some([x0, y0, x1, y1]) => {
+                if x1 <= x0 || y1 <= y0 {
+                    return None;
+                }
+                Size::new(x1 - x0, y1 - y0)
+            }
+            None => full,
+        };
+        let level_size = clipped_level_size(base_size, level);
         let mx0 = mip_rect[0].min(level_size.width);
         let my0 = mip_rect[1].min(level_size.height);
         let mx1 = mip_rect[2].min(level_size.width);
@@ -402,15 +649,26 @@ impl Pixels {
         }
         let out_size = Size::new(mx1 - mx0, my1 - my0);
         if level == 0 {
+            if let Some([cx0, cy0, _, _]) = clip {
+                let win = self.read_window(renderer, 0, (cx0 + mx0, cy0 + my0), out_size)?;
+                return Some(Window {
+                    cache: win.cache,
+                    origin: (mx0, my0),
+                    size: win.size,
+                    level_size: base_size,
+                });
+            }
             return self.read_window(renderer, 0, (mx0, my0), out_size);
         }
 
         let scale = self.grid.scale();
         let budget = crate::node::snapshot_budget_bytes();
 
-        // Fast path: single whole level-0 texture can reduce directly without
-        // stitching when the whole target mip level fits the backend and budget.
-        if self.is_whole_level0()
+        // Fast path: unclipped single whole level-0 texture can reduce directly
+        // without stitching when the whole target mip level fits the backend
+        // and budget. Never used when an explicit `source_clip` is active.
+        if clip.is_none()
+            && self.is_whole_level0()
             && renderer.fits(level_size)
             && crate::node::rgba_bytes(level_size) <= budget
         {
@@ -452,7 +710,8 @@ impl Pixels {
             });
         }
 
-        // Sparse / tiled path: check cached mip windows for a containing entry.
+        // Sparse / tiled / source-clipped path: check cached mip windows for a
+        // matching containing entry.
         {
             let cached = self
                 .mip_windows
@@ -460,6 +719,7 @@ impl Pixels {
                 .unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = cached.iter().find(|entry| {
                 entry.level == level
+                    && entry.source_clip == clip
                     && entry.rect[0] <= mx0
                     && entry.rect[1] <= my0
                     && entry.rect[2] >= mx1
@@ -484,6 +744,7 @@ impl Pixels {
                 renderer,
                 level,
                 [mx0, my0, mx1, my1],
+                clip,
                 &target,
                 (0, 0),
                 out_size,
@@ -503,6 +764,7 @@ impl Pixels {
                 .unwrap_or_else(PoisonError::into_inner);
             cached.push(CachedMipWindow {
                 level,
+                source_clip: clip,
                 rect: [mx0, my0, mx1, my1],
                 cache: target.clone(),
                 size: out_size,
@@ -526,29 +788,42 @@ impl Pixels {
         })
     }
 
-    /// Reduces `mip_rect = [mx0, my0, mx1, my1]` at `level` into `target` at
-    /// `dst_origin` (inside a texture of `target_size`), using bounded
+    /// Reduces `mip_rect = [mx0, my0, mx1, my1]` at `level` (within
+    /// `source_clip` when supplied, else the full level-0 image) into `target`
+    /// at `dst_origin` (inside a texture of `target_size`), using bounded
     /// single-stage chunks whenever a `1×1` level-zero footprint fits within
     /// [`MIP_SCRATCH_MAX_SIDE`] and [`MIP_SCRATCH_MAX_BYTES`] (`<= 4 MiB`), and
     /// hierarchical multi-stage reduction otherwise so scratch allocations
     /// never exceed `4 MiB` even at extreme minification ratios (`level > 10`).
     ///
-    /// Preserves exact full-image odd-edge transparent padding bit-for-bit at
-    /// every stage because every chunk starts on a `2^k`-aligned coordinate and
-    /// clamps its upper bound to the full grid size of that level.
+    /// Preserves exact odd-edge transparent padding bit-for-bit at every stage
+    /// because every chunk starts on a `2^k`-aligned coordinate relative to the
+    /// clipped origin and clamps its upper bound to the clipped grid size.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn reduce_mip_window_into<R: SnapshotRenderer>(
         &self,
         renderer: &mut R,
         level: u32,
         mip_rect: [u32; 4],
+        source_clip: Option<[u32; 4]>,
         target: &TextureCache,
         dst_origin: (u32, u32),
         target_size: Size<u32>,
         budget: u64,
         wrote_target: &mut bool,
     ) -> Result<bool, ()> {
-        let level_size = self.level_size(level);
+        let full = self.level_size(0);
+        let (base_origin, base_size) = match source_clip {
+            Some([x0, y0, x1, y1]) => (
+                (x0, y0),
+                Size::new(x1.saturating_sub(x0), y1.saturating_sub(y0)),
+            ),
+            None => ((0, 0), full),
+        };
+        if base_size.width == 0 || base_size.height == 0 {
+            return Ok(false);
+        }
+        let level_size = clipped_level_size(base_size, level);
         let mx0 = mip_rect[0].min(level_size.width);
         let my0 = mip_rect[1].min(level_size.height);
         let mx1 = mip_rect[2].min(level_size.width);
@@ -557,11 +832,18 @@ impl Pixels {
             return Ok(false);
         }
         let step = 1_u64.checked_shl(level).ok_or(())?;
-        let full = self.level_size(0);
-        let total_sx0 = (u64::from(mx0).saturating_mul(step)).min(u64::from(full.width)) as u32;
-        let total_sy0 = (u64::from(my0).saturating_mul(step)).min(u64::from(full.height)) as u32;
-        let total_sx1 = (u64::from(mx1).saturating_mul(step)).min(u64::from(full.width)) as u32;
-        let total_sy1 = (u64::from(my1).saturating_mul(step)).min(u64::from(full.height)) as u32;
+        let total_sx0 = base_origin.0.saturating_add(
+            (u64::from(mx0).saturating_mul(step)).min(u64::from(base_size.width)) as u32,
+        );
+        let total_sy0 = base_origin.1.saturating_add(
+            (u64::from(my0).saturating_mul(step)).min(u64::from(base_size.height)) as u32,
+        );
+        let total_sx1 = base_origin.0.saturating_add(
+            (u64::from(mx1).saturating_mul(step)).min(u64::from(base_size.width)) as u32,
+        );
+        let total_sy1 = base_origin.1.saturating_add(
+            (u64::from(my1).saturating_mul(step)).min(u64::from(base_size.height)) as u32,
+        );
         if total_sx1 <= total_sx0 || total_sy1 <= total_sy0 {
             return Ok(false);
         }
@@ -580,8 +862,8 @@ impl Pixels {
         let scratch_limit = MIP_SCRATCH_MAX_BYTES.min(budget);
 
         let direct_fits = |cw: u32, ch: u32| -> bool {
-            let sw = (u64::from(cw).saturating_mul(step)).min(u64::from(full.width));
-            let sh = (u64::from(ch).saturating_mul(step)).min(u64::from(full.height));
+            let sw = (u64::from(cw).saturating_mul(step)).min(u64::from(base_size.width));
+            let sh = (u64::from(ch).saturating_mul(step)).min(u64::from(base_size.height));
             let (Ok(sw), Ok(sh)) = (u32::try_from(sw), u32::try_from(sh)) else {
                 return false;
             };
@@ -615,7 +897,7 @@ impl Pixels {
 
             let reduce_levels = level.saturating_sub(stage_levels).clamp(1, stage_levels);
             let child_level = level - reduce_levels;
-            let child_size = self.level_size(child_level);
+            let child_size = clipped_level_size(base_size, child_level);
             let rem_step = 1_u64.checked_shl(reduce_levels).ok_or(())?;
 
             let mut chunk_w = (u64::from(MIP_SCRATCH_MAX_SIDE) / rem_step)
@@ -670,6 +952,7 @@ impl Pixels {
                             renderer,
                             child_level,
                             [kx0, ky0, kx1, ky1],
+                            source_clip,
                             &inter,
                             (0, 0),
                             inter_size,
@@ -728,13 +1011,21 @@ impl Pixels {
         let mut cy = my0;
         while cy < my1 {
             let cmy1 = cy.saturating_add(chunk_h).min(my1);
-            let sy0 = (u64::from(cy).saturating_mul(step)).min(u64::from(full.height)) as u32;
-            let sy1 = (u64::from(cmy1).saturating_mul(step)).min(u64::from(full.height)) as u32;
+            let sy0 = base_origin.1.saturating_add(
+                (u64::from(cy).saturating_mul(step)).min(u64::from(base_size.height)) as u32,
+            );
+            let sy1 = base_origin.1.saturating_add(
+                (u64::from(cmy1).saturating_mul(step)).min(u64::from(base_size.height)) as u32,
+            );
             let mut cx = mx0;
             while cx < mx1 {
                 let cmx1 = cx.saturating_add(chunk_w).min(mx1);
-                let sx0 = (u64::from(cx).saturating_mul(step)).min(u64::from(full.width)) as u32;
-                let sx1 = (u64::from(cmx1).saturating_mul(step)).min(u64::from(full.width)) as u32;
+                let sx0 = base_origin.0.saturating_add(
+                    (u64::from(cx).saturating_mul(step)).min(u64::from(base_size.width)) as u32,
+                );
+                let sx1 = base_origin.0.saturating_add(
+                    (u64::from(cmx1).saturating_mul(step)).min(u64::from(base_size.width)) as u32,
+                );
                 if sx1 > sx0 && sy1 > sy0 {
                     let has_overlap = self.level0_windows.iter().any(|part| {
                         part.owned[0] < sx1
@@ -955,6 +1246,66 @@ pub(crate) fn mip_window_for_read(
     (mx1 > mx0 && my1 > my0).then_some([mx0, my0, mx1, my1])
 }
 
+/// Maps `device_rect` through `read` (in full level-zero coordinates) into a
+/// clamped half-open mip-`level` rectangle relative to `clip_origin` expanded
+/// by `halo` mip texels on each side.
+fn mip_window_for_clipped_read(
+    read: &crate::read::ReadMap,
+    device_rect: Rectangle,
+    clip_origin: (i64, i64),
+    level: u32,
+    level_size: Size<u32>,
+    halo: u32,
+) -> Option<[u32; 4]> {
+    let step = f64::from(1_u32.checked_shl(level)?);
+    if !(device_rect.width.is_finite()
+        && device_rect.height.is_finite()
+        && device_rect.width > 0.0
+        && device_rect.height > 0.0)
+    {
+        return None;
+    }
+    let px0 = device_rect.x.floor() as i64;
+    let py0 = device_rect.y.floor() as i64;
+    let px1 = (device_rect.x + device_rect.width).ceil() as i64;
+    let py1 = (device_rect.y + device_rect.height).ceil() as i64;
+    let corners = [
+        (px0, py0),
+        (px1.max(px0), py0),
+        (px0, py1.max(py0)),
+        (px1.max(px0), py1.max(py0)),
+    ];
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for corner in corners {
+        let (x, y) = read.eval(corner)?;
+        let (x, y) = (f64::from(x), f64::from(y));
+        if !(x.is_finite() && y.is_finite()) {
+            return None;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let inv_step = 1.0 / step;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mx0 = (((min_x - clip_origin.0 as f64) * inv_step).floor() - f64::from(halo))
+        .clamp(0.0, f64::from(level_size.width)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let my0 = (((min_y - clip_origin.1 as f64) * inv_step).floor() - f64::from(halo))
+        .clamp(0.0, f64::from(level_size.height)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let mx1 = (((max_x - clip_origin.0 as f64) * inv_step).ceil() + f64::from(halo))
+        .clamp(0.0, f64::from(level_size.width)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let my1 = (((max_y - clip_origin.1 as f64) * inv_step).ceil() + f64::from(halo))
+        .clamp(0.0, f64::from(level_size.height)) as u32;
+    (mx1 > mx0 && my1 > my0).then_some([mx0, my0, mx1, my1])
+}
+
 /// Computes the mip level for a [`crate::read::ReadMap`] based on its local
 /// Jacobian scale at device point `at`. Returns `0` when not minified
 /// (`footprint <= 1.5` source texels per device pixel).
@@ -997,6 +1348,26 @@ mod tests {
     use crate::read::{Map64, ReadMap};
     use iced_animate::transform::Affine;
     use iced_core::{Point, Rectangle, Vector};
+
+    /// Equality agrees with the hash (`node::id::hash_snapshot_sampling`):
+    /// one version over the same textures is equal whichever `Pixels`
+    /// allocation carries it; another version or texture is not.
+    #[test]
+    fn sampling_equality_is_the_hashed_identity() {
+        let cache = TextureCache::new();
+        let sampling = |version: u64, cache: &TextureCache| Sampling {
+            pixels: Arc::new(Pixels::filtered(
+                version,
+                Size::new(4, 4),
+                vec![(cache.clone(), (0, 0), Size::new(4, 4))],
+            )),
+            source_clip: None,
+            filtered: true,
+        };
+        assert_eq!(sampling(7, &cache), sampling(7, &cache));
+        assert_ne!(sampling(7, &cache), sampling(8, &cache));
+        assert_ne!(sampling(7, &cache), sampling(7, &TextureCache::new()));
+    }
 
     #[test]
     fn mip_level_for_read_tracks_minification() {
@@ -1375,5 +1746,54 @@ mod tests {
                 "hierarchical level {level} mip mismatch for {full_w}x{full_h}"
             );
         }
+    }
+
+    /// A part's mip window is cut to its own part (and the halo) wherever
+    /// the device rectangle's bounding read is larger, in the grid of a
+    /// source clip too, and is left alone when the cut would be empty or the
+    /// part is not finite.
+    #[test]
+    fn a_part_window_is_cut_to_its_part() {
+        let level_size = Size::new(17, 17);
+        let rect = [0, 0, 17, 17];
+        // Level 2: layer texels x 8..16, y 30..38 are mip x 2..4, y 7.5..9.5,
+        // widened by the halo of 3.
+        assert_eq!(
+            cut_to_owned(rect, [8.0, 30.0, 16.0, 38.0], (0, 0), 2, level_size),
+            [0, 4, 7, 13]
+        );
+        // The part's cut never widens the window.
+        assert_eq!(
+            cut_to_owned([3, 5, 6, 9], [8.0, 30.0, 16.0, 38.0], (0, 0), 2, level_size),
+            [3, 5, 6, 9]
+        );
+        // A source clip at level-zero (4, 8): the part moves with it.
+        assert_eq!(
+            cut_to_owned(rect, [12.0, 38.0, 20.0, 46.0], (4, 8), 2, level_size),
+            [0, 4, 7, 13]
+        );
+        assert_eq!(
+            cut_to_owned(rect, [100.0, 100.0, 120.0, 120.0], (0, 0), 2, level_size),
+            rect
+        );
+        assert_eq!(
+            cut_to_owned(
+                rect,
+                [f64::NEG_INFINITY, 0.0, 8.0, 8.0],
+                (0, 0),
+                2,
+                level_size
+            ),
+            rect
+        );
+        // An open edge (far past the layer) is a finite texel the cut clamps.
+        assert_eq!(
+            part_texels((
+                [-4354.0, 6.0, 6.0, 14.0],
+                Rectangle::new(Point::new(-2.0, -2.0), Size::new(68.0, 68.0)),
+                1.0
+            )),
+            [-4352.0, 8.0, 8.0, 16.0]
+        );
     }
 }

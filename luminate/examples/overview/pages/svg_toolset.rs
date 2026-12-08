@@ -16,9 +16,11 @@ use std::time::Duration;
 
 use iced_luminate::animate::path::{DrawRange, Fit, MotionPath, PathData, Perspective};
 use iced_luminate::animate::widget::path;
-use iced_luminate::animate::{Anim, Curve, Easing, Motion, MotionKey, Repeat, SpringParams};
-use iced_luminate::descriptor::{Button, ButtonHierarchy};
+use iced_luminate::animate::{
+    Anim, Curve, Motion, MotionKey, Repeat, SpringParams, TimingFunction,
+};
 use iced_luminate::iced::{Background, Border, Color, Font, Length, Point, Rectangle, Size};
+use iced_luminate::kit::ButtonHierarchy;
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::widget::{column, container, stack, text};
 use iced_luminate::{Element, Luminate, Renderer, Theme};
@@ -63,11 +65,14 @@ const FOLLOW_SECONDS: u32 = 12;
 /// The Motion path section's clock: `0 → 1` over one pass of the timeline,
 /// for ever. Every layer of the section is a function of it (see
 /// [`timeline`]), so they stay in step and the loop joins without a seam.
-const CLOCK: Curve = Curve::ease(Easing::Linear, Duration::from_secs(FOLLOW_SECONDS as u64))
-    .repeat(Repeat::forever());
+const CLOCK: Curve = Curve::ease(
+    TimingFunction::Linear,
+    Duration::from_secs(FOLLOW_SECONDS as u64),
+)
+.repeat(Repeat::forever());
 
 /// The stage leaning one way and then the other, for ever.
-const SWAY: Curve = Curve::ease(Easing::EaseInOut, Duration::from_millis(5200))
+const SWAY: Curve = Curve::ease(TimingFunction::EASE_IN_OUT, Duration::from_millis(5200))
     .repeat(Repeat::forever().alternate());
 
 /// The two leans the stage sways between: top away and a little to the
@@ -76,14 +81,15 @@ const LEAN_LEFT: Perspective = Perspective::new(0.55, -0.22, 900.0);
 const LEAN_RIGHT: Perspective = Perspective::new(0.40, 0.22, 900.0);
 
 /// The circuit drawing itself on and off again, for ever.
-const DRAW_LOOP: Curve = Curve::ease(Easing::EaseInOut, Duration::from_millis(1600)).repeat(
-    Repeat::forever()
-        .alternate()
-        .gap(Duration::from_millis(400)),
-);
+const DRAW_LOOP: Curve = Curve::ease(TimingFunction::EASE_IN_OUT, Duration::from_millis(1600))
+    .repeat(
+        Repeat::forever()
+            .alternate()
+            .gap(Duration::from_millis(400)),
+    );
 
 /// One outer arc drawing itself on.
-const ARC_IN: Curve = Curve::ease(Easing::EaseOut, Duration::from_millis(700));
+const ARC_IN: Curve = Curve::ease(TimingFunction::EASE_OUT, Duration::from_millis(700));
 
 fn parsed(d: &str) -> Arc<PathData> {
     Arc::new(PathData::parse(d).expect("a literal path parses"))
@@ -466,15 +472,15 @@ impl Page for SvgToolsetPage {
         let m = self.luminate.motion();
 
         let list = column(Section::ALL.map(|section| {
-            self.luminate.button(
-                Button::new(section.label())
-                    .hierarchy(if section == self.section {
-                        ButtonHierarchy::Secondary
-                    } else {
-                        ButtonHierarchy::Tertiary
-                    })
-                    .on_press(Message::Select(section)),
-            )
+            self.luminate
+                .button(section.label())
+                .hierarchy(if section == self.section {
+                    ButtonHierarchy::Secondary
+                } else {
+                    ButtonHierarchy::Tertiary
+                })
+                .on_press(Message::Select(section))
+                .into()
         }))
         .spacing(4);
 

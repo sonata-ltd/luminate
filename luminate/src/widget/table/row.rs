@@ -177,6 +177,17 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowWidget<'_, Message>
         }
 
         if shell.is_event_captured() {
+            // A release a cell captured still ends the press: the row must
+            // not stay drawn pressed until the next one.
+            if state.pressed
+                && matches!(
+                    event,
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                )
+            {
+                state.pressed = false;
+                shell.request_redraw();
+            }
             return;
         }
 

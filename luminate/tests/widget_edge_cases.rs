@@ -48,12 +48,13 @@ fn assert_non_negative_tree(node: &Node) {
 }
 
 /// Runs a full `layout`, `update`, `draw`, `mouse_interaction`, `operate`, and `overlay` pass
-/// on `element` under `viewport_size`.
+/// on `element` under `viewport_size`, asserting that every layout node (the overlay's too) is
+/// finite and non-negative and, with `check_within_max`, that the root fits the viewport.
 fn exercise_at_size<Message: Clone + 'static>(
     mut element: Element<'_, Message>,
     viewport_size: Size,
     check_within_max: bool,
-) -> Size {
+) {
     let mut renderer = headless_tiny_skia();
     let limits = Limits::new(Size::ZERO, viewport_size);
     let viewport = Rectangle::with_size(viewport_size);
@@ -139,8 +140,6 @@ fn exercise_at_size<Message: Clone + 'static>(
             mouse::Cursor::Available(Point::ORIGIN),
         );
     }
-
-    node.size()
 }
 
 #[test]
@@ -152,13 +151,13 @@ fn kit_widgets_survive_zero_and_tiny_viewports_narrower_than_padding() {
         let list: Element<'_, ()> = VirtualList::new(10, 32.0, |i| text(format!("Row {i}")).into())
             .padding(Padding::new(20.0))
             .into();
-        let _ = exercise_at_size(list, size, false);
+        exercise_at_size(list, size, false);
 
         // ErrorBubble with visible message overlay and padding larger than viewport.
         let bubble: Element<'_, ()> = error_bubble(text("Field"), Some("Validation error message"))
             .padding([12.0, 20.0])
             .into();
-        let _ = exercise_at_size(bubble, size, false);
+        exercise_at_size(bubble, size, false);
 
         // CollapsibleBar: Sidebar and Header with toggles enabled (header_size = 44 > 0/1).
         let side: Element<'_, bool> = sidebar([text("Nav").into()])
@@ -167,7 +166,7 @@ fn kit_widgets_survive_zero_and_tiny_viewports_narrower_than_padding() {
             .padding(16.0)
             .on_toggle(|v| v)
             .into();
-        let _ = exercise_at_size(side, size, true);
+        exercise_at_size(side, size, true);
 
         let head: Element<'_, bool> = header([text("Top").into()])
             .show_toggle(true)
@@ -175,14 +174,14 @@ fn kit_widgets_survive_zero_and_tiny_viewports_narrower_than_padding() {
             .padding(16.0)
             .on_toggle(|v| v)
             .into();
-        let _ = exercise_at_size(head, size, true);
+        exercise_at_size(head, size, true);
 
         // MultiBorder with outer_thickness larger than viewport.
         let bordered: Element<'_, ()> = multi_border(text("Content"))
             .outer_thickness(10.0)
             .style(|_, _| BorderStyle::new().ring(Ring::outer(4.0, Color::BLACK).offset(2.0)))
             .into();
-        let _ = exercise_at_size(bordered, size, false);
+        exercise_at_size(bordered, size, false);
 
         // Table with inset larger than viewport.
         let tbl: Element<'_, ()> = table(
@@ -192,14 +191,14 @@ fn kit_widgets_survive_zero_and_tiny_viewports_narrower_than_padding() {
         .inset(Padding::new(16.0))
         .height(200)
         .into();
-        let _ = exercise_at_size(tbl, size, false);
+        exercise_at_size(tbl, size, false);
 
         // Dropdown (closed) with padding larger than viewport.
         let dd: Element<'_, String> = dropdown(&items, None::<&String>, |s| s)
             .padding(Padding::new(12.0))
             .menu_padding(12.0)
             .into();
-        let _ = exercise_at_size(dd, size, false);
+        exercise_at_size(dd, size, false);
     }
 }
 
@@ -226,12 +225,16 @@ fn open_dropdown_overlay_survives_zero_and_tiny_viewports() {
         Cache::default(),
         &mut renderer,
     );
-    let _ = ui.update(
+    let (_, statuses) = ui.update(
         &iced_test::simulator::click().collect::<Vec<_>>(),
         mouse::Cursor::Available(Point::new(20.0, 15.0)),
         &mut renderer,
         &mut clipboard,
         &mut messages,
+    );
+    assert!(
+        statuses.contains(&iced_luminate::iced::event::Status::Captured),
+        "the click must reach the dropdown and open its menu: {statuses:?}"
     );
 
     // Resize to 1x1 and 0x0 while the menu overlay is open.

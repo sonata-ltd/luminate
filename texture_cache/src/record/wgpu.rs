@@ -36,10 +36,8 @@ pub(crate) struct GpuContext {
     /// The presentation target's format. Caches never take it: they
     /// are [`CACHE_FORMAT`](crate::CACHE_FORMAT).
     pub format: wgpu::TextureFormat,
-    /// The format the window's frame is drawn in (D70): `format` when
-    /// the exact blend takes it (8-bit sRGB), else
-    /// [`CACHE_FORMAT`](crate::CACHE_FORMAT), converted to `format` at
-    /// presentation (`blend::Presenter`).
+    /// The format the window's frame is drawn in: the presentation format
+    /// itself (composites blend in hardware, so any format takes them).
     pub frame_format: wgpu::TextureFormat,
     /// `max_texture_dimension_2d` of `device`; bounds cache sizes.
     pub max_texture_dimension: u32,
@@ -54,9 +52,37 @@ pub(crate) struct GpuContext {
     /// Per-device parked-when-idle GPU readback pump and staging buffer
     /// pool shared by every window on this device.
     pub transfer_pump: Arc<TransferPump>,
+    /// Whether the device runs compute shaders (`DownlevelFlags::
+    /// COMPUTE_SHADERS`; GLES 3.0 does not). Without them the area hash
+    /// and texture comparison report "changed", and nothing is skipped.
+    pub compute: bool,
+    /// Reusable scratch textures, shared by every window on the device.
+    pub scratch: Arc<crate::stored_view::ScratchPool>,
+    /// The halving pipeline for cache textures, built on first use and
+    /// shared by every window on the device.
+    pub reduce: Arc<OnceLock<crate::reduce_gpu::ReducePipeline>>,
+    /// The area-hash pipelines, likewise.
+    pub hash: Arc<OnceLock<crate::hash_gpu::HashPipeline>>,
+    /// The texture-comparison pipeline, likewise.
+    pub change: Arc<OnceLock<crate::change_gpu::ChangePipeline>>,
+    /// The whole-texture copy by draw, likewise.
+    pub blitter: Arc<OnceLock<crate::stored_view::Blitter>>,
 }
 
 impl GpuContext {
+    /// The shared whole-texture copy by draw.
+    pub(crate) fn blitter(&self) -> &crate::stored_view::Blitter {
+        self.blitter
+            .get_or_init(|| crate::stored_view::Blitter::new(&self.device))
+    }
+
+    /// The shared halving pipeline for [`CACHE_FORMAT`](crate::CACHE_FORMAT).
+    pub(crate) fn reduce(&self) -> &crate::reduce_gpu::ReducePipeline {
+        self.reduce.get_or_init(|| {
+            crate::reduce_gpu::ReducePipeline::new(&self.device, crate::CACHE_FORMAT)
+        })
+    }
+
     /// Returns this device's lazily-initialised `context_gpu` pipeline cache.
     pub(crate) fn context_resources(&self) -> &Mutex<crate::context_gpu::ContextResources> {
         self.context_resources
@@ -131,18 +157,12 @@ pub(crate) struct WgpuCacheStore {
     pub(crate) pool: Pool<iced_wgpu::Renderer>,
     /// Immutable named F shared by nested capture renderers in this store.
     pub(crate) named_f: Mutex<crate::glass_graph::gpu::named_cache::Cache>,
-    /// Built on the first reduction.
-    reduce: OnceLock<crate::reduce_gpu::ReducePipeline>,
     /// Built on the first CSS filter.
     filters: OnceLock<crate::effect::gpu::FilterPipelines>,
-    /// Built on the first area hash.
-    hash: OnceLock<crate::hash_gpu::HashPipeline>,
     /// The GPU slot of each hashed area: its kept hash and changed flag.
     slots: Mutex<HashMap<Id, Slot>>,
     /// Readings of slots, as the GPU delivers them.
     pub(crate) readings: Arc<Mutex<Vec<crate::hash_gpu::Reading>>>,
-    /// Built on the first texture comparison (D12).
-    change: OnceLock<crate::change_gpu::ChangePipeline>,
     /// Texture comparisons decided, by tag, as the GPU delivers them.
     changes: Arc<Mutex<Vec<(u64, bool)>>>,
     /// Glass inputs that are windows of a grid: see `note_window`.
@@ -158,9 +178,10 @@ pub(crate) struct WgpuCacheStore {
     /// reservation. Completed versions are owned by the publication
     /// domain for as long as readers need them.
     transfer_versions: ReadbackReservations,
-    /// A headless store's share of the cross-process device budget
-    /// (see `crate::gpu_permit`). Last, so it is released after every
-    /// field above that holds the device has dropped.
+    /// A test renderer's share of the cross-process device budget
+    /// (see `crate::gpu_permit`, test builds only). Last, so it is
+    /// released after every field above that holds the device has dropped.
+    #[cfg(any(test, feature = "internal-testing"))]
     permit: Option<crate::gpu_permit::GpuPermit>,
 }
 
@@ -204,18 +225,16 @@ impl WgpuCacheStore {
             entries: Entries::new(),
             pool: Pool::new(),
             named_f: Mutex::new(crate::glass_graph::gpu::named_cache::Cache::default()),
-            reduce: OnceLock::new(),
             filters: OnceLock::new(),
-            hash: OnceLock::new(),
             slots: Mutex::new(HashMap::new()),
             readings: Arc::new(Mutex::new(Vec::new())),
-            change: OnceLock::new(),
             changes: Arc::new(Mutex::new(Vec::new())),
             windows: Mutex::new(HashMap::new()),
             grids: crate::gradient::mix::Grids::default(),
             versions: AtomicU64::new(0),
             retained: Mutex::new(Vec::new()),
             transfer_versions: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(any(test, feature = "internal-testing"))]
             permit: None,
         }
     }
@@ -245,6 +264,7 @@ impl WgpuCacheStore {
     }
 
     /// Keeps `permit` until the store, and with it the device, is gone.
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn holding(mut self, permit: crate::gpu_permit::GpuPermit) -> Self {
         self.permit = Some(permit);
         self
@@ -258,9 +278,16 @@ impl WgpuCacheStore {
     /// handle died. Called once per `present`/`screenshot`.
     pub(crate) fn begin_frame(&self) {
         self.entries.trim();
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (liveness, _)| liveness.strong_count() > 0);
+        // Every command of the frame was submitted by now.
+        self.gpu.scratch.frame_boundary();
+        let _ = crate::composite::FRAMES.fetch_add(1, Ordering::Relaxed);
         // Snapshot tiles follow the same rule as textures.
         self.grids.frame_boundary();
-        // Canonical glass derivatives (D56) not drawn lately.
+        // Canonical glass derivatives not drawn lately.
         crate::node::canonical_glass_frame_boundary(self.snapshots(), self);
         // An area's hash slot dies with the area; readings nobody takes
         // (only tests do) do not pile up.
@@ -286,6 +313,7 @@ impl WgpuCacheStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(crate::stored_view::WeakStoredView::is_alive);
+        #[cfg(any(test, feature = "internal-testing"))]
         crate::timing::prune_stale();
 
         self.named_f
@@ -353,13 +381,15 @@ impl WgpuCacheStore {
     /// See [`TextureRenderer::hash_area`](super::TextureRenderer::hash_area):
     /// left on the GPU.
     pub(crate) fn hash_area(&self, source: &TextureCache, slot: &TextureCache) -> Option<bool> {
-        let (view, encoded, size) = {
+        if !self.gpu.compute {
+            return Some(true);
+        }
+        let (view, size) = {
             let entries = self.entries.lock();
             let Some(Entry::Recorded(texture)) = entries.get(&source.id()) else {
                 return Some(true);
             };
-            let (read, encoded) = texture.stored.read().into_parts();
-            (read, encoded, texture.size)
+            (texture.stored.render().clone(), texture.size)
         };
         let buffer = Arc::clone(
             &self
@@ -376,6 +406,7 @@ impl WgpuCacheStore {
                 .1,
         );
         let pipeline = self
+            .gpu
             .hash
             .get_or_init(|| crate::hash_gpu::HashPipeline::new(&self.gpu.device));
         pipeline.run(
@@ -383,7 +414,7 @@ impl WgpuCacheStore {
             &self.gpu.queue,
             &view,
             size,
-            !encoded && view.texture().format().is_srgb(),
+            view.texture().format().is_srgb(),
             slot.id(),
             &buffer,
             Arc::clone(&self.readings),
@@ -412,7 +443,11 @@ impl WgpuCacheStore {
         if va.texture().format() != vb.texture().format() {
             return Some(true);
         }
+        if !self.gpu.compute {
+            return Some(true);
+        }
         let pipeline = self
+            .gpu
             .change
             .get_or_init(|| crate::change_gpu::ChangePipeline::new(&self.gpu.device));
         pipeline.run(
@@ -485,13 +520,12 @@ impl WgpuCacheStore {
             };
             (texture.stored.clone(), texture.size, existing)
         };
-        let pipeline = self.reduce.get_or_init(|| {
-            crate::reduce_gpu::ReducePipeline::new(&self.gpu.device, crate::CACHE_FORMAT)
-        });
+        let pipeline = self.gpu.reduce();
         let gate = gate.and_then(|gate| self.slot(gate));
         let view = pipeline.run_stored(
             &self.gpu.device,
             &self.gpu.queue,
+            &self.gpu.scratch,
             &source_view,
             source_size,
             levels,
@@ -573,12 +607,11 @@ impl WgpuCacheStore {
             };
             (texture.stored.clone(), texture.size, existing)
         };
-        let pipeline = self.reduce.get_or_init(|| {
-            crate::reduce_gpu::ReducePipeline::new(&self.gpu.device, crate::CACHE_FORMAT)
-        });
+        let pipeline = self.gpu.reduce();
         let stored = pipeline.run_stored_clipped(
             &self.gpu.device,
             &self.gpu.queue,
+            &self.gpu.scratch,
             &source_view,
             source_size,
             levels,
@@ -664,12 +697,10 @@ impl WgpuCacheStore {
 
         let viewport = Viewport::with_physical_size(size, scale_factor);
         let recording = self.entries.begin_record(cache.id());
-        if crate::timing::cpu_enabled() {
-            eprintln!(
-                "GPU record metadata: cache={:?} size={size:?} scale={scale_factor}",
-                cache.id()
-            );
-        }
+        log::trace!(
+            "GPU record: cache={:?} size={size:?} scale={scale_factor}",
+            cache.id()
+        );
         let renderer = {
             let _span = crate::timing::cpu_span("GPU record pool take or new renderer");
             self.pool.take(|| self.new_renderer())
@@ -1137,7 +1168,7 @@ impl WgpuCacheStore {
     pub(crate) fn filter_glass_picture_window(
         &self,
         source: &crate::stored_view::ReadView,
-        source_rect: iced_animate::filter::chain::TexelRect,
+        source_rect: crate::effect::TexelRect,
         job: &crate::effect::FilterJob,
     ) -> Option<crate::stored_view::StoredView> {
         let pipelines = self.filters.get_or_init(|| {
@@ -1163,7 +1194,7 @@ impl WgpuCacheStore {
     /// requested texel.
     pub(crate) fn filter_streamed_glass_picture(
         &self,
-        source: iced_animate::filter::chain::TexelRect,
+        source: crate::effect::TexelRect,
         job: &crate::effect::FilterJob,
         sample: impl Fn(i64, i64) -> [u8; 4],
     ) -> Option<crate::stored_view::StoredView> {
@@ -1179,8 +1210,8 @@ impl WgpuCacheStore {
 
     /// See [`TextureRenderer::note_window`](super::TextureRenderer::note_window).
     pub(crate) fn note_window(&self, cache: &TextureCache, window: Option<[f32; 4]>) {
+        // Dead entries go at the frame boundary (`begin_frame`).
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-        windows.retain(|_, (liveness, _)| liveness.strong_count() > 0);
         match window {
             Some(window) => {
                 let _ = windows.insert(cache.id(), (cache.liveness(), window));
@@ -1289,7 +1320,7 @@ impl WgpuCacheStore {
         self.entries.frame.load(Ordering::Relaxed)
     }
 
-    /// The store's source snapshots (D22).
+    /// The store's source snapshots.
     pub(crate) fn snapshots(&self) -> &crate::SnapshotStore {
         &self.entries.snapshots
     }
@@ -1313,12 +1344,14 @@ mod tests {
     #[test]
     fn begin_frame_prunes_dead_retained_versions_and_caps_changes() {
         let gpu = iced_test::futures::futures::executor::block_on(async {
-            let _probe = crate::compositor::ProbeLock::acquire_async().await;
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
-                flags: crate::compositor::instance_flags(),
-                ..Default::default()
-            });
+            let instance = {
+                let _probe = crate::compositor::ProbeLock::acquire();
+                wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+                    flags: crate::compositor::instance_flags(),
+                    ..Default::default()
+                })
+            };
             let adapter = instance
                 .request_adapter(&wgpu::RequestAdapterOptions::default())
                 .await

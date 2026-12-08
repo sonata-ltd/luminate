@@ -418,7 +418,7 @@ fn a_grown_surface_keeps_every_level_on_the_layers_texel_grid() {
 #[cfg(feature = "tiny-skia")]
 #[test]
 fn bounded_group_filter_keeps_disconnected_shadows_separate_and_respects_demand() {
-    use iced_animate::filter::chain::TexelRect;
+    use crate::effect::TexelRect;
     use iced_animate::filter::{DropShadow, Filter, FilterList};
     use iced_animate::values::Length;
     use iced_core::Color;

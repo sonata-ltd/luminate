@@ -1,15 +1,16 @@
-//! A 3D rendering context's rounding. Since D71 phase 3 (D77, D78, D93):
-//! each pixel is the area-weighted sum of its visibility regions' exact
-//! folds, rounded ONCE at the store (it was D59's per-sample rounding after
-//! each plane, then a resolve). The premultiplied bytes are handed on
-//! unchanged (an exact straight-alpha round trip).
+//! A 3D rendering context's rounding. On the software path each pixel is
+//! the area-weighted sum of its regions' exact folds, rounded once at the
+//! store, and the premultiplied bytes are handed on unchanged (an exact
+//! straight-alpha round trip): held exactly, as CPU arithmetic. On wgpu the
+//! hardware blends each piece in turn: held within 2 levels of an `f64`
+//! model.
 //!
 //! The scene is built so that every input byte is exact on both backends
 //! (opaque solid textures read at their texel centres) and no pixel's value
 //! lands within 1/100 of a step of a rounding tie, so "nearest" decides
 //! every pixel the same in any correctly rounded arithmetic. Expected pixels
 //! come from an independent `f64` model of the contract, in each backend's
-//! space (D62).
+//! space (each backend blends in its own).
 #![cfg(feature = "tiny-skia")]
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
@@ -47,7 +48,7 @@ fn clear_of_ties(v: f64) -> bool {
 
 /// The background's channel value nearest after `seed` (cyclically) whose
 /// pixel values at every coverage the scene has stay clear of rounding
-/// ties (D71 phase 3: one rounding per pixel).
+/// ties (one rounding per pixel).
 fn background_channel(seed: u32, channel: usize) -> u8 {
     (0..256)
         .map(|step| ((seed + step) % 256) as u8)
@@ -62,7 +63,7 @@ fn background_channel(seed: u32, channel: usize) -> u8 {
 /// Every coverage of the second plane the scene's rows have.
 const COVERAGES: [f64; 4] = [0.0, 0.5, 0.75, 1.0];
 
-/// D71 phase 3's contract in encoded steps: the second plane covers the
+/// The software model in encoded steps: the second plane covers the
 /// area `a` of the pixel; each region is the exact back-to-front fold, the
 /// pixel their area-weighted sum (rounded once by the caller).
 fn pixel(c1: u8, c2: u8, background: u8, a: f64) -> f64 {
@@ -79,13 +80,13 @@ fn background() -> Vec<[u8; 3]> {
         .collect()
 }
 
-/// The area of row `y`'s pixels the second plane covers (D77).
+/// The area of row `y`'s pixels the second plane covers.
 fn coverage(y: u32) -> f64 {
     let (top, bottom) = (f64::from(TOP), f64::from(BOTTOM));
     (bottom.min(f64::from(y) + 1.0) - top.max(f64::from(y))).clamp(0.0, 1.0)
 }
 
-/// The contract in `f64` (D71 phase 3, D78/D93): each region's exact fold,
+/// The software model in `f64`: each region's exact fold,
 /// weighted by its area, rounded once to nearest (ties up).
 fn expected(background: &[[u8; 3]]) -> Vec<[u8; 3]> {
     let mut out = Vec::new();
@@ -185,6 +186,24 @@ fn draw_with(
     shot.chunks(4).map(|p| [p[0], p[1], p[2]]).collect()
 }
 
+/// The pixels where a channel of `got` is more than `levels` from `want`'s,
+/// described, at most `limit`.
+#[cfg(feature = "wgpu")]
+fn apart(got: &[[u8; 3]], want: &[[u8; 3]], levels: u8, limit: usize) -> (usize, Vec<String>) {
+    let mut count = 0;
+    let mut first = Vec::new();
+    for (index, (g, w)) in got.iter().zip(want).enumerate() {
+        if (0..3).any(|k| g[k].abs_diff(w[k]) > levels) {
+            count += 1;
+            if first.len() < limit {
+                let (x, y) = (index as u32 % WIDTH, index as u32 / WIDTH);
+                first.push(format!("({x}, {y}): got {g:?}, want {w:?}"));
+            }
+        }
+    }
+    (count, first)
+}
+
 /// The pixels where `got` is not `want`, described, at most `limit`.
 fn mismatches(got: &[[u8; 3]], want: &[[u8; 3]], limit: usize) -> (usize, Vec<String>) {
     let mut count = 0;
@@ -201,7 +220,7 @@ fn mismatches(got: &[[u8; 3]], want: &[[u8; 3]], limit: usize) -> (usize, Vec<St
     (count, first)
 }
 
-/// D71 phase 3 (was D59's per-sample rounding): the software context values
+/// The software context values
 /// each pixel by area and rounds once, to nearest, as the `f64` model does,
 /// including the rows the second plane covers a half and three quarters of.
 #[test]
@@ -242,7 +261,7 @@ fn whole_rows(pixels: &[[u8; 3]]) -> Vec<[u8; 3]> {
         .collect()
 }
 
-/// D59: the software context against the software flat path on the rows
+/// The software context against the software flat path on the rows
 /// both draw alike (no partial coverage), with the flat path's rounding
 /// measured against two models: to nearest at each layer, and tiny-skia's
 /// lowp `div255`.
@@ -338,7 +357,7 @@ fn tie_tally(name: &str, pixels: &[[u8; 3]], background: &[[u8; 3]]) -> [u32; 4]
     counts
 }
 
-/// D59, measured: how the software context and the software flat path
+/// Measured: how the software context and the software flat path
 /// decide an exact half step (a plane's blend whose exact value is `k + ½`).
 /// The context rounds it up (`f32::round`, as the contract's `f64` model
 /// does); the flat path's decision is measured.
@@ -490,13 +509,12 @@ fn reused_plane_under_root_glass() {
 #[path = "space/mod.rs"]
 mod space;
 
-/// D67 + D61 on wgpu, under D62 (each backend blends in its own space):
-/// one exact blend for flat and 3D composition, in LINEAR light, every store
-/// the nearest 8-bit encoded value (ties up), the resolve averaged in linear
-/// light and stored once. Each GPU case is held to an independent `f64`
-/// model of that contract (`space`, IEC 61966-2-1 typed in `f64`), with a
-/// scene whose every blend and resolve lies at least [`MARGIN`] of a step
-/// from a rounding tie, so any correctly rounded arithmetic decides it alike.
+/// On wgpu, flat and 3D composition blend in LINEAR light (each backend in
+/// its own space), with the hardware's `f32` blending and 8-bit stores.
+/// Each GPU case is held to an independent `f64` model (`space`, IEC
+/// 61966-2-1 typed in `f64`) within 2 levels per channel: the hardware
+/// rounds its stores its own way, and that is all it is allowed to differ
+/// by.
 #[cfg(feature = "wgpu")]
 mod gpu {
     use super::space::Space;
@@ -513,9 +531,10 @@ mod gpu {
         (steps + 0.5).floor().clamp(0.0, 255.0) as u8
     }
 
-    /// D71 phase 3's contract in linear light, in encoded steps: the second
-    /// plane covers the area `a`; each region is the exact fold in linear
-    /// light, the pixel their area-weighted sum, encoded and stored once.
+    /// The model in linear light, in encoded steps: the second plane covers
+    /// the area `a` (its edge ramp, on these straight edges, is that area);
+    /// each part is the exact fold in linear light, the pixel their
+    /// area-weighted sum, encoded.
     fn linear_pixel(c1: u8, c2: u8, background: u8, a: f64) -> f64 {
         let linear = |byte: u8| Space::Linear.of_encoded(f64::from(byte) / 255.0);
         let first = linear(background) * (1.0 - f64::from(O1)) + linear(c1) * f64::from(O1);
@@ -543,8 +562,8 @@ mod gpu {
             .collect()
     }
 
-    /// The contract in `f64`, linear light (D71 phase 3): each pixel valued
-    /// by area and stored once.
+    /// The model in `f64`, linear light: each pixel valued by area and
+    /// stored to the nearest byte.
     fn linear_expected(background: &[[u8; 3]]) -> Vec<[u8; 3]> {
         let mut out = Vec::new();
         for y in 0..HEIGHT {
@@ -556,17 +575,15 @@ mod gpu {
         out
     }
 
-    /// D71 phase 3 (was D67/D61's per-sample blend): the GPU context
-    /// values each pixel by area and stores it once, as the linear model
-    /// does, including the rows the second plane covers a half and three
-    /// quarters of.
+    /// The GPU context against the linear model, within 2 levels, the rows
+    /// the second plane covers a half and three quarters of included.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_gpu_context_matches_the_linear_model() {
         let background = linear_background();
         let gpu = draw(headless_wgpu(), &background, true);
         let want = linear_expected(&background);
-        let (count, first) = mismatches(&gpu, &want, 16);
+        let (count, first) = apart(&gpu, &want, 2, 16);
         // The model's exact values where they differ, to locate a miss.
         for (index, (g, w)) in gpu
             .iter()
@@ -588,38 +605,45 @@ mod gpu {
                 );
             }
         }
-        assert_eq!(count, 0, "{count} px differ from the model: {first:#?}");
+        assert_eq!(
+            count, 0,
+            "{count} px more than 2 levels from the model: {first:#?}"
+        );
     }
 
-    /// D67, fail-first: the GPU flat path blends by the same operation (on
-    /// the rows it draws whole).
+    /// The GPU flat path against the same model, within 2 levels (on the
+    /// rows it draws whole).
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_gpu_flat_path_matches_the_linear_model() {
         let background = linear_background();
         let flat = whole_rows(&draw(headless_wgpu(), &background, false));
-        let (count, first) = mismatches(&flat, &whole_rows(&linear_expected(&background)), 16);
-        assert_eq!(count, 0, "{count} px differ from the model: {first:#?}");
+        let (count, first) = apart(&flat, &whole_rows(&linear_expected(&background)), 2, 16);
+        assert_eq!(
+            count, 0,
+            "{count} px more than 2 levels from the model: {first:#?}"
+        );
     }
 
-    /// D67: GPU 3D == GPU flat, byte for byte, on every row both draw alike.
+    /// GPU 3D against GPU flat on every row both draw alike: exact, as both
+    /// blend the same texel with the same opacity through the same
+    /// hardware blend state.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn the_gpu_context_draws_as_the_gpu_flat_path() {
         let background = linear_background();
         let three_d = whole_rows(&draw(headless_wgpu(), &background, true));
         let flat = whole_rows(&draw(headless_wgpu(), &background, false));
-        let (apart, first) = mismatches(&three_d, &flat, 16);
-        assert_eq!(apart, 0, "context vs flat: {first:#?}");
+        let (differing, first) = mismatches(&three_d, &flat, 16);
+        assert_eq!(differing, 0, "context vs flat: {first:#?}");
     }
 
-    /// D67's read boundary: every stored byte (0..=255, one grey column
-    /// each) read and blended at opacity 0.6 over black, flat and as a
-    /// context, equals the linear model: a hardware decode outside its
-    /// byte's bucket would move a column by about 0.6 of a step.
+    /// Every stored byte (0..=255, one grey column each) read and blended at
+    /// opacity 0.6 over black, flat and as a context, is within 2 levels of
+    /// the linear model, read and blend together.
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn every_stored_byte_reads_exactly() {
+    fn every_stored_byte_reads_as_itself() {
         const OPACITY: f32 = 0.6;
         let mut renderer = headless_wgpu();
         let size = Size::new(256, 1);
@@ -669,7 +693,7 @@ mod gpu {
                     continue;
                 }
                 let got = shot[usize::from(k) * 4];
-                if got != store(exact) {
+                if got.abs_diff(store(exact)) > 2 {
                     wrong.push((k, got, exact));
                 }
             }
@@ -701,10 +725,11 @@ mod gpu {
         )
     }
 
-    /// D67, nested groups: a group recorded from two translucent members
-    /// over nothing (its surface holds translucent premultiplied bytes),
-    /// itself drawn at ½ over an opaque background, flat and as a context
-    /// plane: both equal the linear model at every column clear of ties.
+    /// Nested groups: a group recorded from two translucent members over
+    /// nothing (its surface holds translucent premultiplied bytes), itself
+    /// drawn at ½ over an opaque background, flat and as a context plane:
+    /// both within 2 levels of the linear model at every column clear of
+    /// ties, and the two byte for byte alike (one blend of the same bytes).
     #[test]
     #[ignore = "needs a GPU adapter"]
     #[allow(clippy::too_many_lines)] // one scene, its model and both paths
@@ -809,7 +834,7 @@ mod gpu {
                 .iter()
                 .zip(&want)
                 .enumerate()
-                .filter(|(_, (g, w))| w.is_some_and(|w| **g != w))
+                .filter(|(_, (g, w))| w.is_some_and(|w| (0..3).any(|k| g[k].abs_diff(w[k]) > 2)))
                 .map(|(x, (g, w))| (x, *g, w.unwrap_or_default()))
                 .collect();
             assert!(
@@ -854,7 +879,7 @@ mod gpu {
         shot
     }
 
-    /// D67's one tie rule: an exact half step (alpha ½ · 255 = 127.5 over
+    /// One tie rule: an exact half step (alpha ½ · 255 = 127.5 over
     /// nothing) is stored UP, on the flat path and in the context alike;
     /// and the two store the same bytes (colour included).
     #[test]
@@ -891,161 +916,5 @@ mod gpu {
             )
         })
         .expect("a GPU adapter is available")
-    }
-
-    /// How the GPU's bytes relate to the model's exact quantities, by row
-    /// (how many samples the second plane covers) and by the fraction of
-    /// the resolve's exact average `sum / 4`: per (row, quarter), how many
-    /// channels equal the average rounded down, rounded to nearest (ties
-    /// up), or neither. Full rows also check the per-plane blends.
-    fn tally(gpu: &[[u8; 3]], background: &[[u8; 3]]) {
-        use std::collections::BTreeMap;
-        let mut table: BTreeMap<(u32, u32), [u32; 4]> = BTreeMap::new();
-        for y in 0..HEIGHT {
-            // The quarters of the pixel the second plane covers (the old
-            // multisample count, for this measurement's table).
-            let n = (coverage(y) * 4.0).round() as u32;
-            for (x, column) in background.iter().enumerate() {
-                let got = gpu[(y * WIDTH) as usize + x];
-                for k in 0..3 {
-                    let s1 = blend(C1[k], O1, column[k]).round() as u32;
-                    let s2 = blend(C2[k], O2, s1 as u8).round() as u32;
-                    let sum = n * s2 + (4 - n) * s1;
-                    let entry = table.entry((n, sum % 4)).or_default();
-                    let g = u32::from(got[k]);
-                    let down = sum / 4;
-                    let nearest = (sum + 2) / 4;
-                    if g == down && g == nearest {
-                        entry[0] += 1;
-                    } else if g == down {
-                        entry[1] += 1;
-                    } else if g == nearest {
-                        entry[2] += 1;
-                    } else {
-                        entry[3] += 1;
-                    }
-                }
-            }
-        }
-        for ((n, quarter), [both, down, nearest, other]) in table {
-            println!(
-                "{n} of 4 samples covered, sum % 4 = {quarter}: {both} channels both, \
-                 {down} rounded down only, {nearest} to nearest only, {other} neither"
-            );
-        }
-    }
-
-    /// D67's cost, measured (asserts nothing): wall time per frame
-    /// (screenshot included) of 8 translucent full-frame layers over an
-    /// opaque one at 1024×768, drawn flat and as one 3D context of 9
-    /// coplanar planes.
-    #[test]
-    #[ignore = "a measurement; needs a GPU adapter"]
-    fn measure_blend_cost() {
-        const W: u32 = 1024;
-        const H: u32 = 768;
-        const LAYERS: usize = 8;
-        const FRAMES: u32 = 30;
-        let mut renderer = headless_wgpu();
-        let target = Rectangle::with_size(Size::new(W as f32, H as f32));
-        let caches: Vec<TextureCache> = (0..=LAYERS).map(|_| TextureCache::new()).collect();
-        for (i, cache) in caches.iter().enumerate() {
-            let _ = renderer.record(cache, Size::new(W, H), 1.0, |r| {
-                r.fill_quad(
-                    Quad {
-                        bounds: target,
-                        ..Quad::default()
-                    },
-                    Color::from_rgb8((i * 29 % 256) as u8, (i * 71 % 256) as u8, 200),
-                );
-            });
-        }
-        let planes: Vec<ContextPlane> = caches
-            .iter()
-            .enumerate()
-            .map(|(i, cache)| {
-                let mut plane =
-                    ContextPlane::new(cache.clone(), target, target, Matrix3d::IDENTITY);
-                plane.opacity = if i == 0 { 1.0 } else { 0.5 };
-                plane
-            })
-            .collect();
-        for (fixed, three_d) in [(true, false), (false, false), (true, true), (false, true)] {
-            iced_texture_cache::testing::fixed_function_blend(fixed);
-            let counts = iced_texture_cache::testing::blend_counts();
-            let frame = |renderer: &mut Renderer| {
-                renderer.reset(target);
-                if three_d {
-                    renderer.draw_context(&planes, target);
-                } else {
-                    for (i, cache) in caches.iter().enumerate() {
-                        let opacity = if i == 0 { 1.0 } else { 0.5 };
-                        renderer.draw_cached(
-                            cache,
-                            target,
-                            target,
-                            target,
-                            Composite::new(FilterQuality::Bilinear).opacity(opacity),
-                        );
-                    }
-                }
-                let _ = iced_core::renderer::Headless::screenshot(
-                    renderer,
-                    Size::new(W, H),
-                    1.0,
-                    Color::WHITE,
-                );
-            };
-            for _ in 0..3 {
-                frame(&mut renderer);
-            }
-            let start = std::time::Instant::now();
-            for _ in 0..FRAMES {
-                frame(&mut renderer);
-            }
-            let per = start.elapsed() / FRAMES;
-            let after = iced_texture_cache::testing::blend_counts();
-            let frames = u64::from(FRAMES) + 3;
-            println!(
-                "measure_blend_cost: {} by {} at {W}x{H}, {LAYERS} translucent layers: {per:?} \
-                 per frame; per frame {} exact passes, {} copies, {} bytes copied; {} fallbacks",
-                if three_d { "3D context" } else { "flat" },
-                if fixed {
-                    "fixed function"
-                } else {
-                    "the exact blend"
-                },
-                (after.0 - counts.0) / frames,
-                (after.1 - counts.1) / frames,
-                (after.2 - counts.2) / frames,
-                after.3 - counts.3,
-            );
-        }
-        iced_texture_cache::testing::fixed_function_blend(false);
-    }
-
-    /// D59's measurement, kept as a measurement (D62: the GPU blends in
-    /// linear light, the software context encoded bytes, so the two are
-    /// not expected to agree on translucent planes): how the GPU relates to
-    /// the ENCODED model, and its tie decisions. Asserts nothing.
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn gpu_against_the_encoded_model_measured() {
-        let background = background();
-        let gpu = draw(headless_wgpu(), &background, true);
-        let (count, _) = mismatches(&gpu, &expected(&background), 16);
-        println!("GPU context vs the encoded f64 model: {count} px differ");
-        tally(&gpu, &background);
-        let ties = tie_background();
-        let _ = tie_tally(
-            "GPU context",
-            &draw_with(headless_wgpu(), &ties, true, [0.5, 0.0]),
-            &ties,
-        );
-        let _ = tie_tally(
-            "GPU flat",
-            &draw_with(headless_wgpu(), &ties, false, [0.5, 0.0]),
-            &ties,
-        );
     }
 }

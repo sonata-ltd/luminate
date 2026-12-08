@@ -63,25 +63,10 @@ pub use affine::Affine;
 pub use decompose::Decomposed;
 pub use decompose3d::{Decomposed3d, Quaternion};
 pub use function::{Offset, TransformFunction, TransformOrigin};
-pub use homography::Homography;
+pub use homography::{Homography, clip_near_edges};
 pub use list::TransformList;
 pub use map::Transform;
 pub use matrix3d::Matrix3d;
 pub use pose::TransformPose;
 
-/// A value that blends between two of its kind by a progress.
-///
-/// The engine's tracks animate fixed sets of scalars, component by
-/// component. A value with more structure than that — one whose blend is
-/// not per number — is animated through one progress instead: it runs from
-/// 0 to 1 and the value interpolates its two ends by it. See
-/// [`Motion::transition`](crate::Motion::transition).
-///
-/// `t` may leave `0..=1`: a bouncy spring overshoots, and implementations
-/// extrapolate rather than clamp. At exactly `0` and `1` they should return
-/// their ends unchanged.
-pub trait Interpolate: Clone + Send + Sync + 'static {
-    /// The value `t` of the way from `self` to `to`.
-    #[must_use]
-    fn interpolate(&self, to: &Self, t: f32) -> Self;
-}
+pub use crate::interpolate::{Interpolate, InterpolateContext};

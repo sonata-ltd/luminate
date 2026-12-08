@@ -7,7 +7,6 @@ use iced_luminate::animate::gradient::{
     PolarSpace, Position, RadialShape, RectangularSpace, Side, StopColor,
 };
 use iced_luminate::animate::values::LengthPercentage;
-use iced_luminate::descriptor::Button;
 use iced_luminate::iced::{Color, Degrees, Length};
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::texture::{TextureCache, gradient, layer};
@@ -127,8 +126,7 @@ impl Page for GradientPage {
             container(
                 column![
                     text("Ready to launch"),
-                    self.luminate
-                        .button(Button::new("Play").on_press(Message::Play)),
+                    self.luminate.button("Play").on_press(Message::Play),
                     text(format!("Clicks: {}", self.clicks)).size(14),
                 ]
                 .spacing(8)
@@ -213,8 +211,7 @@ impl GradientPage {
                 .border_radius(self.corners)
                 .width(Length::Fill)
                 .height(120),
-            self.luminate
-                .button(Button::new("Morph").on_press(Message::Morph)),
+            self.luminate.button("Morph").on_press(Message::Morph),
         ]
         .spacing(16)
         .into()
@@ -255,11 +252,15 @@ impl GradientPage {
             .stop(Color::from_rgb(1.0, 0.0, 0.0))
             .with_interpolation(self.space.method());
         let stripes = Gradient::linear(Side::Right)
-            .stop_between(Color::from_rgb8(30, 30, 30), 0.0, self.period / 2.0)
+            .stop_between(
+                Color::from_rgb8(30, 30, 30),
+                LineOffset::px(0.0),
+                LineOffset::px(self.period / 2.0),
+            )
             .stop_between(
                 Color::from_rgb8(240, 200, 40),
-                self.period / 2.0,
-                self.period,
+                LineOffset::px(self.period / 2.0),
+                LineOffset::px(self.period),
             )
             .with_repeating(true);
         [linear, radial, conic, stripes]

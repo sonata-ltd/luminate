@@ -27,6 +27,11 @@ exclude = [
 workspace = true
 
 [dependencies]
+# iced is pinned at 0.14 (workspace Cargo.toml, Cargo.lock). On an upgrade,
+# check by hand that `iced_winit`, on `SurfaceError::Outdated`, still
+# reconfigures the surface and requests a redraw itself, and that a redraw
+# draws the interface before it presents: a frame the compositor skips for a
+# scale mismatch (`compositor::skip_mismatch`) relies on both.
 iced_core.workspace = true
 iced_graphics.workspace = true
 iced_renderer.workspace = true
@@ -48,9 +53,7 @@ rayon = "1.12"
 # Integration tests and examples opt into white-box testing hooks; normal
 # library/production builds never enable `internal-testing`.
 iced_texture_cache = { workspace = true, features = ["internal-testing"] }
-# The redraw tests locate iced_winit's source in Cargo metadata for the test target.
-serde_json = "1"
-target-triple = "1"
+iced_animate = { workspace = true, features = ["testing"] }
 # Tests and examples use the facade; the library never does. `x11`/`wayland`
 # are needed because winit refuses to build on Linux without a platform.
 iced = { workspace = true, features = [

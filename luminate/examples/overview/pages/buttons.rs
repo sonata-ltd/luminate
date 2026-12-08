@@ -2,7 +2,7 @@
 //! `NavigationOptions` to the inputs page.
 
 use iced::Alignment;
-use iced_luminate::descriptor::{Button, ButtonHierarchy, ButtonSize};
+use iced_luminate::kit::{ButtonHierarchy, ButtonSize};
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::widget::column;
 use iced_luminate::widget::row;
@@ -40,7 +40,7 @@ impl Page for ButtonsPage {
     fn update(&mut self, message: Message) -> Action<Message> {
         match message {
             Message::ActionPressed => {
-                eprintln!("overview: action pressed");
+                log::info!("overview: action pressed");
                 Action::none()
             }
         }
@@ -56,7 +56,7 @@ impl Page for ButtonsPage {
             "Three hierarchies of one control",
             example(luminate),
         )
-        .showcase(luminate.button(Button::new("Action").on_press(Message::ActionPressed)))
+        .showcase(luminate.button("Action").on_press(Message::ActionPressed))
         .view()
     }
 }
@@ -67,22 +67,19 @@ fn example(luminate: &Luminate) -> Element<'_, Message> {
             luminate,
             "Variants",
             row![
-                luminate.button(Button::new("Primary").on_press(Message::ActionPressed)),
-                luminate.button(
-                    Button::new("Secondary")
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press(Message::ActionPressed)
-                ),
-                luminate.button(
-                    Button::new("Tertiary")
-                        .hierarchy(ButtonHierarchy::Tertiary)
-                        .on_press(Message::ActionPressed)
-                ),
-                luminate.button(
-                    Button::new("Destructive")
-                        .hierarchy(ButtonHierarchy::Destructive)
-                        .on_press(Message::ActionPressed)
-                ),
+                luminate.button("Primary").on_press(Message::ActionPressed),
+                luminate
+                    .button("Secondary")
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press(Message::ActionPressed),
+                luminate
+                    .button("Tertiary")
+                    .hierarchy(ButtonHierarchy::Tertiary)
+                    .on_press(Message::ActionPressed),
+                luminate
+                    .button("Destructive")
+                    .hierarchy(ButtonHierarchy::Destructive)
+                    .on_press(Message::ActionPressed),
             ]
             .spacing(luminate.theme().spacing.lg)
         ),
@@ -90,23 +87,20 @@ fn example(luminate: &Luminate) -> Element<'_, Message> {
             luminate,
             "Sizes",
             row![
-                luminate.button(
-                    Button::new("Small")
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press(Message::ActionPressed)
-                ),
-                luminate.button(
-                    Button::new("Medium")
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .size(ButtonSize::Medium)
-                        .on_press(Message::ActionPressed)
-                ),
-                luminate.button(
-                    Button::new("Large")
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .size(ButtonSize::Large)
-                        .on_press(Message::ActionPressed)
-                ),
+                luminate
+                    .button("Small")
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press(Message::ActionPressed),
+                luminate
+                    .button("Medium")
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .size(ButtonSize::Medium)
+                    .on_press(Message::ActionPressed),
+                luminate
+                    .button("Large")
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .size(ButtonSize::Large)
+                    .on_press(Message::ActionPressed),
             ]
             .align_y(Alignment::Center)
             .spacing(luminate.theme().spacing.lg)
@@ -115,23 +109,20 @@ fn example(luminate: &Luminate) -> Element<'_, Message> {
             luminate,
             "With icons",
             row![
-                luminate.button(
-                    Button::with_icon(DOWNLOAD_03.clone())
-                        .label("Download")
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press(Message::ActionPressed)
-                ),
-                luminate.button(
-                    Button::with_icon(ARROW_RIGHT.clone())
-                        .label("Next")
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press(Message::ActionPressed)
-                ),
-                luminate.button(
-                    Button::with_icon(SETTINGS_02.clone())
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press(Message::ActionPressed)
-                ),
+                luminate
+                    .icon_button(DOWNLOAD_03.clone())
+                    .label("Download")
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press(Message::ActionPressed),
+                luminate
+                    .icon_button(ARROW_RIGHT.clone())
+                    .label("Next")
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press(Message::ActionPressed),
+                luminate
+                    .icon_button(SETTINGS_02.clone())
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press(Message::ActionPressed),
             ]
             .spacing(luminate.theme().spacing.lg)
         ),
@@ -139,21 +130,19 @@ fn example(luminate: &Luminate) -> Element<'_, Message> {
             luminate,
             "Left-aligned labels",
             row![
-                luminate.button(
-                    Button::new("Download")
-                        .width(220)
-                        .align_x(iced::alignment::Horizontal::Left)
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press(Message::ActionPressed)
-                ),
-                luminate.button(
-                    Button::new("Download")
-                        .icon(DOWNLOAD_03.clone())
-                        .width(220)
-                        .align_x(iced::alignment::Horizontal::Left)
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press(Message::ActionPressed)
-                ),
+                luminate
+                    .button("Download")
+                    .width(220)
+                    .align_x(iced::alignment::Horizontal::Left)
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press(Message::ActionPressed),
+                luminate
+                    .button("Download")
+                    .icon(DOWNLOAD_03.clone())
+                    .width(220)
+                    .align_x(iced::alignment::Horizontal::Left)
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press(Message::ActionPressed),
             ]
             .spacing(luminate.theme().spacing.lg)
         ),

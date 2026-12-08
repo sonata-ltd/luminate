@@ -1,19 +1,14 @@
-//! `iced_animate::filter` against `filter_reference`, an independent `f64`
+//! The filter executor (`iced_texture_cache::effect`) against `filter_reference`, an independent `f64`
 //! implementation written from the Filter Effects texts that shares none
 //! of its code: the pointwise functions alone and chained (fused, in
 //! `f32`), the kernel's weights, the taps of every axis, and the reduced
-//! grids' worst-case error over every possible input (the Q5 bound).
-//!
-//! `FILTER_EVIDENCE=1` prints the measured numbers.
+//! grids' worst-case error over every possible input.
 
 use filter_reference as reference;
-use iced_animate::filter::kernel::{self, Accuracy, Axis};
-use iced_animate::filter::{DropShadow, Filter, FilterList, Pass};
+use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_core::{Color, Degrees, Vector};
-
-fn evidence() -> bool {
-    std::env::var_os("FILTER_EVIDENCE").is_some()
-}
+use iced_texture_cache::effect::kernel::{self, Accuracy, Axis};
+use iced_texture_cache::effect::{Pass, Plan, Taps};
 
 struct Rng(u64);
 
@@ -73,7 +68,7 @@ fn random_texel(rng: &mut Rng) -> [f32; 4] {
 }
 
 fn run_matrix(list: &FilterList, texel: [f32; 4]) -> [f32; 4] {
-    list.plan(1.0)
+    Plan::new(list, 1.0)
         .passes()
         .iter()
         .fold(texel, |t, pass| match pass {
@@ -96,9 +91,6 @@ fn single_functions_match_the_reference() {
         for c in 0..4 {
             worst = worst.max((f64::from(got[c]) - want[c]).abs());
         }
-    }
-    if evidence() {
-        println!("single functions: worst |f32 − f64| = {worst:.3e}");
     }
     assert!(worst < 2e-6, "{worst:e}");
 }
@@ -129,9 +121,6 @@ fn chains_match_the_reference() {
                 off_tie += 1;
             }
         }
-    }
-    if evidence() {
-        println!("chains: worst |f32 − f64| = {worst:.3e}; 8-bit differences off ties: {off_tie}");
     }
     assert!(worst < 2e-4, "{worst:e}");
     assert_eq!(off_tie, 0);
@@ -166,12 +155,6 @@ fn kernel_weights_match_the_reference() {
             worst_ratio = worst_ratio.max(error / tolerance);
         }
     }
-    if evidence() {
-        println!(
-            "kernel weights: worst |production − reference| = {worst:.3e}, \
-             {worst_ratio:.3} of the derived rounding bound"
-        );
-    }
     assert!(worst_ratio <= 1.0, "{worst:e}, {worst_ratio} of the bound");
 }
 
@@ -202,7 +185,7 @@ fn effective(axis: &Axis, x: i64) -> Vec<(i64, f64)> {
             .collect();
     };
     let d = i64::try_from(axis.downscale()).unwrap();
-    let pre = kernel::prefilter(u32::try_from(d).unwrap());
+    let pre = prefilter(d);
     let (lo, hi) = axis.window();
     let mut dense = vec![0.0_f64; usize::try_from(hi - lo + 1).unwrap()];
     for (b, r) in (m..).zip(&reconstruction) {
@@ -214,6 +197,26 @@ fn effective(axis: &Axis, x: i64) -> Vec<(i64, f64)> {
         }
     }
     (lo..).zip(dense).filter(|(_, w)| *w != 0.0).collect()
+}
+
+/// The `d` (a power of two) full-resolution texels' weights in one sample
+/// of a grid halved `log₂ d` times by `[1, 3, 3, 1]/8`, as `(offset from
+/// the sample's first texel, weight)`: the halvings composed.
+fn prefilter(d: i64) -> Vec<(i64, f64)> {
+    const HALVING: [(i64, f64); 4] = [(-1, 0.125), (0, 0.375), (1, 0.375), (2, 0.125)];
+    let mut pre = vec![(0_i64, 1.0_f64)];
+    let mut step = 1_i64;
+    while step < d {
+        let mut next: std::collections::BTreeMap<i64, f64> = std::collections::BTreeMap::new();
+        for &(a, wa) in &HALVING {
+            for &(h, wh) in &pre {
+                *next.entry(a * step + h).or_insert(0.0) += wa * wh;
+            }
+        }
+        pre = next.into_iter().collect();
+        step *= 2;
+    }
+    pre
 }
 
 /// `Σ |a − b|` and `Σ (a − b)` of two sparse kernels.
@@ -252,9 +255,6 @@ fn axis_error(sigma: f64, shift: f64, level: Accuracy) -> f64 {
 fn sigmas_for(level: Accuracy) -> Vec<f64> {
     let r = level.ratio();
     let long = std::env::var_os("FILTER_LONG").is_some();
-    if level == Accuracy::Exact {
-        return vec![0.0, 0.3, 1.0, 4.0, 17.0, 60.0];
-    }
     let mut sigmas = vec![0.3, 1.0, r, 2.0 * r - 0.01];
     let fractions: Vec<f64> = if long {
         (0..20).map(|k| f64::from(k) * 0.05).collect()
@@ -270,17 +270,17 @@ fn sigmas_for(level: Accuracy) -> Vec<f64> {
     sigmas
 }
 
-/// Q5's bound, measured: the worst error of the separable 2D blur over
+/// The reduced grids' accuracy, measured: the worst error of the separable 2D blur over
 /// every possible input, against the untruncated `f64` Gaussian, stays
-/// under half an 8-bit step at every σ, reduced grid or not, at any
+/// within the level's estimate at every σ, reduced grid or not, at any
 /// offset. With `Kx`, `Ky` the production axes and `Ex`, `Ey` the
 /// reference's (all non-negative, summing to 1), `Σ|KxKy − ExEy| ≤
 /// Σ|Kx − Ex| + Σ|Ky − Ey|`, so the 2D worst case is at most the two
 /// axes' sum. What is left of the step is for storage rounding and the
-/// final rounding's half (the design note's budget).
+/// final rounding's half.
 #[test]
 fn downscale_bound() {
-    for level in Accuracy::ALL {
+    for level in [Accuracy::Standard, Accuracy::Fine] {
         let mut worst = (0.0_f64, 0.0, 0.0);
         for sigma in sigmas_for(level) {
             for shift in [0.0, 0.37, 0.5, -3.25] {
@@ -290,17 +290,9 @@ fn downscale_bound() {
                 }
             }
         }
-        if evidence() {
-            println!(
-                "{level:?}: worst 2D error {:.5} of a step at σ {} shift {} ({:.3} of its bound)",
-                worst.0 * 255.0,
-                worst.1,
-                worst.2,
-                worst.0 / level.bound()
-            );
-        }
+        // CPU arithmetic against the f64 reference: the level's estimate.
         assert!(
-            worst.0 <= level.bound(),
+            worst.0 <= level.estimate(),
             "{level:?}: {:.5} steps at σ {} shift {}",
             worst.0 * 255.0,
             worst.1,
@@ -313,23 +305,17 @@ fn downscale_bound() {
 /// fixed ratio: measured 8 against 32 times reduced, per level.
 #[test]
 fn reduction_error_converges_with_depth() {
-    for level in [Accuracy::Standard, Accuracy::Finer] {
+    for level in [Accuracy::Standard, Accuracy::Fine] {
         let at = |d: f64| 2.0 * axis_error(level.ratio() * d * 1.3, 0.37, level);
         let (e8, e32) = (at(8.0), at(32.0));
-        if evidence() {
-            println!(
-                "{level:?}: d 8 → {:.4}, d 32 → {:.4} of a step",
-                e8 * 255.0,
-                e32 * 255.0
-            );
-        }
         assert!((e8 - e32).abs() * 255.0 < 0.02, "{e8} {e32}");
     }
 }
 
-/// C2.4: the whole chain's variance is the requested blur's (plus the
-/// offset's interpolation), at every phase: σ is preserved through the
-/// halvings, the reduced Gaussian and the reconstruction.
+/// The whole chain's variance is the requested blur's (plus the
+/// offset's interpolation), at every phase, up to the kernel's truncation:
+/// σ is preserved through the halvings, the reduced Gaussian and the
+/// reconstruction.
 #[test]
 fn reduction_preserves_the_requested_variance() {
     let moments = |kernel: &[(i64, f64)]| {
@@ -342,9 +328,15 @@ fn reduction_preserves_the_requested_variance() {
             / sum;
         (mean, var)
     };
+    // The kernel stops at `t = truncation` standard deviations; a Gaussian
+    // cut there and renormalised keeps `1 − 2tφ(t)/(1 − 2Q(t))` of its
+    // variance, so it is short by at most `2tφ(t)` (about 1.4e-4 at 4.5σ),
+    // plus 1e-6 for the reduction's own rounding.
+    let t = Accuracy::Fine.truncation();
+    let cut = 2.0 * t * (-t * t / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt();
     for sigma in [7.0, 30.0, 150.0] {
         for shift in [0.0, 0.37, -3.25] {
-            let axis = Axis::new(sigma, shift, Accuracy::Finest);
+            let axis = Axis::new(sigma, shift, Accuracy::Fine);
             let (want_mean, want_var) = moments(&literal(sigma, shift));
             for p in 0..i64::try_from(axis.downscale()).unwrap() {
                 let (mean, var) = moments(&effective(&axis, p));
@@ -353,7 +345,7 @@ fn reduction_preserves_the_requested_variance() {
                     "σ {sigma} shift {shift} p {p}: {mean} vs {want_mean}"
                 );
                 assert!(
-                    ((var - want_var) / want_var).abs() < 1e-6,
+                    ((var - want_var) / want_var).abs() < cut + 1e-6,
                     "σ {sigma} shift {shift} p {p}: {var} vs {want_var}"
                 );
             }
@@ -375,7 +367,7 @@ fn unreduced_taps_match_the_literal_kernel() {
     }
 }
 
-/// C3: the offset folded into the blur's taps is the two passes — the
+/// The offset folded into the blur's taps is the two passes — the
 /// blur's own taps, then the offset's linear interpolation — on random
 /// signals, to `f32` rounding of the taps.
 #[test]
@@ -383,8 +375,8 @@ fn folded_offset_equals_two_passes() {
     let mut rng = Rng::new(9);
     for sigma in [0.0, 0.6, 2.5, 5.0] {
         for shift in [0.25, -1.5, 3.875, 17.0] {
-            let folded = Axis::new(sigma, shift, Accuracy::Exact);
-            let blur = Axis::new(sigma, 0.0, Accuracy::Exact);
+            let folded = Axis::new(sigma, shift, Accuracy::Fine);
+            let blur = Axis::new(sigma, 0.0, Accuracy::Fine);
             let signal: Vec<f64> = (0..64).map(|_| rng.unit()).collect();
             let at = |v: &[f64], i: i64| {
                 usize::try_from(i)
@@ -393,7 +385,7 @@ fn folded_offset_equals_two_passes() {
                     .copied()
                     .unwrap_or(0.0)
             };
-            let apply = |taps: &iced_animate::filter::Taps, v: &[f64], x: i64| {
+            let apply = |taps: &Taps, v: &[f64], x: i64| {
                 (taps.first()..)
                     .zip(taps.weights())
                     .map(|(i, w)| f64::from(*w) * at(v, x + i))
@@ -421,7 +413,7 @@ fn unblurred_shadows_compose_like_the_reference() {
         Vector::new(1.0, 1.0),
         Color::from_rgba(0.0, 0.0, 1.0, 0.5),
     ))]);
-    let plan = list.plan(1.0);
+    let plan = Plan::new(&list, 1.0);
     let Pass::Shadow(pass) = &plan.passes()[0] else {
         panic!("{plan:?}")
     };

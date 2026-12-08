@@ -6,9 +6,9 @@ use iced::border::Radius;
 use iced::{Color, Event, Length, Padding, Pixels, Rectangle, Shadow, Size, Vector};
 use iced_animate::{AnimLength, Motion};
 
-use crate::descriptor::{Axis, ShadowSide};
+use super::{Axis, ShadowSide};
 
-use super::core::{Core, Paint};
+use super::core::{Core, Paint, Spacing};
 
 /// An external shadow whose offset is directed by a [`Header`]'s axis and
 /// [`ShadowSide`].
@@ -65,23 +65,21 @@ pub struct Style {
     pub shadow: Option<EdgeShadow>,
 }
 
-catalog!(|theme| {
-    let palette = theme.extended_palette();
+/// Computes the [`Style`].
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme) -> Style + 'a>;
 
-    Style {
-        background: palette.background.base.color,
-        hover_overlay: palette.background.weak.color,
-        icon: palette.background.base.text,
-        shadow: Some(EdgeShadow::new(
-            Color {
-                a: 0.05,
-                ..Color::BLACK
-            },
-            2.0,
-            20.0,
-        )),
-    }
-});
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class.
+    fn style(&self, class: &Self::Class<'_>) -> Style;
+}
 
 /// A header whose collapse axis animates between its full and collapsed
 /// size.
@@ -95,18 +93,18 @@ catalog!(|theme| {
 /// # Example
 ///
 /// ```
-/// use iced_luminate::descriptor::{Axis, ShadowSide};
+/// use iced_luminate::widget::collapsible_bar::{Axis, ShadowSide};
 /// use iced_luminate::iced::widget::text;
-/// use iced_luminate::iced::{Element, Theme};
+/// use iced_luminate::Element;
 /// use iced_luminate::widget::header::header;
 ///
-/// let bar: Element<'_, (), Theme, iced_luminate::Renderer> =
+/// let bar: Element<'_, ()> =
 ///     header([text("Project").into(), text("Account").into()])
 ///         .axis(Axis::Horizontal)
 ///         .shadow_side(ShadowSide::Trailing)
 ///         .into();
 /// ```
-pub struct Header<'a, Message, Theme = iced::Theme, Renderer = crate::Renderer>
+pub struct Header<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
 where
     Theme: Catalog,
 {
@@ -258,7 +256,19 @@ where
     /// Gap between children (default 5).
     #[must_use]
     pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
-        self.core.spacing = spacing.into().0;
+        self.core.spacing = Spacing::Fixed(spacing.into().0);
+        self
+    }
+
+    /// Gap between children per layout axis: `column` when the axis is
+    /// [`Axis::Vertical`], `row` when it is [`Axis::Horizontal`]. A later
+    /// [`spacing`](Self::spacing) replaces both.
+    #[must_use]
+    pub fn axis_spacing(mut self, column: impl Into<Pixels>, row: impl Into<Pixels>) -> Self {
+        self.core.spacing = Spacing::PerAxis {
+            column: column.into().0,
+            row: row.into().0,
+        };
         self
     }
 
@@ -490,7 +500,7 @@ mod tests {
     #[test]
     fn a_header_is_horizontal_by_default() {
         let renderer = headless();
-        let mut header: Header<'_, (), iced::Theme, crate::Renderer> =
+        let mut header: Header<'_, (), crate::Theme, crate::Renderer> =
             header([text("first").into(), text("second").into()]);
         let mut tree = Tree::new(&header as &dyn Widget<_, _, _>);
         let node = header.layout(
@@ -508,9 +518,9 @@ mod tests {
 
     #[test]
     fn the_iced_theme_catalog_has_the_css_like_shadow() {
-        let style = <iced::Theme as Catalog>::style(
-            &iced::Theme::Light,
-            &<iced::Theme as Catalog>::default(),
+        let style = <crate::Theme as Catalog>::style(
+            &crate::Theme::LIGHT,
+            &<crate::Theme as Catalog>::default(),
         );
         let shadow = style.shadow.expect("the default header casts a shadow");
 

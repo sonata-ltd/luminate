@@ -1,14 +1,13 @@
 //! Every Luminate builder lays out under the kit's renderer and theme, and
-//! each descriptor property that changes observable behaviour does so.
+//! each kit builder property that changes observable behaviour does so.
 
-use iced_luminate::descriptor::{
-    Axis, Button, ButtonHierarchy, ButtonSize, Card, Header, Input, Pager, Sidebar,
-};
 use iced_luminate::iced::advanced::svg;
 use iced_luminate::iced::keyboard::{self, key};
 use iced_luminate::iced::widget::{Space, column, text};
 use iced_luminate::iced::{self, Length, Point, Size};
+use iced_luminate::kit::{ButtonHierarchy, ButtonSize};
 use iced_luminate::theme::{CardTheme, Theme};
+use iced_luminate::widget::collapsible_bar::Axis;
 use iced_luminate::{Element, Luminate, Renderer};
 use iced_test::Simulator;
 
@@ -22,8 +21,12 @@ enum Message {
 
 type Ui<'a> = Simulator<'a, Message, Theme, Renderer>;
 
-fn simulator(root: Element<'_, Message>) -> Ui<'_> {
-    Simulator::with_size(iced::Settings::default(), Size::new(600.0, 400.0), root)
+fn simulator<'a>(root: impl Into<Element<'a, Message>>) -> Ui<'a> {
+    Simulator::with_size(
+        iced::Settings::default(),
+        Size::new(600.0, 400.0),
+        root.into(),
+    )
 }
 
 /// One redraw so every widget lays out, updates and settles.
@@ -43,7 +46,7 @@ fn icon() -> svg::Handle {
 #[test]
 fn a_button_delivers_its_message() {
     let luminate = Luminate::new();
-    let root = luminate.button(Button::new("press me").on_press(Message::Pressed));
+    let root = luminate.button("press me").on_press(Message::Pressed);
 
     let mut ui = simulator(root);
     let _ = ui.click("press me").expect("the button is on screen");
@@ -57,7 +60,7 @@ fn a_button_delivers_its_message() {
 #[test]
 fn a_disabled_button_delivers_nothing() {
     let luminate = Luminate::new();
-    let root = luminate.button(Button::new("nope"));
+    let root = luminate.button("nope");
 
     let mut ui = simulator(root);
     let _ = ui
@@ -80,7 +83,7 @@ fn a_button_reserves_no_room_for_its_pressed_ring() {
     let theme = Theme::LIGHT;
     let items: Vec<Element<'_, Message>> = ["top", "bottom"]
         .into_iter()
-        .map(|label| luminate.button(Button::new(label).on_press(Message::Pressed)))
+        .map(|label| luminate.button(label).on_press(Message::Pressed).into())
         .collect();
 
     let root: Element<'_, Message> = column(items).spacing(0).into();
@@ -110,11 +113,11 @@ fn an_input_reserves_no_room_for_its_focus_ring() {
     let fields: Vec<Element<'_, Message>> = ["first", "second"]
         .into_iter()
         .map(|placeholder| {
-            luminate.input(
-                Input::new(placeholder, "")
-                    .width(Length::Fixed(200.0))
-                    .on_input(Message::Typed),
-            )
+            luminate
+                .input(placeholder, "")
+                .width(Length::Fixed(200.0))
+                .on_input(Message::Typed)
+                .into()
         })
         .collect();
 
@@ -154,21 +157,26 @@ fn every_button_variant_lays_out() {
         .enumerate()
     {
         items.push(
-            luminate.button(
-                Button::new(labels[i].as_str())
-                    .hierarchy(hierarchy)
-                    .size(size)
-                    .on_press(Message::Pressed),
-            ),
+            luminate
+                .button(labels[i].as_str())
+                .hierarchy(hierarchy)
+                .size(size)
+                .on_press(Message::Pressed)
+                .into(),
         );
     }
-    items.push(luminate.button(Button::with_icon(icon()).on_press(Message::Pressed)));
     items.push(
-        luminate.button(
-            Button::new("with icon")
-                .icon(icon())
-                .on_press(Message::Pressed),
-        ),
+        luminate
+            .icon_button(icon())
+            .on_press(Message::Pressed)
+            .into(),
+    );
+    items.push(
+        luminate
+            .button("with icon")
+            .icon(icon())
+            .on_press(Message::Pressed)
+            .into(),
     );
 
     let root: Element<'_, Message> = column(items).into();
@@ -186,7 +194,7 @@ fn every_button_variant_lays_out() {
 #[test]
 fn an_input_accepts_typing() {
     let luminate = Luminate::new();
-    let root = luminate.input(Input::new("placeholder", "").on_input(Message::Typed));
+    let root = luminate.input("placeholder", "").on_input(Message::Typed);
 
     let mut ui = simulator(root);
     let _ = ui.click("placeholder").expect("the input is on screen");
@@ -203,7 +211,7 @@ fn an_input_accepts_typing() {
 #[test]
 fn a_read_only_input_ignores_typing() {
     let luminate = Luminate::new();
-    let root = luminate.input(Input::new("placeholder", "fixed"));
+    let root = luminate.input("placeholder", "fixed");
 
     let mut ui = simulator(root);
     let _ = ui.click("fixed").expect("the input is on screen");
@@ -214,11 +222,10 @@ fn a_read_only_input_ignores_typing() {
 #[test]
 fn an_input_submits_on_enter() {
     let luminate = Luminate::new();
-    let root = luminate.input(
-        Input::new("placeholder", "")
-            .on_input(Message::Typed)
-            .on_submit(Message::Submitted),
-    );
+    let root = luminate
+        .input("placeholder", "")
+        .on_input(Message::Typed)
+        .on_submit(Message::Submitted);
 
     let mut ui = simulator(root);
     let _ = ui.click("placeholder").expect("the input is on screen");
@@ -230,13 +237,12 @@ fn an_input_submits_on_enter() {
 #[test]
 fn label_hint_and_error_lay_out_around_the_field() {
     let luminate = Luminate::new();
-    let root = luminate.input(
-        Input::new("placeholder", "")
-            .label("Name")
-            .hint("Required")
-            .error(Some("Too short"))
-            .on_input(Message::Typed),
-    );
+    let root = luminate
+        .input("placeholder", "")
+        .label("Name")
+        .hint("Required")
+        .error(Some("Too short"))
+        .on_input(Message::Typed);
 
     let mut ui = simulator(luminate.host(root));
     settle(&mut ui);
@@ -254,15 +260,14 @@ fn label_hint_and_error_lay_out_around_the_field() {
 fn the_sidebar_toggle_publishes_the_flipped_value() {
     let luminate = Luminate::new();
     let item: Element<'_, Message> = text("item").into();
-    let root = luminate.sidebar(
-        Sidebar::new([item])
-            .width(200)
-            .height(Length::Fill)
-            .axis(Axis::Vertical)
-            .show_toggle(true)
-            .collapsed(false)
-            .on_toggle(Message::Toggled),
-    );
+    let root = luminate
+        .sidebar([item])
+        .width(200)
+        .height(Length::Fill)
+        .axis(Axis::Vertical)
+        .show_toggle(true)
+        .collapsed(false)
+        .on_toggle(Message::Toggled);
 
     let mut ui = simulator(luminate.host(root));
     settle(&mut ui);
@@ -284,14 +289,13 @@ fn the_sidebar_toggle_publishes_the_flipped_value() {
 fn the_header_toggle_publishes_the_flipped_value() {
     let luminate = Luminate::new();
     let item: Element<'_, Message> = text("item").into();
-    let root = luminate.header(
-        Header::new([item])
-            .width(Length::Fill)
-            .axis(Axis::Horizontal)
-            .show_toggle(true)
-            .collapsed(false)
-            .on_toggle(Message::Toggled),
-    );
+    let root = luminate
+        .header([item])
+        .width(Length::Fill)
+        .axis(Axis::Horizontal)
+        .show_toggle(true)
+        .collapsed(false)
+        .on_toggle(Message::Toggled);
 
     let mut ui = simulator(luminate.host(root));
     settle(&mut ui);
@@ -310,12 +314,11 @@ fn the_header_toggle_publishes_the_flipped_value() {
 fn a_card_keeps_its_controls_inside_the_cap() {
     let luminate = Luminate::new();
     let tall: Element<'_, Message> = Space::new().height(1000).into();
-    let root = luminate.card(
-        Card::new("Title")
-            .content(tall)
-            .controls(luminate.button(Button::new("control").on_press(Message::Pressed)))
-            .max_height(200),
-    );
+    let root = luminate
+        .card("Title")
+        .content(tall)
+        .controls(luminate.button("control").on_press(Message::Pressed))
+        .max_height(200);
 
     let mut ui = simulator(luminate.host(root));
     settle(&mut ui);
@@ -336,7 +339,7 @@ fn a_card_keeps_its_controls_inside_the_cap() {
 fn a_pager_shows_the_current_page() {
     let luminate = Luminate::new();
     let pages: Vec<Element<'_, Message>> = vec![text("first").into(), text("second").into()];
-    let root = luminate.pager(Pager::new(pages).current(1));
+    let root = luminate.pager(pages).current(1);
 
     let mut ui = simulator(luminate.host(root));
     settle(&mut ui);
@@ -355,7 +358,7 @@ fn a_custom_theme_reaches_the_widgets() {
     };
     let luminate = Luminate::with_theme(theme);
     let page: Element<'_, Message> = text("page").width(Length::Fill).into();
-    let root = luminate.card(Card::new("Title").content(page));
+    let root = luminate.card("Title").content(page);
 
     let mut ui = simulator(luminate.host(root));
     settle(&mut ui);
@@ -390,7 +393,7 @@ fn a_disabled_icon_button_tints_its_icon_like_its_label() {
 
     // And the built button still lays out with the tinted icon inside.
     let luminate = Luminate::new();
-    let root = luminate.button(Button::with_icon(icon()).label("disabled icon"));
+    let root = luminate.icon_button(icon()).label("disabled icon");
     let mut ui = simulator(luminate.host(root));
     settle(&mut ui);
     let _ = ui.find("disabled icon").expect("icon button laid out");
@@ -410,7 +413,7 @@ fn light_and_dark_render_a_button_differently() {
 
     let render = |theme: Theme| {
         let luminate = Luminate::with_theme(theme);
-        let root = luminate.button(Button::new("snapshot").on_press(Message::Pressed));
+        let root = luminate.button("snapshot").on_press(Message::Pressed);
         let mut ui = simulator(luminate.host(root));
         settle(&mut ui);
         // `iced_test` snapshots at 2x a frame its fresh renderer drew at

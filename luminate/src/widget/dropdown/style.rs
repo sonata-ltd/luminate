@@ -46,35 +46,18 @@ pub struct Style {
     pub check: Color,
 }
 
-catalog!(status: Status, |theme, status| {
-    let palette = theme.extended_palette();
+/// Computes the [`Style`] for a status.
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme, Status) -> Style + 'a>;
 
-    Style {
-        background: palette.background.base.color.into(),
-        border: Border {
-            color: if status == Status::Opened {
-                palette.primary.base.color
-            } else {
-                palette.background.strong.color
-            },
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        text: palette.background.base.text,
-        placeholder: palette.background.strong.color,
-        handle: palette.background.base.text,
-        menu_background: palette.background.base.color.into(),
-        menu_border: Border {
-            color: palette.background.strong.color,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        menu_shadow: Shadow::default(),
-        item_hovered: palette.background.weak.color.into(),
-        item_selected: palette.primary.weak.color.into(),
-        item_radius: 4.0,
-        item_text: palette.background.base.text,
-        item_selected_text: palette.primary.weak.text,
-        check: palette.primary.base.color,
-    }
-});
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class with the given status.
+    fn style(&self, class: &Self::Class<'_>, status: Status) -> Style;
+}

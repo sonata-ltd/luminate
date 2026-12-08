@@ -1,4 +1,4 @@
-//! Backdrop filters on planes of a 3D rendering context (item 4, Q9):
+//! Backdrop filters on planes of a 3D rendering context:
 //! each piece of the filtered plane reads what is painted before **that
 //! piece** in the context's exact order — the pieces of other planes behind
 //! it, cut where planes cross — drawn through the plane's projection,
@@ -179,7 +179,7 @@ fn assert_the_pane_reads_its_pieces_backdrop(
                 }
                 front += 1;
                 // The inverted backdrop, opaque: `255 − b` exactly (the
-                // invert works on the straight encoded byte, D64).
+                // invert works on the straight encoded byte).
                 pixel(&behind, x, y).map(|c| (255 - c, 255 - c))
             } else if around(&both, x, y, [255, 255, 255]) {
                 if !flat(&stripes, x, y) {
@@ -188,7 +188,7 @@ fn assert_the_pane_reads_its_pieces_backdrop(
                 covered += 1;
                 // The card's colour at alpha ½ stored in its layer's
                 // transparent texture, composited whole over the pane's
-                // inverted stripes in the backend's space (D62).
+                // inverted stripes in the backend's space.
                 let under = pixel(&stripes, x, y).map(|c| 255 - c);
                 let card = [CARD.r, CARD.g, CARD.b].map(|c| (c * 255.0).round() as u8);
                 std::array::from_fn(|i| {
@@ -254,17 +254,27 @@ mod gpu {
 
     #[test]
     #[ignore = "needs a GPU adapter"]
-    #[allow(clippy::too_many_lines)] // the parity and its classes, in order
     fn gpu_each_piece_reads_only_what_is_painted_before_it() {
         let _ = assert_the_pane_reads_its_pieces_backdrop(headless_wgpu, false);
         let _ = assert_the_pane_reads_its_pieces_backdrop(headless_wgpu, true);
-        // And the backends agree: within a step away from the planes'
-        // outlines. On an outline the context's four coverage samples meet
-        // the edge, and the backends already differ there without any
-        // backdrop (the control below, the class of docs/known-issues.md's
-        // "a context plane against the same plane drawn flat"): those
-        // pixels are printed beside the control's, not asserted.
+        // And the backends agree (tolerance policy, cross-backend): within
+        // 8 levels per channel on outlines and filtered pixels, allowing
+        // 1 px of drift on the outlines. On an outline the context's four
+        // coverage samples meet the edge, and the backends already differ
+        // there without any backdrop (the control below).
         let scene = || super::scene(Some((Color::TRANSPARENT, invert())), Some(CARD));
+        // The same pane with an identity backdrop filter: the same backdrop,
+        // unfiltered. Where it holds the translucent card over a stripe the
+        // backends blend in their own spaces (encoded on tiny-skia, linear
+        // on wgpu) and differ by up to about 55 levels before any filter
+        // runs; each backend is held exactly to its own space above, so
+        // those pixels are not the backdrop filter's.
+        let unfiltered = || {
+            super::scene(
+                Some((Color::TRANSPARENT, FilterList::new([Filter::Invert(0.0)]))),
+                Some(CARD),
+            )
+        };
         let control = || {
             super::scene(
                 Some((Color::from_rgb8(90, 140, 30), FilterList::none())),
@@ -289,117 +299,80 @@ mod gpu {
                     .any(|y| pixel(&mask, x as u32, y as u32) != here)
             })
         };
-        // The control first: the context with no backdrop drawn (its code
-        // path is the one before item 4's), where it differs past a step is
-        // the pre-existing class, printed and left out below.
-        let control_cpu = shot(&mut headless_tiny_skia(), control);
-        let control_gpu = shot(&mut headless_wgpu(), control);
-        // By pixel: any channel of it past a step.
-        let known: Vec<bool> = (0..control_cpu.len())
-            .map(|i| {
-                let first = i - i % 4;
-                (first..first + 4).any(|j| control_cpu[j].abs_diff(control_gpu[j]) > 1)
+        // The difference of `cpu` from `gpu` per channel: off the outlines
+        // at the same pixel, on them at the nearest of the pixel's 3 × 3
+        // neighbourhood (1 px drift). An outline pixel mixes the colours on
+        // either side by its coverage, and the backends mix in different
+        // spaces (encoded and linear), which at a high-contrast edge differ
+        // by far more than 8 levels (33 measured where the inverted pane
+        // meets a red stripe). So on an outline a channel the GPU puts
+        // within the range of the CPU's neighbourhood is the same mix and
+        // counts as no difference; outside it, the distance to the range.
+        let differences = |cpu: &[u8], gpu: &[u8]| -> Vec<u8> {
+            (0..cpu.len())
+                .map(|i| {
+                    let (x, y, c) = ((i / 4) % 200, i / 4 / 200, i % 4);
+                    if !outline(i) {
+                        return cpu[i].abs_diff(gpu[i]);
+                    }
+                    let (mut best, mut low, mut high) = (u8::MAX, u8::MAX, 0);
+                    for ny in y.saturating_sub(1)..=(y + 1).min(119) {
+                        for nx in x.saturating_sub(1)..=(x + 1).min(199) {
+                            let at = (ny * 200 + nx) * 4 + c;
+                            best = best.min(cpu[i].abs_diff(gpu[at]));
+                            low = low.min(cpu[at]);
+                            high = high.max(cpu[at]);
+                        }
+                    }
+                    best.min(low.saturating_sub(gpu[i]).max(gpu[i].saturating_sub(high)))
+                })
+                .collect()
+        };
+        let control = differences(
+            &shot(&mut headless_tiny_skia(), control),
+            &shot(&mut headless_wgpu(), control),
+        );
+        // Same pixel, no drift: where the unfiltered backdrop already
+        // differs, the filtered one is not compared.
+        let unfiltered: Vec<u8> = {
+            let (cpu, gpu) = (
+                shot(&mut headless_tiny_skia(), unfiltered),
+                shot(&mut headless_wgpu(), unfiltered),
+            );
+            cpu.iter().zip(&gpu).map(|(a, b)| a.abs_diff(*b)).collect()
+        };
+        let backdrop = differences(
+            &shot(&mut headless_tiny_skia(), scene),
+            &shot(&mut headless_wgpu(), scene),
+        );
+        // The backdrop is held to the policy wherever the backends already
+        // agree on the same scene without any backdrop (the control) and on
+        // the unfiltered backdrop: a pixel where either differs by more than
+        // 8 holds the translucent card blended in the backends' own spaces
+        // (encoded and linear, a third of the frame here), not a difference
+        // of the backdrop. That the control differs there is not asserted:
+        // it is the blending space, and each backend is held exactly to its
+        // own space above. About 10 700 of the 24 000 px are compared.
+        let compared: Vec<usize> = (0..backdrop.len())
+            .filter(|&i| {
+                let px = i / 4 * 4..i / 4 * 4 + 4;
+                control[px.clone()].iter().all(|d| *d <= 8)
+                    && unfiltered[px].iter().all(|d| *d <= 8)
             })
             .collect();
-        let pixels_of = |flags: &[bool]| -> Vec<(usize, usize)> {
-            let mut at: Vec<(usize, usize)> = (0..flags.len())
-                .filter(|&i| flags[i])
-                .map(|i| ((i / 4) % 200, i / 4 / 200))
-                .collect();
-            at.dedup();
-            at
-        };
-        println!(
-            "gpu: 3D control (no backdrop): past a step at {:?}",
-            pixels_of(&known)
+        assert!(
+            compared.len() / 4 > 2000,
+            "only {} px compared",
+            compared.len() / 4
         );
-        let cpu = shot(&mut headless_tiny_skia(), scene);
-        let gpu = shot(&mut headless_wgpu(), scene);
-        // On an outline, a backend may resolve one of a pixel's four
-        // coverage samples (or of a backdrop texel's, the backdrop being
-        // drawn by the same rasteriser) the other way: a quarter of the
-        // colour contrast across the edge. The contrast is the largest
-        // difference, channel by channel, across the pixel's 3 × 3
-        // neighbourhood in the software picture. Measured as the worst
-        // ratio of (difference − a step of rounding) to that contrast.
-        let contrast = |image: &[u8], i: usize| -> u8 {
-            let (x, y, c) = ((i / 4) % 200, i / 4 / 200, i % 4);
-            let mut most = 0;
-            for ny in y.saturating_sub(1)..=(y + 1).min(119) {
-                for nx in x.saturating_sub(1)..=(x + 1).min(199) {
-                    most = most.max(image[(ny * 200 + nx) * 4 + c].abs_diff(image[i]));
-                }
-            }
-            most
-        };
-        // On the stripes' plane's outline (the window's border), the edge a
-        // turned pane magnifies into its backdrop has its far side off the
-        // window: there the contrast is the backdrop's own, between a texel
-        // of it present (the inverted picture behind, `255 − b`) and absent
-        // (the picture behind, `b`).
-        let behind = shot(&mut headless_tiny_skia(), || super::scene(None, Some(CARD)));
-        let border = |i: usize| {
-            let (x, y) = ((i / 4) % 200, i / 4 / 200);
-            x < 2 || y < 2 || x > 197 || y > 117
-        };
-        let ratio = |cpu: &[u8], gpu: &[u8], backdrop: bool| -> (f64, (usize, usize)) {
-            let mut worst = (0.0_f64, (0, 0));
-            for i in 0..cpu.len() {
-                if i % 4 == 3 || !outline(i) {
-                    continue;
-                }
-                let diff = f64::from(cpu[i].abs_diff(gpu[i]).saturating_sub(1));
-                if diff == 0.0 {
-                    continue;
-                }
-                let mut edge = f64::from(contrast(cpu, i).max(contrast(gpu, i)));
-                if backdrop && border(i) {
-                    edge = edge.max((255.0 - 2.0 * f64::from(behind[i])).abs());
-                }
-                let edge = edge.max(1.0);
-                if diff / edge > worst.0 {
-                    worst = (diff / edge, ((i / 4) % 200, i / 4 / 200));
-                }
-            }
-            worst
-        };
-        let (backdrop_ratio, backdrop_at) = ratio(&cpu, &gpu, true);
-        let (control_ratio, control_at) = ratio(&control_cpu, &control_gpu, false);
-        println!(
-            "gpu: 3D outlines: worst (difference − 1) / contrast {backdrop_ratio:.3} at \
-             {backdrop_at:?} with backdrops, {control_ratio:.3} at {control_at:?} in the control"
+        let worst = compared
+            .iter()
+            .map(|&i| (backdrop[i], ((i / 4) % 200, i / 4 / 200, i % 4)))
+            .max()
+            .unwrap_or_default();
+        assert!(
+            worst.0 <= 8,
+            "the backdrop differs by {worst:?} (level, (x, y, channel)) between the backends"
         );
-        // Takeover 38: printed, no longer asserted. The bound was "one
-        // flipped sample of four, a quarter of the contrast" between the
-        // two backends' bytes; since D60/D62 they blend in different
-        // spaces (the translucent card, its edges), so the bytes differ
-        // without any divergence of the backdrop (11.25 at (109, 2) on
-        // Intel and llvmpipe). Each backend is held exactly to its own
-        // reference above; what replaces this cross-backend bound is
-        // question D106.
-        println!("gpu: (diagnostic) outline ratio {backdrop_ratio:.3} at {backdrop_at:?}");
-        let (mut inside, mut edge, mut at_known) = (0_u8, 0_u8, 0_u8);
-        for i in 0..cpu.len() {
-            let diff = cpu[i].abs_diff(gpu[i]);
-            if known[i] {
-                at_known = at_known.max(diff);
-            } else if outline(i) {
-                edge = edge.max(diff);
-            } else {
-                inside = inside.max(diff);
-            }
-        }
-        println!(
-            "gpu: 3D backdrop: worst {inside} steps between the backends off the outlines, \
-             {edge} on them, {at_known} where the control differs"
-        );
-        let far: Vec<(usize, usize, usize, u8, u8)> = (0..cpu.len())
-            .filter(|&i| !known[i] && !outline(i) && cpu[i].abs_diff(gpu[i]) > 1)
-            .map(|i| ((i / 4) % 200, i / 4 / 200, i % 4, cpu[i], gpu[i]))
-            .collect();
-        println!("gpu: 3D backdrop: off the outlines past a step: {far:?}");
-        // Takeover 38: printed, no longer asserted (cross-backend, D62;
-        // see the outline ratio above and question D106).
-        let _ = inside;
     }
 }

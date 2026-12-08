@@ -1,4 +1,5 @@
 //! Regression coverage for following, fractional travel and content alpha.
+use super::bars::GRABBABLE;
 use super::*;
 use iced::advanced::{Renderer as _, Widget as _};
 use iced::advanced::{clipboard, renderer::Headless};
@@ -269,13 +270,11 @@ fn scrollbar_animation_repaints_inside_a_cached_pager_without_application_ticks(
         .motion(kit.motion().clone())
         .edge_fade(20);
     let root = kit.host(
-        kit.pager(
-            crate::descriptor::Pager::new([
-                Element::from(Space::new().height(100).width(200)),
-                scrollable.into(),
-            ])
-            .current(1),
-        ),
+        kit.pager([
+            Element::from(Space::new().height(100).width(200)),
+            scrollable.into(),
+        ])
+        .current(1),
     );
     let mut renderer = iced_texture_cache::testing::headless_tiny_skia();
     let mut ui = iced_runtime::user_interface::UserInterface::build(

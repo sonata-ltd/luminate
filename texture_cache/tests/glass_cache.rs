@@ -509,4 +509,35 @@ mod gpu {
     fn a_tiled_source_matches_one_texture() {
         assert_a_tiled_source_matches_one_texture(headless_wgpu);
     }
+
+    /// Two canvases side by side in one layer (two meshes, each scissored to
+    /// its own clip in iced's multisampled triangle pass) both draw, frame
+    /// after frame. On wgpu's GL backend the MSAA resolve honoured the last
+    /// mesh's scissor, so the first canvas was missing (white) or showed an
+    /// earlier frame's texels; the GPU device now draws meshes single-sampled
+    /// there (`compositor::request_gpu`). Exact: solid fills, no edges sampled.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn every_mesh_of_a_layer_draws() {
+        let mut window = Window::new(headless_wgpu());
+        let blue = Color::from_rgb(0.0, 0.0, 1.0);
+        for left in [
+            Color::from_rgb(1.0, 0.0, 0.0),
+            Color::from_rgb(0.0, 1.0, 0.0),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        ] {
+            let root: El<'_> = iced::widget::row![
+                canvas(Spot(left)).width(40.0).height(40.0),
+                canvas(Spot(blue)).width(40.0).height(40.0),
+            ]
+            .into();
+            let shot = window.frame_of(root);
+            let px = |x: usize, y: usize| {
+                let i = (y * WINDOW.width as usize + x) * 4;
+                [shot[i], shot[i + 1], shot[i + 2], shot[i + 3]]
+            };
+            assert_eq!(px(20, 20), left.into_rgba8(), "the first canvas");
+            assert_eq!(px(60, 20), blue.into_rgba8(), "the second canvas");
+        }
+    }
 }

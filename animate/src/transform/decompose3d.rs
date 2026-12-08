@@ -120,6 +120,7 @@ fn dot(a: [f64; 4], b: [f64; 4]) -> f64 {
 /// [`interpolate`](Self::interpolate) (§13.1.2) and put back together by
 /// [`recompose`](Self::recompose) (§13.1.3).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct Decomposed3d {
     /// The translation, `x y z`.
     pub translation: [f32; 3],
@@ -173,7 +174,7 @@ impl Decomposed3d {
         if !matrix.is_finite() {
             return None;
         }
-        let mut m = matrix.to_array().map(f64::from);
+        let mut m = matrix.to_array_f64();
         let at = |m: &[f64; 16], i: usize, j: usize| m[i * 4 + j];
 
         // Normalise the matrix.
@@ -359,7 +360,7 @@ impl Decomposed3d {
     #[must_use]
     #[allow(clippy::many_single_char_names)] // the specification's own names
     pub fn recompose(self) -> Matrix3d {
-        let mut m = Matrix3d::IDENTITY.to_array().map(f64::from);
+        let mut m = Matrix3d::IDENTITY.to_array_f64();
         let perspective = self.perspective.map(f64::from);
         let translation = self.translation.map(f64::from);
         let scale = self.scale.map(f64::from);
@@ -386,7 +387,7 @@ impl Decomposed3d {
         // §16's rotation matrix assumes a unit quaternion; a rounded or
         // hand-built one would scale or shear instead of turning.
         let [x, y, z, w] = unit(self.quaternion.wide()).unwrap_or([0.0, 0.0, 0.0, 1.0]);
-        let mut rotation = Matrix3d::IDENTITY.to_array().map(f64::from);
+        let mut rotation = Matrix3d::IDENTITY.to_array_f64();
         let set = |r: &mut [f64; 16], i: usize, j: usize, v: f64| r[j * 4 + i] = v;
         set(&mut rotation, 0, 0, 1.0 - 2.0 * (y * y + z * z));
         set(&mut rotation, 0, 1, 2.0 * (x * y - z * w));
@@ -397,7 +398,9 @@ impl Decomposed3d {
         set(&mut rotation, 2, 0, 2.0 * (x * z - y * w));
         set(&mut rotation, 2, 1, 2.0 * (y * z + x * w));
         set(&mut rotation, 2, 2, 1.0 - 2.0 * (x * x + y * y));
-        m = multiply_spec(&m, &rotation);
+        // The specification's `multiply(a, b)`, "the 4x4 matrix product of
+        // a * b", with its `matrix[i][j]` read as column `i`, row `j`.
+        m = multiply4(&m, &rotation);
 
         // Apply skew. The specification reuses one temporary matrix and
         // clears only the entry set by the step before; when a step is
@@ -405,18 +408,18 @@ impl Decomposed3d {
         // applied again. Each step here starts from the identity, which is
         // what the steps mean.
         let shear = |column: usize, row: usize, factor: f64| {
-            let mut temp = Matrix3d::IDENTITY.to_array().map(f64::from);
+            let mut temp = Matrix3d::IDENTITY.to_array_f64();
             temp[column * 4 + row] = factor;
             temp
         };
         if skew[2] != 0.0 {
-            m = multiply_spec(&m, &shear(2, 1, skew[2]));
+            m = multiply4(&m, &shear(2, 1, skew[2]));
         }
         if skew[1] != 0.0 {
-            m = multiply_spec(&m, &shear(2, 0, skew[1]));
+            m = multiply4(&m, &shear(2, 0, skew[1]));
         }
         if skew[0] != 0.0 {
-            m = multiply_spec(&m, &shear(1, 0, skew[0]));
+            m = multiply4(&m, &shear(1, 0, skew[0]));
         }
 
         // Apply scale.
@@ -426,14 +429,8 @@ impl Decomposed3d {
             }
         }
 
-        Matrix3d::new(m.map(|v| v as f32))
+        Matrix3d::new_f64(m)
     }
-}
-
-/// The specification's `multiply(a, b)`: "the 4x4 matrix product of a * b",
-/// with its `matrix[i][j]` read as column `i`, row `j`.
-fn multiply_spec(a: &[f64; 16], b: &[f64; 16]) -> [f64; 16] {
-    multiply4(a, b)
 }
 
 #[cfg(test)]
@@ -503,7 +500,7 @@ mod tests {
         }
     }
 
-    /// Review finding 1: with an XZ skew of zero, the YZ shear left in the
+    /// With an XZ skew of zero, the YZ shear left in the
     /// shared temporary matrix must not be applied a second time with the
     /// XY one.
     #[test]
@@ -528,7 +525,7 @@ mod tests {
         assert!(close(back, expected, 1e-5), "{back:?}");
     }
 
-    /// Review finding 2: at an exact half turn the antisymmetric part of the
+    /// At an exact half turn the antisymmetric part of the
     /// rotation vanishes, so it cannot give the axis' signs; the symmetric
     /// part must.
     #[test]
@@ -603,7 +600,7 @@ mod tests {
         );
     }
 
-    /// Review 2, finding 1: rounded quaternions are not exactly unit, and a
+    /// Rounded quaternions are not exactly unit, and a
     /// quaternion and its negation are the same rotation. Blending them must
     /// stay on that rotation, not collapse towards zero.
     #[test]

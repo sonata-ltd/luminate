@@ -27,7 +27,7 @@ use super::{
 thread_local! {
     /// How many backdrop captures are being drawn (`Behind::draw`): a pane
     /// over a named source drawn inside one keeps its backdrop as it was
-    /// last drawn (`prepare_backdrop`).
+    /// last drawn.
     pub(super) static CAPTURING: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -45,8 +45,8 @@ pub(super) fn with_capturing<R>(f: impl FnOnce() -> R) -> R {
 }
 thread_local! {
     /// The placement of every recording being drawn this frame by an owner
-    /// that knows where it will composite it (D44 P2, the revision's
-    /// Q-R2 (i)): the texture recorded, and the map from its logical
+    /// that knows where it will composite it: the texture recorded, and the
+    /// map from its logical
     /// target's grid (the drawing's coordinates inside `record_window`, in
     /// logical pixels) to the window's logical pixels, through this frame's
     /// owner composite. Innermost last. The same for every window of one
@@ -115,7 +115,7 @@ pub(super) fn placing<T>(
 /// drawing's space inside it to the window's logical pixels, for
 /// [`record_window`]'s `placed`. Its bits, hashed, are what a recording
 /// holding a snapshot reader is kept by (`reads_placed`): moved, it is
-/// recorded again (Q-R2 (i)).
+/// recorded again.
 pub(super) fn owner_placement<R: SnapshotRenderer>(
     renderer: &R,
     drawn: &Composite,
@@ -206,7 +206,7 @@ pub(super) fn render_source<R: SnapshotRenderer>(
     let members = node.members.borrow().clone();
     // A snapshot part used to visit every retained member, even when only
     // one small member damaged one part. That made each dirty COW tile cost
-    // almost a whole-source replay (D24). Cull only when the entire source
+    // almost a whole-source replay. Cull only when the entire source
     // is independently drawn and affine, and this member's exact retained
     // footprint misses the part. Requiring the whole source prevents an
     // earlier ordinary sibling being removed when a later Root/backdrop
@@ -248,8 +248,8 @@ pub(super) fn render_source<R: SnapshotRenderer>(
 
 /// Whether a retained subtree can affect only its conservative painted
 /// footprint. This is intentionally narrower than what the geometry engine
-/// can sometimes prove: D24's optimisation must not discard a backdrop
-/// dependency, a D83 sampling-only witness, filter support, or projective
+/// can sometimes prove: spatial culling must not discard a backdrop
+/// dependency, a sampling-only witness, filter support, or projective
 /// content merely because it paints outside the part being recorded.
 pub(super) fn independently_spatial(node: &Node) -> bool {
     let Some(picture) = node.picture.get() else {
@@ -713,7 +713,7 @@ impl DemandRegion {
         } else {
             1.0
         };
-        let input_rect = list.input_for(clip, filter_scale);
+        let input_rect = crate::effect::input_for(&list, clip, filter_scale);
         Self::for_reader(
             mapping,
             bounds,
@@ -981,6 +981,39 @@ pub(super) fn resolve_demanded_rects(
     Some(rects)
 }
 
+/// Whether `node` or any descendant layer currently uses [`Strategy::Tiled`].
+pub(super) fn has_tiled_layer(node: &Node) -> bool {
+    node.lifecycle_state.strategy.get() == Strategy::Tiled
+        || node
+            .members
+            .borrow()
+            .iter()
+            .any(|member| has_tiled_layer(member))
+}
+
+/// Whether `node` and every descendant match `held`'s completed state with no
+/// pending invalidation or tile reset.
+fn subtree_snapshot_is_clean(node: &Rc<Node>, held: &LayerSnapshotContent) -> bool {
+    let own = node.own.borrow();
+    if own.is_invalidated()
+        || node.tile_state.released.get()
+        || held.own.1 != own.generation()
+        || held.own.3
+        || held.content_version != node.damage_state.content_version.get()
+    {
+        return false;
+    }
+    drop(own);
+    let members = node.members.borrow();
+    if members.len() != held.members.len() {
+        return false;
+    }
+    members
+        .iter()
+        .zip(&held.members)
+        .all(|(member, (_, held_member))| subtree_snapshot_is_clean(member, held_member))
+}
+
 /// Whether `held` is completely clean relative to `node`'s current state so
 /// that held parts covering a bounded demand can suppress offscreen tile
 /// preparation without risking a stale or transparent re-capture.
@@ -990,20 +1023,14 @@ fn held_snapshot_is_clean(
     held: &Held,
     extent: Rectangle,
     scale: f32,
-    own_generation: u64,
-    own_invalidated: bool,
 ) -> bool {
-    !own_invalidated
-        && !held.incomplete_tiles
-        && !node.tile_state.released.get()
+    !held.incomplete_tiles
         && !unstable_snapshot_subtree(node)
         && held.extent == extent
         && held.scale.to_bits() == scale.to_bits()
         && match &held.content {
             SnapshotContent::Layer(held_layer) => {
-                held_layer.own.1 == own_generation
-                    && !held_layer.own.3
-                    && held_layer.content_version == node.damage_state.content_version.get()
+                subtree_snapshot_is_clean(node, held_layer)
                     && picture
                         .composite
                         .transform
@@ -1020,43 +1047,16 @@ fn held_snapshot_is_clean(
         }
 }
 
-/// Coalesces grid-ordered snapshot `parts` into a compact set of axis-aligned
-/// source-layout rectangles matching their exact union of `part.rect`s.
-fn coalesce_part_rects(parts: &[Part]) -> Vec<Rectangle> {
-    let mut rows: Vec<Rectangle> = Vec::new();
-    for part in parts {
-        if let Some(last) = rows.last_mut()
-            && last.y.to_bits() == part.rect.y.to_bits()
-            && last.height.to_bits() == part.rect.height.to_bits()
-            && part.rect.x <= last.x + last.width
-        {
-            let right = (last.x + last.width).max(part.rect.x + part.rect.width);
-            last.width = right - last.x;
-        } else {
-            rows.push(part.rect);
-        }
-    }
-    let mut merged: Vec<Rectangle> = Vec::with_capacity(rows.len());
-    for rect in rows {
-        if let Some(last) = merged.last_mut()
-            && last.x.to_bits() == rect.x.to_bits()
-            && last.width.to_bits() == rect.width.to_bits()
-            && rect.y <= last.y + last.height
-        {
-            let bottom = (last.y + last.height).max(rect.y + rect.height);
-            last.height = bottom - last.y;
-        } else {
-            merged.push(rect);
-        }
-    }
-    merged
-}
-
-/// Bounded source-layout rectangles currently demanded by active snapshot
-/// readers of `node` that require tile preparation before the next snapshot
-/// boundary. When `node`'s published snapshot is completely clean relative to
-/// `node`'s current completed state and already covers every active demand,
-/// returns an empty list so idle offscreen tiles are not kept pinned.
+/// Bounded snapshot-part rectangles currently demanded by active snapshot
+/// readers of `node` that require tile preparation (on `node` or any nested
+/// tiled descendant) before the next snapshot boundary.
+///
+/// Each returned rectangle is an individual bounded snapshot [`Part::rect`]
+/// (never coalesced into a single oversized rectangle that would trip the
+/// 64-tile quadtree cap in [`super::visible_tiles`]). When `node`'s published
+/// snapshot is completely clean relative to `node`'s current completed subtree
+/// state and already covers every active demand, returns an empty list so idle
+/// offscreen tiles are not kept pinned.
 #[allow(clippy::too_many_lines)]
 pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
     node: &Rc<Node>,
@@ -1064,6 +1064,9 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
     renderer: &R,
     to_root: Option<Homography>,
 ) -> Vec<Rectangle> {
+    if !has_tiled_layer(node) {
+        return Vec::new();
+    }
     let extent = overflowing(node, picture);
     let scale = picture.geometry.texture_scale;
     let texels = |v: f32| {
@@ -1073,19 +1076,12 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
     };
     let size = Size::new(texels(extent.width), texels(extent.height));
     let budget = snapshot_budget_bytes();
+    let setting = crate::diagnostics::settings().snapshot_tiling;
     let fits = renderer.fits(size);
     let large = is_large_snapshot(size, budget);
-    if fits && !large {
-        return Vec::new();
-    }
-    let (source_id, own_generation, own_invalidated, is_glass_source) = {
+    let (source_id, is_glass_source) = {
         let own = node.own.borrow();
-        (
-            own.id(),
-            own.generation(),
-            own.is_invalidated(),
-            own.is_glass_source(),
-        )
+        (own.id(), own.is_glass_source())
     };
     let frame = renderer.frame();
     let mut demands = Vec::new();
@@ -1158,49 +1154,45 @@ pub(super) fn snapshot_demanded_source_rects<R: SnapshotRenderer>(
             }
         }
     }
-    let clean = held.as_ref().is_some_and(|held| {
-        held_snapshot_is_clean(
-            node,
-            picture,
-            held,
-            extent,
-            scale,
-            own_generation,
-            own_invalidated,
-        )
-    });
-    if has_whole_demand {
-        let (tiles, _) = snapshot_layout(fits, large);
-        let (parts, _) = snapshot_parts_bounded(renderer, extent, scale, size, tiles, None, budget);
-        if parts.is_empty() {
+    let (tiles, reuse) = snapshot_layout(fits, large);
+    let use_region =
+        (setting == crate::diagnostics::SnapshotTiling::Auto && large) || rgba_bytes(size) > budget;
+    let demanded_rects = if use_region && !has_whole_demand {
+        if rects.is_empty() {
             return Vec::new();
         }
-        if clean
-            && let Some(held) = held.as_ref()
-            && (held.parts == parts
-                || parts.iter().all(|part| {
-                    let own = part.own.map_or(part.rect, |[x0, y0, x1, y1]| {
-                        Rectangle::new(Point::new(x0, y0), Size::new(x1 - x0, y1 - y0))
-                    });
-                    parts_cover_rect(&held.parts, held.extent, own)
-                }))
-        {
-            return Vec::new();
-        }
-        return coalesce_part_rects(&parts);
-    }
-    if rects.is_empty() {
-        return rects;
-    }
-    if clean
-        && let Some(held) = held.as_ref()
-        && rects
-            .iter()
-            .all(|&rect| parts_cover_rect(&held.parts, held.extent, rect))
-    {
+        Some(rects.as_slice())
+    } else {
+        None
+    };
+    let (parts, _) =
+        snapshot_parts_bounded(renderer, extent, scale, size, tiles, demanded_rects, budget);
+    if parts.is_empty() {
         return Vec::new();
     }
-    rects
+    let clean = held
+        .as_ref()
+        .is_some_and(|held| held_snapshot_is_clean(node, picture, held, extent, scale));
+    if clean && let Some(held) = held.as_ref() {
+        let all_covered = held.parts == parts
+            || parts.iter().all(|part| {
+                let own = part.own.map_or(part.rect, |[x0, y0, x1, y1]| {
+                    Rectangle::new(Point::new(x0, y0), Size::new(x1 - x0, y1 - y0))
+                });
+                parts_cover_rect(&held.parts, held.extent, own)
+            });
+        if all_covered {
+            return Vec::new();
+        }
+        if reuse {
+            return parts
+                .into_iter()
+                .filter(|part| !held.parts.contains(part))
+                .map(|part| part.rect)
+                .collect();
+        }
+    }
+    parts.into_iter().map(|part| part.rect).collect()
 }
 
 /// Whether `parts` completely cover `target` (clipped to `extent`).
@@ -1285,10 +1277,10 @@ pub(crate) fn parts_cover_demand(
     }
 }
 
-/// A source-owned frame-boundary snapshot (D19): the source as a completed
+/// A source-owned frame-boundary snapshot: the source as a completed
 /// frame left it, immutable until the next boundary, shared by every reader
-/// of the source on one renderer — snapshot reads of `Backdrop::of` (D8
-/// feedback and D11 cross-scene reads alike) and panes of glass over it.
+/// of the source on one renderer — snapshot reads of `Backdrop::of` (feedback
+/// and cross-scene reads alike) and panes of glass over it.
 ///
 /// It covers the source's drawable extent in the source's own coordinates:
 /// a layer's own plane without its own effects and its members, over its
@@ -1313,16 +1305,16 @@ pub(crate) fn parts_cover_demand(
 /// the boundary left it — its pictures as they stood when that frame drew
 /// them (`as_last_drawn`), its textures, its placement — whatever order the
 /// frame then draws scenes, readers and the source in. Snapshots are kept
-/// in the renderer's texture store (`Registry`, D22), freed with it, and
+/// in the renderer's texture store (`Registry`), freed with it, and
 /// taken only from what that renderer drew: a source drawn by another
-/// window's renderer is not read (that transport is D15's, and its
-/// placement D21's).
+/// window's renderer is not read (that is the cross-window transport's
+/// job, and its placement the mapping's).
 pub(super) struct Snapshot {
     /// The source, by its texture: what its readers name.
     pub(super) source: TextureCache,
     /// The published version's textures (one per part or tile), immutable:
     /// read until a boundary publishes another, and shared, tile by tile,
-    /// with the versions after it that a change did not damage there (D23).
+    /// with the versions after it that a change did not damage there.
     pub(super) published: Vec<TextureCache>,
     /// Level zero and native-storage mip levels of the immutable published
     /// content version. Placement-only changes retain this exact object.
@@ -1355,9 +1347,9 @@ pub(super) struct Snapshot {
     /// The boundary that last attempted this source, including unavailable sources.
     pub(super) attempted_frame: Option<u64>,
     /// Whether a layer drew the source when it was last taken: gone, it is a
-    /// closed source, which reads nothing, not the texture it left (D11).
+    /// closed source, which reads nothing, not the texture it left.
     pub(super) was_layer: bool,
-    /// The comparisons decided (D12), by the boundary frame whose snapshot
+    /// The comparisons decided, by the boundary frame whose snapshot
     /// was compared with the one published before it: whether anything of
     /// it changed (`TextureRenderer::compare_textures`, exact). A result is
     /// a fact about that boundary's snapshot only.
@@ -1367,7 +1359,7 @@ pub(super) struct Snapshot {
     pub(super) inputs: Option<u64>,
     pub(super) steady_since: u64,
     /// The immutable projected pixel publication. Incremented only when its
-    /// exact pixels or source-space content metadata change (D21 Q5).
+    /// exact pixels or source-space content metadata change.
     pub(super) content_version: u64,
     /// The placement record accompanying `content_version`. A placement-only
     /// move increments this without recording or comparing pixels.
@@ -1423,7 +1415,7 @@ pub(crate) struct Held {
     /// The source as it was taken (`Taken::stamp`).
     pub(crate) stamp: u64,
     /// Exact structured content evidence. Hashes may index caches, but never
-    /// prove an unchanged publication (D12/D21 Q5).
+    /// prove an unchanged publication.
     pub(super) content: SnapshotContent,
     /// Whether the store knows where it lies, for glass to read it
     /// (`place_for_glass`).
@@ -1724,19 +1716,30 @@ pub(super) struct SurfaceEvidence {
     pub(super) backdrops: Vec<SurfaceBackdropEvidence>,
 }
 
+#[allow(clippy::too_many_lines)] // one walk, its two steps local to it
 pub(super) fn surface_evidence(
     node: &Rc<Node>,
     keeps: bool,
     include_backdrop: bool,
     placement: Option<Homography>,
 ) -> SurfaceEvidence {
-    fn collect(
+    /// A node being collected: its content so far and the members still to
+    /// visit. Walked with an explicit stack, as every scene walk is, so a
+    /// deep tree cannot overflow the call stack.
+    struct Frame {
+        content: LayerSnapshotContent,
+        clip: Option<Rectangle>,
+        relative: Option<iced_core::Transformation>,
+        pending: Vec<Rc<Node>>,
+        next: usize,
+    }
+    fn open(
         node: &Rc<Node>,
         root: bool,
         keeps: bool,
         include_backdrop: bool,
         backdrops: &mut Vec<SurfaceBackdropEvidence>,
-    ) -> LayerSnapshotContent {
+    ) -> (LayerSnapshotContent, Vec<Rc<Node>>) {
         let mut picture = node.picture.get();
         if root && let Some(picture) = &mut picture {
             // These operations happen after P. Child operations remain
@@ -1746,35 +1749,28 @@ pub(super) fn surface_evidence(
             let backdrop = include_backdrop
                 .then(|| picture.effects.backdrop.clone())
                 .flatten();
+            // Every field named: one added to `VisualEffects` is a compile
+            // error here until it is decided whether it applies before P
+            // (kept) or after it (reset).
             picture.effects = crate::node::picture::VisualEffects {
+                filter: iced_animate::filter::FilterList::none(),
                 backdrop,
-                ..crate::node::picture::VisualEffects::default()
+                corners: iced_animate::Corners::ZERO,
+                warp: crate::warp::Warp::None,
+                morph: false,
+                opacity: 1.0,
             };
         }
         if !root || include_backdrop {
             backdrops.push((node.id.raw(), None));
         }
-        let members = if root && keeps {
+        let pending = if root && keeps {
             Vec::new()
         } else {
-            node.members
-                .borrow()
-                .iter()
-                .map(|member| {
-                    let attachment = member.attachment.get();
-                    let mut held = collect(member, false, false, true, backdrops);
-                    if let Some(picture) = &mut held.picture {
-                        let at = matrix_of(attachment.relative);
-                        picture.composite.transform =
-                            Transform::from(at * picture.composite.transform.to_matrix());
-                        picture.children = at * picture.children;
-                    }
-                    (attachment.clip, held)
-                })
-                .collect()
+            node.members.borrow().clone()
         };
         let own = node.own.borrow();
-        LayerSnapshotContent {
+        let content = LayerSnapshotContent {
             identity: node.id.raw(),
             picture,
             own: (
@@ -1787,11 +1783,57 @@ pub(super) fn surface_evidence(
             strategy: node.lifecycle_state.strategy.get(),
             content_version: node.damage_state.content_version.get(),
             list_version: node.lifecycle_state.list_version.get(),
-            members,
-        }
+            members: Vec::new(),
+        };
+        (content, pending)
     }
+    /// A member's content as its parent holds it: carried by its attachment.
+    fn attach(
+        mut held: LayerSnapshotContent,
+        relative: Option<iced_core::Transformation>,
+    ) -> LayerSnapshotContent {
+        if let (Some(relative), Some(picture)) = (relative, &mut held.picture) {
+            let at = matrix_of(relative);
+            picture.composite.transform =
+                Transform::from(at * picture.composite.transform.to_matrix());
+            picture.children = at * picture.children;
+        }
+        held
+    }
+
     let mut backdrops = Vec::new();
-    let content = collect(node, true, keeps, include_backdrop, &mut backdrops);
+    let (content, pending) = open(node, true, keeps, include_backdrop, &mut backdrops);
+    let mut stack = vec![Frame {
+        content,
+        clip: None,
+        relative: None,
+        pending,
+        next: 0,
+    }];
+    let content = loop {
+        let top = stack.last_mut().expect("the root frame is popped last");
+        if let Some(member) = top.pending.get(top.next).cloned() {
+            top.next += 1;
+            let attachment = member.attachment.get();
+            let (content, pending) = open(&member, false, false, true, &mut backdrops);
+            stack.push(Frame {
+                content,
+                clip: attachment.clip,
+                relative: Some(attachment.relative),
+                pending,
+                next: 0,
+            });
+            continue;
+        }
+        let done = stack.pop().expect("a frame is on the stack");
+        match stack.last_mut() {
+            Some(parent) => parent
+                .content
+                .members
+                .push((done.clip, attach(done.content, done.relative))),
+            None => break done.content,
+        }
+    };
     SurfaceEvidence {
         content,
         placement: reads_placed(node).then_some(placement).flatten(),
@@ -1799,7 +1841,7 @@ pub(super) fn surface_evidence(
     }
 }
 
-/// Asks for `source`'s snapshot on `renderer` (D19): the next boundaries
+/// Asks for `source`'s snapshot on `renderer`: the next boundaries
 /// take it while it is asked for, by every reader alike. When `reader_demand`
 /// is supplied (`(reader_id, region)`), that reader's required region is
 /// recorded or updated in place. The published snapshot, if there is one:
@@ -1914,7 +1956,7 @@ pub(super) fn note_reader<R: SnapshotRenderer>(
 
 /// On a layer's update (before the frame's boundary): a layer reading a
 /// named source as a snapshot asks for it now, so the boundary takes it for
-/// the reader's first frame when the source was drawn before (D19, the
+/// the reader's first frame when the source was drawn before (the
 /// first-read contract).
 pub(crate) fn demand_backdrop<R: SnapshotRenderer>(node: &Node, renderer: &R, viewport: Rectangle) {
     node.lifecycle_state.drawn_by.set(renderer.frames_of());
@@ -1954,7 +1996,7 @@ pub(crate) fn demand_backdrop<R: SnapshotRenderer>(node: &Node, renderer: &R, vi
 }
 
 /// Whether `node`, on this frame's update, is a source some reader of this
-/// renderer reads as a snapshot (D19) and changed: its first picture, a
+/// renderer reads as a snapshot and changed: its first picture, a
 /// picture or version other than the frame before's, or its texture to be
 /// recorded again. Its readers adopt the change at the next frame's
 /// boundary, so that frame is asked for: an idle reader, or one updated
@@ -1991,10 +2033,10 @@ pub(crate) fn read_late_changed<R: SnapshotRenderer>(node: &Node, renderer: &R) 
 /// The rectangle a pane's backdrop is captured over in its layout space,
 /// and its size in texels: its border box with `Mirror`; with
 /// `Surrounding`, everything the filter reads to draw the box — its
-/// *input* region (`FilterList::input_for`), not where it draws: a shadow
-/// cast to the right reads what lies to the box's left (review r1
-/// finding 5). Every capture of a backdrop (`prepare_backdrop`, its stamp,
-/// feedback, the 3D planes') goes through this.
+/// *input* region (`effect::input_for`), not where it draws: a shadow
+/// cast to the right reads what lies to the box's left. Every capture of
+/// a backdrop (the glass run's, its stamp, feedback, the 3D planes') goes
+/// through this.
 pub(super) fn backdrop_rect(
     picture: &Picture,
     list: &iced_animate::filter::FilterList,
@@ -2009,7 +2051,7 @@ pub(super) fn backdrop_rect(
         // lattice, where the filter's reductions are anchored
         // (`FilterJob::with_anchor`): every reduced sample the box reads is
         // then formed from recorded texels.
-        let input = list.input_for(content, scale);
+        let input = crate::effect::input_for(list, content, scale);
         #[allow(clippy::cast_precision_loss)] // a power of two
         let block = reduction_block(list, scale) as f64;
         let (s, x0, y0) = (f64::from(scale), f64::from(input.x), f64::from(input.y));
@@ -2025,7 +2067,7 @@ pub(super) fn backdrop_rect(
         }
     };
     // Whole texels over all of it, a part of a texel included: the pane's
-    // box is cut exactly from them where it ends inside one (D28).
+    // box is cut exactly from them where it ends inside one.
     let texels = |v: f32| (v * scale).ceil() as i64;
     let size = Size::new(
         u32::try_from(texels(rect.width).max(1)).unwrap_or(u32::MAX),
@@ -2037,18 +2079,7 @@ pub(super) fn backdrop_rect(
 /// The coarsest reduction of `list` at `scale`, in texels: `2^halvings` of
 /// its most reduced blur (`FrostPlan::block`'s rule); 1 when nothing halves.
 pub(super) fn reduction_block(list: &iced_animate::filter::FilterList, scale: f32) -> u64 {
-    let mut block = 1_u64;
-    for pass in list.plan(scale).passes() {
-        let axes = match pass {
-            iced_animate::filter::chain::Pass::Blur(blur) => [blur.x(), blur.y()],
-            iced_animate::filter::chain::Pass::Shadow(shadow) => [shadow.x(), shadow.y()],
-            iced_animate::filter::chain::Pass::Matrix(_) => continue,
-        };
-        for axis in axes {
-            block = block.max(axis.downscale());
-        }
-    }
-    block
+    crate::effect::reduction_block(list, scale)
 }
 
 /// The texels of gutter around each part of a snapshot taken in parts:
@@ -2067,7 +2098,7 @@ pub(super) const SNAPSHOT_MIN_OWNED: u32 = 1;
 /// its first texel in the snapshot's texel grid (`(0, 0)` at the extent's
 /// corner; negative into the gutter): every part is recorded in that one
 /// grid (`TextureRenderer::record_in_grid`), so each holds exactly the
-/// texels the snapshot in one texture would (D28).
+/// texels the snapshot in one texture would.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Part {
     pub(crate) rect: Rectangle,
@@ -2315,7 +2346,7 @@ pub(super) fn bounded_snapshot_side(requested: u32, fits: impl Fn(Size<u32>) -> 
 }
 
 /// The side, in texels, of the tiles a layer's snapshot past one texture is
-/// taken in (D23), gutter excluded. Measured (`tests/snapshot_tiles.rs`
+/// taken in, gutter excluded. Measured (`tests/snapshot_tiles.rs`
 /// `measure_snapshot_tiles`, 2 048² source, 64 members, tiny-skia): with
 /// one member changing, copy-on-write tiles of 256 / 512 / 1 024 took 67 /
 /// 91 / 192 ms a boundary; with 16 changing 200 / 194 / 328 ms; with all
@@ -2348,7 +2379,7 @@ pub(super) fn snapshot_layout(fits: bool, large: bool) -> (Option<u32>, bool) {
 }
 
 /// What a layer's snapshot was taken from, element by element, in the
-/// snapshot's space (D23): what tells which of its tiles a change since
+/// snapshot's space: what tells which of its tiles a change since
 /// damaged. Each element is the footprint it may cover (`footprint`: its
 /// extent grown by its reach and by every filter's extent, carried as
 /// `render_source` draws it, cut by its clip) and what it draws from.
@@ -2364,7 +2395,7 @@ pub(super) struct Elements {
     /// subtree draws from.
     pub(super) members: Vec<(u64, Damage, Evidence<LayerSnapshotContent>)>,
     /// Each member's own texture, in the same order: what the snapshot's
-    /// membership is checked by (`testing::snapshot_members`, D26).
+    /// membership is checked by (`testing::snapshot_members`).
     pub(super) member_textures: Vec<TextureCacheId>,
 }
 
@@ -2587,7 +2618,7 @@ pub(super) enum Taken {
     },
 }
 
-/// Takes `source` as the frame before `frame` completed it (D19), unless
+/// Takes `source` as the frame before `frame` completed it, unless
 /// it is the same as `holds`, into `targets` (grown to its parts), never
 /// into the textures being read. A layer is drawn as a backdrop root is
 /// behind its panes (`render_source`: its own plane without its own
@@ -2595,7 +2626,7 @@ pub(super) enum Taken {
 /// grown by its members' overflow (`overflowing`), at its texture scale,
 /// with the pictures its textures were recorded for (`as_last_drawn`); a
 /// pane inside it, drawn inside the capture, keeps the backdrop it was last
-/// drawn with (`prepare_backdrop`). A texture no layer draws is copied
+/// drawn with. A texture no layer draws is copied
 /// texel for texel. Also whether a layer drew it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn take_snapshot<R: SnapshotRenderer>(
@@ -2624,17 +2655,17 @@ pub(super) fn take_snapshot<R: SnapshotRenderer>(
     }
     let entry = layer_entry(store, source.id());
     // A source only another renderer (another window's) drew lies in that
-    // window's pixels: never taken as this one's (D21 review Q10). Until
-    // D15 carries it, it reads nothing, reported once.
+    // window's pixels: never taken as this one's. Until
+    // The cross-window transport carries it, it reads nothing, reported once.
     if entry.is_none() && drawn_elsewhere(store, source.id()) {
         note_foreign(renderer.snapshots(), source.id());
         return (Taken::Nothing, true);
     }
     match entry {
-        // A layer's texture whose layer is gone is a closed source (D11):
+        // A layer's texture whose layer is gone is a closed source:
         // nothing, not the texture it left. Its noting is kept while read.
         // Its widget state having left the tree since the last boundary,
-        // it is still here (`CLOSING`, D31): taken as last drawn, it is
+        // it is still here (`CLOSING`): taken as last drawn, it is
         // gone from the next boundary on.
         Some(entry) => match entry.node.upgrade() {
             Some(node) => {
@@ -2853,45 +2884,88 @@ pub(super) fn layer_snapshot_stamp(node: &Rc<Node>, picture: &Picture) -> u64 {
     hasher.finish()
 }
 
-pub(super) fn trace_culling_snapshot<R: SnapshotRenderer>(
+/// Whether `node` or any visible descendant tiled layer intersecting `viewport`
+/// (in snapshot space under `to_current`) is missing a current tile required to
+/// capture `viewport` at `device_scale`.
+fn subtree_has_incomplete_tiles<R: SnapshotRenderer>(
+    node: &Rc<Node>,
     renderer: &R,
-    node: &Node,
-    entry: &TiledSource,
-    prior: bool,
-) {
-    let trace_tiles = std::env::var_os("LUMINATE_TRACE_CULLING_TILES").is_some()
-        && node.picture.get().is_some_and(|picture| {
-            picture.content.height >= 1000.0 && picture.content.width <= 64.0
-        });
-    if trace_tiles {
-        eprintln!(
-            "culling capture store={} frame={} source={:?} noted_frame={} strategy={:?} picture={:?} to_root={:?} version={} tiles={:?} prior={}",
-            renderer.frames_of(),
-            renderer.frame(),
-            node.own.borrow().id(),
-            entry.frame,
-            node.lifecycle_state.strategy.get(),
-            node.picture.get().map(|picture| (
-                picture.content,
-                picture.layout_origin,
-                picture.composite.transform
-            )),
-            to_root(renderer, entry),
-            node.tile_state.version.get(),
-            node.tile_state
-                .tiles
-                .borrow()
-                .iter()
-                .map(|(key, entry)| (
-                    *key,
-                    entry.generation,
-                    entry.version,
-                    renderer.holds(&entry.cache)
-                ))
-                .collect::<Vec<_>>(),
-            prior,
-        );
+    to_current: Matrix3d,
+    clip: Option<&ClipPolygon>,
+    viewport: Rectangle,
+    device_scale: f32,
+    is_root: bool,
+) -> bool {
+    let Some(picture) = node.picture.get() else {
+        return false;
+    };
+    if picture.hidden {
+        return false;
     }
+    let own_map = to_current * picture.composite.transform.to_matrix();
+    let own_clip = if is_root {
+        None
+    } else {
+        match picture.crop {
+            None => clip.cloned(),
+            Some(crop) => {
+                let Some(frame) = ClipPolygon::mapped_rect(own_map.flatten(), crop) else {
+                    return false;
+                };
+                match clip {
+                    Some(c) => Some(match c.intersect(&frame) {
+                        Some(both) => both,
+                        None => return false,
+                    }),
+                    None => Some(frame),
+                }
+            }
+        }
+    };
+    if node.lifecycle_state.strategy.get() == Strategy::Tiled {
+        let grid = super::addressed(node, &picture);
+        let composite = picture
+            .composite
+            .clone()
+            .transform(Transform::from(own_map))
+            .clip(own_clip);
+        let needed = if super::directly_reads(node, renderer) {
+            super::native_visible_tiles(&grid, &composite, viewport)
+        } else {
+            super::visible_tiles(&grid, &composite, viewport, device_scale)
+        };
+        let version = node.tile_state.version.get();
+        let recorded = node.tile_state.tiles.borrow();
+        let missing = needed.iter().any(|tile| {
+            recorded
+                .get(&tile.key)
+                .is_none_or(|entry| entry.version != version || !renderer.holds(&entry.cache))
+        });
+        if missing {
+            return true;
+        }
+    }
+    let carried = to_current * picture.children;
+    let members = node.members.borrow().clone();
+    for member in &members {
+        let Some((to_member, member_clip)) =
+            member_frame(member, carried, picture.perspective, clip)
+        else {
+            continue;
+        };
+        if subtree_has_incomplete_tiles(
+            member,
+            renderer,
+            to_member,
+            member_clip.as_ref(),
+            viewport,
+            device_scale,
+            false,
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -2904,7 +2978,6 @@ pub(super) fn take_layer<R: SnapshotRenderer>(
     demands: &[DemandRegion],
     budget_bytes: u64,
 ) -> Taken {
-    trace_culling_snapshot(renderer, node, entry, previous.holds.is_some());
     let holds = previous.holds.as_ref();
     if let Some(taken) = take_context(renderer, node, holds, spares, demands, budget_bytes) {
         return taken;
@@ -3019,7 +3092,7 @@ pub(super) fn take_layer<R: SnapshotRenderer>(
             budget_capped,
         };
     }
-    // Copy-on-write (D23): a part of the published version on the same
+    // Copy-on-write: a part of the published version on the same
     // texel grid that no change since damaged is kept, shared with it.
     let prior_incomplete = holds.is_some_and(|holds| holds.incomplete_tiles);
     let kept = |part: &Part| {
@@ -3029,22 +3102,20 @@ pub(super) fn take_layer<R: SnapshotRenderer>(
         let at = holds?.parts.iter().position(|old| old == part)?;
         previous.published.get(at).cloned()
     };
-    if node.lifecycle_state.strategy.get() == Strategy::Tiled {
-        let grid = super::addressed(node, &picture);
-        let identity = Composite::new(FilterQuality::Bilinear);
-        let version = node.tile_state.version.get();
-        let recorded = node.tile_state.tiles.borrow();
+    if has_tiled_layer(node) {
         held.incomplete_tiles = held.parts.iter().any(|part| {
             if kept(part).is_some_and(|texture| renderer.holds(&texture)) {
                 return false;
             }
-            super::visible_tiles(&grid, &identity, part.rect, picture.geometry.texture_scale)
-                .iter()
-                .any(|tile| {
-                    recorded
-                        .get(&tile.key)
-                        .is_none_or(|entry| entry.version != version)
-                })
+            subtree_has_incomplete_tiles(
+                node,
+                renderer,
+                map,
+                None,
+                part.rect,
+                picture.geometry.texture_scale,
+                true,
+            )
         });
     }
     let (textures, cacheable, reused) = take_parts(renderer, &held, spares, kept, |r, viewport| {
@@ -3173,7 +3244,7 @@ pub(super) fn take_context<R: SnapshotRenderer>(
     };
     // Context snapshots retain pixels normalized to the projected extent's
     // corner. Public S_ctx is instead the parent's flattened plane relative
-    // to the context root's authored layout box (D21 Q4). Express that box
+    // to the context root's authored layout box. Express that box
     // origin in this normalized storage: b - projected.min. A pure move
     // shifts both by the same amount, keeps this offset and Vc stable, and
     // changes only the `to_root` placement below. Negative overflow before
@@ -3263,7 +3334,7 @@ pub(super) fn take_context<R: SnapshotRenderer>(
         // Each plane carried into the snapshot's texel grid and cut to the
         // region its piece shows, as glass draws them: every part in the
         // one grid, from the extent's corner, placed in it by whole texels
-        // (`record_in_grid`, D28).
+        // (`record_in_grid`).
         let shift = Matrix3d::with_translation(-projected.x, -projected.y, 0.0);
         let to_texture = Affine::with_translation(Vector::new(-projected.x, -projected.y));
         let region = part.rect;
@@ -3376,7 +3447,7 @@ pub(super) fn take_texture<R: SnapshotRenderer>(
             budget_capped: false,
         };
     }
-    // The renderer's own tier, resolved (D54): an automatic `Snap` reads
+    // The renderer's own tier, resolved: an automatic `Snap` reads
     // bilinearly.
     let quality = renderer.read_quality();
     let (textures, cacheable, _) = take_parts(
@@ -3400,7 +3471,7 @@ pub(super) fn take_texture<R: SnapshotRenderer>(
 
 /// A texture to record a snapshot part into: a spare that nothing else
 /// holds — a reader or a transfer still holding a texture of a replaced
-/// version keeps it as it was until it lets go (D23) — else a new one.
+/// version keeps it as it was until it lets go — else a new one.
 pub(super) fn spare(spares: &mut Vec<TextureCache>) -> TextureCache {
     while let Some(texture) = spares.pop() {
         if texture.is_sole_handle() {
@@ -3444,8 +3515,8 @@ pub(crate) fn hold_snapshot_state<R: SnapshotRenderer>(
 }
 
 /// The own textures of the members `source`'s published snapshot on
-/// `renderer` was taken with, in paint order (`testing::snapshot_members`,
-/// D26); `None` when none is published or it was not taken from a layer's
+/// `renderer` was taken with, in paint order (`testing::snapshot_members`);
+/// `None` when none is published or it was not taken from a layer's
 /// members (a texture, a 3D context).
 #[cfg(any(test, feature = "internal-testing"))]
 pub(crate) fn snapshot_members<R: SnapshotRenderer>(
@@ -3465,7 +3536,7 @@ pub(crate) fn snapshot_members<R: SnapshotRenderer>(
 /// Records each of `held`'s parts with `draw` (in the snapshot's space, cut
 /// to the part) — inside a capture, placing nothing it composites
 /// (`record::without_placing`) — unless `kept` names a texture of the
-/// published version that already holds it (D23), which is then shared, as
+/// published version that already holds it, which is then shared, as
 /// long as the store still holds it. A part recorded goes into a spare (a
 /// texture no published version holds), else a new texture: never into one
 /// being read. Also whether every part was recorded, and how many were
@@ -3489,7 +3560,7 @@ pub(super) fn take_parts<R: SnapshotRenderer>(
         let target = spare(spares);
         target.invalidate();
         // Every part in the snapshot's one texel grid, from the extent's
-        // corner, as the snapshot in one texture is recorded (D28): the
+        // corner, as the snapshot in one texture is recorded: the
         // same translation for all, and the part's place in the grid by
         // whole texels, so no part computes a position another would not.
         let origin = Vector::new(-held.extent.x, -held.extent.y);
@@ -3534,19 +3605,19 @@ pub(super) fn place_for_glass<R: SnapshotRenderer>(
 }
 
 thread_local! {
-    /// The next comparison tag (D12): unique on the thread, so a store's
+    /// The next comparison tag: unique on the thread, so a store's
     /// results (`TextureRenderer::take_changes`) name its own comparisons.
     static NEXT_COMPARISON: Cell<u64> = const { Cell::new(0) };
 }
 
-/// The frame boundary (D8, D11, D19): before anything of a frame is drawn,
+/// The frame boundary: before anything of a frame is drawn,
 /// once per frame of a renderer, every snapshot some reader asked for in the
 /// frame before or in this frame's update is taken from its source as the
 /// frame before completed it, into the textures not being read — every
 /// capture sees the snapshots published at the last boundary, readers inside
 /// a captured source included — and all are published together, so a cycle
 /// (A reads B, B reads A) reads one boundary's snapshots throughout. Each new
-/// snapshot is compared with the one it replaces, exactly (D12); one known
+/// snapshot is compared with the one it replaces, exactly; one known
 /// to be the same keeps the published texture. Snapshots no reader asked for
 /// are let go of.
 #[allow(clippy::too_many_lines)] // one boundary, read top to bottom
@@ -3720,8 +3791,7 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
     // would add a frame of latency and make first-use timing observable.
     renderer.freeze_source_publication_boundary();
     // Every source that left the tree before this boundary has been taken
-    // as the frame before completed it: the next boundary finds it closed
-    // (D31).
+    // as the frame before completed it: the next boundary finds it closed.
     release_closing(store);
 }
 
@@ -4109,7 +4179,7 @@ pub(crate) fn publish_late_local_reads<R: SnapshotRenderer>(renderer: &mut R) {
 /// new version was published (to place for glass). A version once
 /// published is never written: a new one replaces it, sharing the textures
 /// it kept of it, and the replaced version's other textures become spares
-/// for the next boundary to record into (D23).
+/// for the next boundary to record into.
 pub(super) fn replace_snapshot_pixels(
     snapshot: &mut Snapshot,
     prior: Option<&std::sync::Arc<crate::snapshot::Pixels>>,
@@ -4324,7 +4394,7 @@ pub(super) fn adopt(
 
 /// A snapshot's new parts (`targets`, taken at boundary `frame`) against the
 /// published ones, which are the complete state the next frame reads: every
-/// texel's values, alpha included, their sizes, scales and formats (D12),
+/// texel's values, alpha included, their sizes, scales and formats,
 /// exact, no hash. `Some(true)`: the same; `Some(false)`: not; `None`: left
 /// on the GPU, the answer to come under tags (`take_decided`).
 pub(super) fn compare_parts<R: SnapshotRenderer>(
@@ -4341,7 +4411,7 @@ pub(super) fn compare_parts<R: SnapshotRenderer>(
     let mut left = 0;
     let mut changed = false;
     for (target, published) in targets.iter().zip(published) {
-        // A tile kept from the published version (D23) is that version's.
+        // A tile kept from the published version is that version's.
         if target.id() == published.id() {
             continue;
         }
@@ -4364,7 +4434,7 @@ pub(super) fn compare_parts<R: SnapshotRenderer>(
     None
 }
 
-/// Hands the comparisons the GPU has decided since the last boundary (D12)
+/// Hands the comparisons the GPU has decided since the last boundary
 /// to the snapshots that asked for them, by tag: a boundary's result once
 /// all its parts are back.
 pub(super) fn take_decided<R: SnapshotRenderer>(renderer: &mut R, shared: &Shared) {
@@ -4410,7 +4480,7 @@ pub(super) fn note_result(snapshot: &mut Snapshot, boundary: u64, changed: bool)
     let _ = snapshot.results.drain(..excess);
 }
 
-/// What a snapshot's source draws from (D12): every layer of the source by
+/// What a snapshot's source draws from: every layer of the source by
 /// version, own texture records, tiles and picture, its backdrops that are
 /// not snapshot reads by their stamps, and where it was drawn; a texture no
 /// layer draws, by its record and placement. `None` once the source is gone.
@@ -4464,11 +4534,10 @@ pub(super) fn inputs_pending(source: &TextureCache, store: usize) -> bool {
 }
 
 impl Node {
-    /// Whether a snapshot read (D8, D11, D19) needs another frame, asked
+    /// Whether a snapshot read needs another frame, asked
     /// once per frame (on `RedrawRequested`). Nothing taken yet: one more
     /// while a layer draws the source (the next boundary takes it). Else it
-    /// stops only at an established fixed point of the source's snapshot
-    /// (D12): the newest decided comparison found a snapshot equal to the
+    /// stops only at an established fixed point of the source's snapshot: the newest decided comparison found a snapshot equal to the
     /// one before it, every input of the source stayed the same from the
     /// frame before that snapshot's predecessor until now, and nothing of
     /// the source is waiting to be recorded. A result about an older
@@ -4513,15 +4582,16 @@ impl Node {
             let state = registry.snapshots.get(&key).map(|snapshot| {
                 let uncovered = !snapshot.budget_capped
                     && snapshot.holds.as_ref().is_some_and(|held| {
-                        !parts_cover_demand(
-                            &held.parts,
-                            held.extent,
-                            held.layout_origin,
-                            held.to_root,
-                            held.window_scale,
-                            held.scale,
-                            last_demand,
-                        )
+                        held.incomplete_tiles
+                            || !parts_cover_demand(
+                                &held.parts,
+                                held.extent,
+                                held.layout_origin,
+                                held.to_root,
+                                held.window_scale,
+                                held.scale,
+                                last_demand,
+                            )
                     });
                 (
                     snapshot.holds.is_some(),
@@ -4547,7 +4617,7 @@ impl Node {
                 }) && inputs == now
                     && !pending
                     && !uncovered;
-                // Its widget state left the tree (D31): the next boundary
+                // Its widget state left the tree: the next boundary
                 // takes it as last drawn, and the one after publishes its
                 // absence, which this asks for.
                 let closing = is_closing(store_id, source.id());

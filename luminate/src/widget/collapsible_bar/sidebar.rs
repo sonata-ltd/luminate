@@ -6,9 +6,9 @@ use iced::border::Radius;
 use iced::{Color, Event, Length, Padding, Pixels, Rectangle, Shadow, Size, Vector};
 use iced_animate::{AnimLength, Motion};
 
-use crate::descriptor::Axis;
+use super::Axis;
 
-use super::core::{Core, Paint};
+use super::core::{Core, Paint, Spacing};
 
 /// Colours a [`Sidebar`] is drawn with.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -24,19 +24,21 @@ pub struct Style {
     pub edge_shadow: Option<Color>,
 }
 
-catalog!(|theme| {
-    let palette = theme.extended_palette();
+/// Computes the [`Style`].
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme) -> Style + 'a>;
 
-    Style {
-        background: palette.background.weak.color,
-        hover_overlay: palette.background.strong.color,
-        icon: palette.background.weak.text,
-        edge_shadow: Some(Color {
-            a: 0.05,
-            ..palette.background.base.text
-        }),
-    }
-});
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class.
+    fn style(&self, class: &Self::Class<'_>) -> Style;
+}
 
 /// A container whose collapse axis animates between its full size and a
 /// collapsed size.
@@ -55,9 +57,9 @@ catalog!(|theme| {
 /// # Example
 ///
 /// ```
-/// use iced_luminate::descriptor::Axis;
+/// use iced_luminate::widget::collapsible_bar::Axis;
 /// use iced_luminate::iced::widget::text;
-/// use iced_luminate::iced::{Element, Theme};
+/// use iced_luminate::Element;
 /// use iced_luminate::animate::Motion;
 /// use iced_luminate::widget::sidebar::sidebar;
 ///
@@ -68,7 +70,7 @@ catalog!(|theme| {
 ///
 /// let motion = Motion::new();
 /// let collapsed = false; // application state
-/// let bar: Element<'_, Message, Theme, iced_luminate::Renderer> =
+/// let bar: Element<'_, Message> =
 ///     sidebar([text("Home").into(), text("Settings").into()])
 ///         .motion(motion.clone())
 ///         .axis(Axis::Vertical)
@@ -78,7 +80,7 @@ catalog!(|theme| {
 ///         .on_toggle(Message::Toggle)
 ///         .into();
 /// ```
-pub struct Sidebar<'a, Message, Theme = iced::Theme, Renderer = crate::Renderer>
+pub struct Sidebar<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
 where
     Theme: Catalog,
 {
@@ -219,7 +221,19 @@ where
     /// Gap between children (default 5).
     #[must_use]
     pub fn spacing(mut self, spacing: impl Into<Pixels>) -> Self {
-        self.core.spacing = spacing.into().0;
+        self.core.spacing = Spacing::Fixed(spacing.into().0);
+        self
+    }
+
+    /// Gap between children per layout axis: `column` when the axis is
+    /// [`Axis::Vertical`], `row` when it is [`Axis::Horizontal`]. A later
+    /// [`spacing`](Self::spacing) replaces both.
+    #[must_use]
+    pub fn axis_spacing(mut self, column: impl Into<Pixels>, row: impl Into<Pixels>) -> Self {
+        self.core.spacing = Spacing::PerAxis {
+            column: column.into().0,
+            row: row.into().0,
+        };
         self
     }
 
@@ -412,7 +426,7 @@ mod tests {
 
     use super::*;
 
-    type Bar<'a> = Sidebar<'a, (), iced::Theme, crate::Renderer>;
+    type Bar<'a> = Sidebar<'a, (), crate::Theme, crate::Renderer>;
 
     fn headless() -> crate::Renderer {
         iced_test::futures::futures::executor::block_on(<crate::Renderer as Headless>::new(
@@ -436,13 +450,13 @@ mod tests {
 
     #[test]
     fn the_iced_theme_catalog_follows_the_palette() {
-        let light = <iced::Theme as Catalog>::style(
-            &iced::Theme::Light,
-            &<iced::Theme as Catalog>::default(),
+        let light = <crate::Theme as Catalog>::style(
+            &crate::Theme::LIGHT,
+            &<crate::Theme as Catalog>::default(),
         );
-        let dark = <iced::Theme as Catalog>::style(
-            &iced::Theme::Dark,
-            &<iced::Theme as Catalog>::default(),
+        let dark = <crate::Theme as Catalog>::style(
+            &crate::Theme::DARK,
+            &<crate::Theme as Catalog>::default(),
         );
         assert_ne!(light.background, dark.background);
         assert_ne!(light.icon, dark.icon);
@@ -530,7 +544,7 @@ mod tests {
         #[derive(Debug, Clone, PartialEq)]
         struct Toggle(bool);
 
-        let root: iced::Element<'_, Toggle, iced::Theme, crate::Renderer> =
+        let root: iced::Element<'_, Toggle, crate::Theme, crate::Renderer> =
             sidebar([text("item").into()])
                 .show_toggle(true)
                 .header_size(44.0)
@@ -551,7 +565,7 @@ mod tests {
         #[derive(Debug, Clone, PartialEq)]
         struct Toggle(bool);
 
-        let root: iced::Element<'_, Toggle, iced::Theme, crate::Renderer> =
+        let root: iced::Element<'_, Toggle, crate::Theme, crate::Renderer> =
             sidebar([text("item").into()])
                 .show_toggle(true)
                 .header_size(44.0)
@@ -577,7 +591,7 @@ mod tests {
         use iced_test::runtime::UserInterface;
         use iced_test::runtime::user_interface::{Cache, State};
 
-        let root: iced::Element<'_, (), iced::Theme, crate::Renderer> =
+        let root: iced::Element<'_, (), crate::Theme, crate::Renderer> =
             sidebar([text("item").into()])
                 .show_toggle(true)
                 .header_size(44.0)
@@ -592,7 +606,7 @@ mod tests {
         );
         let mut messages = Vec::new();
         let over = Point::new(22.0, 22.0);
-        let mut moved = |ui: &mut UserInterface<'_, (), iced::Theme, crate::Renderer>| {
+        let mut moved = |ui: &mut UserInterface<'_, (), crate::Theme, crate::Renderer>| {
             let (state, _) = ui.update(
                 &[Event::Mouse(mouse::Event::CursorMoved { position: over })],
                 mouse::Cursor::Available(over),
@@ -608,5 +622,38 @@ mod tests {
 
         assert_eq!(moved(&mut ui), RedrawRequest::NextFrame);
         assert_eq!(moved(&mut ui), RedrawRequest::Wait);
+    }
+
+    /// A child wider than a collapsed bar is clipped, and past the bar's
+    /// edge it is not pressable either.
+    #[test]
+    fn a_child_clipped_by_a_collapsed_bar_is_not_pressed_past_its_edge() {
+        #[derive(Debug, Clone, PartialEq)]
+        struct Pressed;
+
+        let presses_at = |x: f32| {
+            let root: iced::Element<'_, Pressed, crate::Theme, crate::Renderer> =
+                sidebar([iced::widget::button(text("wide"))
+                    .width(200)
+                    .height(30)
+                    .on_press(Pressed)
+                    .into()])
+                .padding(0)
+                .collapsed_size(50.0)
+                .collapsed(true)
+                .into();
+            let mut ui =
+                Simulator::with_size(iced::Settings::default(), Size::new(300.0, 200.0), root);
+            ui.point_at(Point::new(x, 15.0));
+            let _ = ui.simulate(iced_test::simulator::click());
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert_eq!(presses_at(20.0), vec![Pressed], "inside the bar");
+        assert_eq!(
+            presses_at(150.0),
+            Vec::<Pressed>::new(),
+            "past the bar's edge"
+        );
     }
 }

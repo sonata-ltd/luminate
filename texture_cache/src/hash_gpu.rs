@@ -113,7 +113,10 @@ impl HashPipeline {
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("iced_texture_cache hash slot"),
             size: SLOT_SIZE,
+            // UNIFORM: the reduce pass reads the changed flag as a uniform,
+            // so it needs no fragment storage buffer.
             usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::UNIFORM
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,

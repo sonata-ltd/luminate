@@ -24,11 +24,21 @@
 //! (`testing::scale_factor_on_this_thread`), so that tests drawing at other
 //! factors in parallel do not move its grid.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 /// `1.0_f32.to_bits()`: until a frame says otherwise, a device pixel is a
 /// logical one.
 static SCALE_FACTOR: AtomicU32 = AtomicU32::new(0x3F80_0000);
+
+/// Who put [`SCALE_FACTOR`] in force: nobody yet, a [`Host`](crate::Host)
+/// from its window's `Rescaled` event, or the application.
+static SOURCE: AtomicU8 = AtomicU8::new(UNSET);
+const UNSET: u8 = 0;
+const WINDOW: u8 = 1;
+const APPLICATION: u8 = 2;
+
+/// Whether the unset fallback has been warned about.
+static WARNED: AtomicBool = AtomicBool::new(false);
 
 /// The device-pixel grid belonging to one renderer.
 ///
@@ -82,6 +92,7 @@ pub fn scale_factor() -> f32 {
 
 /// Puts `scale_factor` in force on this thread alone (`None`: the
 /// process-wide one again); returns what was in force here before.
+#[cfg(any(test, feature = "testing"))]
 pub(crate) fn set_on_this_thread(scale_factor: Option<f32>) -> Option<f32> {
     ON_THIS_THREAD.with(|on| on.replace(scale_factor))
 }
@@ -91,7 +102,37 @@ pub(crate) fn set_on_this_thread(scale_factor: Option<f32>) -> Option<f32> {
 pub fn set_scale_factor(scale_factor: f32) {
     if scale_factor.is_finite() && scale_factor > 0.0 {
         SCALE_FACTOR.store(scale_factor.to_bits(), Ordering::Relaxed);
+        SOURCE.store(APPLICATION, Ordering::Relaxed);
     }
+}
+
+/// The window's own factor, from its `Rescaled` event: in force unless the
+/// application set one ([`set_scale_factor`]), which knows its own scale too.
+pub(crate) fn adopt_window_scale(scale_factor: f32) {
+    if scale_factor.is_finite()
+        && scale_factor > 0.0
+        && SOURCE.load(Ordering::Relaxed) != APPLICATION
+    {
+        SCALE_FACTOR.store(scale_factor.to_bits(), Ordering::Relaxed);
+        SOURCE.store(WINDOW, Ordering::Relaxed);
+    }
+}
+
+/// [`scale_factor`], for a layout whose renderer has no [`DeviceGrid`]:
+/// warns once when nothing ever put a factor in force, so a snap to
+/// logical pixels on a `HiDPI` display does not pass silently.
+pub(crate) fn fallback_scale_factor() -> f32 {
+    if SOURCE.load(Ordering::Relaxed) == UNSET
+        && ON_THIS_THREAD.with(std::cell::Cell::get).is_none()
+        && !WARNED.swap(true, Ordering::Relaxed)
+    {
+        log::warn!(
+            "iced_animate: pixel snapping with no scale factor known; snapping to \
+             logical pixels. Call `iced_animate::set_scale_factor` or implement \
+             `DeviceGrid` for the renderer"
+        );
+    }
+    scale_factor()
 }
 
 /// `value` moved to a whole number of device pixels away from `target`, at

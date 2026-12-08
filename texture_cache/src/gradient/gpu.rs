@@ -1,4 +1,6 @@
-//! Static GPU gradient pipeline for CPU-baked premultiplied ramps.
+//! The GPU gradient pipeline: each draw's terms packed by [`ramp`] and
+//! evaluated by `shader/gradient.wgsl`, the same arithmetic the software
+//! backend runs.
 //!
 //! Draws every gradient (linear, radial, zero-width, solid, conic, repeating,
 //! cross-fades, and frozen snapshots) with a single static WGSL shader compiled
@@ -11,28 +13,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use iced_animate::geometry;
-use iced_animate::gradient::{BakedGeometry, BakedRamp, BakedSegment};
+use iced_animate::__internal::geometry;
+use iced_animate::gradient::Encoding;
 use iced_core::Rectangle;
 use iced_graphics::Viewport;
 use iced_wgpu::primitive::{Pipeline, Primitive};
 
+use super::ramp::{self, SEG_LEN, TERM_HEADER_LEN};
 use super::{GradientPaint, PaintTerm, SnapshotRaster, dither_phase, intersect};
 
 /// Maximum cross-fade terms one draw evaluates (`iced_animate`'s bound).
 const MAX_TERMS: usize = iced_animate::gradient::motion::MAX_TERMS;
 
-/// Vectors per row in the fallback `Rgba32Float` segment texture (WebGL2/GLES).
-const TEXTURE_WIDTH: u32 = 1024;
-
-/// Vectors per term header in the segment store.
-const TERM_HEADER_LEN: usize = 6;
-
-/// Vectors per baked segment in the segment store.
-const SEG_LEN: usize = 4;
-
 /// Initial segment store capacity in `vec4<f32>` vectors.
-const INITIAL_STORE_CAPACITY: u32 = TEXTURE_WIDTH;
+const INITIAL_STORE_CAPACITY: u32 = 1024;
 
 /// Threshold above which an under-utilised store shrinks in `trim()`.
 const SHRINK_STORE_THRESHOLD: u32 = 65_536;
@@ -43,28 +37,18 @@ const SHRINK_IDLE_FRAMES: u32 = 4;
 /// Safe coordinate clamp in `f64` before narrowing to `f32` for WGSL.
 const SAFE_F32_LIMIT: f64 = 1e35;
 
-/// Static WGSL gradient shader template.
-const SHADER_TEMPLATE: &str = include_str!("../shader/gradient.wgsl");
-
-/// Builds the concrete WGSL source for either a storage-buffer store or an
-/// `Rgba32Float` 2D texture store (for WebGL2/GLES devices without fragment
-/// storage buffers).
-pub(crate) fn shader_source(texture: bool) -> String {
-    let (binding, fetch) = if texture {
-        (
-            "@group(1) @binding(0) var store_tex: texture_2d<f32>;",
-            "return textureLoad(store_tex, vec2<u32>(index % TEXTURE_WIDTH, index / TEXTURE_WIDTH), 0);",
-        )
+/// The encoding the ramps are baked in: `iced_wgpu`'s (linear light with
+/// `GAMMA_CORRECTION`, sRGB under `iced/web-colors`).
+fn encoding() -> Encoding {
+    if iced_graphics::color::GAMMA_CORRECTION {
+        Encoding::Linear
     } else {
-        (
-            "@group(1) @binding(0) var<storage, read> store: array<vec4<f32>>;",
-            "return store[index];",
-        )
-    };
-    SHADER_TEMPLATE
-        .replace("//@STORE_BINDING", binding)
-        .replace("//@STORE_FETCH", fetch)
+        Encoding::Srgb
+    }
 }
+
+/// The gradient shader.
+pub(crate) const SHADER: &str = include_str!("../shader/gradient.wgsl");
 
 /// Per-draw uniform parameters (`128` bytes, aligned to dynamic uniform stride).
 #[repr(C)]
@@ -259,15 +243,14 @@ impl UniformPool {
     }
 }
 
-/// Per-frame growable/shrinkable store for term headers and baked linear-sRGB segments.
+/// The per-frame storage buffer of term headers and segments: grown as a
+/// frame needs, shrunk after a few frames of light use.
 struct Store {
-    texture: bool,
     simulated: u64,
     counters: crate::diagnostics::GpuCounters,
     layout: wgpu::BindGroupLayout,
     capacity: u32,
-    buffer: Option<wgpu::Buffer>,
-    image: Option<wgpu::Texture>,
+    buffer: wgpu::Buffer,
     group: wgpu::BindGroup,
     shadow: Vec<[f32; 4]>,
     peak: u32,
@@ -278,30 +261,20 @@ impl Store {
     fn new(
         device: &wgpu::Device,
         blue_noise: &wgpu::TextureView,
-        texture: bool,
         simulated: u64,
         counters: crate::diagnostics::GpuCounters,
     ) -> Self {
-        let store_ty = if texture {
-            wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            }
-        } else {
-            wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only: true },
-                has_dynamic_offset: false,
-                min_binding_size: wgpu::BufferSize::new(16),
-            }
-        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_texture_cache gradient store layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: store_ty,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: wgpu::BufferSize::new(16),
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
@@ -316,22 +289,19 @@ impl Store {
                 },
             ],
         });
-        let (buffer, image, group) = Self::allocate(
+        let (buffer, group) = Self::allocate(
             device,
             &layout,
             blue_noise,
-            texture,
             INITIAL_STORE_CAPACITY,
             &counters,
         );
         Self {
-            texture,
             simulated,
             counters,
             layout,
             capacity: INITIAL_STORE_CAPACITY,
             buffer,
-            image,
             group,
             shadow: Vec::new(),
             peak: 0,
@@ -343,76 +313,35 @@ impl Store {
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         blue_noise: &wgpu::TextureView,
-        texture: bool,
         capacity: u32,
         counters: &crate::diagnostics::Gpu,
-    ) -> (Option<wgpu::Buffer>, Option<wgpu::Texture>, wgpu::BindGroup) {
-        if texture {
-            crate::diagnostics::count(&counters.gradient_texture_stores);
-            let image = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("iced_texture_cache gradient store"),
-                size: wgpu::Extent3d {
-                    width: TEXTURE_WIDTH,
-                    height: capacity.div_ceil(TEXTURE_WIDTH).max(1),
-                    depth_or_array_layers: 1,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        crate::diagnostics::count(&counters.gradient_buffer_stores);
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("iced_texture_cache gradient store"),
+            size: u64::from(capacity) * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("iced_texture_cache gradient store"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: buffer.as_entire_binding(),
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = image.create_view(&wgpu::TextureViewDescriptor::default());
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("iced_texture_cache gradient store"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(blue_noise),
-                    },
-                ],
-            });
-            (None, Some(image), group)
-        } else {
-            crate::diagnostics::count(&counters.gradient_buffer_stores);
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("iced_texture_cache gradient store"),
-                size: u64::from(capacity) * 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("iced_texture_cache gradient store"),
-                layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(blue_noise),
-                    },
-                ],
-            });
-            (Some(buffer), None, group)
-        }
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(blue_noise),
+                },
+            ],
+        });
+        (buffer, group)
     }
 
     fn limit(&self, device: &wgpu::Device) -> u64 {
-        let limits = device.limits();
-        let own = if self.texture {
-            u64::from(TEXTURE_WIDTH) * u64::from(limits.max_texture_dimension_2d)
-        } else {
-            u64::from(limits.max_storage_buffer_binding_size) / 16
-        };
-        own.min(self.simulated)
+        (u64::from(device.limits().max_storage_buffer_binding_size) / 16).min(self.simulated)
     }
 
     fn remaining(&self, device: &wgpu::Device) -> usize {
@@ -441,17 +370,9 @@ impl Store {
             while capacity < needed {
                 capacity = capacity.saturating_mul(2);
             }
-            let capacity = capacity.div_ceil(TEXTURE_WIDTH) * TEXTURE_WIDTH;
-            let (buffer, image, group) = Self::allocate(
-                device,
-                &self.layout,
-                blue_noise,
-                self.texture,
-                capacity,
-                &self.counters,
-            );
+            let (buffer, group) =
+                Self::allocate(device, &self.layout, blue_noise, capacity, &self.counters);
             self.buffer = buffer;
-            self.image = image;
             self.group = group;
             self.capacity = capacity;
             self.write(queue, 0, self.shadow.len());
@@ -462,45 +383,11 @@ impl Store {
     }
 
     fn write(&self, queue: &wgpu::Queue, start: usize, end: usize) {
-        if end <= start {
-            return;
-        }
-        if let Some(buffer) = &self.buffer {
+        if end > start {
             queue.write_buffer(
-                buffer,
+                &self.buffer,
                 start as u64 * 16,
                 bytemuck::cast_slice(&self.shadow[start..end]),
-            );
-        }
-        if let Some(image) = &self.image {
-            let first = start / TEXTURE_WIDTH as usize;
-            let last = end.div_ceil(TEXTURE_WIDTH as usize);
-            let mut rows = vec![[0.0_f32; 4]; (last - first) * TEXTURE_WIDTH as usize];
-            let from = first * TEXTURE_WIDTH as usize;
-            let available = self.shadow.len().min(last * TEXTURE_WIDTH as usize);
-            rows[..available - from].copy_from_slice(&self.shadow[from..available]);
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: image,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: first as u32,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytemuck::cast_slice(&rows),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(TEXTURE_WIDTH * 16),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: TEXTURE_WIDTH,
-                    height: (last - first) as u32,
-                    depth_or_array_layers: 1,
-                },
             );
         }
     }
@@ -509,22 +396,10 @@ impl Store {
         if self.capacity > SHRINK_STORE_THRESHOLD && self.peak.saturating_mul(4) < self.capacity {
             self.idle_frames += 1;
             if self.idle_frames >= SHRINK_IDLE_FRAMES {
-                let target = self
-                    .peak
-                    .max(INITIAL_STORE_CAPACITY)
-                    .next_power_of_two()
-                    .div_ceil(TEXTURE_WIDTH)
-                    * TEXTURE_WIDTH;
-                let (buffer, image, group) = Self::allocate(
-                    device,
-                    &self.layout,
-                    blue_noise,
-                    self.texture,
-                    target,
-                    &self.counters,
-                );
+                let target = self.peak.max(INITIAL_STORE_CAPACITY).next_power_of_two();
+                let (buffer, group) =
+                    Self::allocate(device, &self.layout, blue_noise, target, &self.counters);
                 self.buffer = buffer;
-                self.image = image;
                 self.group = group;
                 self.capacity = target;
                 self.shadow.clear();
@@ -565,30 +440,14 @@ impl GradientPipeline {
         settings: &crate::diagnostics::GpuSettings,
         counters: &crate::diagnostics::GpuCounters,
     ) {
-        let texture =
-            settings.gradient_texture || device.limits().max_storage_buffers_per_shader_stage == 0;
         let simulated = settings.gradient_store_limit.unwrap_or(u64::MAX);
-        if let Some(shaded) = &mut self.shaded
-            && shaded.store.texture == texture
-        {
+        if let Some(shaded) = &mut self.shaded {
             shaded.store.simulated = simulated;
             crate::diagnostics::adopt_gpu(&mut shaded.store.counters, counters);
             return;
         }
-        let store = Store::new(
-            device,
-            &self.blue_noise.1,
-            texture,
-            simulated,
-            counters.clone(),
-        );
-        let pipeline = build_pipeline(
-            device,
-            &self.params_layout,
-            &store.layout,
-            self.format,
-            texture,
-        );
+        let store = Store::new(device, &self.blue_noise.1, simulated, counters.clone());
+        let pipeline = build_pipeline(device, &self.params_layout, &store.layout, self.format);
         self.shaded = Some(Shaded { pipeline, store });
     }
 }
@@ -598,12 +457,10 @@ fn build_pipeline(
     params_layout: &wgpu::BindGroupLayout,
     store_layout: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
-    texture: bool,
 ) -> wgpu::RenderPipeline {
-    let source = shader_source(texture);
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("iced_texture_cache gradient"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
+        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
     });
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("iced_texture_cache gradient"),
@@ -662,7 +519,7 @@ fn blue_noise_texture(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &iced_animate::dither::BLUE_NOISE,
+        &iced_animate::__internal::dither::BLUE_NOISE,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(64),
@@ -810,276 +667,6 @@ fn clamp_f32(v: f64) -> f32 {
     }
 }
 
-fn lerp4_f64(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
-    let f = t.clamp(0.0, 1.0);
-    [
-        (f64::from(a[0]) + (f64::from(b[0]) - f64::from(a[0])) * f) as f32,
-        (f64::from(a[1]) + (f64::from(b[1]) - f64::from(a[1])) * f) as f32,
-        (f64::from(a[2]) + (f64::from(b[2]) - f64::from(a[2])) * f) as f32,
-        (f64::from(a[3]) + (f64::from(b[3]) - f64::from(a[3])) * f) as f32,
-    ]
-}
-
-fn decimate_segments(src: &[BakedSegment], max_segs: usize) -> Vec<BakedSegment> {
-    let step = src.len().div_ceil(max_segs);
-    let mut out = Vec::with_capacity(max_segs);
-    let mut running = [0.0_f64; 4];
-    for chunk in src.chunks(step) {
-        let first = chunk[0];
-        let last = chunk[chunk.len() - 1];
-        let len = last.end - first.start;
-        let seg = BakedSegment {
-            start: first.start,
-            end: last.end,
-            c0: first.c0,
-            c1: last.c1,
-            prefix: running,
-        };
-        for (ch, slot) in running.iter_mut().enumerate() {
-            *slot += len * 0.5 * (f64::from(seg.c0[ch]) + f64::from(seg.c1[ch]));
-        }
-        out.push(seg);
-    }
-    out
-}
-
-/// Computes the conic gradient angle (in `[0, 360)`) at the reference offset
-/// `(rx, ry)` relative to the conic centre and starting angle `from` (degrees),
-/// matching `conic_angle` in `gradient.wgsl`. Falls back to `180.0` at the
-/// centre itself.
-fn conic_anchor(rx: f64, ry: f64, from: f64) -> f64 {
-    if rx.hypot(ry) <= 1e-12 {
-        return 180.0;
-    }
-    let deg = rx.atan2(-ry).to_degrees() - from;
-    let wrapped = deg.rem_euclid(360.0);
-    if wrapped.is_finite() && wrapped < 360.0 {
-        wrapped
-    } else {
-        0.0
-    }
-}
-
-/// Recomputes the stored cumulative prefix integrals for `count` emitted
-/// segments starting at `out[start_out]`, accumulated outwards in `f64` from
-/// `anchor_shifted` so segments near the viewport stay small and accurate.
-fn rebase_prefixes(out: &mut [[f32; 4]], start_out: usize, count: usize, anchor_shifted: f64) {
-    let mut lo = 0_usize;
-    let mut hi = count - 1;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if f64::from(out[start_out + mid * SEG_LEN][1]) < anchor_shifted {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let anchor_idx = lo;
-
-    let read_seg = |buf: &[[f32; 4]], k: usize| {
-        let idx = start_out + k * SEG_LEN;
-        (
-            f64::from(buf[idx][0]),
-            f64::from(buf[idx][1]),
-            buf[idx + 1],
-            buf[idx + 2],
-        )
-    };
-    let (s_a, e_a, c0_a, c1_a) = read_seg(out, anchor_idx);
-    let u = anchor_shifted.clamp(s_a, e_a);
-    let frac = if e_a > s_a {
-        (u - s_a) / (e_a - s_a)
-    } else {
-        0.0
-    };
-    let left_len = u - s_a;
-    let right_len = e_a - u;
-    let mut left_int = [0.0_f64; 4];
-    let mut right_int = [0.0_f64; 4];
-    for ch in 0..4 {
-        let v0 = f64::from(c0_a[ch]);
-        let v1 = f64::from(c1_a[ch]);
-        let vu = v0 + (v1 - v0) * frac;
-        left_int[ch] = left_len * 0.5 * (v0 + vu);
-        right_int[ch] = right_len * 0.5 * (vu + v1);
-    }
-
-    let mut back = left_int.map(|v| -v);
-    out[start_out + anchor_idx * SEG_LEN + 3] = back.map(clamp_f32);
-    for k in (0..anchor_idx).rev() {
-        let (s, e, c0, c1) = read_seg(out, k);
-        let len = e - s;
-        for (ch, slot) in back.iter_mut().enumerate() {
-            *slot -= len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
-        }
-        out[start_out + k * SEG_LEN + 3] = back.map(clamp_f32);
-    }
-
-    let mut fwd = right_int;
-    for k in (anchor_idx + 1)..count {
-        out[start_out + k * SEG_LEN + 3] = fwd.map(clamp_f32);
-        let (s, e, c0, c1) = read_seg(out, k);
-        let len = e - s;
-        for (ch, slot) in fwd.iter_mut().enumerate() {
-            *slot += len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
-        }
-    }
-}
-
-/// Encodes a ramp's baked segments shifted into local coordinates around `t_ref`
-/// (and wrapped by whole periods near `t_anchor` when repeating). Cumulative
-/// prefix integrals are accumulated in `f64` outwards from the exact anchor
-/// position `t_anchor` (wrapped into the period for repeating gradients) so
-/// every segment near the viewport keeps small, well-conditioned `f32` prefixes
-/// even when earlier stops lie at extreme offsets such as `-1e9`. If the
-/// store's remaining vector budget is smaller than the full segment list,
-/// decimates uniformly so the gradient still renders cleanly on the GPU.
-/// Chooses which whole period index `k` (either `floor` containing `t_anchor`
-/// or `round` whose start is nearest `t_anchor`) preserves the most `f32`
-/// segments and keeps local stops closest to `t_anchor - t_ref`.
-fn choose_repeating_period_k(
-    segs: &[BakedSegment],
-    p_first: f64,
-    p_len: f64,
-    t_ref: f64,
-    t_anchor: f64,
-) -> f64 {
-    let k_floor = ((t_anchor - p_first) / p_len).floor();
-    let k_round = ((t_anchor - p_first) / p_len).round();
-    if !k_floor.is_finite() || !k_round.is_finite() {
-        return 0.0;
-    }
-    if k_round == k_floor || segs.is_empty() {
-        return k_round;
-    }
-    let local_anchor = t_anchor - t_ref;
-    let score = |cand: f64| -> (usize, f64) {
-        let shift = (-cand).mul_add(-p_len, p_first - t_ref);
-        if !shift.is_finite() {
-            return (0, f64::INFINITY);
-        }
-        let mut survived = 0usize;
-        let mut dist_sum = 0.0_f64;
-        for seg in segs {
-            let s_raw = (seg.start - p_first) + shift;
-            let e_raw = (seg.end - p_first) + shift;
-            if !(e_raw > s_raw && s_raw.is_finite() && e_raw.is_finite()) {
-                continue;
-            }
-            let s_f32 = s_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT) as f32;
-            let e_f32 = e_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT) as f32;
-            if e_f32 > s_f32 {
-                survived += 1;
-                let mid = f64::midpoint(s_raw, e_raw);
-                dist_sum += (mid - local_anchor).abs();
-            }
-        }
-        (survived, dist_sum)
-    };
-    let (s_floor, d_floor) = score(k_floor);
-    let (s_round, d_round) = score(k_round);
-    if s_round > s_floor || (s_round == s_floor && d_round <= d_floor) {
-        k_round
-    } else {
-        k_floor
-    }
-}
-
-fn pack_segments(
-    ramp: &BakedRamp,
-    t_ref: f64,
-    t_anchor: f64,
-    max_segs: usize,
-    out: &mut Vec<[f32; 4]>,
-) -> (u32, f32, f32, f32, f32) {
-    let decimated = (max_segs > 0 && ramp.segments.len() > max_segs)
-        .then(|| decimate_segments(&ramp.segments, max_segs));
-    let segs: &[BakedSegment] = if max_segs == 0 {
-        &[]
-    } else {
-        decimated.as_deref().unwrap_or(&ramp.segments)
-    };
-
-    let (base, first_shift, period_len, has_period) = match ramp.period {
-        Some((p_first, p_len)) if p_len > 0.0 && p_len.is_finite() => {
-            let k = choose_repeating_period_k(segs, p_first, p_len, t_ref, t_anchor);
-            let shifted_first = (-k).mul_add(-p_len, p_first - t_ref);
-            if shifted_first.is_finite() && (p_len as f32).is_finite() && (p_len as f32) > 0.0 {
-                (p_first, shifted_first, p_len as f32, 1.0_f32)
-            } else {
-                (t_ref, 0.0, 0.0, 0.0)
-            }
-        }
-        _ => (t_ref, 0.0, 0.0, 0.0),
-    };
-
-    if segs.is_empty() {
-        let first = clamp_f32((ramp.first - base) + first_shift);
-        let last = clamp_f32((ramp.last - base) + first_shift);
-        return (0, first, last, period_len, has_period);
-    }
-
-    let mut count = 0_u32;
-    let start_out = out.len();
-
-    for seg in segs {
-        let s_raw = (seg.start - base) + first_shift;
-        let e_raw = (seg.end - base) + first_shift;
-        if !(e_raw > s_raw && s_raw.is_finite() && e_raw.is_finite()) {
-            continue;
-        }
-        let s_clamped = s_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT);
-        let e_clamped = e_raw.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT);
-        if e_clamped <= s_clamped {
-            continue;
-        }
-        let (c0, c1) = if s_clamped != s_raw || e_clamped != e_raw {
-            let span = e_raw - s_raw;
-            (
-                lerp4_f64(seg.c0, seg.c1, (s_clamped - s_raw) / span),
-                lerp4_f64(seg.c0, seg.c1, (e_clamped - s_raw) / span),
-            )
-        } else {
-            (seg.c0, seg.c1)
-        };
-        let s_f32 = s_clamped as f32;
-        let e_f32 = e_clamped as f32;
-        if e_f32 <= s_f32 {
-            continue;
-        }
-        let inv_len = 1.0 / (e_f32 - s_f32);
-        out.push([s_f32, e_f32, inv_len, 0.0]);
-        out.push(c0);
-        out.push(c1);
-        out.push([0.0; 4]);
-        count += 1;
-    }
-
-    if count == 0 {
-        let first = clamp_f32((ramp.first - base) + first_shift);
-        let last = clamp_f32((ramp.last - base) + first_shift);
-        return (0, first, last, period_len, has_period);
-    }
-
-    // Rebase cumulative integrals at the local anchor `t_anchor - t_ref`
-    // (clamped into `[first, last]` by `rebase_prefixes`). Because `k` already
-    // placed the emitted period bordering or spanning `t_anchor - t_ref`, local
-    // stops right past `first` rebase near `0` instead of wrapping to `p_len`.
-    let anchor_shifted_raw = t_anchor - t_ref;
-    let anchor_shifted = if anchor_shifted_raw.is_finite() {
-        anchor_shifted_raw
-    } else {
-        0.0
-    };
-
-    let n = count as usize;
-    rebase_prefixes(out, start_out, n, anchor_shifted);
-
-    let first = out[start_out][0];
-    let last = out[start_out + (n - 1) * SEG_LEN][1];
-    (count, first, last, period_len, has_period)
-}
-
 /// Uploads (or reuses) a snapshot's sampled region, pre-sampling at display
 /// resolution if the sampled grid rect exceeds `max_side`. Returns
 /// `(key, snap_k, snap_off)`.
@@ -1090,6 +677,7 @@ fn prepare_snapshot(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     raster: &Arc<SnapshotRaster>,
+    encoding: Encoding,
     box_origin_dev: [f64; 2],
     box_size: iced_core::Size,
     scale: f64,
@@ -1097,7 +685,7 @@ fn prepare_snapshot(
     ref_px: [f64; 2],
     max_side: u32,
 ) -> (SnapshotKey, [f32; 2], [f32; 2]) {
-    let grid = raster.grid(scale as f32);
+    let grid = raster.grid(scale as f32, encoding);
     let rect = grid.texels_for(shown, box_origin_dev, scale as f32, box_size);
     let src_w = (rect[2] - rect[0]).max(1);
     let src_h = (rect[3] - rect[1]).max(1);
@@ -1307,8 +895,6 @@ impl Primitive for GradientPrimitive {
             (ref_px[0] - box_origin_dev[0]) * inv_scale,
             (ref_px[1] - box_origin_dev[1]) * inv_scale,
         ];
-        let half_vp_px = 0.5 * f64::from((shown[2] - shown[0]).max(shown[3] - shown[1]));
-
         let terms = self.paint.terms();
         let term_count = terms.len().min(MAX_TERMS);
         if term_count == 0 {
@@ -1326,159 +912,25 @@ impl Primitive for GradientPrimitive {
         }
         let seg_budget_per_term = (remaining - header_vecs) / (term_count * SEG_LEN);
 
-        let mut headers = Vec::with_capacity(header_vecs);
-        let mut seg_buf = Vec::new();
         let mut bound_snapshot_key: Option<SnapshotKey> = None;
         let max_snap_side = device
             .limits()
             .max_texture_dimension_2d
             .min(self.settings.gradient_snapshot_side.unwrap_or(u32::MAX));
 
-        let header_base = shaded.store.shadow.len();
-        let segs_start_in_store = header_base + header_vecs;
-
+        let encoding = encoding();
+        let window = ramp::Window { reference: ref_box };
+        let mut store = ramp::Store::with_terms(term_count);
+        let base = shaded.store.shadow.len();
         for (weight, term) in terms.iter().take(term_count) {
             match term {
-                PaintTerm::Gradient(resolved) => {
-                    let ramp = resolved.baked_ramp();
-                    if ramp.empty || ramp.solid.is_some() {
-                        let fill = ramp.solid.unwrap_or([0.0; 4]);
-                        headers.push([3.0, 0.0, 0.0, *weight]);
-                        headers.push([0.0; 4]);
-                        headers.push([0.0; 4]);
-                        headers.push(fill);
-                        headers.push(fill);
-                        headers.push(fill);
-                        continue;
-                    }
-                    let (kind, geom, t_ref, t_anchor, degrade_solid) = match ramp.geometry {
-                        BakedGeometry::Solid => (3.0_f32, [0.0; 4], 0.0, 0.0, Some(ramp.before)),
-                        BakedGeometry::Linear { start, direction } => {
-                            let t_ref = (ref_box[0] - start[0]) * direction[0]
-                                + (ref_box[1] - start[1]) * direction[1];
-                            if t_ref.is_finite() {
-                                (
-                                    0.0,
-                                    [direction[0] as f32, direction[1] as f32, 0.0, 0.0],
-                                    t_ref,
-                                    t_ref,
-                                    None,
-                                )
-                            } else {
-                                let fallback = if ramp.period.is_some() {
-                                    ramp.period_avg
-                                } else if t_ref.is_sign_negative() {
-                                    ramp.before
-                                } else {
-                                    ramp.after
-                                };
-                                (3.0, [0.0; 4], 0.0, 0.0, Some(fallback))
-                            }
-                        }
-                        BakedGeometry::Radial { centre, ratio } => {
-                            let dx = ref_box[0] - centre[0];
-                            let dy = (ref_box[1] - centre[1]) * ratio;
-                            let r_ref = dx.hypot(dy);
-                            let half_vp = half_vp_px * inv_scale * ratio.max(1.0);
-                            if !r_ref.is_finite() || !ratio.is_finite() || ratio <= 0.0 {
-                                let fallback = if ramp.period.is_some() {
-                                    ramp.period_avg
-                                } else {
-                                    ramp.after
-                                };
-                                (3.0, [0.0; 4], 0.0, 0.0, Some(fallback))
-                            } else if r_ref > 4096.0 * inv_scale * ratio.max(1.0)
-                                && half_vp * half_vp / (2.0 * r_ref) < 0.02 * inv_scale
-                            {
-                                // Ultra-distant radial: locally tangent linear field in f64!
-                                (
-                                    0.0,
-                                    [(dx / r_ref) as f32, (dy / r_ref * ratio) as f32, 0.0, 0.0],
-                                    r_ref,
-                                    r_ref,
-                                    None,
-                                )
-                            } else {
-                                (
-                                    1.0,
-                                    [
-                                        clamp_f32(ref_box[0] - centre[0]),
-                                        clamp_f32(ref_box[1] - centre[1]),
-                                        clamp_f32(ratio),
-                                        0.0,
-                                    ],
-                                    0.0,
-                                    r_ref,
-                                    None,
-                                )
-                            }
-                        }
-                        BakedGeometry::ZeroWidth { centre_x } => {
-                            let dx = ref_box[0] - centre_x;
-                            let half_vp = half_vp_px * inv_scale;
-                            if !dx.is_finite() {
-                                let fallback = if ramp.period.is_some() {
-                                    ramp.period_avg
-                                } else {
-                                    ramp.after
-                                };
-                                (3.0, [0.0; 4], 0.0, 0.0, Some(fallback))
-                            } else if dx.abs() > 4096.0 * inv_scale + half_vp {
-                                (
-                                    0.0,
-                                    [dx.signum() as f32, 0.0, 0.0, 0.0],
-                                    dx.abs(),
-                                    dx.abs(),
-                                    None,
-                                )
-                            } else {
-                                (2.0, [clamp_f32(dx), 0.0, 0.0, 0.0], 0.0, dx.abs(), None)
-                            }
-                        }
-                        BakedGeometry::Conic { centre, from } => {
-                            let rx = ref_box[0] - centre[0];
-                            let ry = ref_box[1] - centre[1];
-                            let r_ref = rx.hypot(ry);
-                            if r_ref.is_finite() {
-                                let cscale = if r_ref > 1e6 { 1.0 / r_ref } else { 1.0 };
-                                (
-                                    4.0,
-                                    [
-                                        (rx * cscale) as f32,
-                                        (ry * cscale) as f32,
-                                        from as f32,
-                                        cscale as f32,
-                                    ],
-                                    0.0,
-                                    conic_anchor(rx, ry, from),
-                                    None,
-                                )
-                            } else {
-                                (3.0, [0.0; 4], 0.0, 0.0, Some(ramp.period_avg))
-                            }
-                        }
-                    };
-
-                    if let Some(fill) = degrade_solid {
-                        headers.push([3.0, 0.0, 0.0, *weight]);
-                        headers.push([0.0; 4]);
-                        headers.push([0.0; 4]);
-                        headers.push(fill);
-                        headers.push(fill);
-                        headers.push(fill);
-                        continue;
-                    }
-
-                    let seg_offset = segs_start_in_store + seg_buf.len();
-                    let (seg_count, first, last, period_len, has_period) =
-                        pack_segments(ramp, t_ref, t_anchor, seg_budget_per_term, &mut seg_buf);
-                    headers.push([kind, seg_count as f32, seg_offset as f32, *weight]);
-                    headers.push(geom);
-                    headers.push([first, last, period_len, has_period]);
-                    headers.push(ramp.before);
-                    headers.push(ramp.after);
-                    headers.push(ramp.period_avg);
-                }
+                PaintTerm::Gradient(resolved) => store.push_ramp(
+                    resolved.baked_ramp(encoding),
+                    *weight,
+                    &window,
+                    seg_budget_per_term,
+                    base,
+                ),
                 PaintTerm::Snapshot(raster) => {
                     let (snap_key, snap_k, snap_off) = prepare_snapshot(
                         &mut pipeline.snapshots,
@@ -1486,6 +938,7 @@ impl Primitive for GradientPrimitive {
                         device,
                         queue,
                         raster,
+                        encoding,
                         box_origin_dev,
                         self.paint.gradient_box().size(),
                         scale,
@@ -1494,26 +947,19 @@ impl Primitive for GradientPrimitive {
                         max_snap_side,
                     );
                     bound_snapshot_key = Some(snap_key);
-
-                    headers.push([5.0, 0.0, 0.0, *weight]);
-                    headers.push([snap_k[0], snap_k[1], snap_off[0], snap_off[1]]);
-                    headers.push([0.0; 4]);
-                    headers.push([0.0; 4]);
-                    headers.push([0.0; 4]);
-                    headers.push([0.0; 4]);
+                    store.push_snapshot(*weight, snap_k, snap_off);
                 }
             }
         }
 
-        let mut payload = headers;
-        payload.extend_from_slice(&seg_buf);
         let Some(term_headers_offset) =
             shaded
                 .store
-                .push(device, queue, &pipeline.blue_noise.1, &payload)
+                .push(device, queue, &pipeline.blue_noise.1, &store.data)
         else {
             return;
         };
+        debug_assert_eq!(term_headers_offset as usize, base);
 
         let radii = geometry::normalise_radii(
             self.paint.shape().width,
@@ -1637,37 +1083,35 @@ impl Primitive for GradientPrimitive {
 mod tests {
     use super::*;
 
-    fn validate(texture: bool) -> (naga::Module, naga::valid::ModuleInfo) {
-        let src = shader_source(texture);
-        let module = match naga::front::wgsl::parse_str(&src) {
+    fn validate() -> (naga::Module, naga::valid::ModuleInfo) {
+        let src = SHADER;
+        let module = match naga::front::wgsl::parse_str(src) {
             Ok(module) => module,
-            Err(error) => panic!("{}", error.emit_to_string(&src)),
+            Err(error) => panic!("{}", error.emit_to_string(src)),
         };
         let info = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::empty(),
         )
         .validate(&module)
-        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&src)));
+        .unwrap_or_else(|error| panic!("{}", error.emit_to_string(src)));
         (module, info)
     }
 
     #[test]
-    fn static_shader_validates_with_buffer_and_texture_stores_under_empty_capabilities() {
-        for texture in [false, true] {
-            let (module, _) = validate(texture);
-            let mut layouter = naga::proc::Layouter::default();
-            layouter.update(module.to_ctx()).unwrap();
-            let (_, ty) = module
-                .types
-                .iter()
-                .find(|(_, ty)| ty.name.as_deref() == Some("Params"))
-                .expect("Params struct present");
-            let naga::TypeInner::Struct { span, .. } = ty.inner else {
-                panic!("Params is a struct");
-            };
-            assert_eq!(u64::from(span), PARAMS_SIZE);
-        }
+    fn the_shader_validates_under_empty_capabilities() {
+        let (module, _) = validate();
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(module.to_ctx()).unwrap();
+        let (_, ty) = module
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("Params"))
+            .expect("Params struct present");
+        let naga::TypeInner::Struct { span, .. } = ty.inner else {
+            panic!("Params is a struct");
+        };
+        assert_eq!(u64::from(span), PARAMS_SIZE);
     }
 
     #[test]
@@ -1689,19 +1133,20 @@ mod tests {
 
     #[test]
     fn static_shader_is_lean_and_compact() {
-        let code_lines = SHADER_TEMPLATE
+        let code_lines = SHADER
             .lines()
             .filter(|l| {
                 let t = l.trim();
                 !t.is_empty() && !t.starts_with("//")
             })
             .count();
+        // 490: the adaptive refinements (16 trapezoid strips where 4 bend,
+        // 16×16 at arc pixels under a fine period) cost 15 lines.
         assert!(
-            code_lines <= 475,
+            code_lines <= 490,
             "gradient.wgsl should stay ultra-lean: {code_lines} non-comment lines"
         );
-        // Verify SPIR-V instruction count is tiny compared to the old 76,653-instruction shader.
-        let (module, info) = validate(false);
+        let (module, info) = validate();
         let words =
             naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
                 .expect("SPIR-V emission");
@@ -1727,7 +1172,7 @@ mod tests {
 
     #[test]
     fn target_flags_and_baked_ramp_follow_gamma_correction() {
-        use iced_animate::gradient::{Encoding, Gradient, Side};
+        use iced_animate::gradient::{Gradient, Side};
         use iced_core::{Color, Size};
 
         let expected_encoding = if iced_graphics::color::GAMMA_CORRECTION {
@@ -1745,19 +1190,20 @@ mod tests {
             assert_eq!(target_format_flags(wgpu::TextureFormat::Bgra8UnormSrgb), 4);
             Encoding::Srgb
         };
+        assert_eq!(encoding(), expected_encoding);
         assert_eq!(target_format_flags(wgpu::TextureFormat::Rgb10a2Unorm), 0);
         assert_eq!(target_format_flags(wgpu::TextureFormat::Rgba16Float), 0);
 
         let resolved = Gradient::linear(Side::Right)
             .stop(Color::from_rgb8(128, 128, 128))
-            .resolve_for(Size::new(16.0, 16.0), expected_encoding)
+            .resolve(Size::new(16.0, 16.0))
             .unwrap();
-        let ramp = resolved.baked_ramp();
+        let ramp = resolved.baked_ramp(expected_encoding);
         let fill = ramp.solid.unwrap_or(ramp.before);
         assert_eq!(ramp.before, fill);
         assert_eq!(ramp.after, fill);
         let want = if iced_graphics::color::GAMMA_CORRECTION {
-            iced_animate::dither::srgb_decoded()[128]
+            iced_animate::__internal::dither::srgb_decoded()[128]
         } else {
             128.0 / 255.0
         };
@@ -1768,218 +1214,5 @@ mod tests {
             );
         }
         assert_eq!(fill[3], 1.0);
-    }
-
-    fn make_ramp(segments: Vec<BakedSegment>, period: Option<(f64, f64)>) -> BakedRamp {
-        let first = segments.first().map_or(0.0, |s| s.start);
-        let last = segments.last().map_or(0.0, |s| s.end);
-        BakedRamp {
-            geometry: BakedGeometry::Linear {
-                start: [0.0, 0.0],
-                direction: [1.0, 0.0],
-            },
-            first,
-            last,
-            before: segments.first().map_or([0.0; 4], |s| s.c0),
-            after: segments.last().map_or([0.0; 4], |s| s.c1),
-            period,
-            period_avg: [0.0; 4],
-            segments,
-            solid: None,
-            empty: false,
-        }
-    }
-
-    fn build_baked_segments(specs: &[(f64, f64, [f32; 4], [f32; 4])]) -> Vec<BakedSegment> {
-        let mut running = [0.0_f64; 4];
-        let mut out = Vec::with_capacity(specs.len());
-        for &(start, end, c0, c1) in specs {
-            out.push(BakedSegment {
-                start,
-                end,
-                c0,
-                c1,
-                prefix: running,
-            });
-            let len = end - start;
-            for (ch, slot) in running.iter_mut().enumerate() {
-                *slot += len * 0.5 * (f64::from(c0[ch]) + f64::from(c1[ch]));
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn pack_segments_rebases_prefix_at_anchor_past_leading_extreme_stop() {
-        // Leading segment spans `[-1e9, 48.0]`, followed by tightly spaced
-        // opaque red/black segments across `[48.0, 96.0]`. Anchor is `48.0`.
-        let mut specs = vec![(
-            -1e9_f64,
-            48.0_f64,
-            [0.0, 0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0, 1.0],
-        )];
-        for i in 0..240_u32 {
-            let s = 48.0 + f64::from(i) * 0.2;
-            let e = s + 0.2;
-            let c0 = if i % 2 == 0 {
-                [0.0, 0.0, 0.0, 1.0]
-            } else {
-                [1.0, 0.0, 0.0, 1.0]
-            };
-            let c1 = if i % 2 == 0 {
-                [1.0, 0.0, 0.0, 1.0]
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            };
-            specs.push((s, e, c0, c1));
-        }
-        let ramp = make_ramp(build_baked_segments(&specs), None);
-        let mut out = Vec::new();
-        let (count, _, _, _, has_period) = pack_segments(&ramp, 48.0, 48.0, 1024, &mut out);
-        assert_eq!(count, 241);
-        assert_eq!(has_period, 0.0);
-
-        // Segment 1 starts right at the anchor (`48.0` -> shifted `0.0`), so
-        // its rebased prefix must be 0 instead of ~1e9.
-        let p1 = out[SEG_LEN + 3];
-        assert!(
-            p1.iter().all(|v| v.abs() < 1e-4),
-            "prefix at anchor should be ~0, got {p1:?}"
-        );
-        // Any range spanning > 8 tightly packed segments near x = 60 (`k = 60..75`)
-        // must preserve alpha integral accurately without f32 cancellation.
-        let p_lo = out[61 * SEG_LEN + 3];
-        let p_hi = out[75 * SEG_LEN + 3];
-        let alpha_sum = p_hi[3] - p_lo[3];
-        let expected = 14.0 * 0.2;
-        assert!(
-            (alpha_sum - expected).abs() < 1e-4,
-            "alpha integral over 14 segments: got {alpha_sum}, expected {expected}"
-        );
-    }
-
-    #[test]
-    fn pack_segments_rebases_repeating_decimated_and_clamped_ramps() {
-        // 1. Repeating ramp with a huge leading segment and dense stops near
-        //    the wrapped anchor (`t_anchor = 2e9 + 1e9 + 10.0`).
-        let mut rep_specs = vec![(0.0, 1e9, [1.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0])];
-        for i in 0..40_u32 {
-            let s = 1e9 + f64::from(i) * 0.5;
-            rep_specs.push((s, s + 0.5, [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
-        }
-        let p_len = 1e9 + 20.0;
-        let rep_ramp = make_ramp(build_baked_segments(&rep_specs), Some((0.0, p_len)));
-        let mut rep_out = Vec::new();
-        let t_anchor = 2.0 * p_len + 1e9 + 10.0;
-        let (rep_count, _, _, _, has_period) =
-            pack_segments(&rep_ramp, t_anchor, t_anchor, 1024, &mut rep_out);
-        assert_eq!(rep_count, 41);
-        assert_eq!(has_period, 1.0);
-        // Near the wrapped anchor (`k = 15..30`), prefixes must stay small and exact.
-        let p_lo = rep_out[15 * SEG_LEN + 3];
-        let p_hi = rep_out[30 * SEG_LEN + 3];
-        assert!(
-            p_lo[3].abs() < 20.0 && p_hi[3].abs() < 20.0,
-            "repeating prefixes near anchor must stay small: lo={p_lo:?}, hi={p_hi:?}"
-        );
-        let diff = p_hi[3] - p_lo[3];
-        assert!(
-            (diff - 7.5).abs() < 1e-4,
-            "repeating alpha integral: got {diff}, expected 7.5"
-        );
-
-        // 2. Decimated ramp (`max_segs = 10` on 41 segments).
-        let mut dec_out = Vec::new();
-        let (dec_count, _, _, _, _) =
-            pack_segments(&rep_ramp, t_anchor, t_anchor, 10, &mut dec_out);
-        assert!(dec_count > 1 && dec_count <= 10);
-        let last_k = dec_count as usize - 1;
-        let last_p = dec_out[last_k * SEG_LEN + 3];
-        assert!(
-            last_p[3].abs() < 100.0,
-            "decimated prefix near anchor must stay small: {last_p:?}"
-        );
-
-        // 3. Clamped ramp: leading stop at `-1e30` gets clamped to `-SAFE_F32_LIMIT`
-        //    (`-1e15`), where naive forward f64 accumulation would lose small
-        //    segments near `0.0`. Outward accumulation from anchor must preserve
-        //    full precision for segments around `t_anchor = 50.0`.
-        let mut clamp_specs = vec![(-1e30_f64, 50.0, [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0])];
-        for i in 0..30_u32 {
-            let s = 50.0 + f64::from(i) * 0.1;
-            clamp_specs.push((s, s + 0.1, [0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
-        }
-        let clamp_ramp = make_ramp(build_baked_segments(&clamp_specs), None);
-        let mut clamp_out = Vec::new();
-        let (clamp_count, _, _, _, _) =
-            pack_segments(&clamp_ramp, 50.0, 50.0, 1024, &mut clamp_out);
-        assert_eq!(clamp_count, 31);
-        let c_lo = clamp_out[5 * SEG_LEN + 3];
-        let c_hi = clamp_out[25 * SEG_LEN + 3];
-        let c_diff = c_hi[3] - c_lo[3];
-        assert!(
-            (c_diff - 2.0).abs() < 1e-4,
-            "clamped alpha integral near anchor: got {c_diff}, expected 2.0 (lo={c_lo:?}, hi={c_hi:?})"
-        );
-    }
-
-    #[test]
-    fn conic_anchor_matches_wgsl_angle_convention() {
-        assert!((conic_anchor(0.0, -10.0, 0.0) - 0.0).abs() < 1e-9);
-        assert!((conic_anchor(10.0, 0.0, 0.0) - 90.0).abs() < 1e-9);
-        assert!((conic_anchor(0.0, 10.0, 0.0) - 180.0).abs() < 1e-9);
-        assert!((conic_anchor(-10.0, 0.0, 0.0) - 270.0).abs() < 1e-9);
-        assert!((conic_anchor(10.0, 0.0, 30.0) - 60.0).abs() < 1e-9);
-        assert!((conic_anchor(0.0, -10.0, 30.0) - 330.0).abs() < 1e-9);
-        assert!((conic_anchor(0.0, 0.0, 45.0) - 180.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn pack_segments_preserves_local_stops_and_small_prefixes_for_large_period_near_seam() {
-        // Issue #4: red@52, green@56, blue@60, blue@52+1e8 (period = 1e8).
-        let specs = [
-            (52.0, 56.0, [1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]),
-            (56.0, 60.0, [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]),
-            (60.0, 52.0 + 1e8, [0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]),
-        ];
-        let ramp = make_ramp(build_baked_segments(&specs), Some((52.0, 1e8)));
-
-        // 96×4 widget: t_ref = t_anchor = 48.0 (4px before p_first = 52.0).
-        // Must pick k = 0 (not -1), preserving all 3 segments at [4, 8, 12]
-        // and rebasing prefixes near 0 (NOT at 1e8!).
-        let mut out_96 = Vec::new();
-        let (count_96, first_96, _, period_96, has_period_96) =
-            pack_segments(&ramp, 48.0, 48.0, 1024, &mut out_96);
-        assert_eq!(count_96, 3);
-        assert_eq!(has_period_96, 1.0);
-        assert!((first_96 - 4.0).abs() < 1e-4, "first_96={first_96}");
-        assert!((period_96 - 1e8_f32).abs() < 1.0);
-        assert_eq!(out_96[0][0], 4.0);
-        assert_eq!(out_96[0][1], 8.0);
-        assert_eq!(out_96[SEG_LEN][0], 8.0);
-        assert_eq!(out_96[SEG_LEN][1], 12.0);
-        assert!(
-            out_96[3][3].abs() < 1e-4 && out_96[SEG_LEN + 3][3].abs() < 10.0,
-            "local prefixes on 96×4 must stay near 0: p0={:?} p1={:?}",
-            out_96[3],
-            out_96[SEG_LEN + 3]
-        );
-
-        // 128×4 widget: t_ref = t_anchor = 64.0 (12px past p_first = 52.0).
-        let mut out_128 = Vec::new();
-        let (count_128, first_128, _, _, has_period_128) =
-            pack_segments(&ramp, 64.0, 64.0, 1024, &mut out_128);
-        assert_eq!(count_128, 3);
-        assert_eq!(has_period_128, 1.0);
-        assert!((first_128 - (-12.0)).abs() < 1e-4, "first_128={first_128}");
-        assert_eq!(out_128[0][0], -12.0);
-        assert_eq!(out_128[0][1], -8.0);
-        assert_eq!(out_128[SEG_LEN][0], -8.0);
-        assert_eq!(out_128[SEG_LEN][1], -4.0);
-        assert!(
-            out_128[3][3].abs() < 20.0 && out_128[2 * SEG_LEN + 3][3].abs() < 20.0,
-            "local prefixes on 128×4 must stay near 0"
-        );
     }
 }

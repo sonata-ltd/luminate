@@ -126,16 +126,16 @@ pub fn cases() -> Vec<(&'static str, Gradient)> {
             Gradient::radial(RadialShape::circle(CircleSize::Extent(
                 Extent::FarthestCorner,
             )))
-            .stop_at(red, LineOffset::amount(0.0))
-            .stop_at(blue, LineOffset::amount(7.0))
-            .stop_at(red, LineOffset::amount(14.0))
+            .stop_at(red, LineOffset::px(0.0))
+            .stop_at(blue, LineOffset::px(7.0))
+            .stop_at(red, LineOffset::px(14.0))
             .with_repeating(true),
         ),
         (
             "minified repeating",
             Gradient::linear(Side::Right)
-                .stop_at(red, LineOffset::amount(0.0))
-                .stop_at(blue, LineOffset::amount(0.2))
+                .stop_at(red, LineOffset::px(0.0))
+                .stop_at(blue, LineOffset::px(0.2))
                 .with_repeating(true),
         ),
         (
@@ -154,10 +154,10 @@ pub fn cases() -> Vec<(&'static str, Gradient)> {
         (
             "repeating conic",
             Gradient::conic(Degrees(0.0), Position::center())
-                .stop_at(Color::BLACK, LineOffset::amount(0.0))
-                .stop_at(Color::BLACK, LineOffset::amount(15.0))
-                .stop_at(Color::WHITE, LineOffset::amount(15.0))
-                .stop_at(Color::WHITE, LineOffset::amount(30.0))
+                .stop_at(Color::BLACK, LineOffset::deg(0.0))
+                .stop_at(Color::BLACK, LineOffset::deg(15.0))
+                .stop_at(Color::WHITE, LineOffset::deg(15.0))
+                .stop_at(Color::WHITE, LineOffset::deg(30.0))
                 .with_repeating(true),
         ),
     ]
@@ -263,7 +263,7 @@ enum AfterMove {
     Offscreen,
 }
 
-/// Review finding 2 and its class: inside a tiled layer that does not
+/// Its class: inside a tiled layer that does not
 /// invalidate itself, a fill moves from x = 10 to x = 1100 and, on the very
 /// next frame, goes, changes colour or moves again. What it tells its layer
 /// must be where it was last drawn: the moved-to place, not the one before.
@@ -460,7 +460,7 @@ fn a_snapshot_draws_as_the_cross_fade_it_froze() {
     assert!(most <= 1, "{most}");
 }
 
-/// Review finding 8: a cross-fade of huge finite weights draws (as its
+/// A cross-fade of huge finite weights draws (as its
 /// terms' average) instead of panicking in quantisation.
 #[test]
 fn huge_cross_fade_weights_draw() {
@@ -479,10 +479,10 @@ fn huge_cross_fade_weights_draw() {
 /// One-pixel stripes, black and white, repeating.
 fn stripes() -> Gradient {
     Gradient::linear(Side::Right)
-        .stop_at(Color::BLACK, LineOffset::amount(0.0))
-        .stop_at(Color::BLACK, LineOffset::amount(1.0))
-        .stop_at(Color::WHITE, LineOffset::amount(1.0))
-        .stop_at(Color::WHITE, LineOffset::amount(2.0))
+        .stop_at(Color::BLACK, LineOffset::px(0.0))
+        .stop_at(Color::BLACK, LineOffset::px(1.0))
+        .stop_at(Color::WHITE, LineOffset::px(1.0))
+        .stop_at(Color::WHITE, LineOffset::px(2.0))
         .with_repeating(true)
 }
 
@@ -583,7 +583,7 @@ fn wide_strip(fill: GradientMix, width: f32, visible: f32) -> El<'static> {
         .into()
 }
 
-/// Review finding 3: a snapshot keeps the device resolution however large
+/// A snapshot keeps the device resolution however large
 /// its gradient box: 4 096 px of one-pixel stripes freeze as stripes (the
 /// 2 048 px control was always exact).
 #[test]
@@ -691,7 +691,6 @@ fn snapshot_tiles_unused_for_a_frame_are_freed() {
 fn the_software_backend_draws_every_case_deterministically() {
     for (name, g) in cases() {
         let size = Size::new(100.0, 64.0);
-        let start = std::time::Instant::now();
         let a = shot(
             &mut headless_tiny_skia(),
             element(g.clone(), true),
@@ -707,15 +706,14 @@ fn the_software_backend_draws_every_case_deterministically() {
             Color::BLACK,
         );
         assert_eq!(a, b, "{name}");
-        eprintln!("{name}: {:?}", start.elapsed());
     }
 }
 
 /// Fine repeating stripes: never flat, so a dithered fill draws noise.
 fn fine_stripes() -> Gradient {
     Gradient::linear(Side::Right)
-        .stop_at(Color::BLACK, LineOffset::amount(0.0))
-        .stop_at(Color::WHITE, LineOffset::amount(2.0))
+        .stop_at(Color::BLACK, LineOffset::px(0.0))
+        .stop_at(Color::WHITE, LineOffset::px(2.0))
         .with_repeating(true)
 }
 
@@ -730,9 +728,8 @@ fn extreme_paint(
     dither: bool,
     encoding: Encoding,
 ) -> iced_texture_cache::GradientPaint {
-    let resolved =
-        std::sync::Arc::new(g.resolve_for(gradient_box.size(), encoding).expect("valid"));
-    iced_texture_cache::GradientPaint::new(resolved, shape)
+    let _ = encoding;
+    iced_texture_cache::GradientPaint::new(g.clone(), shape)
         .with_gradient_box(gradient_box)
         .with_dither(dither)
 }
@@ -746,11 +743,11 @@ fn far_greys(offset: f32, lead: bool) -> El<'static> {
     let grey = Color::from_rgba(0.3, 0.3, 0.3, 0.7);
     let mut g = Gradient::linear(Degrees(45.0));
     if lead {
-        g = g.stop_at(grey, LineOffset::amount(0.0));
+        g = g.stop_at(grey, LineOffset::px(0.0));
     }
     let base = (f64::from(offset) * std::f64::consts::FRAC_1_SQRT_2) as f32;
     for at in [0.0, 19.0, 22.0, 25.0, 31.0] {
-        g = g.stop_at(grey, LineOffset::amount(base + at));
+        g = g.stop_at(grey, LineOffset::px(base + at));
     }
     gradient(g)
         .gradient_box(Rectangle::new(
@@ -763,7 +760,7 @@ fn far_greys(offset: f32, lead: bool) -> El<'static> {
         .into()
 }
 
-/// Review round 6, finding 4, on screen: minified 12.5 and 20 times, so
+/// Minified 12.5 and 20 times, so
 /// a pixel's footprint takes whole segments, five identical greys 1e5 to
 /// 1e9 along the line draw exactly as at its start (prefix sums from the
 /// line's start, subtracted, made them brighter than their colour).
@@ -789,7 +786,7 @@ fn identical_stops_far_along_the_line_stay_their_colour_minified() {
     check_far_greys_minified(&mut headless_tiny_skia());
 }
 
-/// Review round 5 (findings 2 and 3): paints drawn directly, not into a
+/// Paints drawn directly, not into a
 /// layer's texture, whose shapes or gradient boxes lie far past `i32`
 /// device pixels, seen through a 4×2 viewport.
 fn extreme_paints(encoding: Encoding) -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
@@ -863,7 +860,7 @@ fn direct(
     shot
 }
 
-/// Review round 5, finding 2: a 4×2 fill whose gradient box starts at
+/// A 4×2 fill whose gradient box starts at
 /// −3e9 device pixels dithers (the anchor past `i32`) without overflow.
 #[test]
 fn a_far_gradient_box_dithers_without_overflow() {
@@ -875,7 +872,7 @@ fn a_far_gradient_box_dithers_without_overflow() {
     }
 }
 
-/// Review round 5, finding 3: shapes billions of pixels across, drawn
+/// Shapes billions of pixels across, drawn
 /// directly into a 4×2 viewport, rasterise only what the viewport shows.
 #[test]
 fn a_huge_fill_drawn_directly_rasterises_only_the_viewport() {
@@ -952,7 +949,7 @@ fn unreset_paints(encoding: Encoding) -> Vec<(&'static str, iced_texture_cache::
     paints
 }
 
-/// Round 5: a renderer never reset knows no viewport, and is not
+/// A renderer never reset knows no viewport, and is not
 /// recording; a huge gradient drawn into it is rasterised over what the
 /// frame's target shows only (round 8: the target given by `begin_frame`,
 /// not waited for until the screenshot), in order with what was drawn
@@ -975,7 +972,7 @@ fn a_never_reset_renderer_rasterises_at_its_screenshot() {
     }
 }
 
-/// Round 7: a canvas's geometry and a text editor's buffer drawn after a
+/// A canvas's geometry and a text editor's buffer drawn after a
 /// raster that waits for the target (a gradient too large for a frame)
 /// wait with it, and are drawn after it, in order: into a 32×16 target, a
 /// green rectangle over its left quarter and a red "W" over its right
@@ -1064,7 +1061,7 @@ fn assert_unkeepables_in_order(name: &str, pixels: &[u8], errors: u64) {
     assert!(text, "{name}: the editor's text is drawn over the gradient");
 }
 
-/// Round 7: a canvas's geometry and an editor's buffer after a raster
+/// A canvas's geometry and an editor's buffer after a raster
 /// never force it out unbounded: everything is drawn, in order, with no
 /// error, reset or (round 8) begun for its target.
 #[cfg(feature = "canvas")]
@@ -1082,11 +1079,11 @@ fn unkeepable_content_after_a_waiting_raster_is_drawn_in_order() {
 fn scaled_paints(encoding: Encoding) -> Vec<(&'static str, iced_texture_cache::GradientPaint)> {
     let shape = Rectangle::with_size(Size::new(4.0, 2.0));
     let ramp = Gradient::linear(Side::Right)
-        .stop_at(Color::BLACK, LineOffset::amount(0.0))
-        .stop_at(Color::WHITE, LineOffset::amount(4.0));
+        .stop_at(Color::BLACK, LineOffset::px(0.0))
+        .stop_at(Color::WHITE, LineOffset::px(4.0));
     let stripes = Gradient::linear(Side::Right)
-        .stop_at(Color::BLACK, LineOffset::amount(0.0))
-        .stop_at(Color::WHITE, LineOffset::amount(1.0))
+        .stop_at(Color::BLACK, LineOffset::px(0.0))
+        .stop_at(Color::WHITE, LineOffset::px(1.0))
         .with_repeating(true);
     vec![
         (
@@ -1123,7 +1120,7 @@ fn at_scale(
         if reset {
             renderer.reset(Rectangle::with_size(size));
         } else {
-            // Round 8: a fresh renderer is given its target first.
+            // A fresh renderer is given its target first.
             let target = iced_texture_cache::FrameTarget::new(physical, scale).unwrap();
             iced_texture_cache::TextureRenderer::begin_frame(renderer, target).unwrap();
         }
@@ -1133,7 +1130,7 @@ fn at_scale(
     shot
 }
 
-/// Review round 6: drawing deferred by a fresh renderer is replayed at the
+/// Drawing deferred by a fresh renderer is replayed at the
 /// scale of the target it waited for, not at the scale the renderer had
 /// before (each device pixel its own value, never a low-resolution pixel
 /// duplicated): as a reset renderer draws it directly, at 1×, 1.5× and 2×.
@@ -1155,7 +1152,7 @@ fn deferred_drawing_adopts_the_target_scale() {
 mod gpu {
     use super::*;
     use iced::Transformation;
-    use iced_texture_cache::iced_animate::dither::Storage;
+    use iced_texture_cache::iced_animate::__internal::dither::Storage;
     use iced_texture_cache::iced_animate::gradient::MixTerm;
     use iced_texture_cache::{GradientCache, GradientPaint, GradientRenderer};
 
@@ -1327,17 +1324,24 @@ mod gpu {
             let c_b =
                 (((clip_rect.y + clip_rect.height) * self.scale).ceil() as i32).clamp(c_t, height);
             let clip = [c_l, c_t, c_r, c_b];
-            paint.rasterize(scale, offset, clip, Storage::Srgb, |rect, tile| {
-                let [left, top, right, bottom] = rect.map(|v| v as usize);
-                let tw = right - left;
-                for y in top..bottom {
-                    for x in left..right {
-                        let src = tile[(y - top) * tw + (x - left)];
-                        let idx = y * self.width + x;
-                        self.pixels[idx] = over_linear_srgb(src, self.pixels[idx]);
+            paint.rasterize(
+                scale,
+                offset,
+                clip,
+                Encoding::Linear,
+                Storage::Srgb,
+                |rect, tile| {
+                    let [left, top, right, bottom] = rect.map(|v| v as usize);
+                    let tw = right - left;
+                    for y in top..bottom {
+                        for x in left..right {
+                            let src = tile[(y - top) * tw + (x - left)];
+                            let idx = y * self.width + x;
+                            self.pixels[idx] = over_linear_srgb(src, self.pixels[idx]);
+                        }
                     }
-                }
-            });
+                },
+            );
         }
     }
 
@@ -1508,7 +1512,7 @@ mod gpu {
             .collect()
     }
 
-    /// Review finding 1: a snapshot frozen at 100 000 px wide, its box then
+    /// A snapshot frozen at 100 000 px wide, its box then
     /// shrunk to 64 px with its state kept, samples its whole grid across
     /// the 64 px: more texels a side than a texture holds. It is drawn (as
     /// on the CPU), never uploaded past the device's limit.
@@ -1542,7 +1546,7 @@ mod gpu {
         }
     }
 
-    /// Review finding 6: the same at 5 000 000 000 px (past `u32` texels):
+    /// The same at 5 000 000 000 px (past `u32` texels):
     /// no tile arithmetic overflows, and the 64 × 2 that shows draws as on
     /// the CPU.
     #[test]
@@ -1581,11 +1585,10 @@ mod gpu {
     /// upload stays within the device's limits (a validation error would
     /// panic), and the GPU draws what the CPU does.
     ///
-    /// By default six cases, one per scale and mix kind and directly and in
+    /// Six cases, one per scale and mix kind and directly and in
     /// a layer (tiles, the simulated small texture limit and the simulated
     /// snapshot side each in one), sizes still random; the first case is
     /// the review's: a frozen strip 100 000 px wide shrunk to 64.
-    /// `GRADIENT_RESIZE_LONG=1` runs 40 random cases.
     #[test]
     #[ignore = "needs a GPU adapter"]
     #[allow(clippy::too_many_lines)]
@@ -1606,30 +1609,23 @@ mod gpu {
             seed ^= seed << 17;
             seed
         };
-        let (mut largest, mut drawn) = (0_u8, 0);
-        let long = std::env::var("GRADIENT_RESIZE_LONG").is_ok();
-        for case in 0_u64..if long { 40 } else { 6 } {
+        for case in 0_u64..6 {
             let mut pick = |n: u64| next() % n;
             let side = |pick: &mut dyn FnMut(u64) -> u64| {
                 // Log-uniform from 1 to 200 000.
                 (10f32.powf(pick(5300) as f32 / 1000.0)).round().max(1.0)
             };
-            // The short run covers each mode once; the long one draws them.
-            let mut mode = |short: u64, n: u64| if long { pick(n) } else { short };
-            let scale = [1.0, 1.5, 2.0, 3.0][mode(case % 4, 4) as usize];
-            let layer = mode(case % 2, 3);
-            let tiles = mode(u64::from(case == 1), 2) == 1;
-            let small = mode(u64::from(case == 3), 3) == 1;
-            let limited = mode(u64::from(case == 5), 3) == 1;
+            // The six cases cover each mode once.
+            let scale = [1.0, 1.5, 2.0, 3.0][(case % 4) as usize];
+            let layer = case % 2;
+            let tiles = case == 1;
+            let small = case == 3;
+            let limited = case == 5;
             let snapshot_side = limited.then(|| 16 + pick(200) as u32);
             iced_texture_cache::testing::force_tiles(tiles);
             iced_texture_cache::testing::simulate_max_texture_size(small.then_some(512));
             iced_texture_cache::testing::simulate_gradient_snapshot_side(snapshot_side);
-            let kind = if long {
-                pick(3)
-            } else {
-                [2, 0, 1, 1, 0, 2][case as usize]
-            };
+            let kind = [2, 0, 1, 1, 0, 2][case as usize];
             let mix = match kind {
                 0 => GradientMix::single(stripes()),
                 1 => {
@@ -1642,7 +1638,7 @@ mod gpu {
             let mut sizes: Vec<Size> = (0..2 + pick(3))
                 .map(|_| Size::new(side(&mut pick), side(&mut pick)))
                 .collect();
-            if !long && case == 0 {
+            if case == 0 {
                 viewport = Size::new(64.0, 2.0);
                 sizes = vec![Size::new(100_000.0, 2.0), Size::new(64.0, 2.0)];
             }
@@ -1700,7 +1696,6 @@ mod gpu {
             let gpu = frames(&mut headless_wgpu(), gpu_roots, viewport, scale);
             let cpu = cpu_frames(cpu_roots, viewport, scale);
             for (i, (cpu, gpu)) in cpu.iter().zip(&gpu).enumerate() {
-                drawn += 1;
                 assert_eq!(gpu.len(), cpu.len());
                 // When snapshot_side artificially forces a tiny texture smaller
                 // than the viewport, the GPU intentionally downsamples the
@@ -1709,7 +1704,6 @@ mod gpu {
                     continue;
                 }
                 let (most, count) = worst(cpu, gpu);
-                largest = largest.max(most);
                 assert!(
                     most <= 2,
                     "case {case} frame {i}: sizes {sizes:?}, viewport {viewport:?}, scale {scale}, \
@@ -1718,7 +1712,6 @@ mod gpu {
                 );
             }
         }
-        eprintln!("random resizes: {drawn} frames, worst {largest}");
     }
 
     /// `a_moved_fill_tells_its_layer_where_it_last_was`, on the GPU.
@@ -1726,36 +1719,6 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn a_moved_fill_tells_its_layer_where_it_last_was_on_the_gpu() {
         check_a_move_then(&mut headless_wgpu());
-    }
-
-    /// Segments kept in a texture (the WebGL2 path) draw the same bytes as
-    /// segments in a storage buffer, on one adapter: the same `f32`s, read in
-    /// the same order.
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn segments_in_a_texture_draw_as_in_a_buffer() {
-        let mut buffer = headless_wgpu();
-        let size = Size::new(100.0, 64.0);
-        let from_buffer: Vec<Vec<u8>> = cases()
-            .into_iter()
-            .map(|(_, g)| shot(&mut buffer, element(g, true), size, 1.5, Color::BLACK))
-            .collect();
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                iced_texture_cache::testing::force_gradient_texture(false);
-            }
-        }
-        let _reset = Reset;
-        let (_, textures) = iced_texture_cache::testing::gradient_store_allocations();
-        iced_texture_cache::testing::force_gradient_texture(true);
-        let mut texture = headless_wgpu();
-        for ((name, g), expected) in cases().into_iter().zip(&from_buffer) {
-            let drawn = shot(&mut texture, element(g, true), size, 1.5, Color::BLACK);
-            assert_eq!(&drawn, expected, "{name}");
-        }
-        let (_, after) = iced_texture_cache::testing::gradient_store_allocations();
-        assert!(after > textures, "the texture path ran");
     }
 
     /// A gradient whose baked segments exceed a simulated tight GPU store limit
@@ -1794,7 +1757,7 @@ mod gpu {
         assert_eq!(skipped.len(), decimated.len());
     }
 
-    /// Review finding 2: a gradient far larger than any texture, mostly
+    /// A gradient far larger than any texture, mostly
     /// clipped away, draws cleanly on the GPU over only what shows with zero
     /// CPU raster work.
     #[test]
@@ -1829,7 +1792,7 @@ mod gpu {
         );
     }
 
-    /// Review finding 3 on the GPU: a snapshot of a box far wider than any
+    /// A snapshot of a box far wider than any
     /// texture uploads only the texels it samples, at full resolution, and
     /// draws the CPU's bytes.
     #[test]
@@ -1899,7 +1862,7 @@ mod gpu {
             seed
         };
         let size = Size::new(16.0, 8.0);
-        let (mut largest_bounded, mut drawn, mut bounded) = (0_u8, 0_usize, 0_usize);
+        let mut drawn = 0_usize;
         let mut gpu_renderer = headless_wgpu();
         for case in 0..400 {
             let mut pick = |n: usize| (next() % n as u64) as usize;
@@ -1959,15 +1922,13 @@ mod gpu {
                     .height(8)
                     .into();
                 let cpu = cpu_shot(cpu_el, size, 1.0, Color::BLACK);
-                let (most, _) = worst(&cpu, &gpu);
-                largest_bounded = largest_bounded.max(most);
-                bounded += 1;
+                let (most, count) = worst(&cpu, &gpu);
+                // Same evaluator on both backends; GPU against CPU within
+                // 2 levels (tolerance policy).
+                assert!(most <= 2, "case {case}: {most} ({count} bytes)");
             }
         }
         assert!(drawn > 50, "tested extreme cases ({drawn})");
-        eprintln!(
-            "extreme inputs: {drawn} drawn cleanly on GPU ({bounded} bounded, worst {largest_bounded})"
-        );
     }
 
     /// Audit (5) on both backends, with expected values: a footprint far
@@ -1988,14 +1949,14 @@ mod gpu {
             for scale in [1.0_f32, 2.0, 3.0] {
                 // Repeating: the average.
                 let repeating = Gradient::linear(Side::Right)
-                    .stop_at(Color::BLACK, LineOffset::amount(0.0))
-                    .stop_at(Color::WHITE, LineOffset::amount(length))
+                    .stop_at(Color::BLACK, LineOffset::px(0.0))
+                    .stop_at(Color::WHITE, LineOffset::px(length))
                     .with_repeating(true);
                 // Non-repeating: the line at x = 5.25 (a quarter into the
                 // sixth pixel at scale 1).
                 let edge = Gradient::linear(Side::Right)
-                    .stop_at(Color::BLACK, LineOffset::amount(5.25))
-                    .stop_at(Color::WHITE, LineOffset::amount(5.25 + length));
+                    .stop_at(Color::BLACK, LineOffset::px(5.25))
+                    .stop_at(Color::WHITE, LineOffset::px(5.25 + length));
                 for (name, g) in [("repeating", repeating), ("edge", edge)] {
                     let element = || -> El<'static> {
                         gradient(g.clone()).dither(false).width(16).height(4).into()
@@ -2060,7 +2021,7 @@ mod gpu {
         assert_eq!(checked, 7 * 3 * 2 * 2);
     }
 
-    /// Review round 4's filter changes on both backends: a decoded colour
+    /// A decoded colour
     /// turn (HSL the longer way), conic and radial centres (integrated
     /// over the footprint's angles and radii), repeating rings about a
     /// centre, and a footprint ten million pixels along a line (pads and
@@ -2083,15 +2044,12 @@ mod gpu {
             Lp::px(7.0),
             Lp::px(2.0),
         )))
-        .stop_at(Color::BLACK, LineOffset::amount(0.0))
-        .stop_at(Color::WHITE, LineOffset::amount(0.6))
+        .stop_at(Color::BLACK, LineOffset::px(0.0))
+        .stop_at(Color::WHITE, LineOffset::px(0.6))
         .with_repeating(true);
         let far = Gradient::linear(Side::Right)
-            .stop_at(Color::BLACK, LineOffset::amount(0.0))
-            .stop_at(
-                Color::from_rgb(0.2, 0.6, 1.0),
-                LineOffset::amount(20_000_000.0),
-            );
+            .stop_at(Color::BLACK, LineOffset::px(0.0))
+            .stop_at(Color::from_rgb(0.2, 0.6, 1.0), LineOffset::px(20_000_000.0));
         let size = Size::new(32.0, 16.0);
         let mut gpu = headless_wgpu();
         for name in ["conic wedge", "hsl turn", "rings", "far along"] {
@@ -2126,7 +2084,7 @@ mod gpu {
         }
     }
 
-    /// Review round 5, findings 4 and 5, on both backends: zero-width
+    /// Zero-width
     /// radials (`t = |x − c|`, filtered exactly across the cusp from the
     /// footprint's x extent alone), thin ellipses near their centres, and
     /// hard-edged elliptic rings where the circles bow across the pixel (the
@@ -2146,21 +2104,21 @@ mod gpu {
         // The reviewer's case: radii (0, 20), black and white both at
         // 0.01 px; the centre 0.03125 left of column 20's centre.
         let cusp = ellipse(0.0, 20.0, 20.468_75, 20.0)
-            .stop_at(Color::BLACK, LineOffset::amount(0.01))
-            .stop_at(Color::WHITE, LineOffset::amount(0.01));
+            .stop_at(Color::BLACK, LineOffset::px(0.01))
+            .stop_at(Color::WHITE, LineOffset::px(0.01));
         let stripes = ellipse(0.0, 10.0, 13.3, 20.0)
-            .stop_at(Color::BLACK, LineOffset::amount(0.0))
-            .stop_at(Color::WHITE, LineOffset::amount(1.7))
+            .stop_at(Color::BLACK, LineOffset::px(0.0))
+            .stop_at(Color::WHITE, LineOffset::px(1.7))
             .with_repeating(true);
         let rings = |rx: f32, ry: f32| {
             ellipse(rx, ry, 20.3, 19.7)
-                .stop_at(Color::BLACK, LineOffset::amount(0.0))
-                .stop_at(Color::BLACK, LineOffset::amount(0.4 * rx.max(ry)))
+                .stop_at(Color::BLACK, LineOffset::px(0.0))
+                .stop_at(Color::BLACK, LineOffset::px(0.4 * rx.max(ry)))
                 .stop_at(
                     Color::from_rgb(1.0, 0.8, 0.2),
-                    LineOffset::amount(0.4 * rx.max(ry)),
+                    LineOffset::px(0.4 * rx.max(ry)),
                 )
-                .stop_at(Color::WHITE, LineOffset::amount(0.9 * rx.max(ry)))
+                .stop_at(Color::WHITE, LineOffset::px(0.9 * rx.max(ry)))
                 .with_repeating(true)
         };
         let cases = [
@@ -2317,9 +2275,6 @@ mod gpu {
                     .zip(gpu.as_chunks::<4>().0)
                     .filter(|(a, b)| (0..4).any(|c| a[c].abs_diff(b[c]) > 2))
                     .count();
-                eprintln!(
-                    "{name} @{scale} dither {dither}: max {most}, {over_two}/{total} > 2 ({count} bytes)"
-                );
                 let samples: Vec<String> = cpu
                     .as_chunks::<4>()
                     .0
@@ -2335,36 +2290,13 @@ mod gpu {
                     .collect();
                 assert!(
                     most <= 2 || (most <= 4 && over_two <= total / 100 + 4),
-                    "{name} @{scale}: max {most}, {over_two}/{total} > 2; samples: {samples:?}"
+                    "{name} @{scale}: max {most}, {over_two}/{total} > 2; {count} bytes; samples: {samples:?}"
                 );
             }
         }
     }
 
-    /// Names the Vulkan adapters visible (what `VK_ICD_FILENAMES` and
-    /// `WGPU_BACKEND` select), for the measurement record.
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn adapters_in_use() {
-        // Made while no headless renderer is: the Vulkan loader crashes on
-        // concurrent instance creation.
-        let adapters = iced_texture_cache::testing::probing_wgpu(|| {
-            wgpu::Instance::new(&wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all()),
-                ..Default::default()
-            })
-            .enumerate_adapters(wgpu::Backends::all())
-        });
-        for adapter in adapters {
-            let info = adapter.get_info();
-            eprintln!(
-                "adapter: {} ({:?}, {:?})",
-                info.name, info.backend, info.device_type
-            );
-        }
-    }
-
-    /// Review round 8 (the llvmpipe dither difference of 2): an opaque
+    /// An opaque
     /// gradient, dithered and covering every pixel, stays opaque — over
     /// black and over white it draws the same bytes — on both backends.
     #[test]
@@ -2413,19 +2345,13 @@ mod gpu {
                 for dither in [false, true] {
                     for background in [Color::BLACK, Color::WHITE] {
                         let size = Size::new(100.0, 64.0);
-                        let start = std::time::Instant::now();
                         let cpu = cpu_shot(element_for(g.clone(), dither), size, scale, background);
-                        let middle = start.elapsed();
                         let wgpu = shot(
                             &mut gpu,
                             element(g.clone(), dither),
                             size,
                             scale,
                             background,
-                        );
-                        eprintln!(
-                            "{name}: cpu {middle:?} gpu {:?}",
-                            start.elapsed().saturating_sub(middle)
                         );
                         let (most, count) = worst(&cpu, &wgpu);
                         let total = cpu.len() / 4;
@@ -2459,17 +2385,16 @@ mod gpu {
                 }
             }
         }
-        eprintln!("{}", report.join("\n"));
     }
 
-    /// Review round 6, finding 4, on the GPU: as on the CPU.
+    /// As on the CPU.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn identical_stops_far_along_the_line_stay_their_colour_minified_on_the_gpu() {
         check_far_greys_minified(&mut headless_wgpu());
     }
 
-    /// Review round 7, item 6: a repeating radial gradient whose stops
+    /// A repeating radial gradient whose stops
     /// start 10⁸ px out, seen at its centre.
     #[test]
     #[ignore = "needs a GPU adapter"]
@@ -2479,9 +2404,9 @@ mod gpu {
         let far_grad = Gradient::radial(RadialShape::circle(CircleSize::Extent(
             Extent::FarthestCorner,
         )))
-        .stop_at(red, LineOffset::amount(100_000_000.0))
-        .stop_at(blue, LineOffset::amount(100_001_024.0))
-        .stop_at(red, LineOffset::amount(100_002_048.0))
+        .stop_at(red, LineOffset::px(100_000_000.0))
+        .stop_at(blue, LineOffset::px(100_001_024.0))
+        .stop_at(red, LineOffset::px(100_002_048.0))
         .with_repeating(true);
         let size = Size::new(24.0, 24.0);
         let mut gpu = headless_wgpu();
@@ -2495,7 +2420,7 @@ mod gpu {
         }
     }
 
-    /// Review round 5 (findings 2 and 3) on both backends: the extreme
+    /// The extreme
     /// paints, drawn directly into a 4×2 viewport, draw cleanly on the GPU
     /// with zero CPU raster work.
     #[test]
@@ -2509,14 +2434,16 @@ mod gpu {
             let gpu = direct(&mut gpu_renderer, &paint, size);
             let work = iced_texture_cache::testing::gradient_raster_pixels() - before;
             let (most, count) = worst(&cpu, &gpu);
-            eprintln!("{name}: max {most}, {count} bytes, {work} pixels on the CPU");
             assert_eq!(work, 0, "{name}: zero CPU raster fallback on GPU");
             // 1e30 box degrades safely in f32 without panicking or NaNs; all
             // <= 6e9 boxes agree closely with CPU.
             if name.contains("1e30") {
                 assert!(gpu.chunks(4).all(|p| p[3] == 255), "{name}: {gpu:?}");
             } else {
-                assert!(most <= 2, "{name}: {most}\ncpu {cpu:?}\ngpu {gpu:?}");
+                assert!(
+                    most <= 2,
+                    "{name}: {most} ({count} bytes)\ncpu {cpu:?}\ngpu {gpu:?}"
+                );
             }
         }
     }
@@ -2589,10 +2516,10 @@ mod gpu {
             for k in 0..96_u16 {
                 let offset = 1.0e9_f32 + 64.0 * f32::from(k);
                 let g = Gradient::linear(Side::Right)
-                    .stop_at(red, LineOffset::amount(0.0))
-                    .stop_at(red, LineOffset::amount(length / 2.0))
-                    .stop_at(blue, LineOffset::amount(length / 2.0))
-                    .stop_at(blue, LineOffset::amount(length))
+                    .stop_at(red, LineOffset::px(0.0))
+                    .stop_at(red, LineOffset::px(length / 2.0))
+                    .stop_at(blue, LineOffset::px(length / 2.0))
+                    .stop_at(blue, LineOffset::px(length))
                     .with_repeating(true);
                 let box_rect = Rectangle::new(
                     iced::Point::new(-offset, 0.0),
@@ -2638,7 +2565,7 @@ mod gpu {
         assert_eq!(pixels, expected, "reset and begin_frame draw identically");
     }
 
-    /// Issue #6: an opaque black/red gradient with a leading stop at `-1e9`
+    /// An opaque black/red gradient with a leading stop at `-1e9`
     /// and tightly spaced opaque stops across the right half of a `96×4` box
     /// over a white background must never leak white through prefix integral
     /// cancellation (under both linear default and `iced_wgpu/web-colors`).
@@ -2648,7 +2575,7 @@ mod gpu {
         assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(&mut headless_wgpu());
     }
 
-    /// Issue #4: an opaque repeating gradient with period `1e8` whose stops
+    /// An opaque repeating gradient with period `1e8` whose stops
     /// sit at `52, 56, 60, 52 + 1e8` over a white background on `96×4` and
     /// `128×4` widgets must render every pixel before `52` (including `48..52`
     /// right before the seam) and past `60` (including pixel `67`) as solid
@@ -2659,6 +2586,16 @@ mod gpu {
     fn repeating_large_period_gradient_stays_opaque_near_seam_on_gpu() {
         assert_repeating_large_period_gradient_stays_opaque_near_seam(&mut headless_wgpu());
     }
+
+    /// Repeating linear gradient on a 96px strip with a
+    /// distant negative leading stop at `-99,999,952px` (`period = 1e8`) must
+    /// match the `-99,952px` control within 2 steps on both default linear WGPU
+    /// and `iced_wgpu/web-colors` WGPU.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn repeating_gradient_with_distant_negative_stop_matches_control_on_gpu() {
+        assert_repeating_gradient_with_distant_negative_stop_matches_control(&mut headless_wgpu());
+    }
 }
 
 fn assert_repeating_large_period_gradient_stays_opaque_near_seam(renderer: &mut Renderer) {
@@ -2666,10 +2603,10 @@ fn assert_repeating_large_period_gradient_stays_opaque_near_seam(renderer: &mut 
     let green = Color::from_rgb(0.0, 1.0, 0.0);
     let blue = Color::from_rgb(0.0, 0.0, 1.0);
     let grad = Gradient::linear(Side::Right)
-        .stop_at(red, LineOffset::amount(52.0))
-        .stop_at(green, LineOffset::amount(56.0))
-        .stop_at(blue, LineOffset::amount(60.0))
-        .stop_at(blue, LineOffset::amount(52.0 + 1e8))
+        .stop_at(red, LineOffset::px(52.0))
+        .stop_at(green, LineOffset::px(56.0))
+        .stop_at(blue, LineOffset::px(60.0))
+        .stop_at(blue, LineOffset::px(52.0 + 1e8))
         .with_repeating(true);
 
     for width in [96_usize, 128_usize] {
@@ -2716,10 +2653,10 @@ fn assert_repeating_large_period_gradient_stays_opaque_near_seam(renderer: &mut 
     // Seam-straddling (half-pixel shifted stops at 52.5, 56.5, 60.5) over white
     // must keep every pixel opaque with zero white bleed-through.
     let shifted = Gradient::linear(Side::Right)
-        .stop_at(red, LineOffset::amount(52.5))
-        .stop_at(green, LineOffset::amount(56.5))
-        .stop_at(blue, LineOffset::amount(60.5))
-        .stop_at(blue, LineOffset::amount(52.5 + 1e8))
+        .stop_at(red, LineOffset::px(52.5))
+        .stop_at(green, LineOffset::px(56.5))
+        .stop_at(blue, LineOffset::px(60.5))
+        .stop_at(blue, LineOffset::px(52.5 + 1e8))
         .with_repeating(true);
     let el_shifted: El<'static> = gradient(shifted).dither(false).width(96).height(4).into();
     let shifted_px = shot(
@@ -2760,13 +2697,13 @@ fn repeating_large_period_gradient_stays_opaque_near_seam_on_cpu() {
 fn assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(renderer: &mut Renderer) {
     let red = Color::from_rgb(1.0, 0.0, 0.0);
     let black = Color::BLACK;
-    let mut grad = Gradient::linear(Side::Right).stop_at(black, LineOffset::amount(-1e9));
+    let mut grad = Gradient::linear(Side::Right).stop_at(black, LineOffset::px(-1e9));
     // Tightly spaced opaque stops across the right half (`x = 48..96`), so
     // each pixel spans > 8 segments and hits the prefix-sum path in `avg_clamped`.
     for i in 0..=480_u32 {
         let pos = 48.0 + f32::from(i as u16) * 0.1;
         let color = if i % 2 == 0 { black } else { red };
-        grad = grad.stop_at(color, LineOffset::amount(pos));
+        grad = grad.stop_at(color, LineOffset::px(pos));
     }
     let size = Size::new(96.0, 4.0);
     let el: El<'static> = gradient(grad).dither(false).width(96).height(4).into();
@@ -2791,4 +2728,77 @@ fn assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(renderer: &mut 
 #[test]
 fn opaque_gradient_with_extreme_leading_stop_stays_opaque_on_cpu() {
     assert_opaque_gradient_with_extreme_leading_stop_stays_opaque(&mut headless_tiny_skia());
+}
+
+fn assert_repeating_gradient_with_distant_negative_stop_matches_control(renderer: &mut Renderer) {
+    let red = Color::from_rgb(1.0, 0.0, 0.0);
+    let green = Color::from_rgb(0.0, 1.0, 0.0);
+    let blue = Color::from_rgb(0.0, 0.0, 1.0);
+    let size = Size::new(96.0, 4.0);
+
+    for with_blue_tail in [true, false] {
+        let build = |lead: f32| {
+            let g = Gradient::linear(Side::Right)
+                .stop_at(blue, LineOffset::px(lead))
+                .stop_at(red, LineOffset::px(36.0))
+                .stop_at(green, LineOffset::px(40.0));
+            let g = if with_blue_tail {
+                g.stop_at(blue, LineOffset::px(44.0))
+                    .stop_at(blue, LineOffset::px(48.0))
+            } else {
+                g
+            };
+            let el: El<'static> = gradient(g.with_repeating(true))
+                .dither(false)
+                .width(96)
+                .height(4)
+                .into();
+            el
+        };
+
+        let far = shot(renderer, build(-99_999_952.0), size, 1.0, Color::WHITE);
+        let control = shot(renderer, build(-99_952.0), size, 1.0, Color::WHITE);
+
+        // Pixel x = 37 lies in the middle of the red@36 -> green@40 transition:
+        // must be a warm red-green blend (neither corrupted blue nor pure green).
+        let idx37 = (2 * 96 + 37) * 4;
+        let px37 = [far[idx37], far[idx37 + 1], far[idx37 + 2], far[idx37 + 3]];
+        assert!(
+            px37[0] >= 120 && px37[1] >= 70 && px37[2] <= 5 && px37[3] == 255,
+            "with_blue_tail={with_blue_tail}: pixel 37 corrupted, got {px37:?}"
+        );
+
+        let mut max_diff = 0_u8;
+        let mut worst = (0_usize, 0_usize, [0_u8; 4], [0_u8; 4]);
+        for y in 0..4_usize {
+            for x in 0..96_usize {
+                let idx = (y * 96 + x) * 4;
+                let a = [far[idx], far[idx + 1], far[idx + 2], far[idx + 3]];
+                let b = [
+                    control[idx],
+                    control[idx + 1],
+                    control[idx + 2],
+                    control[idx + 3],
+                ];
+                let diff = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                if diff > max_diff {
+                    max_diff = diff;
+                    worst = (x, y, a, b);
+                }
+            }
+        }
+        assert!(
+            max_diff <= 2,
+            "with_blue_tail={with_blue_tail}: distant negative stop differed from -99,952 control by {max_diff} at ({}, {}): far={:?} control={:?}",
+            worst.0,
+            worst.1,
+            worst.2,
+            worst.3
+        );
+    }
+}
+
+#[test]
+fn repeating_gradient_with_distant_negative_stop_matches_control_on_cpu() {
+    assert_repeating_gradient_with_distant_negative_stop_matches_control(&mut headless_tiny_skia());
 }

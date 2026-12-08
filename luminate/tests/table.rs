@@ -45,8 +45,22 @@ fn sim(root: Element<'_, Msg>) -> Simulator<'_, Msg, Theme, Renderer> {
     Simulator::with_size(Settings::default(), Size::new(600.0, 400.0), root)
 }
 
+thread_local! {
+    static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// A redraw 16 ms after the previous one, on a synthetic per-thread clock:
+/// glides advance by the event's instant, so no test waits on the wall
+/// clock and none depends on how the scheduler spaces its frames.
 fn frame() -> Event {
-    Event::Window(window::Event::RedrawRequested(Instant::now()))
+    let now = NOW.with(|now| {
+        let next = now
+            .get()
+            .map_or_else(Instant::now, |at| at + Duration::from_millis(16));
+        now.set(Some(next));
+        next
+    });
+    Event::Window(window::Event::RedrawRequested(now))
 }
 
 fn scrolled(rows: &[Row]) -> Element<'_, Msg> {
@@ -247,8 +261,6 @@ fn end_scrolls_the_last_row_into_view() {
 
     let mut found = false;
     for _ in 0..240 {
-        // The scroll glides on a spring: give it frames with real pauses.
-        std::thread::sleep(Duration::from_millis(8));
         let _ = ui.simulate([frame()]);
         if ui.find("Row 9998").is_ok() {
             found = true;
@@ -363,7 +375,6 @@ fn scroll_to_row_brings_an_unbuilt_row_into_view() {
 
     let mut offset = 0.0;
     for _ in 0..240 {
-        std::thread::sleep(Duration::from_millis(8));
         redraw(&mut ui, &mut renderer);
         let mut probe = Offsets::default();
         ui.operate(&renderer, &mut probe);
@@ -476,7 +487,6 @@ fn a_touch_drag_scrolls_a_selectable_table_and_a_tap_selects() {
         T::FingerLifted { id, position }
     });
     for _ in 0..60 {
-        std::thread::sleep(Duration::from_millis(8));
         let _ = ui.simulate([frame()]);
     }
     assert!(
@@ -529,4 +539,181 @@ fn non_positive_and_non_finite_row_heights_do_not_overflow_keyboard_paging() {
             "row_height={height:?}: expected Enter on row 0 after Home/PageUp, got {messages:?}"
         );
     }
+}
+
+#[test]
+fn the_keyboard_active_row_follows_its_key_when_rows_reorder() {
+    fn view(order: &[Row], keyed: bool) -> Element<'_, Msg> {
+        let t = table([column(text("Name"), |row: &Row| text(&row.name))], order)
+            .on_select(|row| Msg::Select(row.id))
+            .height(300);
+        if keyed {
+            t.row_key(|row| row.id).into()
+        } else {
+            t.into()
+        }
+    }
+
+    /// Clicks the first row, reverses the rows, then presses Enter: the
+    /// messages Enter published.
+    fn enter_after_reverse(keyed: bool) -> Vec<Msg> {
+        let forward = rows(3);
+        let backward: Vec<Row> = forward.iter().rev().cloned().collect();
+        let mut renderer = headless_tiny_skia();
+        let mut clipboard = iced_luminate::iced::advanced::clipboard::Null;
+        let mut messages = Vec::new();
+
+        let mut ui = UserInterface::build(
+            view(&forward, keyed),
+            Size::new(600.0, 400.0),
+            Cache::default(),
+            &mut renderer,
+        );
+        redraw(&mut ui, &mut renderer);
+        // The first row: under the 28 px header, rows of 32 px.
+        let _ = ui.update(
+            &iced_test::simulator::click().collect::<Vec<_>>(),
+            mouse::Cursor::Available(Point::new(50.0, 44.0)),
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        assert_eq!(messages, vec![Msg::Select(0)], "the click picks row 0");
+        messages.clear();
+        let cache = ui.into_cache();
+
+        let mut ui = UserInterface::build(
+            view(&backward, keyed),
+            Size::new(600.0, 400.0),
+            cache,
+            &mut renderer,
+        );
+        redraw(&mut ui, &mut renderer);
+        let _ = ui.update(
+            &[iced_test::simulator::press_key(
+                Key::Named(Named::Enter),
+                None,
+            )],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard,
+            &mut messages,
+        );
+        messages
+    }
+
+    assert_eq!(
+        enter_after_reverse(true),
+        vec![Msg::Select(0)],
+        "with keys, the active row is still the record that was clicked"
+    );
+    assert_eq!(
+        enter_after_reverse(false),
+        vec![Msg::Select(2)],
+        "without keys, the active row stays at its index"
+    );
+}
+
+/// A cell that captures the first left-button release it sees, the way a
+/// cell with drag handling of its own would.
+struct CaptureFirstRelease(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl<M> iced_luminate::iced::advanced::Widget<M, Theme, Renderer> for CaptureFirstRelease {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut iced_luminate::iced::advanced::widget::Tree,
+        _renderer: &Renderer,
+        limits: &iced_luminate::iced::advanced::layout::Limits,
+    ) -> iced_luminate::iced::advanced::layout::Node {
+        iced_luminate::iced::advanced::layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _tree: &iced_luminate::iced::advanced::widget::Tree,
+        _renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &iced_luminate::iced::advanced::renderer::Style,
+        _layout: iced_luminate::iced::advanced::Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+    }
+
+    fn update(
+        &mut self,
+        _tree: &mut iced_luminate::iced::advanced::widget::Tree,
+        event: &Event,
+        _layout: iced_luminate::iced::advanced::Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn iced_luminate::iced::advanced::Clipboard,
+        shell: &mut iced_luminate::iced::advanced::Shell<'_, M>,
+        _viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+        ) && !self.0.replace(true)
+        {
+            shell.capture_event();
+        }
+    }
+}
+
+#[test]
+fn a_release_a_cell_captures_still_ends_the_row_press() {
+    let rows = rows(3);
+    let captured = std::rc::Rc::new(std::cell::Cell::new(false));
+    let view = table(
+        [
+            column(text("Name"), |row: &Row| text(&row.name)),
+            column(text("Drag"), {
+                let captured = std::rc::Rc::clone(&captured);
+                move |_: &Row| Element::new(CaptureFirstRelease(std::rc::Rc::clone(&captured)))
+            }),
+        ],
+        &rows,
+    )
+    .on_select(|row| Msg::Select(row.id))
+    .height(300);
+    let mut ui = sim(view.into());
+
+    // Press the first row; the cell captures the release, so no pick.
+    ui.point_at(Point::new(50.0, 44.0));
+    let _ = ui.simulate(iced_test::simulator::click());
+    assert!(captured.get(), "the cell saw the release");
+
+    // A stray release over the row, with no press of its own, must not
+    // pick it: the press ended with the captured release.
+    let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonReleased(
+        mouse::Button::Left,
+    ))]);
+    assert_eq!(ui.into_messages().collect::<Vec<_>>(), Vec::<Msg>::new());
+}
+
+/// While no selected row is built, the table does not ask `pending` of every
+/// row: only the built ones.
+#[test]
+fn pending_is_asked_only_of_the_rows_that_are_built() {
+    let rows = rows(10_000);
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+    let counter = std::rc::Rc::clone(&asked);
+    let view = table([column(text("Name"), |row: &Row| text(&row.name))], &rows)
+        .on_select(|row| Msg::Select(row.id))
+        .selected(|row| row.id == 9_999)
+        .pending(move |_| {
+            counter.set(counter.get() + 1);
+            false
+        })
+        .height(300);
+    let _ui = sim(view.into());
+
+    // A bound, not a count: how many rows a layout builds is the list's
+    // business; scanning all 10 000 is what must not happen.
+    assert!(asked.get() < 200, "asked {} rows", asked.get());
 }

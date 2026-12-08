@@ -2,7 +2,6 @@
 
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::widget::column;
-use iced_luminate::widget::dropdown::dropdown;
 use iced_luminate::{Element, Luminate, Renderer, Theme};
 
 use crate::hero::{Hero, category};
@@ -82,12 +81,11 @@ impl Page for DropdownPage {
             example(self),
         )
         .showcase(
-            luminate.dropdown(
-                dropdown(&self.languages, self.language.as_ref(), Message::Language)
-                    .placeholder("Pick a language")
-                    .label("Language")
-                    .hint("Click to open the menu"),
-            ),
+            luminate
+                .dropdown(&self.languages, self.language.as_ref(), Message::Language)
+                .placeholder("Pick a language")
+                .label("Language")
+                .hint("Click to open the menu"),
         )
         .view()
     }
@@ -102,27 +100,24 @@ fn example(data: &DropdownPage) -> Element<'_, Message> {
         luminate,
         "Variants",
         column![
-            luminate.dropdown(
-                dropdown(&data.cities, data.city.as_ref(), Message::City)
-                    .placeholder("Search a city")
-                    .label("City")
-                    .hint("Type to filter, any script works")
-                    .error(error)
-                    .search(&data.city_query, Message::CityQuery)
-            ),
-            luminate.dropdown(
-                dropdown(&data.items, data.item.as_ref(), Message::Item)
-                    .placeholder("Pick an item")
-                    .label("10 000 options")
-                    .hint("Only the visible items are built")
-                    .search(&data.item_query, Message::ItemQuery)
-            ),
-            luminate.dropdown(
-                dropdown(&data.languages, None::<&String>, Message::Language)
-                    .placeholder("Disabled")
-                    .label("No handler")
-                    .on_select_maybe(None::<fn(String) -> Message>)
-            ),
+            luminate
+                .dropdown(&data.cities, data.city.as_ref(), Message::City)
+                .placeholder("Search a city")
+                .label("City")
+                .hint("Type to filter, any script works")
+                .error(error)
+                .search(&data.city_query, Message::CityQuery),
+            luminate
+                .dropdown(&data.items, data.item.as_ref(), Message::Item)
+                .placeholder("Pick an item")
+                .label("10 000 options")
+                .hint("Only the visible items are built")
+                .search(&data.item_query, Message::ItemQuery),
+            luminate
+                .dropdown(&data.languages, None::<&String>, Message::Language)
+                .placeholder("Disabled")
+                .label("No handler")
+                .on_select_maybe(None::<fn(String) -> Message>),
         ]
         .spacing(luminate.theme().spacing.xl),
     )

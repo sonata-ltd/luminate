@@ -44,44 +44,18 @@ pub struct Style {
     pub indicator: pick_indicator::Style,
 }
 
-catalog!(status: Status, |theme, status| {
-    let palette = theme.extended_palette();
-    let accent = palette.primary.base.color;
+/// Computes the [`Style`] for a status.
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme, Status) -> Style + 'a>;
 
-    let row_background = match status {
-        Status { pick: Pick::On, .. } => Some(palette.primary.weak.color.into()),
-        Status { pressed: true, .. } => Some(palette.background.strong.color.into()),
-        Status { hovered: true, .. } => Some(palette.background.weak.color.into()),
-        Status { odd: true, .. } => Some(palette.background.weakest.color.into()),
-        _ => None,
-    };
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
 
-    Style {
-        background: Some(palette.background.base.color.into()),
-        border: Border {
-            color: palette.background.strong.color,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        header_background: Some(palette.background.weak.color.into()),
-        header_text: palette.background.weak.text,
-        divider: palette.background.strong.color,
-        row_background,
-        row_veil: Some(palette.background.base.color.scale_alpha(0.5).into()),
-        cell_radius: 12.0,
-        focus_ring: Border {
-            color: accent,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        indicator: pick_indicator::Style {
-            ring: if status.pick == Pick::Off {
-                palette.background.strong.color
-            } else {
-                accent
-            },
-            dot: Color::WHITE,
-            fill: accent
-        },
-    }
-});
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class with the given status.
+    fn style(&self, class: &Self::Class<'_>, status: Status) -> Style;
+}

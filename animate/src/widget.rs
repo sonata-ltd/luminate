@@ -9,7 +9,7 @@
 //! | Widget | Resolves in | Animates |
 //! |---|---|---|
 //! | [`Shape`] | `draw` | fill, border, corner radius (and its own size) |
-//! | [`Sized`] | `layout` | width, height, padding and collapse of any child |
+//! | [`Sizer`] | `layout` | width, height, padding and collapse of any child |
 //! | [`Host`] | `update` | nothing, it advances the clock for everything below it |
 //! | `PathShape` | `draw` | stroke, fill, drawn range, morph, pose of a vector path (feature `geometry`) |
 //!
@@ -24,4 +24,4 @@ pub use crate::path_render::MeshSupport;
 #[cfg(feature = "geometry")]
 pub use crate::path_widget::{FillRule, LineCap, LineJoin, PathShape, PathSource, path};
 pub use crate::shape::{PixelSnap, Shape, shape};
-pub use crate::sized::{Sized, sized};
+pub use crate::sized::{Sizer, sized};

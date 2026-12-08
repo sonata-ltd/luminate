@@ -15,17 +15,17 @@ use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
 use super::{
-    CAPTURING, Damage, DemandRegion, EXACT_LEVELS, MAX_LEVEL, Node, OutputDemand, PLANNING,
-    Picture, SourceRead, Strategy, TILE_TEXELS, Tile, TileKey, backdrop_rect, clipped,
-    context_group_filter, covered, device_scale, draw_tile, everything, everything_rect,
-    forget_context, forget_for_glass, hash_attachment, hash_entry_placement, hash_f32,
-    hash_filter_list, hash_held, hash_opt_picture, hash_rect, hash_texel_rect,
-    matrix_of_homography, member_damage, mip, note_for_glass, note_past_exact, note_reader,
-    note_visible, output_demand, owner_placement, placed_stamp, placement, placing,
-    published_snapshot, reader_layer, reader_tile_sampling, recorded, render_context,
-    snapshot_demanded_source_rects, spacing, stretch_at, surface_evidence, surface_tiles_forced,
-    tile_composite, tile_of, tiles, to_window, visible_local, visible_part, visible_tiles, want,
-    with_plan_scale,
+    CAPTURING, Damage, DemandRegion, EXACT_LEVELS, GroupOp, MAX_LEVEL, Node, OutputDemand,
+    PLANNING, Picture, SourceRead, Strategy, TILE_TEXELS, Tile, TileKey, backdrop_rect, clipped,
+    context_group_filter, covered, device_scale, directly_reads, draw_tile, everything,
+    everything_rect, forget_context, forget_for_glass, has_tiled_layer, hash_attachment,
+    hash_entry_placement, hash_f32, hash_filter_list, hash_held, hash_opt_picture, hash_rect,
+    hash_texel_rect, matrix_of_homography, member_damage, mip, native_visible_tiles,
+    note_for_glass, note_past_exact, note_reader, note_visible, output_demand, owner_placement,
+    placed_stamp, placement, placing, published_snapshot, reader_layer, reader_tile_sampling,
+    recorded, render_context, snapshot_demanded_source_rects, spacing, stretch_at,
+    surface_evidence, surface_tiles_forced, tile_composite, tile_of, tiles, to_window,
+    visible_local, visible_part, visible_tiles, want, with_capturing, with_plan_scale,
 };
 
 /// The 4×4 form of an iced transformation (a translation and a scale).
@@ -38,7 +38,7 @@ pub(crate) fn matrix_of(transformation: Transformation) -> Matrix3d {
 /// `map`, from a flat layer's layout space (`transform-style: flat`), as
 /// what is drawn in that layer is carried by it: CSS flattens it into the
 /// layer's plane first (CSS Transforms 2, `transform-style`), so a member's
-/// depth there moves nothing (D29). That is `map · Z`, `Z` being
+/// depth there moves nothing. That is `map · Z`, `Z` being
 /// [`Matrix3d::flattened`] of the identity: composed with a member's map
 /// `B`, `map · B.flattened()`. Exact: the column of input depth is set to
 /// zero, nothing is computed. A map whose rows x, y and w already ignore
@@ -46,12 +46,12 @@ pub(crate) fn matrix_of(transformation: Transformation) -> Matrix3d {
 /// it draws what `map · Z` draws, and a 3D context drawn in it keeps the
 /// depth it orders by (see [`own_depth`]).
 pub(crate) fn flattening(map: Matrix3d) -> Matrix3d {
-    let mut m = map.to_array();
+    let mut m = map.to_array_f64();
     if m[8] == 0.0 && m[9] == 0.0 && m[11] == 0.0 {
         return map;
     }
     m[8..12].fill(0.0);
-    Matrix3d::new(m)
+    Matrix3d::new_f64(m)
 }
 
 /// `to_current`, the map a 3D context's root is drawn under (from its
@@ -68,12 +68,12 @@ pub(crate) fn flattening(map: Matrix3d) -> Matrix3d {
 /// returned as it is.
 pub(super) fn own_depth(to_current: Option<Matrix3d>) -> Option<Matrix3d> {
     to_current.map(|map| {
-        let mut m = map.to_array();
+        let mut m = map.to_array_f64();
         m[2] = 0.0;
         m[6] = 0.0;
         m[10] = 1.0;
         m[14] = 0.0;
-        Matrix3d::new(m)
+        Matrix3d::new_f64(m)
     })
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
     };
     if picture.preserves {
         // A context's root: it orders its planes in its own space, flattened
-        // into a flat parent's plane (D29). A root drawn inside a context
+        // into a flat parent's plane. A root drawn inside a context
         // around it (a path through a preserving parent) keeps that one's
         // depth.
         let in_flat = node
@@ -133,7 +133,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
         } else {
             to_current
         };
-        // Since D16 a layer with a backdrop filter other than `none` does
+        // A layer with a backdrop filter other than `none` does
         // not preserve; switching to `none` clears any prior backdrop history.
         *node.glass_state.backdrop_history.borrow_mut() = None;
         render_context(node, renderer, to_current, clip, viewport);
@@ -166,14 +166,18 @@ pub(crate) fn render<R: SnapshotRenderer>(
         Some(composite.transform(Transform::from(map)).clip(clip))
     };
 
+    // Its composite in the current space, worked out once: every path
+    // below draws or places it from this.
+    let drawn_here = composite(picture.composite.clone());
+
     // What of it is in view, for its culled passes (`crate::discovery`).
-    let shown = match composite(picture.composite.clone()) {
-        Some(drawn) => visible_part(&picture, &drawn, viewport),
+    let shown = match &drawn_here {
+        Some(drawn) => visible_part(&picture, drawn, viewport),
         None => Rectangle::new(picture.geometry.cache_bounds.position(), Size::ZERO),
     };
     note_visible(node, renderer.frame(), shown, true);
 
-    if let Some(drawn) = composite(picture.composite.clone()) {
+    if let Some(drawn) = &drawn_here {
         note_for_glass(node, renderer, drawn.transform.to_matrix(), &own);
     } else {
         forget_for_glass(&own, renderer.frames_of());
@@ -190,111 +194,169 @@ pub(crate) fn render<R: SnapshotRenderer>(
             to_current.unwrap_or(Matrix3d::IDENTITY).flatten(),
         ));
     }
-    let drawn_here = composite(picture.composite.clone());
     let mut grouped_read = run_group
         .then(|| prepare_grouped_glass_read(node, &picture, renderer, drawn_here.as_ref()));
     if !run_group {
         *node.glass_state.backdrop_history.borrow_mut() = None;
     }
+    if PLANNING.with(Cell::get) && CAPTURING.with(Cell::get) == 0 {
+        plan_snapshot_demands(node, &picture, renderer, drawn_here.as_ref());
+    }
 
-    // Through its CSS filter: one picture of it and its members, filtered,
-    // then composited (`draw_filtered`).
-    if !run_group && !picture.effects.filter.is_identity() {
-        let Some(drawn) = composite(picture.composite.clone()) else {
-            return;
-        };
-        if draw_filtered(node, &picture, renderer, &drawn, viewport, &members) {
-            return;
+    // The layer and its members pass through their group stages in CSS
+    // order (`GroupOps`): the first stage that can draw them as one picture
+    // does, and the composite applies to that picture. With none, the own
+    // plane and the members are drawn each on its own.
+    let grouped = picture.grouped || (!run_group && isolates_backdrop_reads(node, &picture));
+    for op in picture.effects.group_ops(grouped, !members.is_empty()) {
+        match op {
+            // Through its CSS filter: one picture of it and its members,
+            // filtered, then composited (`draw_filtered`); past what one
+            // filter run can hold, as a group.
+            GroupOp::Filter => {
+                let Some(drawn) = &drawn_here else {
+                    return;
+                };
+                if draw_filtered(node, &picture, renderer, drawn, viewport, &members) {
+                    return;
+                }
+            }
+            GroupOp::Backdrop | GroupOp::Group => {
+                // A path the group cannot take (a tiled layer that is no
+                // group, say) draws plane by plane below, as before.
+                if draw_group(
+                    node,
+                    &picture,
+                    renderer,
+                    drawn_here.clone(),
+                    viewport,
+                    &members,
+                    &own,
+                    grouped,
+                    grouped_read.take(),
+                ) {
+                    return;
+                }
+            }
         }
     }
 
-    let grouped = picture.grouped || (!run_group && isolates_backdrop_reads(node, &picture));
-    if run_group || (!members.is_empty() && grouped) {
-        let drawn = composite(picture.composite.clone());
-        if node.lifecycle_state.strategy.get() == Strategy::Tiled {
-            let Some(drawn) = drawn else {
-                return;
-            };
+    draw_own_plane(node, &picture, renderer, drawn_here, viewport);
+    render_members(
+        node,
+        renderer,
+        Some(then(to_current, picture.children)),
+        picture.perspective,
+        clip,
+        viewport,
+    );
+}
+
+/// Draws `node` and its members as one picture (a group's surface, a
+/// composition run's P), composited by `drawn`: in surface tiles when it is
+/// tiled or minified, else in one surface, else, past one texture with its
+/// overflow, in surface tiles still. Returns whether it drew them: `false`
+/// leaves them to the caller, plane by plane.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one group, read top to bottom
+fn draw_group<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    drawn: Option<Composite>,
+    viewport: Rectangle,
+    members: &[Rc<Node>],
+    own: &TextureCache,
+    grouped: bool,
+    mut grouped_read: Option<GroupedGlassRead>,
+) -> bool {
+    let run_group = picture.effects.backdrop.is_some();
+
+    if node.lifecycle_state.strategy.get() == Strategy::Tiled {
+        let Some(drawn) = drawn else {
+            return true;
+        };
+        if run_group {
+            draw_grouped_surface_tiles(
+                node,
+                grouped_read
+                    .take()
+                    .expect("a grouped run prepared its backdrop read"),
+                picture,
+                renderer,
+                &drawn,
+                viewport,
+            );
+            return true;
+        }
+        if grouped {
+            draw_surface_tiles(node, picture, renderer, &drawn, viewport);
+            return true;
+        }
+    } else {
+        // Minified anywhere it shows: in surface tiles, each prefiltered
+        // to the level its part needs, as a group too large for one
+        // texture is drawn — never one texture read at full resolution,
+        // which aliases. Whether one texture holds the group depends on
+        // how far its members overflow it, which must not change how it
+        // is minified (`tests/overflow_cut.rs`).
+        if let Some(drawn) = &drawn
+            && (surface_tiles_forced()
+                || surface_minified(node, picture, renderer, drawn, viewport, false))
+        {
             if run_group {
                 draw_grouped_surface_tiles(
                     node,
                     grouped_read
                         .take()
                         .expect("a grouped run prepared its backdrop read"),
-                    &picture,
+                    picture,
                     renderer,
-                    &drawn,
+                    drawn,
                     viewport,
                 );
-                return;
+                return true;
             }
-            if grouped {
-                draw_surface_tiles(node, &picture, renderer, &drawn, viewport);
-                return;
+            draw_surface_tiles(node, picture, renderer, drawn, viewport);
+            return true;
+        }
+        let prepared = drawn.as_ref().and_then(|drawn| {
+            // A backdrop-only leaf already has its complete P on the
+            // layer's own grid. Copying it would only duplicate the
+            // texture that the graph is about to read.
+            if run_group && !picture.grouped && members.is_empty() {
+                let ready = PLANNING.with(Cell::get)
+                    || node.lifecycle_state.strategy.get() != Strategy::Live
+                    || record_list(node, picture, renderer);
+                return ready.then(|| (own.clone(), picture.geometry.cache_bounds));
             }
-        } else {
-            // Minified anywhere it shows: in surface tiles, each prefiltered
-            // to the level its part needs, as a group too large for one
-            // texture is drawn — never one texture read at full resolution,
-            // which aliases. Whether one texture holds the group depends on
-            // how far its members overflow it, which must not change how it
-            // is minified (`tests/overflow_cut.rs`).
-            if let Some(drawn) = &drawn
-                && (surface_tiles_forced()
-                    || surface_minified(node, &picture, renderer, drawn, viewport, false))
+            let region = build_surface(node, picture, renderer, drawn, !run_group)?;
+            let surface = node.surface();
+            let _ = renderer.note_flattened(own, Some(&surface));
+            Some((surface, region))
+        });
+        if let Some((surface, region)) = prepared {
+            // What the surface shows: the content, and what of the
+            // members overflows it; a morph's crop or rounded corners
+            // clip to the layer's own box.
+            let (shown, reader_is_outer_content) = if picture.crop.is_none()
+                && !picture.effects.has_corners()
+                && !contains(picture.geometry.cache_bounds, region)
             {
+                (picture.content.union(&region), false)
+            } else {
+                (picture.content, true)
+            };
+            if let Some(composite) = drawn {
+                let shape = painted_shape(node, picture);
+                let mut composite = composite.cut(cut_for(shape.as_ref(), region));
+                composite.sample_grid = Some(recorded_grid(
+                    picture.geometry.cache_bounds.position(),
+                    region.position(),
+                    picture.geometry.texture_scale,
+                ));
                 if run_group {
-                    draw_grouped_surface_tiles(
-                        node,
-                        grouped_read
-                            .take()
-                            .expect("a grouped run prepared its backdrop read"),
-                        &picture,
-                        renderer,
-                        drawn,
-                        viewport,
-                    );
-                    return;
-                }
-                draw_surface_tiles(node, &picture, renderer, drawn, viewport);
-                return;
-            }
-            let prepared = drawn.as_ref().and_then(|drawn| {
-                // A backdrop-only leaf already has its complete P on the
-                // layer's own grid. Copying it would only duplicate the
-                // texture that the graph is about to read.
-                if run_group && !picture.grouped && members.is_empty() {
-                    let ready = PLANNING.with(Cell::get)
-                        || node.lifecycle_state.strategy.get() != Strategy::Live
-                        || record_list(node, &picture, renderer);
-                    return ready.then(|| (own.clone(), picture.geometry.cache_bounds));
-                }
-                let region = build_surface(node, &picture, renderer, drawn, viewport, !run_group)?;
-                let surface = node.surface();
-                let _ = renderer.note_flattened(&own, Some(&surface));
-                Some((surface, region))
-            });
-            if let Some((surface, region)) = prepared {
-                // What the surface shows: the content, and what of the
-                // members overflows it; a morph's crop as it is.
-                let (shown, reader_is_outer_content) =
-                    if picture.crop.is_none() && !contains(picture.geometry.cache_bounds, region) {
-                        (picture.content.union(&region), false)
-                    } else {
-                        (picture.content, true)
-                    };
-                if let Some(composite) = drawn {
-                    let shape = painted_shape(node, &picture);
-                    let mut composite = composite.cut(cut_for(shape.as_ref(), region));
-                    composite.sample_grid = Some(recorded_grid(
-                        picture.geometry.cache_bounds.position(),
-                        region.position(),
-                        picture.geometry.texture_scale,
-                    ));
-                    if run_group {
-                        let post_filter = if picture.effects.filter.is_identity()
-                            || PLANNING.with(Cell::get)
-                        {
+                    let post_filter =
+                        if picture.effects.filter.is_identity() || PLANNING.with(Cell::get) {
                             None
                         } else {
                             let demand = output_demand(
@@ -303,7 +365,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
                                 region,
                                 picture.geometry.texture_scale,
                             );
-                            match bounded_group_filter(&picture, renderer, region, shown, demand) {
+                            match bounded_group_filter(picture, renderer, region, shown, demand) {
                                 Ok(planned) => Some(crate::record::GroupedGlassFilter {
                                     filter: picture.effects.filter.clone(),
                                     source_bounds: planned.source_bounds,
@@ -358,7 +420,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
                                 Err(Filtered::PastOneTexture) => {
                                     panic!(
                                         "the device limit cannot hold one post-group output texel \
-                                         plus its exact reconstruction gutter"
+                                     plus its exact reconstruction gutter"
                                     )
                                 }
                                 Err(Filtered::Unprepared) => {
@@ -369,69 +431,52 @@ pub(crate) fn render<R: SnapshotRenderer>(
                                 }
                             }
                         };
-                        draw_grouped_backdrop(
-                            node,
-                            grouped_read
-                                .take()
-                                .expect("a grouped run prepared its backdrop read"),
-                            &picture,
-                            renderer,
-                            &surface,
-                            region,
-                            shown,
-                            viewport,
-                            &composite,
-                            post_filter.as_ref(),
-                            reader_is_outer_content,
-                        );
-                    } else {
-                        renderer
-                            .draw_cached_in_viewport(&surface, region, shown, viewport, composite);
-                    }
+                    draw_grouped_backdrop(
+                        node,
+                        grouped_read
+                            .take()
+                            .expect("a grouped run prepared its backdrop read"),
+                        picture,
+                        renderer,
+                        &surface,
+                        region,
+                        shown,
+                        viewport,
+                        &composite,
+                        post_filter.as_ref(),
+                        reader_is_outer_content,
+                    );
+                } else {
+                    renderer.draw_cached_in_viewport(&surface, region, shown, viewport, composite);
                 }
-                return;
             }
-            // Past one texture with its overflow: in surface tiles, a group
-            // still.
-            if let Some(drawn) = drawn {
-                if grouped || run_group {
-                    if run_group {
-                        draw_grouped_surface_tiles(
-                            node,
-                            grouped_read
-                                .take()
-                                .expect("a grouped run prepared its backdrop read"),
-                            &picture,
-                            renderer,
-                            &drawn,
-                            viewport,
-                        );
-                        return;
-                    }
-                    draw_surface_tiles(node, &picture, renderer, &drawn, viewport);
-                    return;
+            return true;
+        }
+        // Past one texture with its overflow: in surface tiles, a group
+        // still.
+        if let Some(drawn) = drawn {
+            if grouped || run_group {
+                if run_group {
+                    draw_grouped_surface_tiles(
+                        node,
+                        grouped_read
+                            .take()
+                            .expect("a grouped run prepared its backdrop read"),
+                        picture,
+                        renderer,
+                        &drawn,
+                        viewport,
+                    );
+                    return true;
                 }
-            } else {
-                return;
+                draw_surface_tiles(node, picture, renderer, &drawn, viewport);
+                return true;
             }
+        } else {
+            return true;
         }
     }
-
-    draw_own_plane(
-        node,
-        &picture,
-        renderer,
-        composite(picture.composite.clone()),
-        viewport,
-    );
-    render_members(
-        node,
-        renderer,
-        Some(then(to_current, picture.children)),
-        picture.perspective,
-        clip,
-        viewport,
-    );
+    false
 }
 
 /// Whether a layer is a backdrop root (Filter Effects 2 §3): an opacity
@@ -440,12 +485,6 @@ pub(crate) fn render<R: SnapshotRenderer>(
 /// Corners are not one, as in CSS (Q2).
 pub(super) fn is_backdrop_root(picture: &Picture) -> bool {
     picture.effects.requires_isolation()
-}
-
-/// Whether the root has a compositing effect of its own. An outermost
-/// identity content filter can use the ordinary passive composition scope.
-pub(super) fn is_effect_backdrop_root(picture: &Picture) -> bool {
-    picture.effects.is_effect_backdrop_root()
 }
 
 /// A deferred root reader samples the destination prefix. If its root is
@@ -470,20 +509,6 @@ pub(crate) fn isolates_backdrop_reads(node: &Node, picture: &Picture) -> bool {
         && reads_parent(node)
 }
 
-pub(super) fn has_root_backdrop_descendant(node: &Node) -> bool {
-    node.members.borrow().iter().any(|child| {
-        child.picture.get().is_some_and(|picture| {
-            !picture.hidden
-                && (picture
-                    .effects
-                    .backdrop
-                    .as_ref()
-                    .is_some_and(|(_, b)| b.source().is_none())
-                    || (!is_backdrop_root(&picture) && has_root_backdrop_descendant(child)))
-        })
-    })
-}
-
 /// The layers from `node`'s nearest backdrop root (or, without one, its
 /// outermost ancestor) down to `node`; `None` when it has no ancestor —
 /// nothing lies behind it within luminate.
@@ -505,27 +530,6 @@ pub(super) fn backdrop_path(node: &Rc<Node>) -> Option<Vec<Rc<Node>>> {
         path.reverse();
         path
     })
-}
-
-/// The passive outer root's stable retained identity, used only to name
-/// its composition range. Its surface need not be recorded.
-pub(crate) fn passive_outer_scope(node: &Node, picture: &Picture) -> Option<TextureCacheId> {
-    (!PLANNING.with(Cell::get)
-        && !picture.hidden
-        && !is_effect_backdrop_root(picture)
-        && node.parent.borrow().upgrade().is_none()
-        && has_root_backdrop_descendant(node))
-    .then(|| node.surface_peek().id())
-}
-
-pub(super) fn authored_scope(
-    node: &Rc<Node>,
-    backdrop: &crate::glass_graph::GlassBackdrop,
-) -> Option<TextureCacheId> {
-    if !matches!(backdrop, crate::glass_graph::GlassBackdrop::Root) {
-        return None;
-    }
-    backdrop_path(node).and_then(|path| path.first().map(|root| root.surface_peek().id()))
 }
 
 /// The map from the root's parent's layout space to the pane's own layout
@@ -746,7 +750,7 @@ pub(super) fn backdrops_within(node: &Node) -> u64 {
     hasher.finish()
 }
 
-/// What a pane's backdrop (`prepare_backdrop`) is made from: what
+/// What a pane's backdrop is made from: what
 /// `prefix_stamp` covers, and the tiles it reads of the tiled layers on its
 /// path — those under its backdrop rectangle, mapped into each layer's
 /// layout space and grown by a tile side, as `visible_tiles` grows what it
@@ -899,6 +903,7 @@ pub(super) fn grouped_backdrops(
 
 pub(super) fn grouped_surface_content(picture: &Picture, surface: &Picture) -> Rectangle {
     if picture.crop.is_none()
+        && !picture.effects.has_corners()
         && !contains(picture.geometry.cache_bounds, surface.geometry.cache_bounds)
     {
         picture.content.union(&surface.geometry.cache_bounds)
@@ -1035,7 +1040,6 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
         viewport,
     );
     let backdrop = backdrops[0].clone();
-    let authored_scope = authored_scope(node, &backdrops[0]);
     let mut owns_reader = true;
     let mut reader_template = None;
     for &index in &pictures {
@@ -1052,7 +1056,6 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
         plane.glass = Some(crate::glass_graph::GlassPlane {
             identity: identity.id(),
             root: identity.id(),
-            authored_scope,
             backdrop: backdrop.clone(),
             reader: Box::new(reader),
             source: source.clone(),
@@ -1080,7 +1083,6 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
             outer.glass = Some(crate::glass_graph::GlassPlane {
                 identity: identity.id(),
                 root: identity.id(),
-                authored_scope,
                 backdrop,
                 reader: Box::new(reader.clone()),
                 source,
@@ -1159,7 +1161,7 @@ pub(super) fn prepare_grouped_glass_read<R: SnapshotRenderer>(
     .with_demand(region);
     let Some(snapshot) = read.resolve(renderer, &mut node.glass_state.source_read.borrow_mut())
     else {
-        // D19: the first/closed-source read has transparent B, but remains a
+        // The first/closed-source read has transparent B, but remains a
         // logical glass operation so Reader Replace and post-C semantics are
         // preserved. It never falls through to an ordinary P draw.
         return named_transparent_grouped_read();
@@ -1212,7 +1214,6 @@ pub(super) fn draw_grouped_backdrop<R: SnapshotRenderer>(
     };
     let call = |renderer: &mut R, mut backdrops: Vec<crate::glass_graph::GlassBackdrop>| {
         let backdrop = backdrops.remove(0);
-        let scope = authored_scope(node, &backdrop);
         let mut input = crate::record::GroupedGlassInput::new(
             node.glass_state
                 .publication
@@ -1222,7 +1223,6 @@ pub(super) fn draw_grouped_backdrop<R: SnapshotRenderer>(
             node.picture_version(),
             backdrop,
         )
-        .in_authored_scope(scope)
         .with_backdrops(backdrops)
         .with_reader_frame(reader_is_outer_content);
         if let Some(filter) = post_filter.cloned() {
@@ -1288,6 +1288,69 @@ pub(super) fn draw_grouped_backdrop<R: SnapshotRenderer>(
             }
         }
         GroupedGlassRead::Unavailable => ordinary(renderer),
+    }
+}
+
+/// During `PLANNING`, plans tiles for any active snapshot demands targeting
+/// `node` — both `node`'s own tiles (when `Strategy::Tiled`) and any nested
+/// tiled descendants reachable through `node`'s members — in snapshot space
+/// matching `render_source` and `take_parts`.
+fn plan_snapshot_demands<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    drawn: Option<&Composite>,
+) {
+    let node_to_window = drawn.and_then(|d| to_window(renderer, d.transform.flatten()));
+    let demanded = snapshot_demanded_source_rects(node, picture, renderer, node_to_window);
+    if demanded.is_empty() {
+        return;
+    }
+    let Some(own_inv) = picture.composite.transform.flatten().inverse() else {
+        return;
+    };
+    let map = matrix_of_homography(own_inv);
+    let carried = map * picture.children;
+    let scale = picture.geometry.texture_scale;
+    if node.lifecycle_state.strategy.get() == Strategy::Tiled {
+        let grid = addressed(node, picture);
+        let identity = picture
+            .composite
+            .clone()
+            .transform(Transform::IDENTITY)
+            .clip(None);
+        let direct = directly_reads(node, renderer);
+        for &rect in &demanded {
+            let extra = if direct {
+                native_visible_tiles(&grid, &identity, rect)
+            } else {
+                visible_tiles(&grid, &identity, rect, scale)
+            };
+            want(node, &extra);
+        }
+    }
+    let has_tiled_member = node
+        .members
+        .borrow()
+        .iter()
+        .any(|member| has_tiled_layer(member));
+    if has_tiled_member {
+        crate::record::without_placing(|| {
+            with_capturing(|| {
+                with_plan_scale(scale, || {
+                    for &rect in &demanded {
+                        render_members(
+                            node,
+                            renderer,
+                            Some(carried),
+                            picture.perspective,
+                            None,
+                            rect,
+                        );
+                    }
+                });
+            });
+        });
     }
 }
 
@@ -1359,23 +1422,6 @@ pub(super) fn draw_own_plane<R: SnapshotRenderer>(
             if let Some(mut composite) = drawn {
                 let shown = tiles(node, picture, renderer, &composite, viewport);
                 let grid = addressed(node, picture);
-                if PLANNING.with(Cell::get) {
-                    let node_to_window = to_window(renderer, composite.transform.flatten());
-                    let demanded =
-                        snapshot_demanded_source_rects(node, picture, renderer, node_to_window);
-                    if !demanded.is_empty() {
-                        let identity = composite.clone().transform(Transform::IDENTITY).clip(None);
-                        for rect in demanded {
-                            let extra = visible_tiles(
-                                &grid,
-                                &identity,
-                                rect,
-                                picture.geometry.texture_scale,
-                            );
-                            want(node, &extra);
-                        }
-                    }
-                }
                 composite.snapshot = reader_tile_sampling(&grid, renderer, &shown);
                 if composite.snapshot.is_some() {
                     composite.sample_family = crate::sampling::fresh_family();
@@ -1492,8 +1538,7 @@ pub(super) fn draw_live<R: SnapshotRenderer>(
 }
 
 /// The whole-texel offset of `window` from `origin` on the texel grid of
-/// `scale` texels per unit from `origin`, when `window` lies on that grid
-/// (D44 R1'). Both were placed on it in `f64` and narrowed to `f32`, so each
+/// `scale` texels per unit from `origin`, when `window` lies on that grid. Both were placed on it in `f64` and narrowed to `f32`, so each
 /// is within a few of its `f32` ulps of the grid: 4 of them (scaled to
 /// texels) is the slack. `None` off the grid (`Mirror`'s pane box, say) or
 /// where `f32` no longer tells texels apart (past `2^22` texels).
@@ -1515,7 +1560,7 @@ pub(super) fn grid_offset(origin: Point, window: Point, scale: f32) -> Option<(i
 /// `origin` in the drawing's space: through `record_in_grid`, with the
 /// target's own translation `-origin`, the same for every window of it. So
 /// no window computes a position another would not, and the windows of one
-/// target, however it is partitioned, hold its texels (D44 R1', the
+/// target, however it is partitioned, hold its texels (the
 /// revision's P1). Inside `f` coordinates are the drawing's own.
 ///
 /// `placed`: where the owner composites the target this frame, from the
@@ -1830,7 +1875,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
         return (Vec::new(), surface);
     }
     node.surface_state.in_tiles.set(!keeps);
-    let own = recorded(node, own_visible);
+    let own = recorded(node, &grid, own_visible);
     // Each physical surface tile records through its own nested renderer.
     // Recording an unrelated target must leave the parent's semantic run
     // open: flushing here quantizes its prefix merely because P is tiled.
@@ -1852,7 +1897,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
     );
     // Where its tiles are composited this frame (`draw_tile`, under
     // `drawn`): what a snapshot reader inside is placed by, the same for
-    // every tile (D44 P2); a tile holding one is recorded again when it
+    // every tile; a tile holding one is recorded again when it
     // moves.
     let placed = owner_placement(renderer, drawn);
     let placed_bits = placed_stamp(node, placed);
@@ -1909,7 +1954,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
         );
         // A window of the surface's texel grid of its level, from the
         // layer's corner (`anchored`): every tile, and the surface in one
-        // texture, in that one grid (D44 R1').
+        // texture, in that one grid.
         let record = record_at(
             renderer,
             &cache,
@@ -1955,6 +2000,7 @@ pub(super) fn draw_surface_tiles<R: SnapshotRenderer>(
         crate::warp::Warp::None,
     );
     let content = if picture.crop.is_none()
+        && !picture.effects.has_corners()
         && !contains(picture.geometry.cache_bounds, surface.geometry.cache_bounds)
     {
         picture.content.union(&surface.geometry.cache_bounds)
@@ -2341,12 +2387,38 @@ pub(super) fn surface_region<R: SnapshotRenderer>(
     renderer.fits(physical).then_some(region)
 }
 
+/// Whether `node`'s group surface still holds what its evidence says it
+/// does. While the scene epoch has not moved since the evidence was taken
+/// nothing it holds can have changed, and the subtree is not walked (tests
+/// walk it anyway and check that); otherwise it is walked and compared.
+fn unchanged_since_evidence(
+    node: &Rc<Node>,
+    include_backdrop: bool,
+    placed: Option<Homography>,
+) -> bool {
+    let epoch = crate::node::tree::scene_epoch();
+    if node.surface_state.evidence.taken_at(epoch) {
+        debug_assert!(
+            node.surface_state.evidence.borrow().as_ref()
+                == Some(&surface_evidence(node, false, include_backdrop, placed)),
+            "the scene epoch held still across a change of a group surface's evidence"
+        );
+        return true;
+    }
+    crate::diagnostics::add(|local| &local.surface_evidence_walks, 1);
+    let same = node.surface_state.evidence.borrow().as_ref()
+        == Some(&surface_evidence(node, false, include_backdrop, placed));
+    if same {
+        node.surface_state.evidence.confirm_at(epoch);
+    }
+    same
+}
+
 pub(super) fn build_surface<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
     drawn: &Composite,
-    viewport: Rectangle,
     include_backdrop: bool,
 ) -> Option<Rectangle> {
     let geometry = picture.geometry;
@@ -2355,7 +2427,6 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
     // The whole layer and whatever of its members overflows it (overflow is
     // visible), on its texel grid; past one texture, `None`: the caller
     // draws the group in surface tiles instead.
-    let _ = (drawn, viewport, extent);
     let region = surface_region(node, picture, renderer)?;
     let physical = Size::new(
         (region.width * scale).round().max(1.0) as u32,
@@ -2393,17 +2464,18 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
         node.picture_version()
     };
     // Composited under `drawn` (the caller's `draw_cached`): a snapshot
-    // reader inside is placed by that (D44 P2), and moved it is made again.
+    // reader inside is placed by that, and moved it is made again.
     let placed = owner_placement(renderer, drawn);
     let placed_bits = placed_stamp(node, placed);
-    let evidence = surface_evidence(node, false, include_backdrop, placed);
-    if node.surface_state.built.get() != version
-        || node.surface_state.evidence.borrow().as_ref() != Some(&evidence)
-        || node.surface_state.region.get() != region
-        || node.surface_state.keeps.get() != Some(false)
-        || node.surface_state.has_backdrop.get() != include_backdrop
-        || node.surface_state.placed.get() != placed_bits
-    {
+    // The exact evidence last: walked only when every cheap check holds
+    // and the scene changed since it was taken.
+    let cheap = node.surface_state.built.get() == version
+        && node.surface_state.region.get() == region
+        && node.surface_state.keeps.get() == Some(false)
+        && node.surface_state.has_backdrop.get() == include_backdrop
+        && node.surface_state.placed.get() == placed_bits;
+    let still = cheap && unchanged_since_evidence(node, include_backdrop, placed);
+    if !still {
         node.surface().invalidate();
     }
     node.surface_state.keeps.set(Some(false));
@@ -2415,7 +2487,7 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
     // (and freed) rather than recording it again (`kept`).
     let mut kept = true;
     // A window of the layer's texel grid from its corner, as its surface
-    // tiles are (D44 R1').
+    // tiles are.
     let record = record_at(
         renderer,
         &node.surface(),
@@ -2444,14 +2516,21 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
         crate::diagnostics::add(|local| &local.group_surface_records, 1);
     }
     node.surface_state.built.set(version);
-    *node.surface_state.evidence.borrow_mut() =
-        Some(surface_evidence(node, false, include_backdrop, placed));
+    // Taken again unless it was current and nothing changed since.
+    let epoch = crate::node::tree::scene_epoch();
+    if !(still && node.surface_state.evidence.taken_at(epoch)) {
+        crate::diagnostics::add(|local| &local.surface_evidence_walks, 1);
+        node.surface_state.evidence.set_at(
+            surface_evidence(node, false, include_backdrop, placed),
+            epoch,
+        );
+    }
     node.surface_state.in_tiles.set(false);
     node.surface_state.region.set(region);
     (!matches!(record, Record::Uncacheable)).then_some(region)
 }
 
-/// What [`filter_picture`] made of a picture.
+/// What [`plan_filtered`] and [`run_planned`] made of a picture.
 pub(super) enum Filtered {
     /// `filtered` holds the picture through its filter, over `bounds` (the
     /// picture's layout space).
@@ -2470,34 +2549,61 @@ pub(super) enum Filtered {
     PastOneTexture,
 }
 
-/// Filters `source` — `picture` over `region` (its layout space), of which
-/// it shows `shown` — through the layer's filter into `node`'s filtered
-/// texture, unless that already holds it: the one filtering both a layer
-/// drawn flat (`draw_filtered`) and a plane of a 3D context (`collect`)
-/// go through.
-pub(super) fn filter_picture<R: SnapshotRenderer>(
-    node: &Node,
-    picture: &Picture,
-    renderer: &mut R,
-    source: &TextureCache,
-    region: Rectangle,
-    shown: Rectangle,
-    prepare: &mut dyn FnMut(&mut R) -> bool,
-) -> Filtered {
-    match plan_filtered(node, picture, renderer, source, region, shown) {
-        Ok(planned) => run_planned(node, renderer, source, planned, prepare),
-        Err(filtered) => filtered,
-    }
+/// Whether a planned single-texture filter should be skipped, run as one
+/// full-extent texture, or diverted to bounded viewport-windowed chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FilterDemand {
+    /// None of the filter's output reaches the demanded viewport area.
+    Empty,
+    /// Run (or reuse) the full single-texture filter plan.
+    Full,
+    /// Divert to bounded viewport-windowed chunks (`filtered_chunks`).
+    Windowed,
 }
 
-/// What [`filter_picture`] makes, planned and not yet made: the filtered
+/// Decides whether a planned single-texture filter should be skipped
+/// ([`FilterDemand::Empty`]), run whole ([`FilterDemand::Full`]), or diverted
+/// to bounded viewport-windowed chunks ([`FilterDemand::Windowed`]).
+pub(super) fn filter_demand_decision<R: SnapshotRenderer>(
+    node: &Node,
+    renderer: &R,
+    planned: &Planned,
+    demand: OutputDemand,
+    glass: bool,
+) -> FilterDemand {
+    if demand == OutputDemand::Empty {
+        return FilterDemand::Empty;
+    }
+    if !glass
+        && !renderer.reader_derived(&planned.filtered)
+        && !planned.is_current(node, renderer)
+        && let OutputDemand::Rect(demand_rect) = demand
+    {
+        let extent_area = u128::from(planned.size.width) * u128::from(planned.size.height);
+        if extent_area > 65_536 {
+            let visible_area = meet(planned.extent, demand_rect).map_or(0_u128, |vis| {
+                u128::from(vis.x1.abs_diff(vis.x0))
+                    .saturating_mul(u128::from(vis.y1.abs_diff(vis.y0)))
+            });
+            if visible_area == 0 {
+                return FilterDemand::Empty;
+            }
+            if extent_area > visible_area.saturating_mul(4) {
+                return FilterDemand::Windowed;
+            }
+        }
+    }
+    FilterDemand::Full
+}
+
+/// What [`plan_filtered`] plans and [`run_planned`] makes: the filtered
 /// texture, where it lies and its texels, the stamp of what it is made
 /// from, and the job making it.
 #[derive(Debug, Clone)]
 pub(super) struct Planned {
     pub(super) filtered: TextureCache,
     pub(super) bounds: Rectangle,
-    pub(super) extent: iced_animate::filter::chain::TexelRect,
+    pub(super) extent: crate::effect::TexelRect,
     pub(super) size: Size<u32>,
     pub(super) stamp: u64,
     pub(super) job: crate::effect::FilterJob,
@@ -2517,8 +2623,8 @@ impl Planned {
     }
 }
 
-/// [`filter_picture`]'s plan, nothing run: `Err` with what to report when
-/// there is nothing to run.
+/// Plans a single-texture filter pass without running it: `Err` with what to
+/// report when there is nothing to run.
 pub(super) fn plan_filtered<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
@@ -2533,8 +2639,7 @@ pub(super) fn plan_filtered<R: SnapshotRenderer>(
     let stamp = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        // What the source's content depends on, not where it is composited
-        // (D102): a transform-only change does not run the filter again.
+        // What the source's content depends on, not where it is composited: a transform-only change does not run the filter again.
         node.filtered_version().hash(&mut hasher);
         source.id().hash(&mut hasher);
         hash_filter_list(&picture.effects.filter, &mut hasher);
@@ -2604,18 +2709,18 @@ pub(super) fn filter_job<R: SnapshotRenderer>(
 ) -> Result<
     (
         crate::effect::FilterJob,
-        iced_animate::filter::chain::TexelRect,
+        crate::effect::TexelRect,
         Size<u32>,
         Option<crate::effect::CornerMask>,
     ),
     Filtered,
 > {
-    use iced_animate::filter::chain::TexelRect;
+    use crate::effect::TexelRect;
 
     let scale = picture.geometry.texture_scale;
     let width = (region.width * scale).round().max(1.0) as i64;
     let height = (region.height * scale).round().max(1.0) as i64;
-    let plan = std::sync::Arc::new(picture.effects.filter.plan(scale));
+    let plan = crate::effect::plan(&picture.effects.filter, scale);
     let extent = plan
         .extent(&[TexelRect::new(0, 0, width, height)])
         .into_iter()
@@ -2650,16 +2755,16 @@ pub(super) fn filter_job<R: SnapshotRenderer>(
         return Err(Filtered::PastOneTexture);
     }
     let corners = picture.composite.corners;
-    let radii = <[f32; 4]>::from(corners);
+    let radii = corners.radii();
     let mask = crate::cached::has_corners(corners).then(|| {
-        crate::effect::CornerMask::new(
+        crate::effect::CornerMask::elliptical(
             [
                 (shown.x - region.x) * scale,
                 (shown.y - region.y) * scale,
                 (shown.x + shown.width - region.x) * scale,
                 (shown.y + shown.height - region.y) * scale,
             ],
-            radii.map(|r| r * scale),
+            radii.map(|pair| pair.map(|r| r * scale)),
         )
     });
     let job = crate::effect::FilterJob::new(plan, (extent.x0, extent.y0), size, scale, mask);
@@ -2671,12 +2776,12 @@ pub(super) fn filter_job<R: SnapshotRenderer>(
 /// drop shadow), so filtering each region in chunks avoids allocating an
 /// oversized transparent texture.
 pub(super) fn is_sparse_disconnected(picture: &Picture, region: Rectangle) -> bool {
-    use iced_animate::filter::chain::TexelRect;
+    use crate::effect::TexelRect;
 
     let scale = picture.geometry.texture_scale;
     let width = (region.width * scale).round().max(1.0) as i64;
     let height = (region.height * scale).round().max(1.0) as i64;
-    let plan = picture.effects.filter.plan(scale);
+    let plan = crate::effect::plan(&picture.effects.filter, scale);
     let regions = plan.extent(&[TexelRect::new(0, 0, width, height)]);
     regions.len() > 1
         && bounding_texels(regions.iter().copied()).is_some_and(|bbox| {
@@ -2736,7 +2841,7 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
             return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
         }
         if PLANNING.with(Cell::get) {
-            if build_surface(node, picture, renderer, drawn, viewport, true).is_none() {
+            if build_surface(node, picture, renderer, drawn, true).is_none() {
                 return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
             }
             return true;
@@ -2752,12 +2857,16 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
         (node.surface(), region)
     };
     let mut prepare =
-        |r: &mut R| alone || build_surface(node, picture, r, drawn, viewport, true) == Some(region);
+        |r: &mut R| alone || build_surface(node, picture, r, drawn, true) == Some(region);
     // What the layer shows of the picture, as the unfiltered composite
-    // would cut it: its content, and its members' overflow.
+    // would cut it: its content, and its members' overflow unless rounded
+    // corners or a morph's crop clip it to the layer's own box.
     let shown = if members.is_empty() {
         picture.content
-    } else if picture.crop.is_none() && !contains(picture.geometry.cache_bounds, region) {
+    } else if picture.crop.is_none()
+        && !picture.effects.has_corners()
+        && !contains(picture.geometry.cache_bounds, region)
+    {
         picture.content.union(&region)
     } else {
         picture.content
@@ -2777,41 +2886,28 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
         }
         Err(Filtered::Failed | Filtered::Done { .. }) => return false,
     };
-    let (filtered, bounds, extent, size, stamp) = (
+    let (filtered, bounds, size, stamp) = (
         planned.filtered.clone(),
         planned.bounds,
-        planned.extent,
         planned.size,
         planned.stamp,
     );
     // Glass over it reads what it shows: the filtered picture. Noted before
     // it is made: whether glass read it lately decides whether it is kept.
     let glass = renderer.note_flattened(&own, Some(&filtered));
-    if !glass
-        && !renderer.reader_derived(&filtered)
-        && !planned.is_current(node, renderer)
-        && let OutputDemand::Rect(demand_rect) = demand
-    {
-        let extent_area = u128::from(size.width) * u128::from(size.height);
-        if extent_area > 65_536 {
-            let visible_area = meet(extent, demand_rect).map_or(0_u128, |vis| {
-                u128::from(vis.x1.abs_diff(vis.x0))
-                    .saturating_mul(u128::from(vis.y1.abs_diff(vis.y0)))
-            });
-            if visible_area == 0 {
-                return true;
-            }
-            if extent_area > visible_area.saturating_mul(4) {
-                return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
-            }
+    match filter_demand_decision(node, renderer, &planned, demand, glass) {
+        FilterDemand::Empty => return true,
+        FilterDemand::Windowed => {
+            return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
         }
+        FilterDemand::Full => {}
     }
     let composite = drawn.clone().corners(iced_core::border::Radius::default());
     // The filtered picture at full resolution is needed to draw it
     // unminified, to reduce it to a level not kept, and while glass reads
     // it. Drawn minified from a level kept for this very stamp, with no
     // glass reading it, it is not: the filter does not run again because
-    // the full-resolution texture was let go (D88), which the store does
+    // the full-resolution texture was let go, which the store does
     // once a frame passes without a use of it.
     let reduced_kept = (!renderer.reader_derived(&filtered))
         .then(|| mip_level(renderer, &composite, bounds, scale, size))
@@ -2844,7 +2940,7 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
         stamp,
     ) {
         // Glass reads the picture itself, which is not composited: it is
-        // placed where compositing would place it (D88: else a pane over a
+        // placed where compositing would place it (else a pane over a
         // minified filtered layer showed none of it).
         if glass {
             renderer.note_placed(&filtered, bounds, composite.transform);
@@ -2884,9 +2980,9 @@ pub(super) const MIN_FILTER_TEXTURE_SIDE: u32 = (CHUNK_GUTTER * 2 + 1) as u32;
 
 /// The smallest rectangle holding `rects`.
 pub(super) fn bounding_texels(
-    rects: impl IntoIterator<Item = iced_animate::filter::chain::TexelRect>,
-) -> Option<iced_animate::filter::chain::TexelRect> {
-    use iced_animate::filter::chain::TexelRect;
+    rects: impl IntoIterator<Item = crate::effect::TexelRect>,
+) -> Option<crate::effect::TexelRect> {
+    use crate::effect::TexelRect;
     rects.into_iter().reduce(|a, b| {
         TexelRect::new(
             a.x0.min(b.x0),
@@ -2899,10 +2995,10 @@ pub(super) fn bounding_texels(
 
 /// `a ∩ b`, `None` when empty.
 pub(super) fn meet(
-    a: iced_animate::filter::chain::TexelRect,
-    b: iced_animate::filter::chain::TexelRect,
-) -> Option<iced_animate::filter::chain::TexelRect> {
-    let r = iced_animate::filter::chain::TexelRect::new(
+    a: crate::effect::TexelRect,
+    b: crate::effect::TexelRect,
+) -> Option<crate::effect::TexelRect> {
+    let r = crate::effect::TexelRect::new(
         a.x0.max(b.x0),
         a.y0.max(b.y0),
         a.x1.min(b.x1),
@@ -2915,8 +3011,8 @@ pub(super) fn meet(
 pub(super) struct BoundedGroupFilterPart {
     pub(super) region_index: usize,
     pub(super) region_bounds: Rectangle,
-    pub(super) owned: iced_animate::filter::chain::TexelRect,
-    pub(super) output: iced_animate::filter::chain::TexelRect,
+    pub(super) owned: crate::effect::TexelRect,
+    pub(super) output: crate::effect::TexelRect,
     pub(super) source_bounds: Rectangle,
     pub(super) streamed: bool,
     pub(super) job: crate::effect::FilterJob,
@@ -2932,10 +3028,10 @@ pub(super) struct BoundedGroupFilter {
 
 /// Expands `owned` by [`CHUNK_GUTTER`] on every side and clamps to `region`.
 fn with_gutter(
-    owned: iced_animate::filter::chain::TexelRect,
-    region: iced_animate::filter::chain::TexelRect,
-) -> iced_animate::filter::chain::TexelRect {
-    use iced_animate::filter::chain::TexelRect;
+    owned: crate::effect::TexelRect,
+    region: crate::effect::TexelRect,
+) -> crate::effect::TexelRect {
+    use crate::effect::TexelRect;
     meet(
         TexelRect::new(
             owned.x0.saturating_sub(CHUNK_GUTTER),
@@ -2955,15 +3051,10 @@ const MAX_FILTER_CHUNKS: u128 = 65_536;
 
 /// One grid cell `[cx * side, (cx + 1) * side] × [cy * side, (cy + 1) * side]`,
 /// saturating at `i64` bounds so extreme coordinates never overflow.
-fn chunk_cell(cx: i64, cy: i64, side: i64) -> iced_animate::filter::chain::TexelRect {
+fn chunk_cell(cx: i64, cy: i64, side: i64) -> crate::effect::TexelRect {
     let x0 = cx.saturating_mul(side);
     let y0 = cy.saturating_mul(side);
-    iced_animate::filter::chain::TexelRect::new(
-        x0,
-        y0,
-        x0.saturating_add(side),
-        y0.saturating_add(side),
-    )
+    crate::effect::TexelRect::new(x0, y0, x0.saturating_add(side), y0.saturating_add(side))
 }
 
 /// Number of grid cells spanning `[v0, v1)` at stride `side`, computed in
@@ -3026,11 +3117,11 @@ fn max_guttered_span_1d(r0: i64, r1: i64, b0: i64, b1: i64, v0: i64, v1: i64, si
 /// Whether the worst-case guttered chunk across all cells overlapping `visible`
 /// (intersected with `bound`, guttered within `region`) fits `fits`, in O(1).
 fn worst_chunk_fits(
-    region: iced_animate::filter::chain::TexelRect,
-    bound: iced_animate::filter::chain::TexelRect,
-    visible: iced_animate::filter::chain::TexelRect,
+    region: crate::effect::TexelRect,
+    bound: crate::effect::TexelRect,
+    visible: crate::effect::TexelRect,
     side: i64,
-    fits: &impl Fn(iced_animate::filter::chain::TexelRect) -> bool,
+    fits: &impl Fn(crate::effect::TexelRect) -> bool,
 ) -> bool {
     let max_w = max_guttered_span_1d(
         region.x0, region.x1, bound.x0, bound.x1, visible.x0, visible.x1, side,
@@ -3044,16 +3135,16 @@ fn worst_chunk_fits(
     let (Ok(w), Ok(h)) = (i64::try_from(max_w), i64::try_from(max_h)) else {
         return false;
     };
-    fits(iced_animate::filter::chain::TexelRect::new(0, 0, w, h))
+    fits(crate::effect::TexelRect::new(0, 0, w, h))
 }
 
 /// Partitions `visible` (a subset of one disconnected output `region`) into
 /// non-overlapping owned windows whose guttered storage fits the backend.
 pub(super) fn bounded_group_windows(
-    region: iced_animate::filter::chain::TexelRect,
-    visible: iced_animate::filter::chain::TexelRect,
-    fits: impl Fn(iced_animate::filter::chain::TexelRect) -> bool,
-) -> Result<Vec<iced_animate::filter::chain::TexelRect>, Filtered> {
+    region: crate::effect::TexelRect,
+    visible: crate::effect::TexelRect,
+    fits: impl Fn(crate::effect::TexelRect) -> bool,
+) -> Result<Vec<crate::effect::TexelRect>, Filtered> {
     if fits(with_gutter(visible, region)) {
         return Ok(vec![visible]);
     }
@@ -3094,7 +3185,7 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
     output_content: Rectangle,
     demand: OutputDemand,
 ) -> Result<BoundedGroupFilter, Filtered> {
-    use iced_animate::filter::chain::TexelRect;
+    use crate::effect::TexelRect;
 
     let demand_rect = match demand {
         OutputDemand::Empty => return Err(Filtered::Nothing),
@@ -3109,7 +3200,7 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
         texels(source_bounds.width).max(1),
         texels(source_bounds.height).max(1),
     );
-    let plan = std::sync::Arc::new(picture.effects.filter.plan(scale));
+    let plan = crate::effect::plan(&picture.effects.filter, scale);
     let mut regions: Vec<(TexelRect, TexelRect)> = plan
         .extent(&[source_texels])
         .into_iter()
@@ -3158,7 +3249,7 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
     };
 
     let corners = picture.composite.corners;
-    let radii = <[f32; 4]>::from(corners);
+    let radii = corners.radii();
     let mut parts = Vec::new();
     let mut next_region_index = 0usize;
     for (region, visible) in regions {
@@ -3175,14 +3266,14 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
             let part_source = local(input);
             let streamed = !fits(input);
             let mask = crate::cached::has_corners(corners).then(|| {
-                crate::effect::CornerMask::new(
+                crate::effect::CornerMask::elliptical(
                     [
                         (output_content.x - part_source.x) * scale,
                         (output_content.y - part_source.y) * scale,
                         (output_content.x + output_content.width - part_source.x) * scale,
                         (output_content.y + output_content.height - part_source.y) * scale,
                     ],
-                    radii.map(|radius| radius * scale),
+                    radii.map(|pair| pair.map(|radius| radius * scale)),
                 )
             });
             let job = crate::effect::FilterJob::new(
@@ -3238,7 +3329,7 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
 }
 
 pub(super) struct Loaded {
-    pub(super) window: iced_animate::filter::chain::TexelRect,
+    pub(super) window: crate::effect::TexelRect,
     pub(super) width: usize,
     pub(super) bytes: std::sync::Arc<[u8]>,
 }
@@ -3247,7 +3338,7 @@ pub(super) struct LoadedSet {
     pub(super) bytes: usize,
 }
 impl LoadedSet {
-    pub(super) fn contains(&self, window: iced_animate::filter::chain::TexelRect) -> bool {
+    pub(super) fn contains(&self, window: crate::effect::TexelRect) -> bool {
         self.windows.iter().any(|loaded| loaded.window == window)
     }
 
@@ -3265,8 +3356,8 @@ impl LoadedSet {
 
     pub(super) fn sample(
         &mut self,
-        window: iced_animate::filter::chain::TexelRect,
-        input: iced_animate::filter::chain::TexelRect,
+        window: crate::effect::TexelRect,
+        input: crate::effect::TexelRect,
         x: i64,
         y: i64,
     ) -> Option<[u8; 4]> {
@@ -3417,7 +3508,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     viewport: Rectangle,
     members: &[Rc<Node>],
 ) -> Result<Chunks, bool> {
-    use iced_animate::filter::chain::TexelRect;
+    use crate::effect::TexelRect;
 
     let scale = picture.geometry.texture_scale;
     let grouped = !members.is_empty();
@@ -3433,7 +3524,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         texels(region.width).max(1),
         texels(region.height).max(1),
     );
-    let plan = std::sync::Arc::new(picture.effects.filter.plan(scale));
+    let plan = crate::effect::plan(&picture.effects.filter, scale);
     let demand_rect = match output_demand(drawn, viewport, region, scale) {
         OutputDemand::Empty => return Err(true),
         OutputDemand::Unbounded => None,
@@ -3572,13 +3663,16 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     }
     let shown = if !grouped || members.is_empty() {
         picture.content
-    } else if picture.crop.is_none() && !contains(picture.geometry.cache_bounds, region) {
+    } else if picture.crop.is_none()
+        && !picture.effects.has_corners()
+        && !contains(picture.geometry.cache_bounds, region)
+    {
         picture.content.union(&region)
     } else {
         picture.content
     };
     let corners = picture.composite.corners;
-    let radii = <[f32; 4]>::from(corners);
+    let radii = corners.radii();
     let mut parts = Vec::with_capacity(jobs.len());
     let keys: Vec<[i64; 4]> = jobs
         .iter()
@@ -3592,14 +3686,14 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     for (&(part, out, input, streamed), key) in jobs.iter().zip(keys) {
         let input_local = local(input);
         let mask = crate::cached::has_corners(corners).then(|| {
-            crate::effect::CornerMask::new(
+            crate::effect::CornerMask::elliptical(
                 [
                     (shown.x - input_local.x) * scale,
                     (shown.y - input_local.y) * scale,
                     (shown.x + shown.width - input_local.x) * scale,
                     (shown.y + shown.height - input_local.y) * scale,
                 ],
-                radii.map(|r| r * scale),
+                radii.map(|pair| pair.map(|r| r * scale)),
             )
         });
         let stamp = {
@@ -3688,10 +3782,23 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                 });
                 let failed = Cell::new(false);
                 let streamed_complete = Cell::new(true);
+                // Each window in the renderer's own transfer encoding, and the
+                // result imported in it: an 8-bit premultiplied sRGB
+                // intermediate on wgpu would round a colour to its alpha's
+                // steps, which the whole-texture run never does.
+                let encoding = match renderer.backend() {
+                    crate::renderer::Backend::Wgpu => {
+                        crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8
+                    }
+                    crate::renderer::Backend::TinySkia => {
+                        crate::TransferEncoding::EncodedSrgbPremultipliedRgba8
+                    }
+                };
                 let renderer_cell = RefCell::new(&mut *renderer);
-                let output = crate::effect::run_transfer_streamed(
+                let output = crate::effect::run_transfer_streamed_in(
                     TexelRect::new(0, 0, input_width, input_height),
                     &job,
+                    encoding,
                     |x, y| {
                         if x < 0 || y < 0 || x >= input_width || y >= input_height {
                             return [0; 4];
@@ -3752,8 +3859,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                                 failed.set(true);
                                 return [0; 4];
                             };
-                            let bytes = image
-                                .bytes_for(crate::TransferEncoding::EncodedSrgbPremultipliedRgba8);
+                            let bytes = image.bytes_for(encoding);
                             crate::diagnostics::add(|local| &local.streamed_filter_windows, 1);
                             loaded.borrow_mut().push(Loaded {
                                 window,
@@ -3780,7 +3886,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                 let image = crate::TransferImage {
                     size: job.size(),
                     scale,
-                    encoding: crate::TransferEncoding::EncodedSrgbPremultipliedRgba8,
+                    encoding,
                     bytes: std::sync::Arc::from(output),
                 };
                 let Some(imported) = renderer.import_transfer_image(&image) else {
@@ -3802,7 +3908,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                     u32::try_from(input.y1 - input.y0).unwrap_or(1),
                 );
                 // Every chunk is a window of the filtered picture's global
-                // texel grid, at its exact offset (D44 R1').
+                // texel grid, at its exact offset.
                 let draw =
                     |r: &mut R| complete = draw_window(node, picture, r, input_local, grouped);
                 let record = match (i32::try_from(input.x0), i32::try_from(input.y0)) {
@@ -3900,9 +4006,13 @@ pub(super) fn draw_window<R: SnapshotRenderer>(
         let visible = visible_tiles(&grid, &flat, rect, device_scale(renderer));
         want(node, &visible);
         if !PLANNING.with(Cell::get) {
-            let wanted = visible.len();
-            let shown = recorded(node, visible);
-            complete = shown.len() == wanted;
+            let wanted_keys: Vec<TileKey> = visible.iter().map(|tile| tile.key).collect();
+            let shown = recorded(node, &grid, visible);
+            complete = shown.len() == wanted_keys.len()
+                && shown
+                    .iter()
+                    .zip(&wanted_keys)
+                    .all(|((_, tile), key)| tile.key == *key);
             for (texture, tile) in shown {
                 if renderer.reader_derived(&texture) {
                     renderer.mark_reader_recording();
@@ -3966,7 +4076,7 @@ pub(super) fn mip_level<R: SnapshotRenderer>(
 
 /// The reduced level `slot` keeps, if it is `level` reduced from the
 /// filtered picture of `stamp` and still held: valid whether or not the
-/// full-resolution picture it was reduced from is (D88).
+/// full-resolution picture it was reduced from is.
 pub(super) fn kept_mip<R: SnapshotRenderer>(
     slot: &RefCell<Option<(u32, u64, TextureCache)>>,
     renderer: &R,
@@ -4074,15 +4184,17 @@ pub(super) fn painted_shape(node: &Node, picture: &Picture) -> Option<Cut> {
         .ink_outset()
         .expand_rect(picture.geometry.cache_bounds);
     let mut rects = vec![Cut::edges_of(own)];
-    for member in node.members.borrow().iter() {
-        let attachment = member.attachment.get();
-        let to_member = then(picture.perspective, matrix_of(attachment.relative));
-        if let Damage::Regions(regions) = clipped(
-            covered(member, to_member, false, true),
-            attachment.clip,
-            Matrix3d::IDENTITY,
-        ) {
-            rects.extend(regions.into_iter().map(Cut::edges_of));
+    if !picture.effects.has_corners() {
+        for member in node.members.borrow().iter() {
+            let attachment = member.attachment.get();
+            let to_member = then(picture.perspective, matrix_of(attachment.relative));
+            if let Damage::Regions(regions) = clipped(
+                covered(member, to_member, false, true),
+                attachment.clip,
+                Matrix3d::IDENTITY,
+            ) {
+                rects.extend(regions.into_iter().map(Cut::edges_of));
+            }
         }
     }
     Cut::new(rects)
@@ -4106,24 +4218,26 @@ pub(super) fn overflow_edges(node: &Node, picture: &Picture) -> Edges {
             .ink_outset()
             .expand_rect(geometry.cache_bounds),
     );
-    for member in node.members.borrow().iter() {
-        let attachment = member.attachment.get();
-        let to_member = then(picture.perspective, matrix_of(attachment.relative));
-        match clipped(
-            // Bounds, never "everything": what a member may change is
-            // not what it draws.
-            covered(member, to_member, false, true),
-            attachment.clip,
-            Matrix3d::IDENTITY,
-        ) {
-            Damage::Regions(regions) => {
-                for region in regions {
-                    grown = grown.union(Edges::of(region));
+    if !picture.effects.has_corners() {
+        for member in node.members.borrow().iter() {
+            let attachment = member.attachment.get();
+            let to_member = then(picture.perspective, matrix_of(attachment.relative));
+            match clipped(
+                // Bounds, never "everything": what a member may change is
+                // not what it draws.
+                covered(member, to_member, false, true),
+                attachment.clip,
+                Matrix3d::IDENTITY,
+            ) {
+                Damage::Regions(regions) => {
+                    for region in regions {
+                        grown = grown.union(Edges::of(region));
+                    }
                 }
+                // Bounds are "everything" only under a map that is not finite,
+                // which draws nothing.
+                Damage::Whole | Damage::None => {}
             }
-            // Bounds are "everything" only under a map that is not finite,
-            // which draws nothing.
-            Damage::Whole | Damage::None => {}
         }
     }
     if grown == extent {

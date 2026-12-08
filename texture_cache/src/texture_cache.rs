@@ -7,11 +7,13 @@ use std::sync::{Arc, Weak};
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn advance(counter: &AtomicU64, kind: &str) -> u64 {
-    counter
+    let previous = counter
         .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
             value.checked_add(1)
         })
-        .unwrap_or_else(|_| panic!("texture cache {kind} space exhausted"))
+        .unwrap_or_else(|_| panic!("texture cache {kind} space exhausted"));
+    crate::node::scene_changed();
+    previous
 }
 
 /// Unique identity of a [`TextureCache`]; shared by all its clones.
@@ -193,7 +195,7 @@ impl TextureCache {
     }
 
     /// Whether this is the only handle to the cache: no clone anywhere
-    /// else holds it (a snapshot tile no reader or transfer holds, D23).
+    /// else holds it (a snapshot tile no reader or transfer holds).
     pub(crate) fn is_sole_handle(&self) -> bool {
         Arc::strong_count(&self.inner) == 1
     }
@@ -257,6 +259,7 @@ impl TextureCache {
     /// treats its entire recording as stale. Other trees retain their cursors.
     pub(crate) fn invalidate_layer_recording(&self) {
         self.observed().store(0, Ordering::Release);
+        crate::node::scene_changed();
     }
 
     fn observed(&self) -> &AtomicU64 {
@@ -267,6 +270,9 @@ impl TextureCache {
         let previous = self.observed().swap(generation, Ordering::AcqRel);
         if self.observed.is_some() {
             self.inner.observed.store(generation, Ordering::Release);
+        }
+        if previous != generation {
+            crate::node::scene_changed();
         }
         previous
     }
@@ -341,12 +347,9 @@ impl TextureCache {
 
     /// Clears the invalidation flag and returns whether it was set.
     ///
-    /// For implementors of [`TextureRenderer`](crate::TextureRenderer):
-    /// call it once per `record`, before deciding whether to re-record, so
-    /// an invalidation is consumed even when the request is uncacheable.
-    /// When the same cache can be used with multiple stores, read
-    /// [`generation`](Self::generation) before taking the flag and compare
-    /// it with the generation saved with this store's last successful record.
+    /// A widget that records through [`TextureRenderer::record`](crate::TextureRenderer::record)
+    /// never needs it (the renderer consumes the flag); it is for a widget
+    /// that keeps the result of an invalidation itself.
     #[must_use]
     pub fn take_invalidated(&self) -> bool {
         self.take_generation().1
@@ -360,11 +363,9 @@ impl TextureCache {
         (generation, self.observe(generation) != generation)
     }
 
-    /// Counts one rasterization (see [`record_count`](Self::record_count)).
-    ///
-    /// For implementors of [`TextureRenderer`](crate::TextureRenderer):
-    /// call it once per `Record::Fresh`.
-    pub fn note_record(&self) {
+    /// Counts one rasterization (see [`record_count`](Self::record_count)):
+    /// once per `Record::Fresh`.
+    pub(crate) fn note_record(&self) {
         let _ = advance(&self.inner.records, "record version");
     }
 

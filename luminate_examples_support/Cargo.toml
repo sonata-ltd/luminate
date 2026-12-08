@@ -31,3 +31,11 @@ stock-renderer = ["iced_animate/wgpu", "iced_animate/tiny-skia"]
 # enabled by the `iced_texture_cache` and `iced_luminate` examples, not by
 # `iced_animate`'s.
 texture = ["dep:iced_texture_cache"]
+
+[dev-dependencies]
+# `examples/window_publication_probe.rs`: a self-checking acceptance probe of
+# cross-window publication in iced's real run loop (two windows), kept out of
+# `iced_luminate`'s examples so it does not read as documentation.
+iced_luminate.path = "../luminate"
+iced_texture_cache = { workspace = true, features = ["internal-testing"] }
+env_logger = "0.11"

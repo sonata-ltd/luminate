@@ -579,8 +579,11 @@ mod gpu {
                     cpu[c].abs_diff(encoded) <= 1,
                     "CPU ({x}, {y}) channel {c}: {cpu:?}, want {encoded}"
                 );
+                // D-F2: GPU output against an f64 reference, <= 2 levels
+                // (llvmpipe's blur weights and sRGB store round apart from
+                // Intel's by one level more).
                 assert!(
-                    gpu[c].abs_diff(srgb) <= 1,
+                    gpu[c].abs_diff(srgb) <= 2,
                     "GPU ({x}, {y}) channel {c}: {gpu:?}, want {srgb}"
                 );
             }

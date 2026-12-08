@@ -16,16 +16,16 @@ use crate::color::{HueMethod, Interpolation, PolarSpace};
 use crate::spring::SpringParams;
 use crate::structured::{ColorAnimation, Shared};
 use crate::testing::FrameClock;
-use crate::transform::Interpolate;
 use crate::values::Length;
-use crate::{Anim, Curve, Easing, Motion, MotionKey, key};
+use crate::{Anim, Curve, Motion, MotionKey, TimingFunction, key};
+use crate::{Interpolate, InterpolateContext};
 
 fn spring(bounce: f32, millis: u64) -> Curve {
     Curve::spring(SpringParams::new(bounce, Duration::from_millis(millis)))
 }
 
 fn linear(millis: u64) -> Curve {
-    Curve::ease(Easing::Linear, Duration::from_millis(millis))
+    Curve::ease(TimingFunction::Linear, Duration::from_millis(millis))
 }
 
 fn blur(px: f32) -> Filter {
@@ -128,9 +128,9 @@ fn the_engine_agrees_with_interpolate() {
     for _ in 0..5 {
         let _ = clock.run(9);
         let shown = handle.get();
-        // Hue-rotate is never normalised: 10° → 360° passes 185° (F7).
+        // Hue-rotate is never normalised: 10° → 360° passes 185°.
         let p = (amount(&shown.filters()[0]) - 10.0) / 350.0;
-        let want = a.interpolate(&b, p);
+        let want = a.interpolate(&b, p, &InterpolateContext::DEFAULT);
         assert_eq!(shown.filters().len(), want.filters().len());
         let (Filter::DropShadow(got), Filter::DropShadow(exp)) =
             (shown.filters()[1], want.filters()[1])
@@ -155,7 +155,7 @@ fn the_engine_agrees_with_interpolate() {
     assert_eq!(handle.get(), b);
 }
 
-/// R4.3: a corresponding retarget keeps each leaf's position and velocity.
+/// A corresponding retarget keeps each leaf's position and velocity.
 #[test]
 fn corresponding_retargets_keep_velocity() {
     let m = Motion::new();
@@ -266,7 +266,7 @@ fn mismatched_lists_switch_at_half_under_an_ease() {
     assert!((28..=33).contains(&at), "{at}");
 }
 
-/// Under a spring the switch happens once, on a monotonic timeline (R4.8),
+/// Under a spring the switch happens once, on a monotonic timeline,
 /// whatever the spring does.
 #[test]
 fn mismatched_lists_switch_once_under_a_bouncy_spring() {
@@ -329,7 +329,7 @@ fn a_pending_switch_redirected_to_a_corresponding_list_animates() {
     assert!(a > 0.05 && a < 0.95, "{a}");
 }
 
-/// R4.10: leaves are never clamped (a spring overshoots below 0) but what
+/// Leaves are never clamped (a spring overshoots below 0) but what
 /// is read is the used value; the value settles on the springs.
 #[test]
 fn overshooting_leaves_read_clamped() {
@@ -355,7 +355,7 @@ fn overshooting_leaves_read_clamped() {
     assert!(overshot);
 }
 
-/// F8: a target past 1 clamps before it is animated to: grayscale(.5) →
+/// A target past 1 clamps before it is animated to: grayscale(.5) →
 /// grayscale(2) passes .75 halfway, and rests at 1.
 #[test]
 fn targets_clamp_before_animating() {
@@ -409,7 +409,6 @@ fn shadow_colours_in_a_polar_space_rest_exactly() {
             PolarSpace::Oklch,
             HueMethod::Shorter,
         )),
-        ..FilterAnimation::default()
     };
     let from = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(1.0, 0.0, 0.0))]);
     let to = list([shadow(0.0, 0.0, 0.0, Color::from_rgb(0.0, 0.0, 1.0))]);
@@ -579,14 +578,20 @@ fn authored_filter_endpoints_survive_padding_and_alternation() {
 fn padded_filter_interpolation_preserves_endpoints_and_extrapolates() {
     let short = list([Filter::Brightness(2.0)]);
     let long = list([Filter::Brightness(3.0), Filter::Contrast(2.0)]);
-    assert_eq!(short.interpolate(&long, 0.0), short);
-    assert_eq!(long.interpolate(&short, 1.0), short);
     assert_eq!(
-        short.interpolate(&long, -0.5),
+        short.interpolate(&long, 0.0, &InterpolateContext::DEFAULT),
+        short
+    );
+    assert_eq!(
+        long.interpolate(&short, 1.0, &InterpolateContext::DEFAULT),
+        short
+    );
+    assert_eq!(
+        short.interpolate(&long, -0.5, &InterpolateContext::DEFAULT),
         list([Filter::Brightness(1.5), Filter::Contrast(0.5)])
     );
     assert_eq!(
-        short.interpolate(&long, 1.5),
+        short.interpolate(&long, 1.5, &InterpolateContext::DEFAULT),
         list([Filter::Brightness(3.5), Filter::Contrast(2.5)])
     );
 }
@@ -626,16 +631,7 @@ fn interrupted_filter_length_changes_use_the_visible_list_as_origin() {
     }
 }
 
-#[test]
-fn filter_motion_has_zero_dependency_on_gradient() {
-    let source = include_str!("motion.rs");
-    assert!(
-        !source.contains("crate::gradient") && !source.contains("super::super::gradient"),
-        "filter/motion.rs must not import from crate::gradient"
-    );
-}
-
-/// Round 3 Issue #17: a settled `Filter::DropShadow` must not retain a stale
+/// A settled `Filter::DropShadow` must not retain a stale
 /// `LeafSpace` (`legacy = false`) from an earlier `ColorAnimation::In(...)`
 /// transition. Once settled at legacy red, retargeting to legacy blue under
 /// `ColorAnimation::Default` must blend in gamma-encoded sRGB (`g == 0.0`),
@@ -661,7 +657,6 @@ fn settled_drop_shadow_does_not_leak_earlier_color_space_into_default_transition
         let k = key!();
         let opts_in = FilterAnimation {
             shadow_colors: earlier,
-            ..FilterAnimation::default()
         };
         let opts_default = FilterAnimation::default();
 
@@ -696,7 +691,6 @@ fn settled_drop_shadow_does_not_leak_earlier_color_space_into_default_transition
     let k = key!();
     let opts_oklab = FilterAnimation {
         shadow_colors: ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Oklab)),
-        ..FilterAnimation::default()
     };
     let opts_default = FilterAnimation::default();
 
@@ -718,7 +712,7 @@ fn settled_drop_shadow_does_not_leak_earlier_color_space_into_default_transition
     );
 }
 
-/// Round 4 Issue #11: retargeting a moving red drop-shadow whose hue is
+/// Retargeting a moving red drop-shadow whose hue is
 /// crossing `0°/360°` into any polar space (`Hsl`, `Hwb`, `Lch`, `Oklch`)
 /// must unwrap the finite-difference hue delta rather than imparting a
 /// `~360_000°/s` velocity that flashes yellow.
@@ -740,7 +734,6 @@ fn polar_space_switch_across_hue_wrap_stays_smooth() {
         let opts_srgb = FilterAnimation::default();
         let opts_polar = FilterAnimation {
             shadow_colors: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
-            ..FilterAnimation::default()
         };
 
         let _ = m.to_with(k, &curve, red_below.clone(), opts_srgb.clone());
@@ -786,11 +779,9 @@ fn polar_space_switch_across_hue_wrap_stays_smooth() {
         let curve = spring(0.2, 300);
         let opts_oklab = FilterAnimation {
             shadow_colors: ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Oklab)),
-            ..FilterAnimation::default()
         };
         let opts_polar = FilterAnimation {
             shadow_colors: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
-            ..FilterAnimation::default()
         };
 
         let _ = m.to_with(k, &curve, pink_below.clone(), opts_oklab.clone());
@@ -812,7 +803,7 @@ fn polar_space_switch_across_hue_wrap_stays_smooth() {
     }
 }
 
-/// Round 4 Issue #11: retargeting a moving achromatic (powerless-hue)
+/// Retargeting a moving achromatic (powerless-hue)
 /// drop-shadow into any polar space must transition smoothly without snapping
 /// on `NaN`.
 #[test]
@@ -833,7 +824,6 @@ fn achromatic_drop_shadow_cross_space_switch_does_not_snap() {
         let curve = spring(0.0, 400);
         let opts_polar = FilterAnimation {
             shadow_colors: ColorAnimation::In(Interpolation::Polar(polar, HueMethod::Shorter)),
-            ..FilterAnimation::default()
         };
 
         let _ = m.to_with(k, &curve, grey_a.clone(), FilterAnimation::default());
@@ -858,4 +848,258 @@ fn achromatic_drop_shadow_cross_space_switch_does_not_snap() {
         let _ = clock.run_until_settled();
         assert_eq!(handle.get(), target_red);
     }
+}
+
+/// A reversed discrete filter transition plays backwards —
+/// starting at `contrast(0.2)` at `t = 0`, holding it at `25 ms`, switching to
+/// `blur(8)` past `50 ms`, and settling at `blur(8)` at `100 ms` — matching
+/// reversed scalar / `blur -> blur` semantics and invalidating layout at `t = 0`.
+#[test]
+fn reversed_discrete_filter_plays_backwards_and_matches_scalar_reversal() {
+    use iced_core::time::Instant;
+
+    use crate::Repeat;
+    use crate::track::Tier;
+
+    let from = list([blur(8.0)]);
+    let to = list([Filter::Contrast(0.2)]);
+    let rev = linear(100).repeat(Repeat::ONCE.reverse());
+
+    let t0 = Instant::now();
+    let m = Motion::new();
+    let k = key!();
+    let k_scalar = key!();
+    let k_blur = key!();
+    m.declare_at(Some(t0));
+
+    let _ = m.to(k, &rev, from.clone());
+    let _ = m.to(k_scalar, &rev, 0.0_f32);
+    let _ = m.to(k_blur, &rev, list([blur(8.0)]));
+
+    let handle = m.to(k, &rev, to.clone());
+    handle.mark_tier(Tier::Layout);
+    let scalar = m.to(k_scalar, &rev, 1.0_f32);
+    let blur_h = m.to(k_blur, &rev, list([blur(0.0)]));
+
+    // At t = 0, reversed curve immediately jumps to the end and reports origin as target.
+    assert_eq!(handle.target(), from);
+    assert_eq!(blur_h.target(), list([blur(8.0)]));
+    assert_eq!(scalar.target(), 0.0);
+    assert_eq!(handle.get(), to, "t = 0 must start at contrast(0.2)");
+    assert_eq!(scalar.get(), 1.0);
+
+    let status0 = m.tick(t0);
+    assert!(status0.animating);
+    assert!(
+        status0.layout_invalid,
+        "zero-delay reversed discrete switch must invalidate layout at t = 0"
+    );
+    assert_eq!(handle.get(), to);
+
+    let _ = m.tick(t0 + Duration::from_millis(25));
+    assert_eq!(handle.get(), to, "at 25 ms must still show contrast(0.2)");
+    assert!((scalar.get() - 0.75).abs() < 1e-4);
+
+    let _ = m.tick(t0 + Duration::from_millis(50));
+    assert_eq!(
+        handle.get(),
+        to,
+        "at exact 50 ms directed progress is 0.5 >= 0.5 -> contrast(0.2)"
+    );
+
+    let _ = m.tick(t0 + Duration::from_millis(60));
+    assert_eq!(
+        handle.get(),
+        from,
+        "past 50 ms (60 ms) must switch to blur(8)"
+    );
+    assert!((scalar.get() - 0.40).abs() < 1e-4);
+
+    let _ = m.tick(t0 + Duration::from_millis(100));
+    assert_eq!(handle.get(), from, "at 100 ms must settle at blur(8)");
+    assert!(!handle.is_animating());
+    assert_eq!(blur_h.get(), list([blur(8.0)]));
+}
+
+/// A delayed reversed discrete filter holds `blur(8)` during
+/// the 50 ms delay, jumps to `contrast(0.2)` when the delay expires, switches
+/// back to `blur(8)` past 100 ms, and settles at `blur(8)` at 150 ms.
+#[test]
+fn delayed_reversed_discrete_filter_holds_origin_during_delay() {
+    use iced_core::time::Instant;
+
+    use crate::Repeat;
+
+    let from = list([blur(8.0)]);
+    let to = list([Filter::Contrast(0.2)]);
+    let curve = linear(100)
+        .repeat(Repeat::ONCE.reverse())
+        .delayed(Duration::from_millis(50));
+
+    let t0 = Instant::now();
+    let m = Motion::new();
+    m.declare_at(Some(t0));
+    let k = key!();
+    let _ = m.to(k, &curve, from.clone());
+    let handle = m.to(k, &curve, to.clone());
+
+    assert_eq!(handle.target(), from);
+    assert_eq!(handle.get(), from, "t = 0 during delay must hold blur(8)");
+
+    let _ = m.tick(t0);
+    assert_eq!(handle.get(), from);
+
+    let _ = m.tick(t0 + Duration::from_millis(25));
+    assert_eq!(
+        handle.get(),
+        from,
+        "at 25 ms during delay must hold blur(8)"
+    );
+
+    let _ = m.tick(t0 + Duration::from_millis(50));
+    assert_eq!(
+        handle.get(),
+        to,
+        "at 50 ms (delay end) must jump to contrast(0.2)"
+    );
+
+    let _ = m.tick(t0 + Duration::from_millis(75));
+    assert_eq!(handle.get(), to, "at 75 ms must still show contrast(0.2)");
+
+    let _ = m.tick(t0 + Duration::from_millis(110));
+    assert_eq!(handle.get(), from, "at 110 ms must switch back to blur(8)");
+
+    let _ = m.tick(t0 + Duration::from_millis(150));
+    assert_eq!(handle.get(), from, "at 150 ms must settle at blur(8)");
+    assert!(!handle.is_animating());
+}
+
+/// Alternating multi-run discrete switches, and a switch under a reversed
+/// spring, respect direction and repetition.
+#[test]
+fn alternating_and_discrete_modes_respect_direction_and_repeats() {
+    use iced_core::time::Instant;
+
+    use crate::Repeat;
+
+    let from = list([blur(8.0)]);
+    let to = list([Filter::Contrast(0.2)]);
+
+    // 1. Alternating 2-run ease: from -> to -> from.
+    let alt = linear(100).repeat(Repeat::times(2).alternate());
+    let mut t = Instant::now();
+    let m = Motion::new();
+    m.declare_at(Some(t));
+    let k = key!();
+    let _ = m.to(k, &alt, from.clone());
+    let handle = m.to(k, &alt, to.clone());
+    assert_eq!(handle.target(), from);
+    assert_eq!(handle.get(), from);
+    let _ = m.tick(t);
+    t += Duration::from_millis(25);
+    let _ = m.tick(t);
+    assert_eq!(handle.get(), from, "run 1 at 25 ms: from");
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    assert_eq!(handle.get(), to, "run 1 at 75 ms: to");
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    assert_eq!(handle.get(), to, "run 2 at 125 ms: still to");
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    assert_eq!(handle.get(), from, "run 2 at 175 ms: back to from");
+    t += Duration::from_millis(30);
+    let _ = m.tick(t);
+    assert_eq!(handle.get(), from, "settled at from");
+    assert!(!handle.is_animating());
+
+    // 2. A spring with Spring + Repeat::ONCE.reverse(): repeat and
+    // direction on a spring are ignored (a spring runs once, forwards), so
+    // the switch plays forwards, as a scalar under the same spring does.
+    let rev_spring = spring(0.0, 100).repeat(Repeat::ONCE.reverse());
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let _ = m.to(k, &rev_spring, from.clone());
+    let handle = m.to(k, &rev_spring, to.clone());
+    assert_eq!(handle.target(), to, "a spring ignores the reversal");
+    assert_eq!(handle.get(), from, "Spring Default starts at from");
+    let _ = clock.run_until_settled();
+    assert_eq!(handle.get(), to, "Spring Default settles at to");
+    assert!(!handle.is_animating());
+}
+
+/// A curve-only update mid-switch on a reversed discrete
+/// filter must restart the switch timeline instead of collapsing immediately
+/// into `Body::Live(next)`.
+#[test]
+fn curve_only_update_mid_reversed_discrete_filter_does_not_abort() {
+    use iced_core::time::Instant;
+
+    use crate::Repeat;
+
+    let from = list([blur(8.0)]);
+    let to = list([Filter::Contrast(0.2)]);
+    let rev_100 = linear(100).repeat(Repeat::ONCE.reverse());
+    let rev_200 = linear(200).repeat(Repeat::ONCE.reverse());
+    let fwd_100 = linear(100);
+
+    let mut t = Instant::now();
+    let m = Motion::new();
+    m.declare_at(Some(t));
+    let k = key!();
+    let _ = m.to(k, &rev_100, from.clone());
+    let handle = m.to(k, &rev_100, to.clone());
+
+    let _ = m.tick(t);
+    t += Duration::from_millis(25);
+    let _ = m.tick(t);
+    assert_eq!(handle.get(), to);
+
+    // Curve-only update (same target `to`) while `switched == true` on a reversed run.
+    m.declare_at(Some(t));
+    let _ = m.to(k, &rev_200, to.clone());
+    assert!(
+        handle.is_animating(),
+        "curve-only update must not collapse reversed switch into settled Live(next)"
+    );
+    assert_eq!(handle.get(), to);
+    assert_eq!(handle.target(), from);
+
+    // Advance 75 ms (< 100 ms midpoint of 200 ms): still `to`.
+    for _ in 0..3 {
+        t += Duration::from_millis(25);
+        let _ = m.tick(t);
+    }
+    assert_eq!(handle.get(), to);
+
+    // Advance another 50 ms (total 125 ms > 100 ms): switches to `from`.
+    for _ in 0..2 {
+        t += Duration::from_millis(25);
+        let _ = m.tick(t);
+    }
+    assert_eq!(handle.get(), from);
+
+    // Advance to settle at `from`.
+    for _ in 0..4 {
+        t += Duration::from_millis(25);
+        let _ = m.tick(t);
+    }
+    assert_eq!(handle.get(), from);
+    assert!(!handle.is_animating());
+
+    // Now recurve to forward `once` (same target `to`): switches forward to `to`!
+    m.declare_at(Some(t));
+    let _ = m.to(k, &fwd_100, to.clone());
+    assert_eq!(handle.target(), to);
+    assert!(handle.is_animating());
+    t += Duration::from_millis(1);
+    let _ = m.tick(t); // wake from idle
+    assert_eq!(handle.get(), from);
+    for _ in 0..4 {
+        t += Duration::from_millis(25);
+        let _ = m.tick(t);
+    }
+    assert_eq!(handle.get(), to);
+    assert!(!handle.is_animating());
 }

@@ -24,10 +24,11 @@
 use iced::theme::Mode;
 use iced::{Color, Padding, Shadow, Vector};
 
-use crate::descriptor::{Axis, ButtonContent, ButtonHierarchy, ButtonSize};
+use crate::kit::{ButtonContent, ButtonHierarchy, ButtonSize};
 use crate::theme::metrics::{Radius, Spacing, Width, padding_vh};
 use crate::theme::palette::{Palette, mix, with_alpha};
 use crate::theme::typography::{TextSize, TextStyle, TypographyTheme};
+use crate::widget::collapsible_bar::Axis;
 use crate::widget::collapsible_bar::header::EdgeShadow;
 
 /// Progress-bar paint, geometry and percentage typography.
@@ -332,7 +333,7 @@ pub struct CardTheme {
     pub background: Color,
     /// Corner radius of the card; the header's top corners use it too.
     pub radius: f32,
-    /// Width when the descriptor sets none.
+    /// Width when the application sets none.
     pub width: f32,
     /// Padding around the header title.
     pub header_padding: Padding,
@@ -1242,7 +1243,8 @@ mod tests {
         assert_eq!(t.card.header_style.line_height, 28.0);
     }
 
-    /// Thresholds from decision D11.
+    /// WCAG 2 contrast minimums: 4.5 (AA text) for the accent-filled
+    /// primary, 3.0 (UI components) for the rest.
     fn readable(t: &Theme) {
         let bg = t.background;
         let b = t.button;

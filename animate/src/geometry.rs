@@ -21,14 +21,145 @@ pub struct RoundedRect {
     pub radii: [[f32; 2]; 4],
 }
 
-/// Alias for [`RoundedRect`]: a device-pixel rounded-rectangle shape.
-pub type DeviceShape = RoundedRect;
+/// Each corner's radii `(rx, ry)` in logical pixels: CSS `border-radius`
+/// with elliptical corners. Radii that overlap are scaled down together
+/// (CSS Backgrounds 3, "Overlapping Curves", [`normalise_radii`]); an
+/// infinite radius is the largest that fits (four make a capsule), and a
+/// NaN or negative one is 0.
+///
+/// Animates as its eight radii, so a `border_radius` can take an
+/// [`Anim<Corners>`](crate::Anim), and a plain `f32` or iced
+/// [`border::Radius`](iced_core::border::Radius) where one is expected.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Corners {
+    /// Top left.
+    pub top_left: iced_core::Vector,
+    /// Top right.
+    pub top_right: iced_core::Vector,
+    /// Bottom right.
+    pub bottom_right: iced_core::Vector,
+    /// Bottom left.
+    pub bottom_left: iced_core::Vector,
+}
+
+impl Corners {
+    /// Square corners.
+    pub const ZERO: Self = Self {
+        top_left: iced_core::Vector::ZERO,
+        top_right: iced_core::Vector::ZERO,
+        bottom_right: iced_core::Vector::ZERO,
+        bottom_left: iced_core::Vector::ZERO,
+    };
+
+    /// Every corner `rx` wide and `ry` tall.
+    #[must_use]
+    pub fn uniform(rx: f32, ry: f32) -> Self {
+        let r = iced_core::Vector::new(rx, ry);
+        Self {
+            top_left: r,
+            top_right: r,
+            bottom_right: r,
+            bottom_left: r,
+        }
+    }
+
+    /// The radii `[rx, ry]`, top-left, top-right, bottom-right, bottom-left:
+    /// what [`normalise_radii`] and [`RoundedRect::radii`] take.
+    #[must_use]
+    pub fn radii(self) -> [[f32; 2]; 4] {
+        [
+            self.top_left,
+            self.top_right,
+            self.bottom_right,
+            self.bottom_left,
+        ]
+        .map(|v| [v.x, v.y])
+    }
+}
+
+impl From<iced_core::border::Radius> for Corners {
+    /// Circular corners.
+    fn from(radius: iced_core::border::Radius) -> Self {
+        let r = |v: f32| iced_core::Vector::new(v, v);
+        Self {
+            top_left: r(radius.top_left),
+            top_right: r(radius.top_right),
+            bottom_right: r(radius.bottom_right),
+            bottom_left: r(radius.bottom_left),
+        }
+    }
+}
+
+impl From<f32> for Corners {
+    /// Every corner a circle of this radius.
+    fn from(radius: f32) -> Self {
+        Self::uniform(radius, radius)
+    }
+}
+
+impl crate::Animatable for Corners {
+    const COMPONENTS: usize = 8;
+
+    fn write(self, out: &mut [f32]) {
+        for (slot, radius) in out.as_chunks_mut::<2>().0.iter_mut().zip(self.radii()) {
+            *slot = radius;
+        }
+    }
+
+    fn read(src: &[f32]) -> Self {
+        let r = |i: usize| iced_core::Vector::new(src[2 * i], src[2 * i + 1]);
+        Self {
+            top_left: r(0),
+            top_right: r(1),
+            bottom_right: r(2),
+            bottom_left: r(3),
+        }
+    }
+}
+
+impl From<f32> for crate::Anim<Corners> {
+    /// Every corner a circle of this radius, at rest.
+    fn from(radius: f32) -> Self {
+        Corners::from(radius).into()
+    }
+}
+
+impl From<iced_core::border::Radius> for crate::Anim<Corners> {
+    /// Circular corners, at rest.
+    fn from(radius: iced_core::border::Radius) -> Self {
+        Corners::from(radius).into()
+    }
+}
+
+#[cfg(test)]
+mod corners_tests {
+    use super::Corners;
+    use crate::{Anim, Animatable};
+
+    #[test]
+    fn corners_round_trip_through_their_components() {
+        let corners = Corners {
+            top_left: iced_core::Vector::new(1.0, 2.0),
+            top_right: iced_core::Vector::new(3.0, 4.0),
+            bottom_right: iced_core::Vector::new(5.0, 6.0),
+            bottom_left: iced_core::Vector::new(7.0, 8.0),
+        };
+        let mut out = [0.0; 8];
+        corners.write(&mut out);
+        // Exact: a copy.
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(Corners::read(&out), corners);
+        assert_eq!(
+            Anim::<Corners>::from(12.0).get(),
+            Corners::uniform(12.0, 12.0)
+        );
+    }
+}
 
 /// CSS Backgrounds 3, "Overlapping Curves": if adjacent radii overlap,
 /// every radius is scaled by the same `f = min(L / S)`. In `f64`, where
-/// the sum `S` of two `f32` radii cannot overflow (review round 6,
-/// finding 5: `f32::MAX + f32::MAX` made `f` zero, and every corner
-/// square).
+/// the sum `S` of two `f32` radii cannot overflow (in `f32`, `f32::MAX + f32::MAX` would make `f`
+/// zero, and every corner square).
 ///
 /// An infinite radius is the limit of a huge one, as CSS draws it: the
 /// largest that fits. As every infinite radius grows alike, `f` shrinks
@@ -110,8 +241,7 @@ const GAUSS: [(f32, f32); 3] = [
 /// away from it: the corners' cut-aways (each the part of its box outside
 /// its ellipse) never overlap once the radii are normalised
 /// ([`normalise_radii`]). Every quantity is formed without overflow or
-/// underflow for every finite radius and shape (review round 6, findings
-/// 5 and 6), and every length the area is made of is a difference of the
+/// underflow for every finite radius and shape, and every length the area is made of is a difference of the
 /// square's own device coordinates where the square bounds it, so a pixel
 /// by a long side of a huge corner keeps its precision. A corner whose
 /// smaller radius is under [`SQUARE_CORNER`] of `size` is left square.
@@ -274,7 +404,7 @@ mod tests {
         };
         assert_eq!(coverage(&round, [0.5, 0.5], 1.0), 0.0);
         assert_eq!(coverage(&round, [20.5, 10.5], 1.0), 1.0);
-        // Round 7: a corner's area, not a tangent half-plane's — a unit
+        // A corner's area, not a tangent half-plane's — a unit
         // quarter circle filling its pixel covers π/4 of it, and of the
         // 2 px square around it all but `1 − π/4` (to the quadrature's
         // 3·10⁻⁵, its worst: each band one interval across its whole
@@ -289,7 +419,7 @@ mod tests {
         assert!((coverage(&unit, [99.5, 99.5], 1.0) - quarter).abs() < 1e-4);
     }
 
-    /// Review round 6, finding 5: radii past `f32` when summed still
+    /// Radii past `f32` when summed still
     /// scale by the "Overlapping Curves" factor rather than overflowing
     /// it to zero.
     #[test]
@@ -308,7 +438,7 @@ mod tests {
         assert_eq!(r, [[f32::MAX / 2.0; 2]; 4]);
     }
 
-    /// Round 7: an infinite radius is the limit of a huge one, as CSS
+    /// An infinite radius is the limit of a huge one, as CSS
     /// draws it (the largest that fits), not a square corner.
     #[test]
     fn infinite_radii_are_the_largest_that_fit() {
@@ -344,7 +474,7 @@ mod tests {
         assert_eq!(coverage(&capsule, [20.5, 0.5], 1.0), 1.0);
     }
 
-    /// Review round 6, finding 6: a corner's squared terms underflowing
+    /// A corner's squared terms underflowing
     /// (a circle of radius 1e23) does not drop the corner.
     #[test]
     fn huge_corners_keep_excluded_pixels_out() {

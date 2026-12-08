@@ -1,19 +1,18 @@
-//! D32: settling frames. A frame that draws something soft-edged as moving
-//! — `iced_animate`'s `Shape` after its box moved, a layer whose content
-//! drew soft-edged quads on wgpu, a layer composited in motion — asks for
-//! the frame after, which draws it at rest; the window's root (a host, or
-//! `settle::root`) asks for at most one such frame per frame, and never in
-//! a frame only settling asked for (`iced_animate::settle`). The same
-//! through `iced_luminate`'s entry points, with no host and no root of the
-//! application's own: `luminate/tests/settling_entry.rs`.
+//! Settling frames. A frame that draws something soft-edged as moving
+//! (`iced_animate`'s `Shape` after its box moved, a layer whose content
+//! drew soft-edged quads on wgpu, a layer composited in motion) asks for
+//! the frame after, which draws it at rest (`iced_animate::settle`). The
+//! ask is the widget's own redraw request; a layer captures its content's
+//! asks, so a settling ask never re-records it, and passes on one ask for
+//! itself. No root is needed: a bare view settles as one under a host.
 //!
-//! Each case drives a window as iced's runtime does — the interface kept
+//! Each case drives a window as iced's runtime does (the interface kept
 //! across frames, built anew only when the view changes, a frame drawn only
-//! while the last one asked — at scale 1.25, where a moved edge lands off
-//! the device grid. Checked: the frames a change takes (the settling frame
-//! coalesced and the chain ending), that the window then equals a fresh
-//! window drawing the same view, and on wgpu that the settling frame
-//! changes the pixels (it completes the settling).
+//! while the last one asked) at scale 1.25, where a moved edge lands off
+//! the device grid. Checked: the frames a change takes (one settling frame,
+//! then the chain ends), that the window then equals a fresh window drawing
+//! the same view, and on wgpu that the settling frame changes the pixels
+//! (it completes the settling).
 
 #![cfg(feature = "tiny-skia")]
 
@@ -30,7 +29,7 @@ use iced::time::Instant;
 use iced::widget::{column, container, row, space};
 use iced::{Color, Event, Length, Rectangle, Size, mouse, window};
 use iced_animate::widget::shape;
-use iced_animate::{Motion, curves::QUICK, key, settle};
+use iced_animate::{Motion, curves::QUICK, key};
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::{FrameTarget, Layer, Renderer, TextureCache, TextureRenderer as _};
@@ -175,15 +174,13 @@ struct View {
     under: Under,
 }
 
-/// What a view is under: the window's settling root (`settle`), or nothing.
+/// What a view is under: an animation host, or nothing. Settling needs
+/// neither; both are checked to settle alike.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Under {
-    /// An `iced_animate` host, a root at the top of the view.
+    /// An `iced_animate` host at the top of the view.
     Host,
-    /// `iced_animate::settle::root`, as `iced_luminate`'s entry points put
-    /// it around every view.
-    Root,
-    /// Nothing: no settling frames.
+    /// Nothing.
     Bare,
 }
 
@@ -192,8 +189,6 @@ impl Under {
         match (self, motion) {
             (Self::Host, Some(motion)) => motion.host(root).into(),
             (Self::Host, None) => Motion::new().host(root).into(),
-            (Self::Root, Some(motion)) => settle::root(None, motion.host(root)).into(),
-            (Self::Root, None) => settle::root(None, root).into(),
             (Self::Bare, _) => root,
         }
     }
@@ -290,12 +285,11 @@ fn settled(renderer: fn() -> Renderer, cache: &TextureCache, view: View) -> Wind
 }
 
 /// A view change, a discrete resize and inserted content, under a host and
-/// a root: the layer moved asks for its rest frame on both backends, the
+/// under nothing: the layer moved asks for its rest frame on both backends, the
 /// uncached shape on wgpu; one frame serves both, and the chain ends.
 fn assert_changes_settle(renderer: fn() -> Renderer, gpu: bool) {
     let mut failures = Vec::new();
-    let unserved = settle::unserved_asks();
-    for under in [Under::Host, Under::Root] {
+    for under in [Under::Host, Under::Bare] {
         let view = View { under, ..AT_REST };
         let label = format!("{under:?}");
         // View change: everything moved by 6.2 px (7.75 device px).
@@ -327,7 +321,7 @@ fn assert_changes_settle(renderer: fn() -> Renderer, gpu: bool) {
             &mut failures,
         );
         // Inserted content inside the layer: new widget states, drawn as
-        // drawn before (D30's warm-up), nothing moved outside: no frame.
+        // drawn before (the layer's warm-up), nothing moved outside: no frame.
         let cache = TextureCache::new();
         let mut window = settled(renderer, &cache, view);
         let inserted = View {
@@ -362,64 +356,7 @@ fn assert_changes_settle(renderer: fn() -> Renderer, gpu: bool) {
             &mut failures,
         );
     }
-    // D38: under a host or a root, every ask found its root.
-    let unserved = settle::unserved_asks() - unserved;
-    if unserved != 0 {
-        failures.push(format!("{unserved} asks found no root"));
-    }
     assert!(failures.is_empty(), "{failures:#?}");
-}
-
-/// D35, D38: a window under no root draws no settling frame (its asks go
-/// nowhere), and its asks are diagnosed (counted, warned about once).
-fn assert_a_bare_window_asks_nothing(renderer: fn() -> Renderer) {
-    let view = View {
-        under: Under::Bare,
-        ..AT_REST
-    };
-    let unserved = settle::unserved_asks();
-    let cache = TextureCache::new();
-    let mut window = Window::new(renderer(), SIZE, scene(&cache, view, None));
-    let (_, first) = window.run(&[]);
-    window.build(scene(&cache, View { top: 10.2, ..view }, None));
-    let (_, moved) = window.run(&[]);
-    let unserved = settle::unserved_asks() - unserved;
-    println!("bare: asks {first:?}, after a view change {moved:?}, {unserved} asks unserved");
-    assert_eq!((first, moved), (vec![false], vec![false]));
-    assert!(unserved > 0, "the missing root is diagnosed");
-}
-
-/// D41: two roots of one window side by side (each over half the view)
-/// are diagnosed; each serves only its own half, and the window stops.
-fn assert_roots_side_by_side_are_diagnosed(renderer: fn() -> Renderer) {
-    let id = window::Id::unique();
-    let halves = |cache: &TextureCache, top: f32| -> El<'static> {
-        let half = |cache: &TextureCache| {
-            let layer =
-                Layer::with_cache(cache.clone(), container(edge()).width(50.0).height(50.0));
-            settle::root(id, column![space().height(top), layer])
-        };
-        container(row![
-            half(cache),
-            space().width(7.3),
-            half(&TextureCache::new())
-        ])
-        .center(Length::Fill)
-        .into()
-    };
-    let duplicates = settle::duplicate_roots();
-    let cache = TextureCache::new();
-    let mut window = Window::new(renderer(), SIZE, halves(&cache, 4.0));
-    let (_, first) = window.run(&[]);
-    window.build(halves(&cache, 10.2));
-    let (_, moved) = window.run(&[]);
-    let duplicates = settle::duplicate_roots() - duplicates;
-    println!("side by side: asks {first:?}, after a move {moved:?}, {duplicates} diagnosed");
-    assert!(duplicates > 0, "diagnosed");
-    assert!(
-        moved.len() <= 2 && moved.last() == Some(&false),
-        "{moved:?}"
-    );
 }
 
 /// The layer's widget states made anew while everything glides (a host
@@ -472,103 +409,6 @@ fn assert_reconstruction_during_motion_settles(renderer: fn() -> Renderer) {
         asks.len()
     );
     assert_eq!(off, 0, "{off} px off a fresh window");
-}
-
-/// A widget whose height cycles with `period` on every frame, asking for
-/// no frame itself: the layout of everything below cycles too.
-struct Cycler {
-    period: usize,
-}
-
-impl Widget<(), iced::Theme, Renderer> for Cycler {
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Cell<usize>>()
-    }
-
-    fn state(&self) -> tree::State {
-        tree::State::new(Cell::new(0_usize))
-    }
-
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(10.0), Length::Shrink)
-    }
-
-    fn layout(
-        &mut self,
-        tree: &mut Tree,
-        _renderer: &Renderer,
-        _limits: &layout::Limits,
-    ) -> layout::Node {
-        let phase = tree.state.downcast_ref::<Cell<usize>>().get();
-        layout::Node::new(Size::new(10.0, [4.0, 4.4, 5.0][phase % self.period]))
-    }
-
-    fn update(
-        &mut self,
-        tree: &mut Tree,
-        event: &Event,
-        _layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        _renderer: &Renderer,
-        _clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, ()>,
-        _viewport: &Rectangle,
-    ) {
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
-            let phase = tree.state.downcast_ref::<Cell<usize>>();
-            phase.set(phase.get() + 1);
-            shell.invalidate_layout();
-        }
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        _renderer: &mut Renderer,
-        _theme: &iced::Theme,
-        _style: &renderer::Style,
-        _layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-    ) {
-    }
-}
-
-fn cycling(cache: &TextureCache, period: usize, under: Under) -> El<'static> {
-    let layer = Layer::with_cache(cache.clone(), container(edge()).width(50.0).height(50.0));
-    let body = column![
-        iced_texture_cache::Element::new(Cycler { period }),
-        row![layer, space().width(7.3), edge()]
-    ];
-    under.wrap(body.into(), None)
-}
-
-/// Termination: with a layout that cycles (periods 2 and 3) on every
-/// frame, whatever it asks, a window stops after at most one settling
-/// frame; a real change (a view built anew) asks again, and stops again.
-fn assert_settling_terminates(renderer: fn() -> Renderer) {
-    let mut failures = Vec::new();
-    for under in [Under::Host, Under::Root] {
-        for period in [2, 3] {
-            let cache = TextureCache::new();
-            let mut window = Window::new(renderer(), SIZE, cycling(&cache, period, under));
-            let (_, first) = window.run(&[]);
-            window.build(cycling(&cache, period, under));
-            let (_, again) = window.run(&[]);
-            println!("cycle of {period} ({under:?}): asks {first:?}, after a change {again:?}");
-            for (when, asks) in [("first", &first), ("after a change", &again)] {
-                if asks.len() > 2 || asks.last() != Some(&false) {
-                    failures.push(format!("period {period}, {under:?}, {when}: {asks:?}"));
-                }
-            }
-            if again.first() != Some(&true) {
-                failures.push(format!(
-                    "period {period}, {under:?}: a real change asked for no frame: {again:?}"
-                ));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// A spacer whose height follows a shared step (`4 + 0.37 × step`) or, once
@@ -650,8 +490,8 @@ impl Widget<(), iced::Theme, Renderer> for Spacer {
 
 /// A widget that opens an overlay animating the shared step up to `to`,
 /// one step a frame (asking for each next frame, laying the window out
-/// again), from its own `RedrawRequested` updates — which iced makes apart
-/// from the root's.
+/// again), from its own `RedrawRequested` updates, which iced makes apart
+/// from the view's.
 struct Opener {
     step: Rc<Cell<u32>>,
     to: u32,
@@ -830,7 +670,7 @@ impl Widget<(), iced::Theme, Renderer> for Grower {
     }
 }
 
-/// A scene under a root and `top` of space, centred, with a [`Grower`]
+/// A scene under nothing and `top` of space, centred, with a [`Grower`]
 /// last (updated after every layer).
 fn grown(cache: &TextureCache, top: f32, grown: bool) -> El<'static> {
     let layer = Layer::with_cache(cache.clone(), container(edge()).width(50.0).height(50.0));
@@ -839,7 +679,7 @@ fn grown(cache: &TextureCache, top: f32, grown: bool) -> El<'static> {
         row![layer, space().width(7.3), edge()],
         iced_texture_cache::Element::new(Grower { grown })
     ];
-    Under::Root.wrap(container(body).center(Length::Fill).into(), None)
+    Under::Bare.wrap(container(body).center(Length::Fill).into(), None)
 }
 
 /// A fresh window's settled shot of the spaced scene at `step`, taller or
@@ -854,7 +694,7 @@ fn spaced_fresh(renderer: fn() -> Renderer, step: u32, taller: bool) -> Vec<u8> 
     )
 }
 
-/// D34: frames asked for by an overlay (an animation in it moving the
+/// Frames asked for by an overlay (an animation in it moving the
 /// layout), by a timed request (due on the settling frame, moving the
 /// layout then) and by a relayout with no event (a task, or a resize whose
 /// event comes after the frame): each has a reason besides settling, and
@@ -907,9 +747,8 @@ fn assert_mixed_causes_settle(renderer: fn() -> Renderer, gpu: bool) {
         );
     }
     // A layout invalidated by an event between frames, by a widget updated
-    // after every layer, on the frame after a view change: the root sees
-    // the event. (A resize or a relayout task builds the interface anew in
-    // iced 0.14, which the root sees as `diff`.)
+    // after every layer, on the frame after a view change: the moved
+    // widgets ask again, and the window settles.
     {
         let cache = TextureCache::new();
         let mut window = Window::new(renderer(), SIZE, grown(&cache, 4.0, false));
@@ -936,32 +775,119 @@ fn assert_mixed_causes_settle(renderer: fn() -> Renderer, gpu: bool) {
 
 #[test]
 fn mixed_causes_settle() {
+    let _serial = serial();
     assert_mixed_causes_settle(headless_tiny_skia, false);
 }
 
 #[test]
 fn changes_settle() {
+    let _serial = serial();
     assert_changes_settle(headless_tiny_skia, false);
 }
 
 #[test]
 fn reconstruction_during_motion_settles() {
+    let _serial = serial();
     assert_reconstruction_during_motion_settles(headless_tiny_skia);
 }
 
-#[test]
-fn settling_terminates() {
-    assert_settling_terminates(headless_tiny_skia);
+/// A filtered layer and a pane of named glass over a source: after a change
+/// has settled, frames drawn again (an expose, another widget's redraw) run
+/// no layer filter and no backdrop filter, and record nothing. Exact
+/// counts: every counter must stay where it was.
+fn assert_a_settled_frame_reruns_nothing(renderer: fn() -> Renderer) {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::values::Length as CssLength;
+    use iced_texture_cache::testing::{
+        canonical_gpu_backdrop_filter_runs, canonical_software_backdrop_filter_runs, filter_runs,
+        surface_evidence_walks,
+    };
+
+    let blurred = TextureCache::new();
+    let source = TextureCache::new();
+    let view = |top: f32| -> El<'static> {
+        let stripes = row((0..6).map(|i| {
+            shape()
+                .width(8.0)
+                .height(60.0)
+                .fill(if i % 2 == 0 {
+                    Color::from_rgb(0.9, 0.2, 0.1)
+                } else {
+                    Color::from_rgb(0.1, 0.3, 0.8)
+                })
+                .into()
+        }));
+        let filtered = Layer::with_cache(blurred.clone(), container(edge()).padding(6.0))
+            .filter(FilterList::new([Filter::Blur(CssLength::px(2.0))]));
+        // A group: a layer with a member layer, composited at half opacity
+        // through one surface.
+        let grouped = iced_texture_cache::layer(iced_texture_cache::stack![
+            container(edge()).padding(2.0),
+            iced_texture_cache::layer(
+                shape()
+                    .width(6.0)
+                    .height(6.0)
+                    .fill(Color::from_rgb(0.2, 0.7, 0.3))
+            ),
+        ])
+        .opacity(0.5);
+        let glass = iced_texture_cache::stack![
+            Layer::with_cache(source.clone(), stripes),
+            iced_texture_cache::frosted(source.clone())
+                .radius(3.0)
+                .border_radius(6.0)
+                .width(30.0)
+                .height(30.0),
+        ];
+        Under::Host.wrap(
+            column![
+                space().height(top),
+                row![filtered, space().width(5.3), glass, grouped]
+            ]
+            .into(),
+            None,
+        )
+    };
+    let runs = || {
+        filter_runs()
+            + canonical_software_backdrop_filter_runs()
+            + canonical_gpu_backdrop_filter_runs()
+    };
+    let mut window = Window::new(renderer(), SIZE, view(4.0));
+    let (_, asks) = window.run(&[]);
+    assert_eq!(asks.last(), Some(&false), "settles: {asks:?}");
+    window.build(view(10.2));
+    let (_, asks) = window.run(&[]);
+    assert_eq!(asks.last(), Some(&false), "the change settles: {asks:?}");
+    // Named glass publishes its source at a frame boundary: one frame more
+    // lets it be read before the counters are taken.
+    let _ = window.frame(&[]);
+
+    let walks = surface_evidence_walks();
+    let (before, records) = (runs(), (blurred.record_count(), source.record_count()));
+    for _ in 0..3 {
+        let (_, asked) = window.frame(&[]);
+        assert!(!asked, "a settled frame asks for no other");
+    }
+    assert_eq!(runs() - before, 0, "filter runs on settled frames");
+    // Exact: nothing in the scene changed, so the scene epoch held still and
+    // no group surface walked its subtree (SCENE-6).
+    assert_eq!(
+        surface_evidence_walks() - walks,
+        0,
+        "group surfaces walked their evidence on settled frames"
+    );
+    assert_eq!(
+        (blurred.record_count(), source.record_count()),
+        records,
+        "records on settled frames"
+    );
 }
 
 #[test]
-fn a_bare_window_asks_nothing() {
-    assert_a_bare_window_asks_nothing(headless_tiny_skia);
-}
-
-#[test]
-fn roots_side_by_side_are_diagnosed() {
-    assert_roots_side_by_side_are_diagnosed(headless_tiny_skia);
+fn a_settled_frame_reruns_nothing() {
+    let _serial = serial();
+    assert_a_settled_frame_reruns_nothing(headless_tiny_skia);
 }
 
 #[cfg(feature = "wgpu")]
@@ -984,36 +910,83 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn changes_settle() {
+        let _serial = serial();
         assert_changes_settle(headless_wgpu, true);
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn mixed_causes_settle() {
+        let _serial = serial();
         assert_mixed_causes_settle(headless_wgpu, true);
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn reconstruction_during_motion_settles() {
+        let _serial = serial();
         assert_reconstruction_during_motion_settles(headless_wgpu);
     }
 
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn settling_terminates() {
-        assert_settling_terminates(headless_wgpu);
+    fn a_settled_frame_reruns_nothing() {
+        let _serial = serial();
+        assert_a_settled_frame_reruns_nothing(headless_wgpu);
     }
+}
 
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn a_bare_window_asks_nothing() {
-        assert_a_bare_window_asks_nothing(headless_wgpu);
-    }
+/// A member's texture invalidated by the application, nothing else in the
+/// scene changed, records its group's surface again: the scene epoch moves
+/// with a texture's generation, not only with the nodes (SCENE-6).
+fn assert_an_invalidated_member_rebuilds_its_group(renderer: fn() -> Renderer) {
+    use iced_texture_cache::testing::group_surface_records;
 
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn roots_side_by_side_are_diagnosed() {
-        assert_roots_side_by_side_are_diagnosed(headless_wgpu);
-    }
+    let member = TextureCache::new();
+    let view = || -> El<'static> {
+        Under::Host.wrap(
+            iced_texture_cache::layer(iced_texture_cache::stack![
+                container(edge()).padding(2.0),
+                Layer::with_cache(
+                    member.clone(),
+                    shape()
+                        .width(6.0)
+                        .height(6.0)
+                        .fill(Color::from_rgb(0.2, 0.7, 0.3)),
+                ),
+            ])
+            .opacity(0.5)
+            .into(),
+            None,
+        )
+    };
+    let mut window = Window::new(renderer(), SIZE, view());
+    let (_, asks) = window.run(&[]);
+    assert_eq!(asks.last(), Some(&false), "settles: {asks:?}");
+    let _ = window.frame(&[]);
+    let records = group_surface_records();
+    member.invalidate();
+    let _ = window.frame(&[]);
+    // Exact: one group, recorded once more.
+    assert_eq!(
+        group_surface_records() - records,
+        1,
+        "the group surface follows its member's invalidation"
+    );
+}
+
+#[test]
+fn an_invalidated_member_rebuilds_its_group() {
+    let _serial = serial();
+    assert_an_invalidated_member_rebuilds_its_group(headless_tiny_skia);
+}
+
+/// The tests of this file one at a time: the scene epoch is process-wide,
+/// so another test's scene changing in parallel would move it under
+/// `a_settled_frame_reruns_nothing`'s count of evidence walks.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

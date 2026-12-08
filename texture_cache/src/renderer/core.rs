@@ -1,4 +1,4 @@
-//! Shared renderer state, scope tracking, diagnostics helpers, and display-list replay.
+//! Shared renderer state, layer tracking, diagnostics helpers, and display-list replay.
 
 use iced_animate::transform::Affine;
 use iced_core::renderer;
@@ -9,14 +9,6 @@ use crate::record::{SnapshotRenderer, TextureRenderer};
 use crate::texture_cache::TextureCache;
 
 use super::{QUADS, UNSNAPPED};
-
-/// Classification of a backend drawing access for stock-prefix provenance.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum NativePaint {
-    Stock,
-    Structural,
-    Unknown,
-}
 
 /// A layer or transformation opened and not yet handed to the backend.
 ///
@@ -178,7 +170,7 @@ pub(crate) struct RendererCore {
     /// computes in (whole device pixels): see
     /// [`TextureRenderer::record_in_grid`]. Zero but there.
     pub(super) grid: Vector,
-    /// D93: the composition run being assembled (`runs.rs`).
+    /// The composition run being assembled (`runs.rs`).
     pub(super) run: crate::glass_graph::PendingRun,
     /// Stable identity and retained surface of this renderer's current
     /// backdrop root. A nested recording replaces it with its target.
@@ -209,7 +201,7 @@ impl RendererCore {
         }
     }
 
-    /// D93: `clip` (current space) within every iced layer open now,
+    /// `clip` (current space) within every iced layer open now,
     /// so that a run element keeps the cut the layers make when the
     /// run is stored after they close. `None` when nothing remains.
     pub(super) fn run_clip(&self, clip: Rectangle, viewport_clip: bool) -> Option<Rectangle> {
@@ -226,12 +218,12 @@ impl RendererCore {
             let to_device = Affine::with_scale(self.scale_factor, self.scale_factor) * current;
             to_device
                 .inverse()?
-                .bounds_of(self.shown_device()?.expand(1.0))
+                .map_bounds(self.shown_device()?.expand(1.0))?
         } else {
             clip
         };
         self.clips.iter().try_fold(clip, |clip, (root, _)| {
-            clip.intersection(&back.bounds_of(*root))
+            clip.intersection(&back.map_bounds(*root)?)
         })
     }
 
@@ -291,18 +283,6 @@ impl RendererCore {
                 }
             }
         }
-    }
-
-    pub(super) fn enter_authored_root(
-        &mut self,
-        scope: crate::TextureCacheId,
-        capturing: bool,
-    ) -> bool {
-        self.target.is_none() && !capturing && self.run.open_scope(scope)
-    }
-
-    pub(super) fn leave_authored_root(&mut self) {
-        self.run.close_scope();
     }
 
     /// Whether primitives reach the backend; see
@@ -479,7 +459,7 @@ impl RendererCore {
 
     /// The device pixels the frame can show: the viewport the
     /// renderer was reset to, within the texture it records into —
-    /// in the device grid the renderer computes in (`grid`, D28).
+    /// in the device grid the renderer computes in (`grid`).
     /// `None` until a reset, or when they do not meet.
     pub(super) fn shown_device(&self) -> Option<Rectangle> {
         let viewport = self.viewport?;
@@ -556,7 +536,7 @@ impl RendererCore {
     }
 
     /// Pops a layer. Returns `true` only on an unexpected mismatched opening
-    /// that requires flushing through `drawing_for(NativePaint::Structural)`.
+    /// that requires flushing through `drawing()`.
     pub(super) fn pop_layer<P, F>(
         &mut self,
         capture: &mut [crate::display_list::Captured<P, F>],
@@ -584,7 +564,7 @@ impl RendererCore {
         capture: &mut [crate::display_list::Captured<P, F>],
         inner: &mut impl renderer::Renderer,
     ) {
-        // No run boundary (D93): the run keeps its own space.
+        // No run boundary: the run keeps its own space.
         self.transformations.push(transformation);
         if !Self::keep_structure(
             capture,
@@ -600,13 +580,13 @@ impl RendererCore {
 
     /// Pops a transformation. Returns `true` only on an unexpected mismatched
     /// opening that requires flushing through
-    /// `drawing_for(NativePaint::Structural)`.
+    /// `drawing()`.
     pub(super) fn pop_transformation<P, F>(
         &mut self,
         capture: &mut [crate::display_list::Captured<P, F>],
         inner: &mut impl renderer::Renderer,
     ) -> bool {
-        // No run boundary (D93): the run keeps its own space.
+        // No run boundary: the run keeps its own space.
         self.transformations.pop();
         if !Self::keep_structure(capture, crate::display_list::Command::EndTransformation) {
             match self.opening.pop() {
@@ -630,7 +610,7 @@ impl RendererCore {
         background: Background,
         capture: &mut [crate::display_list::Captured<P, F>],
     ) -> bool {
-        // Kept or drawn soft-edged where snapping is on (D30).
+        // Kept or drawn soft-edged where snapping is on.
         let unsnapped = !quad.snap && renderer::Quad::default().snap;
         if self.keep(capture, || {
             crate::display_list::Command::Quad(quad, background)

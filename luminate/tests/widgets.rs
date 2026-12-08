@@ -5,7 +5,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use iced_luminate::descriptor::{Axis, Button, ShadowSide, Sidebar};
 use iced_luminate::iced::advanced::Renderer as _;
 use iced_luminate::iced::advanced::clipboard;
 use iced_luminate::iced::advanced::renderer::{self, Headless};
@@ -15,6 +14,7 @@ use iced_luminate::iced::{
     Color, Event, Length, Padding, Point, Rectangle, Settings, Size, mouse, touch, window,
 };
 use iced_luminate::texture::testing::headless_tiny_skia;
+use iced_luminate::widget::collapsible_bar::{Axis, ShadowSide};
 use iced_luminate::widget::error_bubble::error_bubble;
 use iced_luminate::widget::header::{EdgeShadow, Style as HeaderStyle, header};
 use iced_luminate::widget::multi_border::{Focus, Status, Style, multi_border};
@@ -31,12 +31,9 @@ enum Message {
     Edited(String),
 }
 
-type Plain<'a> = iced_luminate::iced::Element<'a, Message, iced_luminate::iced::Theme, Renderer>;
+type Plain<'a> = iced_luminate::iced::Element<'a, Message, Theme, Renderer>;
 
-fn plain(
-    root: Plain<'_>,
-    size: Size,
-) -> Simulator<'_, Message, iced_luminate::iced::Theme, Renderer> {
+fn plain(root: Plain<'_>, size: Size) -> Simulator<'_, Message, Theme, Renderer> {
     Simulator::with_size(Settings::default(), size, root)
 }
 
@@ -91,9 +88,7 @@ fn a_custom_focus_probe_drives_the_focused_state_without_a_click() {
     );
     let mut ui = plain(root, Size::new(300.0, 100.0));
     let _ = ui.simulate([redraw()]);
-    let _ = ui
-        .snapshot(&iced_luminate::iced::Theme::Light)
-        .expect("draws");
+    let _ = ui.snapshot(&Theme::LIGHT).expect("draws");
     assert!(status.get().is_focused, "{:?}", status.get());
 }
 
@@ -109,24 +104,21 @@ fn a_touch_press_inside_focuses() {
         id: touch::Finger(0),
         position: centre,
     })]);
-    let _ = ui
-        .snapshot(&iced_luminate::iced::Theme::Light)
-        .expect("draws");
+    let _ = ui.snapshot(&Theme::LIGHT).expect("draws");
     assert!(status.get().is_focused, "{:?}", status.get());
 }
 
 fn sidebar_bounds(axis: Axis, collapsed: bool) -> (Rectangle, Rectangle) {
     let luminate = Luminate::new();
-    let items = [luminate.button(Button::new("item"))];
+    let items = [luminate.button("item")];
     let root: Element<'_, Message> = container(
-        luminate.sidebar(
-            Sidebar::new(items)
-                .axis(axis)
-                .collapsed(collapsed)
-                .show_toggle(true)
-                .width(Length::Shrink)
-                .height(Length::Shrink),
-        ),
+        luminate
+            .sidebar(items)
+            .axis(axis)
+            .collapsed(collapsed)
+            .show_toggle(true)
+            .width(Length::Shrink)
+            .height(Length::Shrink),
     )
     .id("sidebar")
     .into();
@@ -171,11 +163,11 @@ fn a_horizontal_sidebar_collapses_its_height_and_keeps_children_right_of_the_hea
     );
 }
 
-/// Draws `root` under `iced::Theme::Light` on the software backend and
+/// Draws `root` under `Theme::LIGHT` on the software backend and
 /// returns the RGBA pixels.
 fn render(root: Plain<'_>, size: Size) -> Vec<u8> {
     let mut renderer = headless_tiny_skia();
-    let mut ui: UserInterface<'_, Message, iced_luminate::iced::Theme, Renderer> =
+    let mut ui: UserInterface<'_, Message, Theme, Renderer> =
         UserInterface::build(root, size, user_interface::Cache::default(), &mut renderer);
     let mut messages = Vec::new();
     let _ = ui.update(
@@ -188,7 +180,7 @@ fn render(root: Plain<'_>, size: Size) -> Vec<u8> {
     renderer.reset(Rectangle::with_size(size));
     ui.draw(
         &mut renderer,
-        &iced_luminate::iced::Theme::Light,
+        &Theme::LIGHT,
         &renderer::Style {
             text_color: Color::BLACK,
         },
@@ -258,13 +250,9 @@ fn the_header_shadow_moves_between_the_top_and_bottom_edges() {
     );
 }
 
-/// The bubble fill under `iced::Theme::Light`, as the compositor writes it.
+/// The bubble fill under `Theme::LIGHT`, as the compositor writes it.
 fn bubble_fill() -> [u8; 3] {
-    let color = iced_luminate::iced::Theme::Light
-        .extended_palette()
-        .danger
-        .weak
-        .color;
+    let color = Theme::LIGHT.error_bubble.background;
     let [r, g, b, _] = color.into_rgba8();
     [r, g, b]
 }
@@ -317,7 +305,7 @@ fn the_bubble_over_a_pick_list_still_lets_the_menu_open() {
     ui.point_at(Point::new(10.0, 110.0));
     let _ = ui.simulate(iced_test::simulator::click());
     let _ = ui
-        .snapshot(&iced_luminate::iced::Theme::Light)
+        .snapshot(&Theme::LIGHT)
         .expect("draws with the menu and the bubble");
     let option = Point::new(10.0, 145.0);
     ui.point_at(option);
@@ -366,7 +354,6 @@ fn the_bubble_is_clamped_to_the_right_edge() {
 mod fading_scrollable {
     use std::time::Duration;
 
-    use iced_luminate::Renderer;
     use iced_luminate::iced::advanced::clipboard;
     use iced_luminate::iced::advanced::renderer::Headless;
     use iced_luminate::iced::advanced::widget::{Operation, Tree, operation};
@@ -375,12 +362,13 @@ mod fading_scrollable {
     use iced_luminate::iced::widget::{container, text};
     use iced_luminate::iced::{self, Event, Length, Point, Rectangle, Size, Vector};
     use iced_luminate::widget::fading_scrollable::{FadingScrollable, fading_scrollable};
+    use iced_luminate::{Renderer, Theme};
 
     const FRAME: Size = Size::new(200.0, 100.0);
 
     /// A 900 px page in a 200 x 100 frame, reporting its vertical offset.
     struct Rig {
-        widget: FadingScrollable<'static, f32, iced::Theme, Renderer>,
+        widget: FadingScrollable<'static, f32, Theme, Renderer>,
         tree: Tree,
         renderer: Renderer,
         node: layout::Node,
@@ -400,7 +388,7 @@ mod fading_scrollable {
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .on_scroll(|viewport| viewport.absolute_offset().y);
-            let mut tree = Tree::new(&widget as &dyn Widget<f32, iced::Theme, Renderer>);
+            let mut tree = Tree::new(&widget as &dyn Widget<f32, Theme, Renderer>);
             let node = widget.layout(
                 &mut tree,
                 &renderer,
@@ -542,7 +530,6 @@ mod fading_scrollable {
 /// a cursor translated into their layout's coordinates and passes events on
 /// untouched, so a position read off the event is in the wrong space.
 mod under_a_scrolled_ancestor {
-    use iced_luminate::Renderer;
     use iced_luminate::iced::advanced::renderer::Headless;
     use iced_luminate::iced::advanced::widget::{Operation, Tree, operation};
     use iced_luminate::iced::advanced::{Layout, Shell, Widget, clipboard, layout, mouse};
@@ -550,6 +537,7 @@ mod under_a_scrolled_ancestor {
     use iced_luminate::iced::{self, Event, Length, Point, Rectangle, Size, Vector};
     use iced_luminate::widget::fading_scrollable::fading_scrollable;
     use iced_luminate::widget::tabs::tabs;
+    use iced_luminate::{Renderer, Theme};
 
     /// How far the ancestor has scrolled.
     const SCROLLED: f32 = 180.0;
@@ -573,7 +561,7 @@ mod under_a_scrolled_ancestor {
     /// Delivers `event` as the ancestor would: the cursor at `at`, in
     /// content coordinates.
     fn deliver<M>(
-        widget: &mut dyn Widget<M, iced::Theme, Renderer>,
+        widget: &mut dyn Widget<M, Theme, Renderer>,
         tree: &mut Tree,
         renderer: &Renderer,
         node: &layout::Node,
@@ -599,7 +587,7 @@ mod under_a_scrolled_ancestor {
         let _watchdog = super::watchdog::guard("a_touch_selects_the_tab_it_lands_on");
         let renderer = renderer();
         let mut widget = tabs([text("One").into(), text("Two").into()]).on_select(|index| index);
-        let mut tree = Tree::new(&widget as &dyn Widget<usize, iced::Theme, Renderer>);
+        let mut tree = Tree::new(&widget as &dyn Widget<usize, Theme, Renderer>);
         let node = widget
             .layout(
                 &mut tree,
@@ -630,7 +618,7 @@ mod under_a_scrolled_ancestor {
     }
 
     fn offset(
-        widget: &mut dyn Widget<(), iced::Theme, Renderer>,
+        widget: &mut dyn Widget<(), Theme, Renderer>,
         tree: &mut Tree,
         renderer: &Renderer,
         node: &layout::Node,
@@ -669,7 +657,7 @@ mod under_a_scrolled_ancestor {
             .width(Length::Fill)
             .height(Length::Fill)
             .no_smooth_scroll();
-        let mut tree = Tree::new(&widget as &dyn Widget<(), iced::Theme, Renderer>);
+        let mut tree = Tree::new(&widget as &dyn Widget<(), Theme, Renderer>);
         let node = widget
             .layout(
                 &mut tree,

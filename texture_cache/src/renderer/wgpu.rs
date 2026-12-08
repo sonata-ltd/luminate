@@ -19,9 +19,8 @@ use crate::record::{
 use crate::texture_cache::TextureCache;
 
 use super::core::{
-    NativePaint, RecordingTarget, RendererCore, ReplayTarget, device_clip, device_map,
-    frame_mismatch, note_primitive, past_simulated_limit, replay_display_list, tiles_forced,
-    visible_pixels,
+    RecordingTarget, RendererCore, ReplayTarget, device_clip, device_map, frame_mismatch,
+    note_primitive, past_simulated_limit, replay_display_list, tiles_forced, visible_pixels,
 };
 use super::placement::{
     Placed, append_grouped_reader_backdrops, frosted_live_element, frosted_snapshot_elements,
@@ -92,29 +91,11 @@ impl WgpuRenderer {
     }
 
     fn drawing(&mut self) -> &mut iced_wgpu::Renderer {
-        self.drawing_for(NativePaint::Unknown)
-    }
-
-    fn drawing_for(&mut self, paint: NativePaint) -> &mut iced_wgpu::Renderer {
-        // The existing D93 hand-off remains the ordering boundary.
+        // The run hand-off remains the ordering boundary.
         self.flush_run();
-        if paint != NativePaint::Structural {
-            let owner = self.core.run.stock_owner();
-            self.core.run.invalidate_scope();
-            self.note_stock_scope(owner, paint == NativePaint::Stock);
-        }
         self.note_stock_access();
         self.core.drain_openings(&mut self.inner);
         &mut self.inner
-    }
-
-    fn enter_authored_root(&mut self, scope: crate::TextureCacheId) -> bool {
-        self.core
-            .enter_authored_root(scope, !self.capture.is_empty())
-    }
-
-    fn leave_authored_root(&mut self) {
-        self.core.leave_authored_root();
     }
 
     /// Non-mutating validation of the target/scale check performed by
@@ -146,7 +127,7 @@ impl WgpuRenderer {
         physical: Size<u32>,
         scale_factor: f32,
     ) -> Result<(), crate::FrameError> {
-        // The end of the frame ends its last run (D93).
+        // The end of the frame ends its last run.
         self.core.feedback_begun = false;
         self.flush_run();
         crate::publication::finish_boundary(self.store.publication_domain(), self.frames_of());
@@ -217,7 +198,7 @@ impl WgpuRenderer {
     }
 
     pub(super) fn leave_grid(&mut self) {
-        // The end of a recording ends its last run (D93).
+        // The end of a recording ends its last run.
         self.flush_run();
         self.core.leave_grid(&mut self.inner);
     }
@@ -247,86 +228,11 @@ impl WgpuRenderer {
             * Affine::from(current);
         let Some(shown) = self
             .shown_device()
-            .and_then(|shown| to_device.bounds_of(clip).intersection(&shown))
+            .and_then(|shown| to_device.map_bounds(clip)?.intersection(&shown))
         else {
             return;
         };
         let mut planes = planes.to_vec();
-        let trace_reader_stage = {
-            static TRACE_READER_STAGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *TRACE_READER_STAGE
-                .get_or_init(|| std::env::var_os("LUMINATE_TRACE_READER_STAGE").is_some())
-        } && planes.iter().any(|plane| plane.snapshot.is_some());
-        if trace_reader_stage {
-            eprintln!(
-                "reader stage: enter planes={} shown={shown:?}",
-                planes.len()
-            );
-            for (index, plane) in planes.iter().take(4).enumerate() {
-                eprintln!(
-                    "reader metadata: plane={index} cache={:?} bounds={:?} layer={:?} content={:?} transform={:?} target={:?} window={:?} grid={:?} sample_read={:?} owner={:?}",
-                    plane.cache.id(),
-                    plane.bounds,
-                    plane.layer(),
-                    plane.content,
-                    plane.transform.flatten().to_array(),
-                    to_device.to_array(),
-                    plane.window,
-                    plane.sample_grid,
-                    plane.sample_read,
-                    plane
-                        .snapshot
-                        .as_ref()
-                        .map(|sampling| (sampling.pixels.content_version, &sampling.pixels.grid))
-                );
-            }
-        }
-        let trace_reader_source = {
-            static TRACE_READER_SOURCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *TRACE_READER_SOURCE
-                .get_or_init(|| std::env::var_os("LUMINATE_TRACE_READER_SOURCE").is_some())
-        };
-        if trace_reader_source {
-            for plane in planes.iter().take(4) {
-                let Some(sampling) = plane.snapshot.as_ref() else {
-                    continue;
-                };
-                if sampling.pixels.level0.len() != 1 {
-                    continue;
-                }
-                let Some((size, _, bytes)) =
-                    self.store.transfer_bytes(sampling.pixels.level0[0].id())
-                else {
-                    continue;
-                };
-                let mut occupied = [size.width, size.height, 0, 0];
-                let mut red = [size.width, size.height, 0, 0];
-                for (index, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
-                    let x = index as u32 % size.width;
-                    let y = index as u32 / size.width;
-                    if pixel[3] > 0 {
-                        occupied = [
-                            occupied[0].min(x),
-                            occupied[1].min(y),
-                            occupied[2].max(x + 1),
-                            occupied[3].max(y + 1),
-                        ];
-                    }
-                    if pixel[0] > 200 && pixel[1] < 30 && pixel[2] < 30 && pixel[3] > 0 {
-                        red = [
-                            red[0].min(x),
-                            red[1].min(y),
-                            red[2].max(x + 1),
-                            red[3].max(y + 1),
-                        ];
-                    }
-                }
-                eprintln!(
-                    "reader native source diagnostic: owner={} size={size:?} occupied={occupied:?} red={red:?}",
-                    sampling.pixels.content_version
-                );
-            }
-        }
         for plane in &mut planes {
             let Some(sampling) = plane.snapshot.clone() else {
                 continue;
@@ -341,28 +247,25 @@ impl WgpuRenderer {
             };
             let projected = (iced_animate::transform::Homography::from(to_device)
                 * plane.transform.flatten())
-            .bounds_of(plane.layer());
-            let Some(raster) = projected.intersection(&shown) else {
+            .map_bounds(plane.layer());
+            let Some(raster) = projected.and_then(|projected| projected.intersection(&shown))
+            else {
                 continue;
             };
             let centre = (
                 raster.x + raster.width * 0.5,
                 raster.y + raster.height * 0.5,
             );
-            let logical = sampling.pixels.level_size(0);
-            let level = crate::snapshot::mip_level_for_read(&current_read.read, centre, logical);
-            if level > 0
-                && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
-                    &current_read.read,
-                    raster,
-                    current_read.domain,
-                    current_read.grid,
-                    sampling.pixels.level_size(level),
-                    crate::snapshot::MIP_WINDOW_HALO,
-                )
-                && let Some(mip) = sampling.pixels.read_mip_window(self, level, mip_rect)
-            {
-                plane.bounds = plane.layer();
+            if let Some((mip, mip_bounds)) = sampling.resolve_mip_window(
+                self,
+                &current_read.read,
+                current_read.domain,
+                current_read.grid,
+                raster,
+                centre,
+                plane.layer(),
+            ) {
+                plane.bounds = mip_bounds;
                 plane.window = None;
                 plane.sample_grid = None;
                 plane.mip_window = Some((mip.origin, mip.level_size));
@@ -396,29 +299,25 @@ impl WgpuRenderer {
         let Some(device) = bounds.intersection(&shown) else {
             return;
         };
-        if trace_reader_stage {
-            eprintln!("reader stage: context geometry complete");
-        }
         let primitive =
             crate::context_gpu::ContextPrimitive::new(planes, fragments, to_device, shaded, device)
                 .in_grid(self.core.grid.into());
         let Some(back) = to_device.inverse() else {
             return;
         };
-        let drawn = back.bounds_of(viewport_safe(
+        let Some(drawn) = back.map_bounds(viewport_safe(
             device,
             self.store.gpu().max_texture_dimension,
-        ));
-        if !crate::geometry::is_finite(drawn) {
+        )) else {
             return;
-        }
+        };
         note_primitive(device);
         self.with_layer(clip, |renderer| {
             renderer.drawing().draw_primitive(drawn, primitive);
         });
     }
 
-    /// D93: stores the open run, if any, as one evaluation.
+    /// Stores the open run, if any, as one evaluation.
     pub(super) fn flush_run(&mut self) {
         // Stored under the layers and transformations opened since but not
         // yet handed to the backend (`before_openings`).
@@ -435,10 +334,9 @@ impl WgpuRenderer {
                 let to_device =
                     Affine::with_scale(renderer.core.scale_factor, renderer.core.scale_factor)
                         * Affine::from(renderer.core.transformations.current());
-                let authored_scope = renderer.core.run.take_scope(&run);
                 if run.elements.iter().any(|e| e.plane.glass.is_some()) {
                     renderer.store.mark_reader();
-                    renderer.enqueue_gpu_glass_in_scope(run, to_device, authored_scope);
+                    renderer.enqueue_gpu_glass(run, to_device);
                     let _ = renderer.core.primitives.pop();
                     return;
                 }
@@ -459,27 +357,12 @@ impl WgpuRenderer {
         self.wgpu_segments.stock_clean = false;
     }
 
-    fn note_stock_scope(
-        &mut self,
-        owner: Option<crate::glass_graph::ScopeOccurrence>,
-        replayable: bool,
-    ) {
-        self.wgpu_segments.stock_scope.note(owner, replayable);
-    }
-
     fn trace_stock_quad(&self, quad: &renderer::Quad, background: &Background) {
-        static TRACE_GPU_PREFIX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *TRACE_GPU_PREFIX.get_or_init(|| std::env::var_os("LUMINATE_TRACE_GPU_PREFIX").is_some())
-        {
-            eprintln!(
-                "GPU prefix stock quad root={:?} recording={} bounds={:?} quad={quad:?} background={background:?} transform={:?} clips={:?}",
-                self.core.root.id(),
-                self.core.target.is_some(),
-                self.core.viewport,
-                self.core.transformations.current(),
-                self.core.clips,
-            );
-        }
+        log::trace!(
+            "GPU prefix stock quad root={:?} recording={} quad={quad:?} background={background:?}",
+            self.core.root.id(),
+            self.core.target.is_some(),
+        );
     }
 
     /// Mirrors `iced_wgpu`'s headless renderer, but keeps the device so
@@ -494,18 +377,21 @@ impl WgpuRenderer {
         if backend.is_some_and(|backend| backend != "wgpu") {
             return None;
         }
-        // A share of the cross-process device budget, before the probe lock
-        // (a wait for it must not stall this process's other probes); the
-        // store keeps it while the device lives.
+        // Test builds only: a share of the cross-process device budget,
+        // before the probe lock (a wait for it must not stall this
+        // process's other probes); the store keeps it while the device
+        // lives.
+        #[cfg(any(test, feature = "internal-testing"))]
         let permit = crate::gpu_permit::for_headless()?;
-        // One probe at a time in the process: see `ProbeLock`.
-        let _probe = ProbeLock::acquire_async().await;
-
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
-            flags: instance_flags(),
-            ..wgpu::InstanceDescriptor::default()
-        });
+        // One instance creation at a time in the process: see `ProbeLock`.
+        let instance = {
+            let _probe = ProbeLock::acquire();
+            wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+                flags: instance_flags(),
+                ..wgpu::InstanceDescriptor::default()
+            })
+        };
 
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -526,13 +412,15 @@ impl WgpuRenderer {
         .await
         .ok()?;
 
-        let store =
-            Arc::new(WgpuCacheStore::new(gpu, default_font, default_text_size).holding(permit));
+        let store = WgpuCacheStore::new(gpu, default_font, default_text_size);
+        #[cfg(any(test, feature = "internal-testing"))]
+        let store = store.holding(permit);
+        let store = Arc::new(store);
         Some(Self::new(store.new_window_renderer(), store, 1.0))
     }
 
     /// Advances this top-level window's private cache/snapshot clock. The
-    /// compositor's store is only a factory after D27 namespace isolation.
+    /// compositor's store is only a factory: each window has its own cache namespace.
     pub(crate) fn store_frame_boundary(&self) {
         self.store.begin_frame();
     }
@@ -568,7 +456,7 @@ impl renderer::Renderer for WgpuRenderer {
         // A flush can open its own layers. Reserve this layer's
         // clip kind before drawing those layers.
         let (kind, command) = self.core.take_layer_kind(bounds);
-        // No run boundary (D93), unless the layer would cut the run.
+        // No run boundary, unless the layer would cut the run.
         if !self
             .core
             .run
@@ -581,9 +469,9 @@ impl renderer::Renderer for WgpuRenderer {
     }
 
     fn end_layer(&mut self) {
-        // No run boundary (D93): its elements carry the layer's clip.
+        // No run boundary: its elements carry the layer's clip.
         if self.core.pop_layer(&mut self.capture, &mut self.inner) {
-            self.drawing_for(NativePaint::Structural).end_layer();
+            self.drawing().end_layer();
         }
     }
 
@@ -597,8 +485,7 @@ impl renderer::Renderer for WgpuRenderer {
             .core
             .pop_transformation(&mut self.capture, &mut self.inner)
         {
-            self.drawing_for(NativePaint::Structural)
-                .end_transformation();
+            self.drawing().end_transformation();
         }
     }
 
@@ -606,8 +493,7 @@ impl renderer::Renderer for WgpuRenderer {
         let background = background.into();
         if self.core.record_quad(quad, background, &mut self.capture) {
             self.trace_stock_quad(&quad, &background);
-            self.drawing_for(NativePaint::Stock)
-                .fill_quad(quad, background);
+            self.drawing().fill_quad(quad, background);
         }
     }
 
@@ -676,12 +562,8 @@ impl text::Renderer for WgpuRenderer {
             return;
         }
         if self.core.draws() {
-            self.drawing_for(NativePaint::Stock).fill_paragraph(
-                paragraph,
-                position,
-                color,
-                clip_bounds,
-            );
+            self.drawing()
+                .fill_paragraph(paragraph, position, color, clip_bounds);
         }
     }
 
@@ -698,7 +580,7 @@ impl text::Renderer for WgpuRenderer {
             return;
         }
         if self.core.draws() {
-            self.drawing_for(NativePaint::Stock)
+            self.drawing()
                 .fill_editor(editor, position, color, clip_bounds);
         }
     }
@@ -715,8 +597,7 @@ impl text::Renderer for WgpuRenderer {
             crate::display_list::Command::Text(text, position, color, clip_bounds)
         }) && self.core.draws()
         {
-            self.drawing_for(NativePaint::Stock)
-                .fill_text(text, position, color, clip_bounds);
+            self.drawing().fill_text(text, position, color, clip_bounds);
         }
     }
 }
@@ -728,7 +609,7 @@ impl iced_graphics::text::Renderer for WgpuRenderer {
                 .keep_owned(&mut self.capture, raw, crate::display_list::Command::Raw)
             && self.core.draws()
         {
-            self.drawing_for(NativePaint::Stock).fill_raw(raw);
+            self.drawing().fill_raw(raw);
         }
     }
 }
@@ -740,7 +621,7 @@ impl mesh::Renderer for WgpuRenderer {
                 .keep_owned(&mut self.capture, mesh, crate::display_list::Command::Mesh)
             && self.core.draws()
         {
-            self.drawing_for(NativePaint::Stock).draw_mesh(mesh);
+            self.drawing().draw_mesh(mesh);
         }
     }
 
@@ -751,7 +632,7 @@ impl mesh::Renderer for WgpuRenderer {
             crate::display_list::Command::MeshCache,
         ) && self.core.draws()
         {
-            self.drawing_for(NativePaint::Stock).draw_mesh_cache(cache);
+            self.drawing().draw_mesh_cache(cache);
         }
     }
 }
@@ -767,8 +648,7 @@ impl iced_core::svg::Renderer for WgpuRenderer {
             crate::display_list::Command::Svg(svg, bounds, clip_bounds)
         }) && self.core.draws()
         {
-            self.drawing_for(NativePaint::Stock)
-                .draw_svg(svg, bounds, clip_bounds);
+            self.drawing().draw_svg(svg, bounds, clip_bounds);
         }
     }
 }
@@ -788,7 +668,7 @@ impl iced_graphics::geometry::Renderer for WgpuRenderer {
             return;
         }
         if self.core.draws() {
-            self.drawing_for(NativePaint::Stock).draw_geometry(geometry);
+            self.drawing().draw_geometry(geometry);
         }
     }
 }
@@ -820,8 +700,7 @@ impl image::Renderer for WgpuRenderer {
             // on the third frame), and a texture recorded before
             // then would keep the image out until its next record.
             let _ = self.inner.load_image(&image.handle);
-            self.drawing_for(NativePaint::Stock)
-                .draw_image(image, bounds, clip_bounds);
+            self.drawing().draw_image(image, bounds, clip_bounds);
         }
     }
 }
@@ -1207,7 +1086,7 @@ impl TextureRenderer for WgpuRenderer {
         }
         #[cfg(any(test, feature = "internal-testing"))]
         if self.recording().is_none() {
-            // D107: a composite drawn onto the frame, for the tests' model.
+            // A composite drawn onto the frame, for the tests' model.
             crate::testing::log_composite(
                 cache.id(),
                 bounds,
@@ -1258,26 +1137,6 @@ impl TextureRenderer for WgpuRenderer {
             bounds,
             own_logical(self.core.grid, self.core.scale_factor, placed.to_root),
         );
-        // Flat composites draw directly through `CompositePrimitive`; only
-        // elements inside an active passive authored backdrop-root scope join
-        // the scoped glass run.
-        if self.core.run.stock_owner().is_some() {
-            let Some(clip) = self.core.run_clip(clip, composite.viewport_clip) else {
-                return;
-            };
-            let transform = composite.transform.to_matrix();
-            let block = self.core.run.next_block();
-            for plane in crate::glass_graph::planes_of(
-                cache, bounds, content, &composite, transform, opacity,
-            ) {
-                self.core.run.push(
-                    crate::glass_graph::RunElement { plane, block },
-                    clip,
-                    Affine::from(self.core.transformations.current()),
-                );
-            }
-            return;
-        }
         self.flush_run();
 
         // At rest the texture is cut to the content's own corners, measured
@@ -1345,17 +1204,16 @@ impl TextureRenderer for WgpuRenderer {
             // (`Composite::to_content`).
             edges: composite.to_content,
         };
-        // `Snap` reads the nearest texel under any map (D45, D54): see
+        // `Snap` reads the nearest texel under any map: see
         // `resample::Kernel::for_filter`.
         let filter = composite.quality;
 
-        // D44 R2-F: a uniformly minifying version-owned snapshot is first
+        // A uniformly minifying version-owned snapshot is first
         // integrated from its complete native mip windows into this exact
         // device raster. The final composite keeps the authored projection,
         // mask, opacity and source-part ownership, but reads the prepared
         // raster by an exact device-pixel copy. Mixed point/minified rasters
-        // remain on the established sampler until the streamed D43 half is
-        // attached.
+        // remain on the ordinary sampler.
         let texels = composite.owned.map_or(
             (texture_size.width as f32, texture_size.height as f32),
             |(_, whole, scale)| (whole.width * scale, whole.height * scale),
@@ -1395,24 +1253,24 @@ impl TextureRenderer for WgpuRenderer {
                 device_rect.x + device_rect.width * 0.5,
                 device_rect.y + device_rect.height * 0.5,
             );
-            let logical = sampling.pixels.level_size(0);
-            let level = crate::snapshot::mip_level_for_read(&source_read, centre, logical);
-            if level > 0
-                && let Some(mip_rect) = crate::snapshot::mip_window_for_read(
-                    &source_read,
-                    device_rect,
-                    (0, 0),
-                    texels,
-                    sampling.pixels.level_size(level),
-                    crate::snapshot::MIP_WINDOW_HALO,
-                )
-                && let Some(mip) = sampling.pixels.read_mip_window(self, level, mip_rect)
-                && let Some((mip_view, _)) = self.store.view_and_size(mip.cache.id())
+            // A part reads only its own part of the grid: its window is cut
+            // to it, so it fits where the part does.
+            let part = composite.owned.map(crate::snapshot::part_texels);
+            if let Some((mip, mip_bounds)) = sampling.resolve_owned_mip_window(
+                self,
+                &source_read,
+                (0, 0),
+                texels,
+                device_rect,
+                centre,
+                layer,
+                part,
+            ) && let Some((mip_view, _)) = self.store.view_and_size(mip.cache.id())
             {
                 view = mip_view;
                 read = crate::read::ReadMap::new(
                     placed.to_device,
-                    layer,
+                    mip_bounds,
                     (mip.level_size.width as f32, mip.level_size.height as f32),
                 );
                 owned[1] = [
@@ -1437,7 +1295,20 @@ impl TextureRenderer for WgpuRenderer {
         )
         // In the uv of `layer`, the rectangle the shader's `local` measures.
         .cut(crate::composite::CutUv::new(composite.cut.as_ref(), layer))
+        // A tile's part as device half-planes: its neighbours, composited
+        // in frames of their own, meet it on the same line.
+        .owned_planes(
+            composite
+                .owned
+                .map_or(crate::composite::OWNS_EVERYTHING, |(owned, _, _)| {
+                    crate::composite::owned_in_device(placed.to_local, owned)
+                }),
+        )
         .in_grid(self.core.grid)
+        .on_device(Rectangle::new(
+            Point::new(device.x - self.core.grid.x, device.y - self.core.grid.y),
+            device.size(),
+        ))
         .read(read);
         if !primitive.is_finite() {
             return;
@@ -1463,9 +1334,7 @@ impl TextureRenderer for WgpuRenderer {
         {
             return;
         }
-        if self.core.run.stock_owner().is_none() {
-            self.flush_run();
-        }
+        self.flush_run();
         let viewport_clip = self.core.frosted_viewport_clip;
         if self.core.keep(&mut self.capture, || {
             crate::display_list::Command::Frosted(
@@ -1527,14 +1396,6 @@ impl TextureRenderer for WgpuRenderer {
 }
 
 impl crate::record::InternalRenderer for WgpuRenderer {
-    fn begin_authored_root(&mut self, scope: crate::TextureCacheId) -> bool {
-        self.enter_authored_root(scope)
-    }
-
-    fn end_authored_root(&mut self) {
-        self.leave_authored_root();
-    }
-
     fn records_precede(&self, epoch: u64) -> bool {
         self.store.records_precede(epoch)
     }
@@ -1656,7 +1517,6 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             additional_backdrops,
             post_filter,
             reader_is_outer_content,
-            authored_scope,
         } = input;
         let Some(opacity) = normalize_opacity(composite.opacity) else {
             return true;
@@ -1685,7 +1545,6 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             picture_version,
             post_filter,
             self.core.root.id(),
-            authored_scope,
             &backdrop,
             &payload_source,
             picture,
@@ -1726,9 +1585,7 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         if frost.radius == 0.0 && frost.filter.filters().is_empty() {
             return;
         }
-        if self.core.run.stock_owner().is_none() {
-            self.flush_run();
-        }
+        self.flush_run();
         if self.core.keep(&mut self.capture, || {
             crate::display_list::Command::FrostedSnapshot(
                 input.clone(),
@@ -1933,7 +1790,6 @@ impl crate::GradientRenderer for WgpuRenderer {
 
     fn draw_gradient(&mut self, paint: &crate::GradientPaint, cache: &crate::GradientCache) {
         use iced_wgpu::primitive::Renderer as _;
-        paint.verify_encoding(self.gradient_encoding());
         if self.core.keep(&mut self.capture, || {
             crate::display_list::Command::Gradient(paint.clone(), cache.clone())
         }) {
@@ -1969,7 +1825,7 @@ impl crate::GradientRenderer for WgpuRenderer {
         let t = transformation.translation();
         let k = transformation.scale_factor();
         let root = crate::gradient::logical(pixels, self.core.scale_factor, [0.0, 0.0]);
-        // D69: a viewport wgpu accepts (`viewport_safe`), in the same
+        // A viewport wgpu accepts (`viewport_safe`), in the same
         // logical units: the bounds and the primitive's own `logical` move
         // together, so its placement (their ratio and offset) is unchanged,
         // and iced's rounded scissor is still `pixels`.

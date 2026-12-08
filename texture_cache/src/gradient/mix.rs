@@ -1,4 +1,4 @@
-//! Cross-fades of gradients (CSS Images 4 §7.1, as animated gradients use
+//! Cross-fades of gradents (CSS Images 4 §7.1, as animated gradients use
 //! them) and the snapshots that bound them (N3): what a paint's terms are,
 //! and how a snapshot is rasterised once and sampled.
 
@@ -40,8 +40,8 @@ pub(crate) struct SnapshotRaster {
     /// The gradient box it was frozen in, logical pixels.
     size: Size,
     terms: Arc<Vec<(f32, Resolved)>>,
-    /// The raster and the scale it was made at.
-    grid: Mutex<Option<(f32, Arc<Grid>)>>,
+    /// The raster, and the scale and encoding it was made for.
+    grid: Mutex<Option<(f32, Encoding, Arc<Grid>)>>,
 }
 
 impl PartialEq for SnapshotRaster {
@@ -58,9 +58,11 @@ pub(crate) struct Grid {
     /// The gradient box's extent in texels (one texel per device pixel of
     /// the first draw), which the grid covers.
     pub(crate) extent: [f32; 2],
-    /// Logical pixels per texel.
-    step: [f32; 2],
+    /// Logical pixels per texel, in `f64`: a tile's reference, far into a
+    /// large box, is placed by it.
+    step: [f64; 2],
     terms: Arc<Vec<(f32, Resolved)>>,
+    encoding: Encoding,
     /// Premultiplied texels, each channel exactly a half float, by tile,
     /// each with the frame it was last sampled in.
     tiles: std::sync::RwLock<Tiles>,
@@ -79,40 +81,9 @@ struct Tile {
     stamp: AtomicU64,
 }
 
-/// Reuses the grid and tile of a chunk's last snapshot sample at this device scale.
-#[derive(Default)]
-pub(super) struct SnapshotSampler {
-    current: Option<(Arc<SnapshotRaster>, Arc<Grid>, TileCursor)>,
-}
-
-impl SnapshotSampler {
-    pub(super) fn sample(
-        &mut self,
-        raster: &Arc<SnapshotRaster>,
-        c: [f32; 2],
-        origin: [f64; 2],
-        scale: f32,
-        box_size: Size,
-    ) -> [f32; 4] {
-        if self
-            .current
-            .as_ref()
-            .is_none_or(|(old, _, _)| !Arc::ptr_eq(old, raster))
-        {
-            self.current = Some((
-                Arc::clone(raster),
-                raster.grid(scale),
-                TileCursor::default(),
-            ));
-        }
-        let (_, grid, cursor) = self.current.as_mut().expect("installed above");
-        grid.sample_device(cursor, c, origin, scale, box_size)
-    }
-}
-
 /// Scoped to one grid. A frame change forces a fresh tile lookup and stamp.
 #[derive(Default)]
-struct TileCursor {
+pub(crate) struct TileCursor {
     current: Option<CachedTile>,
 }
 
@@ -152,7 +123,7 @@ impl Grids {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, raster| match raster.upgrade() {
                 Some(raster) => {
-                    if let Some((_, grid)) =
+                    if let Some((_, _, grid)) =
                         &*raster.grid.lock().unwrap_or_else(PoisonError::into_inner)
                     {
                         grid.boundary();
@@ -178,7 +149,7 @@ impl Grids {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .as_ref()
-                    .map_or(0, |(_, grid)| {
+                    .map_or(0, |(_, _, grid)| {
                         grid.tiles
                             .read()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -192,13 +163,13 @@ impl Grids {
 impl SnapshotRaster {
     /// The snapshot's gradients resolved for a gradient box of `size`;
     /// `None` when none resolves.
-    pub(crate) fn new(snapshot: &Snapshot, size: Size, encoding: Encoding) -> Option<Self> {
+    pub(crate) fn new(snapshot: &Snapshot, size: Size) -> Option<Self> {
         let terms: Vec<(f32, Resolved)> = snapshot
             .terms()
             .iter()
             .filter_map(|(weight, gradient)| {
                 gradient
-                    .resolve_for(size, encoding)
+                    .resolve(size)
                     .ok()
                     .map(|resolved| (*weight, resolved))
             })
@@ -212,20 +183,22 @@ impl SnapshotRaster {
     }
 
     /// The raster over its gradient box at `scale` device pixels per
-    /// logical pixel (the first draw's), unless it exists already.
-    pub(crate) fn grid(&self, scale: f32) -> Arc<Grid> {
+    /// logical pixel (the first draw's), in `encoding`, unless it exists
+    /// already.
+    pub(crate) fn grid(&self, scale: f32, encoding: Encoding) -> Arc<Grid> {
         let mut slot = self.grid.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((made_at, grid)) = &*slot
+        if let Some((made_at, made_for, grid)) = &*slot
             && *made_at == scale
+            && *made_for == encoding
         {
             return Arc::clone(grid);
         }
-        let grid = Arc::new(self.make_grid(scale));
-        *slot = Some((scale, Arc::clone(&grid)));
+        let grid = Arc::new(self.make_grid(scale, encoding));
+        *slot = Some((scale, encoding, Arc::clone(&grid)));
         grid
     }
 
-    fn make_grid(&self, scale: f32) -> Grid {
+    fn make_grid(&self, scale: f32, encoding: Encoding) -> Grid {
         // At most `MAX_GRID` texels a side: a box larger than that (at
         // its scale) is rasterised at the resolution that fits, so every
         // texel index, and every tile corner past it, fits a `u32`.
@@ -235,8 +208,12 @@ impl SnapshotRaster {
             width: extent[0].ceil() as u32,
             height: extent[1].ceil() as u32,
             extent,
-            step: [self.size.width / extent[0], self.size.height / extent[1]],
+            step: [
+                f64::from(self.size.width) / f64::from(extent[0]),
+                f64::from(self.size.height) / f64::from(extent[1]),
+            ],
             terms: Arc::clone(&self.terms),
+            encoding,
             tiles: std::sync::RwLock::new(std::collections::HashMap::new()),
             frame: AtomicU64::new(0),
             #[cfg(test)]
@@ -247,7 +224,7 @@ impl SnapshotRaster {
     /// A grid no frame boundary reaches but its own `boundary`: for tests.
     #[cfg(test)]
     pub(crate) fn detached_grid(&self, scale: f32) -> Grid {
-        self.make_grid(scale)
+        self.make_grid(scale, Encoding::Srgb)
     }
 }
 
@@ -293,7 +270,13 @@ impl Grid {
         Arc::clone(tile.texels.get_or_init(|| self.rasterize(tx, ty)))
     }
 
+    /// Tile `(tx, ty)`'s texels: each the terms' colour box-filtered over
+    /// the texel, with the evaluator the draws use, measured from the
+    /// tile's centre. (Texels are taken as square, `step[0]` logical
+    /// pixels a side; they are, but for a box clamped to one texel or to
+    /// `MAX_GRID`.)
     fn rasterize(&self, tx: u32, ty: u32) -> Arc<[[f32; 4]]> {
+        use rayon::prelude::*;
         #[cfg(test)]
         self.initializations.fetch_add(1, Ordering::Relaxed);
         let (x0, y0) = (
@@ -305,44 +288,48 @@ impl Grid {
             y0.saturating_add(SNAPSHOT_TILE).min(self.height),
         );
         let [sx, sy] = self.step;
-        let jacobian = [[sx, 0.0], [0.0, sy]];
-        let mut texels = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
-        // Place linear lines and distant rings relative to the tile's
-        // centre, as the live paint does for a device square.
-        let centre = [
-            f64::midpoint(f64::from(x0), f64::from(x1)) * f64::from(sx),
-            f64::midpoint(f64::from(y0), f64::from(y1)) * f64::from(sy),
+        let reference = [
+            f64::midpoint(f64::from(x0), f64::from(x1)).floor(),
+            f64::midpoint(f64::from(y0), f64::from(y1)).floor(),
         ];
-        let local: Vec<(f32, Option<Resolved>, [f64; 2])> = self
-            .terms
-            .iter()
-            .map(|(weight, resolved)| {
-                match resolved.measured_for_pixels(centre, f64::from(sx.max(sy))) {
-                    Some(measured) => (*weight, Some(measured), centre),
-                    None => (*weight, None, resolved.field_origin()),
-                }
-            })
-            .collect();
-        for j in y0..y1 {
-            for i in x0..x1 {
-                // The texel's centre in the box, in `f64` (its index can
-                // be past 2^24), relative to the point each term is
-                // measured from (review round 6, finding 3).
-                let p = [
-                    (f64::from(i) + 0.5) * f64::from(sx),
-                    (f64::from(j) + 0.5) * f64::from(sy),
+        let window = super::ramp::Window {
+            reference: [reference[0] * sx, reference[1] * sy],
+        };
+        let mut store = super::ramp::Store::with_terms(self.terms.len());
+        for (weight, resolved) in self.terms.iter() {
+            let ramp = resolved.baked_ramp(self.encoding);
+            store.push_ramp(ramp, *weight, &window, usize::MAX, 0);
+        }
+        let inv_scale = sx as f32;
+        let width = (x1 - x0) as usize;
+        let mut texels = vec![[0.0_f32; 4]; width * (y1 - y0) as usize];
+        let rasterize_row = |(row, out): (usize, &mut [[f32; 4]])| {
+            let j = f64::from(y0) + row as f64;
+            for (column, texel) in out.iter_mut().enumerate() {
+                let i = f64::from(x0) + column as f64;
+                let p_rel = [
+                    (i + 0.5 - reference[0]) as f32,
+                    (j + 0.5 - reference[1]) as f32,
                 ];
-                let mut sum = [0.0_f32; 4];
-                for ((weight, measured, o), (_, resolved)) in local.iter().zip(self.terms.iter()) {
-                    let resolved = measured.as_ref().unwrap_or(resolved);
-                    let rel = [(p[0] - o[0]) as f32, (p[1] - o[1]) as f32];
-                    let value = resolved.pixel_local(rel, jacobian);
-                    for c in 0..4 {
-                        sum[c] += value[c] * weight;
-                    }
-                }
-                texels.push(sum.map(half));
+                let (color, _) = store.color(p_rel, inv_scale, &mut |_| [0.0; 4]);
+                *texel = color.map(half);
             }
+        };
+        // This runs inside the tile's `OnceLock` initialisation. On a rayon
+        // worker (the rows of a parallel `shade_rect`), forking here would
+        // let the worker steal another row while it waits, and that row can
+        // ask for this same tile: a re-entrant initialisation, which
+        // deadlocks. So the rows fork only when the caller is not a worker.
+        if rayon::current_thread_index().is_some() {
+            texels
+                .chunks_mut(width.max(1))
+                .enumerate()
+                .for_each(rasterize_row);
+        } else {
+            texels
+                .par_chunks_mut(width.max(1))
+                .enumerate()
+                .for_each(rasterize_row);
         }
         texels.into()
     }
@@ -385,13 +372,12 @@ impl Grid {
     /// top-left corner is at device `origin` (`f64`, see
     /// [`Device::box_origin`](super::Device::box_origin)), `scale` device
     /// pixels per logical one, `box_size` logical. In `f64`: a texel index
-    /// past 2^24, far into a large box, keeps its fraction (review round
-    /// 6). The shader samples the same, relative to the first texel it
+    /// past 2^24, far into a large box, keeps its fraction. The shader samples the same, relative to the first texel it
     /// was given.
-    fn sample_device(
+    pub(crate) fn sample_device(
         &self,
         cursor: &mut TileCursor,
-        c: [f32; 2],
+        c: [f64; 2],
         origin: [f64; 2],
         scale: f32,
         box_size: Size,
@@ -403,16 +389,38 @@ impl Grid {
         self.sample_texel(
             cursor,
             [
-                (f64::from(c[0]) - origin[0]) * k[0] - 0.5,
-                (f64::from(c[1]) - origin[1]) * k[1] - 0.5,
+                (c[0] - origin[0]) * k[0] - 0.5,
+                (c[1] - origin[1]) * k[1] - 0.5,
             ],
+        )
+    }
+
+    /// Where a draw at `scale` of a gradient box of `box_size` (logical)
+    /// whose corner is at device `box_origin`, measured from the device
+    /// point `reference`, samples the grid: texel coordinates
+    /// `p · k + offset` of a device offset `p` from the reference (texel
+    /// `(i, j)`'s centre at `(i, j)`; the raster stretched over the box).
+    pub(crate) fn placement(
+        &self,
+        box_size: Size,
+        scale: f64,
+        box_origin: [f64; 2],
+        reference: [f64; 2],
+    ) -> ([f32; 2], [f32; 2]) {
+        let k = [
+            f64::from(self.extent[0]) / f64::from(box_size.width) / scale,
+            f64::from(self.extent[1]) / f64::from(box_size.height) / scale,
+        ];
+        (
+            k.map(|v| v as f32),
+            [0, 1].map(|i| ((reference[i] - box_origin[i]) * k[i] - 0.5) as f32),
         )
     }
 
     /// The bilinear sample at texel coordinates `[u, v]` (texel `(i, j)`'s
     /// centre at `(i, j)`), clamped to the edge texels.
     #[allow(clippy::many_single_char_names)] // the four texels, their weights
-    fn sample_texel(&self, cursor: &mut TileCursor, [u, v]: [f64; 2]) -> [f32; 4] {
+    pub(crate) fn sample_texel(&self, cursor: &mut TileCursor, [u, v]: [f64; 2]) -> [f32; 4] {
         let (x0, y0) = (u.floor(), v.floor());
         let (fx, fy) = ((u - x0) as f32, (v - y0) as f32);
         let mut at = |x: f64, y: f64| {
@@ -499,13 +507,7 @@ impl Grid {
             let py = f64::from(shown[1]) + (f64::from(y) + 0.5) * sy;
             for x in 0..tex_w {
                 let px = f64::from(shown[0]) + (f64::from(x) + 0.5) * sx;
-                let c = self.sample_device(
-                    &mut cursor,
-                    [px as f32, py as f32],
-                    origin,
-                    scale,
-                    box_size,
-                );
+                let c = self.sample_device(&mut cursor, [px, py], origin, scale, box_size);
                 out.extend(c.map(half_bits));
             }
         }
@@ -588,8 +590,8 @@ mod tests {
             panic!("a snapshot")
         };
         let small = Size::new(40.0, 20.0);
-        let raster = SnapshotRaster::new(snapshot, small, Encoding::Srgb).unwrap();
-        let grid = raster.grid(1.0);
+        let raster = SnapshotRaster::new(snapshot, small).unwrap();
+        let grid = raster.grid(1.0, Encoding::Srgb);
         assert_eq!((grid.width, grid.height), (40, 20));
         let large = Size::new(100.0, 50.0);
         for p in [[3.0, 4.0], [20.5, 10.5], [39.0, 19.0]] {
@@ -597,7 +599,7 @@ mod tests {
             assert_eq!(grid.sample(p, small), grid.sample(q, large));
         }
         // The same scale again: the same raster, not a new one.
-        assert!(Arc::ptr_eq(&grid, &raster.grid(1.0)));
+        assert!(Arc::ptr_eq(&grid, &raster.grid(1.0, Encoding::Srgb)));
     }
 
     /// A frozen gradient of one-pixel stripes over `size`.
@@ -605,16 +607,16 @@ mod tests {
         use iced_animate::gradient::{Gradient, GradientMix, LineOffset, MixTerm, Side};
         use iced_core::Color;
         let g = Gradient::linear(Side::Right)
-            .stop_at(Color::BLACK, LineOffset::amount(0.0))
-            .stop_at(Color::BLACK, LineOffset::amount(1.0))
-            .stop_at(Color::WHITE, LineOffset::amount(1.0))
-            .stop_at(Color::WHITE, LineOffset::amount(2.0))
+            .stop_at(Color::BLACK, LineOffset::px(0.0))
+            .stop_at(Color::BLACK, LineOffset::px(1.0))
+            .stop_at(Color::WHITE, LineOffset::px(1.0))
+            .stop_at(Color::WHITE, LineOffset::px(2.0))
             .with_repeating(true);
         let mix = GradientMix::frozen([(1.0, g)]);
         let MixTerm::Snapshot(snapshot) = &mix.terms()[0].1 else {
             panic!("a snapshot")
         };
-        SnapshotRaster::new(snapshot, size, Encoding::Srgb).unwrap()
+        SnapshotRaster::new(snapshot, size).unwrap()
     }
 
     #[test]
@@ -623,7 +625,7 @@ mod tests {
         use iced_core::{Point, Rectangle};
         let size = Size::new(270.0, 129.0);
         let raster = Arc::new(striped(size));
-        let grid = raster.grid(1.0);
+        let grid = raster.grid(1.0, Encoding::Srgb);
         let paint = GradientPaint::mixed(
             Arc::from([(1.0, PaintTerm::Snapshot(raster))]),
             Rectangle::new(Point::ORIGIN, size),
@@ -635,7 +637,7 @@ mod tests {
                 .num_threads(workers)
                 .build()
                 .unwrap()
-                .install(|| device.shade_rect(paint.terms(), device.pixels))
+                .install(|| device.shade_rect(paint.terms(), device.pixels, Encoding::Srgb))
         };
 
         let expected = render(1);

@@ -1,4 +1,4 @@
-//! `descriptor::Card`: a titled card whose body is a `Pager`, with cached
+//! `Luminate::card`: a titled card whose body is a `Pager`, with cached
 //! header and controls, and an optional `max_height`.
 //!
 //! The header and the controls row are wrapped in `Cached` by the card, so
@@ -6,9 +6,9 @@
 //! Step 2's "Summary" field has no `on_input`: that is how a read-only input
 //! looks.
 
-use iced_luminate::descriptor::{Button, ButtonHierarchy, Card, Input, Pager};
 use iced_luminate::iced::font::Weight;
 use iced_luminate::iced::{Length, Padding};
+use iced_luminate::kit::ButtonHierarchy;
 use iced_luminate::router::{Action, Page, Registry};
 use iced_luminate::texture::{Layer, TextureCache};
 use iced_luminate::theme::typography::{TextSize, TextStyle, styled_text};
@@ -89,24 +89,26 @@ impl Page for CardPage {
             self.controls_cache.clone(),
             row![
                 space().width(Length::Fill),
-                luminate.button(
-                    Button::new("Cancel")
-                        .hierarchy(ButtonHierarchy::Secondary)
-                        .on_press_maybe(can_go_back.then_some(Message::Back))
-                ),
-                luminate.button(
-                    Button::new("Apply").on_press_maybe(can_go_next.then_some(Message::Next))
-                ),
+                luminate
+                    .button("Cancel")
+                    .hierarchy(ButtonHierarchy::Secondary)
+                    .on_press_maybe(can_go_back.then_some(Message::Back)),
+                luminate
+                    .button("Apply")
+                    .on_press_maybe(can_go_next.then_some(Message::Next)),
             ]
             .spacing(10)
             .padding(15),
         );
 
-        let mut card = Card::new("Add External Runtime")
+        let mut card = luminate
+            .card("Add External Runtime")
             .header_cache(self.header_cache.clone())
             .width(418)
             .content(
-                luminate.pager(Pager::new([self.step_1(), self.step_2()]).current(self.current)),
+                luminate
+                    .pager([self.step_1(), self.step_2()])
+                    .current(self.current),
             )
             .controls(controls);
         if let Ok(height) = self.max_height.parse::<f32>() {
@@ -120,14 +122,13 @@ impl Page for CardPage {
             "Grouped content on a raised surface",
             column![
                 container(
-                    luminate.input(
-                        Input::new("500", &self.max_height)
-                            .label("Max height")
-                            .on_input(Message::MaxHeightChanged)
-                    )
+                    luminate
+                        .input("500", &self.max_height)
+                        .label("Max height")
+                        .on_input(Message::MaxHeightChanged)
                 )
                 .width(160),
-                container(luminate.card(card)).center(Length::Fill),
+                container(card).center(Length::Fill),
             ]
             .height(Length::Fill)
             .spacing(15),
@@ -139,12 +140,11 @@ impl Page for CardPage {
 impl CardPage {
     fn step_1(&self) -> Element<'_, Message> {
         column![
-            self.luminate.input(
-                Input::new("Name", &self.name)
-                    .label("Path To Binary")
-                    .hint("Path to runtime executable file")
-                    .on_input(Message::NameChanged),
-            )
+            self.luminate
+                .input("Name", &self.name)
+                .label("Path To Binary")
+                .hint("Path to runtime executable file")
+                .on_input(Message::NameChanged)
         ]
         .padding(15)
         .into()
@@ -170,18 +170,22 @@ impl CardPage {
                     [
                         // No `on_input`: a read-only field.
                         self.luminate
-                            .input(Input::new("Summary", &self.name).label("Summary")),
-                        self.luminate.input(
-                            Input::new("Notes", &self.notes)
-                                .label("Notes")
-                                .on_input(Message::NotesChanged),
-                        ),
+                            .input("Summary", &self.name)
+                            .label("Summary")
+                            .into(),
+                        self.luminate
+                            .input("Notes", &self.notes)
+                            .label("Notes")
+                            .on_input(Message::NotesChanged)
+                            .into(),
                     ]
                     .into_iter()
                     .chain(
-                        FILLER.iter().map(|label| {
-                            self.luminate.input(Input::new(label, "").label(label))
-                        })
+                        FILLER.iter().map(|label| self
+                            .luminate
+                            .input(label, "")
+                            .label(label)
+                            .into())
                     ),
                 )
                 .spacing(15),

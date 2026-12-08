@@ -1,4 +1,4 @@
-//! The read object of a texture read (D44 R2, `d44-r14-revision.md` §2):
+//! The read object of a texture read:
 //! where each device pixel of a composite reads its texture, built ONCE on
 //! the CPU in `f64` and evaluated by one fixed sequence of `f32` operations
 //! per backend (`ReadMap::eval` here and in `resample.rs`, `read_point` in
@@ -20,7 +20,7 @@
 //! - Every input is the same bits for a pixel whatever partition (tile,
 //!   part, one texture) draws it, so the coordinate is too: partitioning
 //!   changes no read.
-//! - A whole-texel copy (D52.3) is decided EXACTLY: the `f64` map is an
+//! - A whole-texel copy is decided EXACTLY: the `f64` map is an
 //!   integer translation at unit scale (no tolerance). `H′` is then the
 //!   identity exactly, so every pixel lands on a texel centre exactly.
 
@@ -28,7 +28,7 @@ use iced_animate::transform::{Affine, Homography, Matrix3d};
 use iced_core::Rectangle;
 
 /// The largest anchor magnitude carried: an `f32` holds every integer to
-/// `2^24`, and `pixel − L` stays exact in `f32` below `2^22` (D53's limit).
+/// `2^24`, and `pixel − L` stays exact in `f32` below `2^22` (the anchor limit).
 const ANCHOR_LIMIT: f64 = 8_388_608.0; // 2^23
 
 /// Translation-invariant operands of a [`ReadMap`] relative to an integer
@@ -238,7 +238,7 @@ impl ReadMap {
         #[allow(clippy::cast_precision_loss)] // `whole` keeps them within 2^23
         let (lx, ly) = (anchor.0 as f64, anchor.1 as f64);
 
-        // The exact copy (D52.3): device = per_unit·local + t with no turn,
+        // The exact copy: device = per_unit·local + t with no turn,
         // and the texel grid's corner `t + per_unit·layer.xy` on a whole
         // device pixel `k`. Then texel = device − k: `H′` is the identity
         // once `U = L − k`.
@@ -319,7 +319,7 @@ impl ReadMap {
         })
     }
 
-    /// Whether each pixel reads one texel alone, exactly (D52.3).
+    /// Whether each pixel reads one texel alone, exactly.
     pub(crate) fn copies(&self) -> bool {
         self.copy
     }
@@ -487,7 +487,7 @@ mod tests {
         Rectangle::new(Point::new(32.0, 8.0), Size::new(300.0, 200.0))
     }
 
-    /// D52.3: a copy only for an EXACT integer translation at unit scale.
+    /// A copy only for an EXACT integer translation at unit scale.
     #[test]
     fn a_copy_is_decided_exactly() {
         let to_device =

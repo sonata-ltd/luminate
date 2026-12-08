@@ -521,11 +521,6 @@ fn settle(window: &mut Window, src: &TextureCache, shape: &Shape) -> (Vec<u8>, u
         asked.push(window.asked);
         assert_eq!(again, last, "settled, frame {extra} after: changed");
     }
-    eprintln!(
-        "feedback stable extra frames: filter_runs={} canonical_software_F={} asked={asked:?}",
-        iced_texture_cache::testing::filter_runs() - filters_before.0,
-        iced_texture_cache::testing::canonical_software_backdrop_filter_runs() - filters_before.1,
-    );
     assert_eq!(
         iced_texture_cache::testing::canonical_software_backdrop_filter_runs(),
         filters_before.1,
@@ -623,82 +618,6 @@ impl FeedbackStorage {
     }
 }
 
-fn trace_initial_feedback(window: &Window, pixels: &[u8], shape: &Shape, name: &str) {
-    let width = (shape.window.0 * shape.scale).round() as usize;
-    let offset = (5 * width + 100) * 4;
-    eprintln!(
-        "feedback display {} frame0 screen=(100,5) rgba={:?}",
-        name,
-        &pixels[offset..offset + 4]
-    );
-    let composites = iced_texture_cache::testing::take_composites();
-    iced_texture_cache::testing::log_composites(false);
-    for composite in composites {
-        let m = composite.to_device;
-        if m[6..] != [0.0, 0.0, 1.0] {
-            continue;
-        }
-        let det = m[0] * m[4] - m[1] * m[3];
-        if det == 0.0 {
-            continue;
-        }
-        // Source native(96,2) subtracts2px bleed and adds AT.
-        let (dx, dy) = (100.5 - m[2], 5.5 - m[5]);
-        let local = [
-            (m[4] * dx - m[1] * dy) / det,
-            (-m[3] * dx + m[0] * dy) / det,
-        ];
-        let bounds = composite.bounds;
-        if local[0] < f64::from(bounds.x)
-            || local[1] < f64::from(bounds.y)
-            || local[0] >= f64::from(bounds.x + bounds.width)
-            || local[1] >= f64::from(bounds.y + bounds.height)
-        {
-            continue;
-        }
-        if let Some((size, bytes)) =
-            iced_texture_cache::testing::texture_bytes(&window.renderer, composite.texture)
-        {
-            let x = ((local[0] - f64::from(bounds.x)) / f64::from(bounds.width)
-                * f64::from(size.width))
-            .floor() as usize;
-            let y = ((local[1] - f64::from(bounds.y)) / f64::from(bounds.height)
-                * f64::from(size.height))
-            .floor() as usize;
-            let offset = (y * size.width as usize + x) * 4;
-            eprintln!(
-                "feedback producer {} frame0 composite={composite:?} size={size:?} texel=({x},{y}) rgba={:?}",
-                name,
-                &bytes[offset..offset + 4]
-            );
-        }
-    }
-}
-
-fn trace_initial_native_feedback(
-    renderer: &Renderer,
-    held: &iced_texture_cache::testing::HeldSnapshotVersion,
-    name: &str,
-) {
-    let layout = iced_texture_cache::testing::held_snapshot_level0_layout(held);
-    let parts = iced_texture_cache::testing::held_snapshot_level0_parts(held);
-    for (part, (grid, size, owned)) in parts.iter().zip(layout) {
-        let (x, y) = (96_i64 - i64::from(grid.0), 2_i64 - i64::from(grid.1));
-        if x >= 0 && y >= 0 && x < i64::from(size.width) && y < i64::from(size.height) {
-            let (actual_size, bytes) =
-                iced_texture_cache::testing::texture_bytes(renderer, part.id())
-                    .expect("raw old native snapshot part");
-            assert_eq!(actual_size, size);
-            let offset = (y as usize * size.width as usize + x as usize) * 4;
-            eprintln!(
-                "feedback rawpart {} before_frame1 logical=(96,2) grid={grid:?} owned={owned:?} rgba={:?}",
-                name,
-                &bytes[offset..offset + 4]
-            );
-        }
-    }
-}
-
 type FeedbackSequence = (
     Vec<(Vec<u8>, bool)>,
     Vec<Size<u32>>,
@@ -723,8 +642,6 @@ fn feedback_sequence(
         .iter()
         .enumerate()
         .map(|(frame, shape)| {
-            eprintln!("oversized feedback {} frame {frame}", storage.name);
-            if frame == 0 { iced_texture_cache::testing::log_composites(true); }
             let mut held_boundary = None;
             let pixels = if frame > 0 {
                 window.frame_with_hook(
@@ -732,56 +649,58 @@ fn feedback_sequence(
                     shape.window,
                     shape.scale,
                     |renderer| {
-                        let held = iced_texture_cache::testing::hold_snapshot_version(renderer, &source);
+                        let held =
+                            iced_texture_cache::testing::hold_snapshot_version(renderer, &source);
                         if frame == 1 {
-                            assert!(held.is_some(), "frame 0 feedback snapshot is published at frame 1 begin");
+                            assert!(
+                                held.is_some(),
+                                "frame 0 feedback snapshot is published at frame 1 begin"
+                            );
                         }
                         let native = held.map(|held| {
-                            eprintln!("feedback boundary {} before_frame={frame} content_version={} layout={:?}",
-                                storage.name,
-                                iced_texture_cache::testing::held_snapshot_content_version(&held),
-                                iced_texture_cache::testing::held_snapshot_level0_layout(&held));
-                            if frame == 1 {
-                                trace_initial_native_feedback(renderer, &held, storage.name);
-                            }
-                            let native = iced_texture_cache::testing::held_snapshot_level_bytes(renderer, &held, 0)
-                                .expect("published feedback has native level-zero bytes");
+                            let native = iced_texture_cache::testing::held_snapshot_level_bytes(
+                                renderer, &held, 0,
+                            )
+                            .expect("published feedback has native level-zero bytes");
                             held_boundary = Some(held);
                             native
                         });
-                        if native.is_none() {
-                            eprintln!("feedback boundary {} before_frame={frame} unpublished", storage.name);
-                        }
                         native_boundaries.push(native);
                     },
                 )
             } else {
-                window.frame(source_at(&source, &source, shape), shape.window, shape.scale)
+                window.frame(
+                    source_at(&source, &source, shape),
+                    shape.window,
+                    shape.scale,
+                )
             };
-            if frame == 0 {
-                trace_initial_feedback(&window, &pixels, shape, storage.name);
-            }
             if let Some(held) = held_boundary {
                 let (size, bytes) = iced_texture_cache::testing::held_snapshot_level_bytes(
-                    &mut window.renderer, &held, 0).expect("held old version survives this frame's draw");
-                let (old_size, old_bytes) = native_boundaries.last().and_then(Option::as_ref)
+                    &mut window.renderer,
+                    &held,
+                    0,
+                )
+                .expect("held old version survives this frame's draw");
+                let (old_size, old_bytes) = native_boundaries
+                    .last()
+                    .and_then(Option::as_ref)
                     .expect("retained version had a pre-draw capture");
-                assert_eq!(&size, old_size, "held old native logical extent changed during draw");
-                assert_native_bytes_equal(&format!("{} held-through-frame-{frame}", storage.name),
-                    &bytes, old_bytes);
+                assert_eq!(
+                    &size, old_size,
+                    "held old native logical extent changed during draw"
+                );
+                assert_native_bytes_equal(
+                    &format!("{} held-through-frame-{frame}", storage.name),
+                    &bytes,
+                    old_bytes,
+                );
             }
             (pixels, window.asked)
         })
         .collect();
     let held = iced_texture_cache::testing::hold_snapshot_version(&window.renderer, &source)
         .expect("the feedback source has a published native snapshot version");
-    if storage.name == "cap-only" {
-        eprintln!(
-            "cap-only publication content_version={} layout={:?}",
-            iced_texture_cache::testing::held_snapshot_content_version(&held),
-            iced_texture_cache::testing::held_snapshot_level0_layout(&held)
-        );
-    }
     let parts = iced_texture_cache::testing::held_snapshot_level0_parts(&held)
         .iter()
         .map(|part| {
@@ -1335,16 +1254,6 @@ fn assert_completed_native_feedback_fixed_point_keeps_changed_input_wakes(make: 
             })
         })
         .collect();
-    for (frame, sample) in samples.iter().enumerate() {
-        let equal_native =
-            frame > 0 && native[frame].is_some() && native[frame] == native[frame - 1];
-        let equal_screen = frame > 0 && sample.shot.pixels == samples[frame - 1].shot.pixels;
-        eprintln!(
-            "native fixed point before_frame={frame} version={:?} asked={} native_equal_previous={equal_native} screen_equal_previous={equal_screen}",
-            sample.boundary.as_ref().map(|(_, version)| version),
-            sample.asked
-        );
-    }
     for frame in [6, 7, 8] {
         assert!(
             native[frame].is_some(),
@@ -1373,9 +1282,15 @@ fn assert_completed_native_feedback_fixed_point_keeps_changed_input_wakes(make: 
             "boundary {frame} keeps exact geometry/layout and coherent versions"
         );
     }
+    // The fixed point is reached at frame 6; the comparison that proves it
+    // is read back asynchronously (a frame never waits on the GPU), so the
+    // wake may run one frame longer where the readback lands late
+    // (llvmpipe: the first unasked frame is 8, Intel 7). It must stop by
+    // then. (A frame drawn although nobody asked may ask again.)
+    let asked: Vec<bool> = samples.iter().map(|sample| sample.asked).collect();
     assert!(
-        !samples[7].asked,
-        "the observed wake red is the byte-exact native fixed point"
+        !samples[7].asked || !samples[8].asked,
+        "the observed wake red is the byte-exact native fixed point: asked {asked:?}"
     );
     assert!(changed_asked, "a changed pane input must wake feedback");
     let mut failures = Vec::new();

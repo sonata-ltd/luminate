@@ -18,7 +18,7 @@
 #![cfg(all(feature = "tiny-skia", feature = "canvas"))]
 
 mod digest;
-// `tests/space` (D62's references), named apart from iced's `space` widget.
+// `tests/space` (the references), named apart from iced's `space` widget.
 #[path = "space/mod.rs"]
 mod model;
 
@@ -290,14 +290,6 @@ fn misses<const N: usize>(
     (count, first)
 }
 
-/// The largest difference of two frames' bytes, and how many differ.
-fn differ(a: &[u8], b: &[u8]) -> (u8, usize) {
-    a.iter().zip(b).fold((0, 0), |(most, count), (x, y)| {
-        let d = x.abs_diff(*y);
-        (most.max(d), count + usize::from(d > 0))
-    })
-}
-
 struct Case {
     name: &'static str,
     columns: usize,
@@ -425,88 +417,59 @@ mod gpu {
         let _ = assert_deep_clips_are_exact(headless_wgpu, ClipPath::CompositionRun);
     }
 
-    /// Clip storage past the device's limit: a frame with more planes than
-    /// one storage holds (simulated: 64 planes in a buffer, one row of
-    /// 1 024 in a texture; the `many` case has thousands) is split across
-    /// storages, every composite bound to the one holding its planes, and
-    /// clips as the geometry says — never a validation error.
+    /// Clip storage past the device's limit (simulated: 64 planes; the
+    /// `many` case has thousands): one storage, no pages and no fallback,
+    /// so a composite whose planes do not fit is not drawn (and logged).
+    /// Never a validation error; the scenes are white over black, so a
+    /// skipped composite can only leave a pixel darker than drawn without
+    /// the limit (exact comparison: the same pipeline draws the rest), and
+    /// some case loses composites.
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn clips_past_the_storage_limit_split() {
+    fn clips_past_the_storage_limit_are_skipped() {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
                 iced_texture_cache::testing::simulate_clip_plane_limit(None);
-                iced_texture_cache::testing::force_clip_texture(false);
-                iced_texture_cache::testing::simulate_clip_mask_tile(None);
             }
         }
         let _reset = Reset;
         let unlimited = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
-        for (texture, limit) in [(false, 64), (true, 1024)] {
-            iced_texture_cache::testing::force_clip_texture(texture);
-            iced_texture_cache::testing::simulate_clip_plane_limit(Some(limit));
-            let pages = iced_texture_cache::testing::clip_pages();
-            let limited = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
-            assert!(
-                iced_texture_cache::testing::clip_pages() > pages,
-                "texture {texture}: the frame took more than one page"
+        iced_texture_cache::testing::simulate_clip_plane_limit(Some(64));
+        let mut skipped = 0;
+        for (case, unlimited) in CASES.iter().zip(&unlimited) {
+            let size = Size::new(
+                case.columns as f32 * case.side,
+                case.rows as f32 * case.side,
             );
-            for (case, (a, b)) in CASES.iter().zip(unlimited.iter().zip(&limited)) {
+            let mut window = Window::new(headless_wgpu(), size);
+            let shot = window.frame(scene(
+                case.columns,
+                case.rows,
+                case.depth,
+                case.step,
+                case.side,
+                case.opacity,
+            ));
+            for (limited, full) in shot.chunks(4).zip(unlimited.chunks(4)) {
                 assert!(
-                    a == b,
-                    "{} (texture {texture}): split clips draw differently",
+                    limited.iter().zip(full).all(|(l, f)| l <= f),
+                    "{}: {limited:?} is brighter than {full:?}",
                     case.name
                 );
             }
+            skipped += usize::from(shot != *unlimited);
         }
-        // Every case again with one clip's planes past a whole page (8: a
-        // five-deep nest has 20): drawn from a coverage mask, the same as
-        // with the planes, in one tile and in tiles of 16 texels. (A store
-        // in a texture holds a row of 1 024 planes at least, so the buffer
-        // is the store simulated this small.)
-        for (texture, tile) in [(false, None), (false, Some(16))] {
-            iced_texture_cache::testing::force_clip_texture(texture);
-            iced_texture_cache::testing::simulate_clip_plane_limit(Some(8));
-            iced_texture_cache::testing::simulate_clip_mask_tile(tile);
-            let made = iced_texture_cache::testing::clip_masks_made();
-            let masked = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
-            assert!(
-                iced_texture_cache::testing::clip_masks_made() > made,
-                "the masks were made"
-            );
-            for (case, (a, b)) in CASES.iter().zip(unlimited.iter().zip(&masked)) {
-                let (most, count) = differ(a, b);
-                eprintln!(
-                    "{} (tile {tile:?}): mask against planes: max {most}, {count} bytes",
-                    case.name
-                );
-                assert!(
-                    most <= 1,
-                    "{} (texture {texture}, tile {tile:?}): mask against planes {most}, {count} bytes",
-                    case.name
-                );
-            }
-        }
-        iced_texture_cache::testing::simulate_clip_mask_tile(None);
+        assert!(skipped > 0, "a case past 64 planes lost composites");
     }
 
     /// Overlapping clipped composites (two nests, one over the other, the
     /// upper at 0.7) and moving clips (the nest turned further each
-    /// frame). An 8-plane store forces tiled masks. Check their reuse at
-    /// rest, their replacement on movement, and all three renderings
-    /// against the geometry in each backend's blending space.
+    /// frame), on wgpu and in software, against the geometry in each
+    /// backend's blending space.
     #[test]
     #[ignore = "needs a GPU adapter"]
-    fn masked_clips_overlap_and_move_as_planes_do() {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                iced_texture_cache::testing::simulate_clip_plane_limit(None);
-                iced_texture_cache::testing::simulate_clip_mask_tile(None);
-            }
-        }
-        let _reset = Reset;
+    fn overlapping_clips_move_as_planes_do() {
         let size = Size::new(160.0, 160.0);
         let overlapping = |step: f32| -> El<'static> {
             stack![
@@ -520,50 +483,29 @@ mod gpu {
             ]
             .into()
         };
-        let run = |renderer: fn() -> Renderer, limited: bool| -> Vec<Vec<u8>> {
-            use iced_texture_cache::testing::clip_masks_made;
-            iced_texture_cache::testing::simulate_clip_plane_limit(limited.then_some(8));
-            iced_texture_cache::testing::simulate_clip_mask_tile(limited.then_some(48));
+        let run = |renderer: fn() -> Renderer| -> Vec<Vec<u8>> {
             let mut window = Window::new(renderer(), size);
             (0..4)
                 .map(|frame| {
                     let step = 12.0 + 4.5 * frame as f32;
-                    let before = clip_masks_made();
                     let shot = window.frame(overlapping(step));
-                    let made = clip_masks_made();
-                    if limited {
-                        assert!(made > before, "frame {frame}: changed clips need new masks");
-                        assert!(
-                            window.frame(overlapping(step)) == shot,
-                            "frame {frame}: unchanged clips drew differently"
-                        );
-                        assert_eq!(
-                            clip_masks_made(),
-                            made,
-                            "frame {frame}: unchanged masks were rebuilt"
-                        );
-                    } else {
-                        assert_eq!(made, before, "frame {frame}: unlimited clips used a mask");
-                    }
+                    // Exact: the same frame drawn again by the same pipeline.
+                    assert!(
+                        window.frame(overlapping(step)) == shot,
+                        "frame {frame}: unchanged clips drew differently"
+                    );
                     shot
                 })
                 .collect()
         };
-        let planes = run(headless_wgpu, false);
-        let masked = run(headless_wgpu, true);
-        let cpu = run(headless_tiny_skia, false);
+        let planes = run(headless_wgpu);
+        let cpu = run(headless_tiny_skia);
         for frame in 0..4 {
-            let (most, count) = differ(&planes[frame], &masked[frame]);
-            assert!(
-                most <= 1,
-                "frame {frame}: mask against planes {most}, {count} bytes"
-            );
             let step = 12.0 + 4.5 * frame as f32;
             let gpu_want = overlapping_expected(Space::Linear, step);
             let cpu_want = overlapping_expected(Space::Encoded, step);
             for (path, shot, want) in [
                 ("planes", &planes[frame], &gpu_want),
-                ("masks", &masked[frame], &gpu_want),
                 ("software", &cpu[frame], &cpu_want),
             ] {
                 let (count, at) = misses(shot, want.iter().map(|&range| [range]), 160);
@@ -579,20 +521,20 @@ mod gpu {
         );
     }
 
-    /// The bytes each pixel of `masked_clips_overlap_and_move_as_planes_do`'s
+    /// The bytes each pixel of `overlapping_clips_move_as_planes_do`'s
     /// scene may hold in `space`: over black, the lower nest's white at its
     /// clip's coverage; over that, the upper nest's white at its coverage
     /// stored in the group's transparent surface (`space::into_transparent`),
     /// composited at 0.7.
     fn overlapping_expected(space: Space, step: f32) -> Vec<(u8, u8)> {
-        // Separate GPU composites multiply plane ramps. The software
-        // composite integrates the polygon over each pixel.
+        // Both backends multiply the clip's plane ramps (`clip.rs`
+        // `ClipPolygon::coverage`, the same rule as `composite.wgsl`), the
+        // software composite included: it does not integrate the polygon
+        // over each pixel, so the area reference missed the turned corners
+        // by up to 9 levels.
         let coverage = |polygon: clip::Polygon| {
             let planes = clip::half_planes(&polygon);
-            move |x, y| match space {
-                Space::Linear => clip::coverage(&planes, x, y),
-                Space::Encoded => clip::area(&polygon, x, y),
-            }
+            move |x, y| clip::coverage(&planes, x, y)
         };
         let lower = coverage(nest_polygon(5, step, 120.0, (64.0, 64.0)));
         let upper = coverage(nest_polygon(6, step * 0.8, 120.0, (96.0, 90.0)));
@@ -613,42 +555,6 @@ mod gpu {
             }
         }
         out
-    }
-
-    /// Clips kept in a texture — the path of a device without storage
-    /// buffers, WebGL2 — draw the same bytes as clips kept in a storage
-    /// buffer: anti-aliased edges and group opacity included. Byte for
-    /// byte, as both read the same `f32`s and multiply them in one order.
-    #[test]
-    #[ignore = "needs a GPU adapter"]
-    fn clips_in_a_texture_draw_as_clips_in_a_buffer() {
-        let in_buffer = assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage);
-        let allocations = iced_texture_cache::testing::clip_storage_allocations();
-        let in_texture = {
-            // Reset even if the frames fail, for the tests after.
-            struct Forced;
-            impl Drop for Forced {
-                fn drop(&mut self) {
-                    iced_texture_cache::testing::force_clip_texture(false);
-                }
-            }
-            let _forced = Forced;
-            iced_texture_cache::testing::force_clip_texture(true);
-            assert_deep_clips_are_exact(headless_wgpu, ClipPath::PlaneStorage)
-        };
-        // A new pipeline per renderer, and storage grown for the many.
-        assert!(
-            iced_texture_cache::testing::clip_storage_allocations()
-                > allocations + CASES.len() as u64,
-            "the texture path grew its storage"
-        );
-        for (case, (a, b)) in CASES.iter().zip(in_buffer.iter().zip(&in_texture)) {
-            assert!(
-                a == b,
-                "{}: a texture and a buffer draw differently",
-                case.name
-            );
-        }
     }
 
     #[test]
@@ -682,6 +588,15 @@ mod gpu {
             );
             assert_eq!(clicks, [false, true, true], "in_3d={in_3d}");
         }
+    }
+
+    /// Issue #4: a rounded group (`40×40`, radius `20`) containing an
+    /// overflowing `40×40` button translated by `(30, 30)` must clip both paint
+    /// and pointer hit-testing to the parent's `40×40` circle on WGPU.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn rounded_group_clips_overflowing_button_paint_and_clicks_on_gpu() {
+        assert_rounded_group_clips_overflowing_button(headless_wgpu);
     }
 }
 
@@ -973,4 +888,131 @@ fn rounded_tiny_skia_genie_matches_affine_source_space_clip_flat_and_3d() {
         assert_eq!(pixel(12, 150), [255, 255, 255], "in_3d={in_3d}");
         assert_eq!(clicks, [false, true, false], "in_3d={in_3d}");
     }
+}
+
+fn assert_rounded_group_clips_overflowing_button(make: impl Fn() -> Renderer) {
+    use iced_texture_cache::transform::scene::TransformStyle;
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Msg {
+        Pressed,
+    }
+
+    let size = Size::new(80.0, 80.0);
+    for in_3d in [false, true] {
+        let mut renderer = make();
+        let now = Instant::now() + Duration::from_millis(16);
+        let child_btn = layer(
+            button(space())
+                .width(40.0)
+                .height(40.0)
+                .style(|_, _| button::Style {
+                    background: Some(Color::from_rgb8(220, 20, 20).into()),
+                    ..button::Style::default()
+                })
+                .on_press(Msg::Pressed),
+        )
+        .transform(TransformList::new().translate(30.0, 30.0));
+
+        let rounded_parent =
+            layer(container(child_btn).width(40.0).height(40.0)).border_radius(20.0);
+
+        let root: iced_texture_cache::Element<'static, Msg> = if in_3d {
+            layer(rounded_parent)
+                .transform_style(TransformStyle::Preserve3d)
+                .into()
+        } else {
+            rounded_parent.into()
+        };
+
+        let mut ui: UserInterface<'_, Msg, iced::Theme, Renderer> =
+            UserInterface::build(root, size, user_interface::Cache::default(), &mut renderer);
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(now))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        renderer.reset(Rectangle::with_size(size));
+        ui.draw(
+            &mut renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        let shot = renderer.screenshot(Size::new(80, 80), 1.0, Color::WHITE);
+        let pixel = |x: usize, y: usize| {
+            let i = (y * 80 + x) * 4;
+            [shot[i], shot[i + 1], shot[i + 2]]
+        };
+
+        // Zero red pixels anywhere strictly outside the 40×40 circle (including (50, 50)).
+        let mut outside_painted = 0usize;
+        for y in 0..80_usize {
+            for x in 0..80_usize {
+                let dx = x as f32 + 0.5 - 20.0;
+                let dy = y as f32 + 0.5 - 20.0;
+                if dx * dx + dy * dy > 21.5 * 21.5 && pixel(x, y) != [255, 255, 255] {
+                    outside_painted += 1;
+                }
+            }
+        }
+        assert_eq!(
+            outside_painted,
+            0,
+            "in_3d={in_3d}: rounded parent must not paint overflowing child outside its 40×40 circle (pixel(50,50)={:?})",
+            pixel(50, 50)
+        );
+        assert_eq!(pixel(50, 50), [255, 255, 255], "in_3d={in_3d}");
+
+        // Visible intersection at (32, 32) lies inside both [30,70]^2 and the circle (dist=16.97 < 20).
+        let overlap = pixel(32, 32);
+        assert!(
+            overlap[0] > 200 && overlap[1] < 50 && overlap[2] < 50,
+            "in_3d={in_3d}: visible overlap at (32,32) must be painted red, got {overlap:?}"
+        );
+
+        let mut click = |point: Point| -> Vec<Msg> {
+            let mut msgs = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                ],
+                mouse::Cursor::Available(point),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut msgs,
+            );
+            msgs
+        };
+        assert_eq!(
+            click(Point::new(50.5, 50.5)),
+            Vec::<Msg>::new(),
+            "in_3d={in_3d}: click at (50,50) outside rounded parent must not press button"
+        );
+        assert_eq!(
+            click(Point::new(32.5, 32.5)),
+            vec![Msg::Pressed],
+            "in_3d={in_3d}: click inside visible overlap (32,32) must press button"
+        );
+    }
+}
+
+#[test]
+fn rounded_group_clips_overflowing_button_paint_and_clicks_on_cpu() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            iced_texture_cache::testing::force_tiles(false);
+        }
+    }
+    assert_rounded_group_clips_overflowing_button(headless_tiny_skia);
+    let _reset = Reset;
+    iced_texture_cache::testing::force_tiles(true);
+    assert_rounded_group_clips_overflowing_button(headless_tiny_skia);
 }

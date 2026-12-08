@@ -37,7 +37,7 @@ mod space;
 use iced::advanced::Renderer as _;
 use iced::advanced::renderer::Headless as _;
 use iced::{Color, Rectangle, Size};
-use iced_texture_cache::iced_animate::geometry::{self, DeviceShape};
+use iced_texture_cache::iced_animate::__internal::geometry::{self, RoundedRect};
 use iced_texture_cache::iced_animate::gradient::{Gradient, Side};
 use iced_texture_cache::testing::headless_tiny_skia;
 use iced_texture_cache::{Corners, GradientPaint, Renderer};
@@ -390,8 +390,8 @@ enum Class {
 
 /// The renderer's view of `case`: its edges, its radii normalised in `f32`
 /// against the logical size, as `GradientPaint::device` does at 1×.
-fn device(case: &Case) -> DeviceShape {
-    DeviceShape {
+fn device(case: &Case) -> RoundedRect {
+    RoundedRect {
         rect: case.edges(),
         radii: geometry::normalise_radii(case.width, case.height, case.radii),
     }
@@ -533,7 +533,6 @@ fn the_reference_converges() {
             }
         }
     }
-    eprintln!("reference error {worst}");
     assert!(worst < 1e-5, "{worst}");
 }
 
@@ -608,7 +607,6 @@ fn coverage_matches_the_f64_reference_over_the_f32_range() {
             }
         }
     }
-    eprintln!("worst error {}; {worst:?}", worst.error);
     assert!(worst.excess <= 0.0, "{worst:?}");
 }
 
@@ -622,11 +620,7 @@ fn draw(renderer: &mut Renderer, case: &Case) -> Vec<u8> {
         .stop(Color::WHITE)
         .stop(Color::WHITE);
     let gradient_box = Rectangle::new(iced::Point::new(-2.0, -2.0), Size::new(20.0, 20.0));
-    let resolved = std::sync::Arc::new(
-        white
-            .resolve_for(gradient_box.size(), renderer.gradient_encoding())
-            .expect("valid"),
-    );
+    let resolved = std::sync::Arc::new(white.resolve(gradient_box.size()).expect("valid"));
     let [tl, tr, br, bl] = case.radii.map(|[x, y]| iced::Vector::new(x, y));
     let paint = GradientPaint::new(
         resolved,
@@ -779,10 +773,6 @@ fn the_software_renderer_matches_the_f64_reference() {
         let pixels = draw(&mut renderer, &case);
         partial += check_pixels(&case, &pixels, &mut worst, "cpu");
     }
-    eprintln!(
-        "worst error {}; {partial} partial pixels; {worst:?}",
-        worst.error
-    );
     assert!(worst.excess <= 0.0, "{worst:?}");
     assert!(partial > 1000, "{partial} partial pixels");
 }
@@ -882,7 +872,6 @@ mod gpu {
             let gpu = draw(&mut gpu_renderer, &case);
             partial += check_linear_pixels(&case, &gpu, &mut misses);
         }
-        eprintln!("{partial} partial pixels; {} misses", misses.0);
         assert!(misses.0 == 0, "{} pixels, first {:?}", misses.0, misses.1);
         assert!(partial > 1000, "{partial} partial pixels");
     }

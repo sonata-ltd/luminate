@@ -1,4 +1,4 @@
-//! D85: the ONE validity invariant of a stored premultiplied texel, for
+//! The one validity invariant of a stored premultiplied texel, for
 //! every arithmetic store into 8-bit sRGB storage (an `*Srgb` texture: each
 //! colour channel sRGB-encoded, alpha linear, premultiplied in linear
 //! light, `encode(c·α)` and `α`).
@@ -14,7 +14,7 @@
 //! nearest encoded byte, held at the cap ([`srgb_store`]). The alpha is
 //! rounded first, on its own; the colour is then constrained by it.
 //!
-//! A byte COPY (an identity composite, D72; a texture copy; a presentation
+//! A byte COPY (an identity composite; a texture copy; a presentation
 //! conversion) is not a store: it keeps the bytes it copies, valid or not,
 //! and never clamps.
 //!
@@ -160,7 +160,7 @@ mod tests {
         }
         let cap = srgb_cap();
         assert_eq!((cap[0], cap[1], cap[2], cap[255]), (0, 12, 21, 255));
-        assert_eq!(cap[223], 240, "D72's texel: 241 at 223 is past its alpha");
+        assert_eq!(cap[223], 240, "241 at 223 is past its alpha");
         assert!(cap.windows(2).all(|w| w[0] <= w[1]), "non-decreasing");
     }
 

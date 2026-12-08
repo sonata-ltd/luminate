@@ -30,7 +30,7 @@ impl Caret {
     }
 
     fn projected(self) -> Option<Rectangle> {
-        if self.hidden_backface && !self.matrix.is_backface_visible() {
+        if self.hidden_backface && !self.matrix.is_front_facing() {
             return None;
         }
         let plane = self.matrix.flatten();

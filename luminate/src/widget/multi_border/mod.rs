@@ -4,14 +4,28 @@ use std::slice::from_ref;
 
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
-use iced::{Event, Length, Rectangle, Size, Vector, touch, window};
+use iced::{Event, Length, Pixels, Rectangle, Size, Vector, touch, window};
 
 mod draw;
 mod types;
 
 pub use types::{Ring, Side, Status, Style};
 
-catalog!(status: Status, |_theme, _status| Style::default());
+/// Computes the [`Style`] for a status.
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme, Status) -> Style + 'a>;
+
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class with the given status.
+    fn style(&self, class: &Self::Class<'_>, status: Status) -> Style;
+}
 
 /// How the widget decides it is focused.
 ///
@@ -74,11 +88,12 @@ struct State {
 ///
 /// ```
 /// use iced_luminate::iced::widget::text;
-/// use iced_luminate::iced::{Color, Element, Theme};
+/// use iced_luminate::Element;
+/// use iced_luminate::iced::Color;
 /// use iced_luminate::widget::multi_border::{Ring, Style, multi_border};
 ///
 /// let ring_width = 2.0;
-/// let bordered: Element<'_, (), Theme, iced_luminate::Renderer> =
+/// let bordered: Element<'_, ()> =
 ///     multi_border(text("hello"))
 ///         .outer_thickness(ring_width)
 ///         .style(move |_theme, status| {
@@ -90,7 +105,7 @@ struct State {
 ///         })
 ///         .into();
 /// ```
-pub struct MultiBorder<'a, Message, Theme = iced::Theme, Renderer = crate::Renderer>
+pub struct MultiBorder<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
 where
     Theme: Catalog,
 {
@@ -218,7 +233,8 @@ where
     /// [`reserved_thickness`](Style::reserved_thickness) exceeds the
     /// reserved `thickness`.
     #[must_use]
-    pub fn outer_thickness(mut self, thickness: f32) -> Self {
+    pub fn outer_thickness(mut self, thickness: impl Into<Pixels>) -> Self {
+        let thickness = thickness.into().0;
         debug_assert!(
             thickness.is_finite() && thickness >= 0.0,
             "outer thickness must be finite and non-negative, got {thickness}"
@@ -326,10 +342,6 @@ where
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        if !layout.bounds().intersects(viewport) {
-            return;
-        }
-
         let (Some(child), Some(content_layout)) = (tree.children.first(), content_layout(layout))
         else {
             return;
@@ -337,6 +349,15 @@ where
         let status = self.status(tree.state.downcast_ref::<State>());
         let resolved = self.resolve(theme, status);
         let content_bounds = content_layout.bounds();
+
+        // Overflowing rings reach past the layout box: cull on what is
+        // actually painted, or a ring by the viewport's edge vanishes early.
+        if !content_bounds
+            .expand(resolved.outer_thickness())
+            .intersects(viewport)
+        {
+            return;
+        }
 
         draw::background_and_outer(renderer, &resolved, content_bounds);
 
@@ -523,19 +544,19 @@ mod tests {
 
     use super::*;
 
-    type Element<'a> = iced::Element<'a, (), iced::Theme, crate::Renderer>;
+    type Element<'a> = iced::Element<'a, (), crate::Theme, crate::Renderer>;
 
     fn recording(
         status: Rc<Cell<Status>>,
         content: impl Into<Element<'static>>,
-    ) -> MultiBorder<'static, (), iced::Theme, crate::Renderer> {
+    ) -> MultiBorder<'static, (), crate::Theme, crate::Renderer> {
         multi_border(content).style(move |_, s| {
             status.set(s);
             Style::default()
         })
     }
 
-    fn simulator(root: Element<'_>) -> Simulator<'_, (), iced::Theme, crate::Renderer> {
+    fn simulator(root: Element<'_>) -> Simulator<'_, (), crate::Theme, crate::Renderer> {
         Simulator::with_size(iced::Settings::default(), Size::new(200.0, 100.0), root)
     }
 
@@ -559,11 +580,11 @@ mod tests {
         let mut ui = simulator(recording(status.clone(), text("content")).into());
 
         ui.point_at(Point::new(10.0, 10.0));
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(status.get().is_hovered, "{:?}", status.get());
 
         ui.point_at(Point::new(500.0, 500.0));
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(!status.get().is_hovered, "{:?}", status.get());
     }
 
@@ -577,11 +598,11 @@ mod tests {
 
         // Inside the node, but in the 10 px ring gutter around the content.
         ui.point_at(Point::new(3.0, 3.0));
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(!status.get().is_hovered, "{:?}", status.get());
 
         ui.point_at(Point::new(15.0, 15.0));
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(status.get().is_hovered, "{:?}", status.get());
     }
 
@@ -591,7 +612,7 @@ mod tests {
         let mut ui = simulator(recording(status.clone(), button(text("content"))).into());
 
         let _ = ui.click("content").expect("on screen");
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(status.get().is_focused, "{:?}", status.get());
         assert!(
             !status.get().is_pressed,
@@ -601,7 +622,7 @@ mod tests {
 
         ui.point_at(Point::new(190.0, 95.0));
         let _ = ui.simulate(iced_test::simulator::click());
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(!status.get().is_focused, "{:?}", status.get());
     }
 
@@ -617,14 +638,14 @@ mod tests {
             id: finger,
             position,
         })]);
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(status.get().is_pressed, "{:?}", status.get());
 
         let _ = ui.simulate([Event::Touch(touch::Event::FingerLifted {
             id: finger,
             position,
         })]);
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(!status.get().is_pressed, "{:?}", status.get());
         assert!(
             status.get().is_focused,
@@ -641,16 +662,16 @@ mod tests {
             .into();
         let mut ui = simulator(root);
 
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(!status.get().is_focused, "{:?}", status.get());
 
         let _ = ui.click("type here").expect("on screen");
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(status.get().is_focused, "{:?}", status.get());
 
         ui.point_at(Point::new(190.0, 95.0));
         let _ = ui.simulate(iced_test::simulator::click());
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(!status.get().is_focused, "{:?}", status.get());
     }
 
@@ -661,7 +682,7 @@ mod tests {
             .focused(true)
             .into();
         let mut ui = simulator(root);
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert!(status.get().is_focused);
 
         let root: Element<'_> = recording(status.clone(), text("content"))
@@ -669,7 +690,7 @@ mod tests {
             .disabled(true)
             .into();
         let mut ui = simulator(root);
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
         assert_eq!(
             status.get(),
             Status {
@@ -733,7 +754,7 @@ mod tests {
             .style(|_, _| Style::new().ring(Ring::outer(5.0, iced::Color::BLACK)))
             .into();
         let mut ui = simulator(root);
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
     }
 
     #[test]
@@ -748,7 +769,7 @@ mod tests {
             })
             .into();
         let mut ui = simulator(root);
-        let _ = ui.snapshot(&iced::Theme::Light);
+        let _ = ui.snapshot(&crate::Theme::LIGHT);
     }
 
     #[test]

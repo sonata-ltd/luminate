@@ -304,10 +304,6 @@ fn check_ramps(renderer: &mut Renderer, backend: &str) -> (f64, f64) {
                 } else {
                     worst.0 = worst.0.max(most);
                 }
-                eprintln!(
-                    "{backend} {} @{scale} dither {dither}: {most:.3} steps from the reference",
-                    case.name
-                );
                 if most > bound {
                     failures.push(format!(
                         "{backend} {} @{scale} dither {dither}: {most:.3} > {bound} ({at})",
@@ -323,8 +319,7 @@ fn check_ramps(renderer: &mut Renderer, backend: &str) -> (f64, f64) {
 
 #[test]
 fn near_black_and_translucent_ramps_meet_the_reference() {
-    let (plain, dithered) = check_ramps(&mut headless_tiny_skia(), "cpu");
-    eprintln!("cpu: worst {plain:.3} undithered, {dithered:.3} dithered");
+    let _ = check_ramps(&mut headless_tiny_skia(), "cpu");
 }
 
 /// Faint ramps whose alpha runs from 0 to 2.3 levels across 256 px: the
@@ -370,7 +365,7 @@ const F32_NEAR_TIE: f64 = 1e-7;
 /// table), all four channels. Returns (pixels checked, pixels at a tie,
 /// below-half pixels that dithering lifted to alpha 1).
 fn check_faint(renderer: &mut Renderer, backend: &str) -> (usize, usize, usize) {
-    use iced_texture_cache::iced_animate::dither::BLUE_NOISE;
+    use iced_texture_cache::iced_animate::__internal::dither::BLUE_NOISE;
     use reference::storage::{Target, noise, store_range};
     let target = match space::Space::of(renderer) {
         space::Space::Encoded => Target::Encoded,
@@ -447,7 +442,6 @@ fn check_faint(renderer: &mut Renderer, backend: &str) -> (usize, usize, usize) 
         failures.len(),
         failures[..failures.len().min(30)].join("\n")
     );
-    eprintln!("{backend}: faint ramps {checked} pixels exact ({ties} at a tie), {lifted} lifted");
     (checked, ties, lifted)
 }
 
@@ -463,7 +457,7 @@ fn alpha_below_half_a_level_stores_as_the_reference() {
 /// 0; the sum is exact in `f64`, every term a multiple of 2⁻⁸).
 #[test]
 fn the_noise_is_unbiased_over_its_period() {
-    use iced_texture_cache::iced_animate::dither::noise;
+    use iced_texture_cache::iced_animate::__internal::dither::noise;
     for channel in 0..4 {
         let mut sum = 0.0_f64;
         for y in 0..64 {
@@ -650,8 +644,7 @@ mod gpu {
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn near_black_and_translucent_ramps_meet_the_reference() {
-        let (plain, dithered) = check_ramps(&mut headless_wgpu(), "gpu");
-        eprintln!("gpu: worst {plain:.3} undithered, {dithered:.3} dithered");
+        let _ = check_ramps(&mut headless_wgpu(), "gpu");
     }
 
     #[test]

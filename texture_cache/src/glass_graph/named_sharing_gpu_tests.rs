@@ -13,7 +13,6 @@ fn store() -> Arc<WgpuCacheStore> {
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await
             .expect("GPU adapter");
-        eprintln!("named F adapter: {:?}", adapter.get_info());
         crate::compositor::request_gpu(
             &adapter,
             crate::compositor::headless_format(),
@@ -78,12 +77,10 @@ impl Fixture {
             sampling,
             frozen,
             prefix: RootPrefix {
-                authored_scope: None,
-                history: None,
-                view: crate::context_gpu::RootStorage::Whole(view),
+                view,
                 size: dimensions,
                 grid: [0, 0],
-                version: 1,
+                clear: [0.0; 4],
             },
             identity: crate::TextureCache::new(),
         }
@@ -102,7 +99,6 @@ impl Fixture {
         plane.glass = Some(crate::glass_graph::GlassPlane {
             identity: self.identity.id(),
             root: root.id(),
-            authored_scope: None,
             backdrop: GlassBackdrop::Named(crate::node::NamedGlassSource {
                 source: self.source.id(),
                 cache: self.source.clone(),
@@ -117,6 +113,7 @@ impl Fixture {
                 sample_family: 0,
                 sample_owned: None,
                 sample_read: None,
+                mip: None,
                 snapshot: Some(self.sampling.clone()),
                 source_clip: None,
                 destination_clip: None,
@@ -133,7 +130,7 @@ impl Fixture {
             publication: None,
             frost: crate::Frost {
                 radius: 0.,
-                corners: iced_core::border::Radius::default(),
+                corners: iced_animate::Corners::ZERO,
                 filter: FilterList::new([Filter::Invert(1.)]),
             },
             mirror: false,
@@ -399,9 +396,6 @@ fn assert_81_capture_roots(compensated: bool) {
     }
     let after = counts();
     let actual = (after.0 - before.0, after.1 - before.1, after.2 - before.2);
-    eprintln!(
-        "81 independent capture roots: backdrop/filter/stores={actual:?}; same native owner={identical_owners}; compensated={compensated}"
-    );
     assert_eq!(
         actual,
         (1, 1, 1),
@@ -551,7 +545,7 @@ fn named_f_reuse_recomputes_p_dependent_post_filter_g() {
         output_planes: vec![own.clone()],
         parts: vec![crate::glass_graph::GroupFilterPart {
             job: crate::effect::FilterJob::new(
-                Arc::new(css.plan(1.)),
+                crate::effect::plan(&css, 1.),
                 (0, 0),
                 Size::new(16, 16),
                 1.,

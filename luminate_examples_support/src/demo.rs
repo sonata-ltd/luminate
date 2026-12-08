@@ -17,7 +17,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Alignment, Color, Element, Font, Padding};
 use iced_animate::curves::{BOUNCY, QUICK, SMOOTH};
 use iced_animate::widget::{shape, sized};
-use iced_animate::{Curve, DeviceGrid, Easing, Motion, Presence, key, motion_set};
+use iced_animate::{Curve, DeviceGrid, Motion, Presence, TimingFunction, key, motion_set};
 
 use crate::{
     ACTIVE, BOX, CellStyle, Chip, IDLE, MUTED, cell, marker, small_button, small_button_maybe,
@@ -285,7 +285,7 @@ where
     let sprung = m.to(key!("spring"), QUICK, target);
     let eased = m.to(
         key!("ease"),
-        Curve::ease(Easing::EaseInOut, Duration::from_millis(320)),
+        Curve::ease(TimingFunction::EASE_IN_OUT, Duration::from_millis(320)),
         target,
     );
 

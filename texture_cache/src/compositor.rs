@@ -138,14 +138,62 @@ mod gpu {
         .find(|candidate| supported(candidate.sample_count()))
     }
 
-    /// The format a frame presented in `presented` is drawn in. Composites and
-    /// 3D contexts blend via hardware fixed-function `PREMULTIPLIED_ALPHA_BLENDING`,
-    /// so every swapchain format (`Bgra8UnormSrgb`, `Rgba8UnormSrgb`,
-    /// `Rgba16Float`, `Rgb10a2Unorm`, etc.) can be presented to directly
-    /// without forcing an offscreen `CACHE_FORMAT` frame or conversion pass.
-    /// Cache textures themselves always remain [`CACHE_FORMAT`](crate::CACHE_FORMAT).
-    fn frame_for(presented: wgpu::TextureFormat) -> wgpu::TextureFormat {
-        presented
+    /// Whether `adapter` can run every pipeline (`Err` names what is
+    /// missing). The composite, gradient and filter shaders read one
+    /// storage buffer in the fragment stage, and the composite takes four
+    /// bind groups. Nothing needs `VIEW_FORMATS` (GL lacks it), and no compute
+    /// shaders (GLES 3.0) skips the area hash and texture comparison. A refused
+    /// adapter leaves the window to the software backend.
+    pub(crate) fn supported(adapter: &wgpu::Adapter) -> Result<(), String> {
+        let downlevel = adapter.get_downlevel_capabilities().flags;
+        let limits = adapter.limits();
+        if !downlevel.contains(wgpu::DownlevelFlags::FRAGMENT_STORAGE)
+            || limits.max_storage_buffers_per_shader_stage == 0
+        {
+            return Err(format!(
+                "{}: no storage buffers in fragment shaders",
+                adapter.get_info().name
+            ));
+        }
+        if limits.max_bind_groups < 4 {
+            return Err(format!(
+                "{}: {} bind groups, 4 needed",
+                adapter.get_info().name,
+                limits.max_bind_groups
+            ));
+        }
+        Ok(())
+    }
+
+    /// Logs device loss, and in production builds logs wgpu validation
+    /// errors instead of panicking on them (wgpu's default). Test builds
+    /// and `strict-assertions` keep the panic.
+    ///
+    /// A lost device is reported, not recovered. `iced_winit` 0.14.1 creates
+    /// the compositor once, at the first window (`lib.rs` ~594), drops it
+    /// only when the last window closes (~1420), and creates each window's
+    /// renderer once (`window.rs` 68); its `SurfaceError` (`iced_graphics`
+    /// 0.14.0 `compositor.rs` 132) has no device-lost variant, and on a
+    /// present error it only panics (`OutOfMemory`), recreates or
+    /// reconfigures the surface (`Lost`/`Outdated`) or logs (`lib.rs`
+    /// 991-1030). So iced never asks for a new device. Recovering inside
+    /// `Compositor::present` (which holds the
+    /// renderer and the surface) would mean requesting a device there and
+    /// rebuilding every store and every cache, glass graph and image the
+    /// application's widgets still hold on the dead device: not done.
+    fn watch_device(device: &wgpu::Device) {
+        device.set_device_lost_callback(|reason, message| {
+            log::error!("wgpu device lost ({reason:?}): {message}");
+        });
+        if !cfg!(any(
+            test,
+            feature = "internal-testing",
+            feature = "strict-assertions"
+        )) {
+            device.on_uncaptured_error(std::sync::Arc::new(|error: wgpu::Error| {
+                log::error!("wgpu error: {error}");
+            }));
+        }
     }
 
     /// Builds device limits from `base`, requesting four bind groups and up
@@ -153,9 +201,8 @@ mod gpu {
     /// supports.
     fn device_limits(base: &wgpu::Limits, adapter: &wgpu::Limits) -> wgpu::Limits {
         wgpu::Limits {
-            // iced needs 2; the exact composite (D67) reads its
-            // destination through a third, and its source's stored
-            // bytes (D76) through a fourth: WebGPU's minimum.
+            // WebGPU's minimum, which the composite and 3D context
+            // pipelines use (`supported` checks the adapter has it).
             max_bind_groups: 4,
             max_non_sampler_bindings: base
                 .max_non_sampler_bindings
@@ -167,9 +214,7 @@ mod gpu {
 
     /// Requests a device from `adapter` (default limits first, then
     /// downlevel) and builds the shared GPU state around it. `format` is the
-    /// presentation format. The window keeps its legacy sample-count
-    /// policy; its frame uses the cache format when that exact count is
-    /// supported, then D70 converts at presentation.
+    /// presentation format, which the window's frame is drawn in.
     #[allow(
         clippy::too_many_lines,
         reason = "keep device retry and shared engine selection in one path"
@@ -194,7 +239,7 @@ mod gpu {
         } else {
             wgpu::Features::empty()
         };
-        // D46: timestamps only for a device requested under
+        // Timestamps only for a device requested under
         // `testing::gpu_timestamps` (`timing.rs`), and only where the adapter
         // has them; every timed pass checks the device's features.
         if crate::diagnostics::settings().gpu.timestamps
@@ -205,7 +250,17 @@ mod gpu {
         // Keep the window's original target-based sample count. Choosing
         // a common storage format must neither raise nor lower AA. Cache
         // samples remain selected independently from the cache format.
-        let requested = antialiasing;
+        // No MSAA on wgpu's GL backend: wgpu-hal 27's GL resolve
+        // (`gles/queue.rs` `ResolveAttachment`) is a `glBlitFramebuffer`
+        // issued with the pass's last scissor still enabled, and a blit
+        // honours the scissor. iced_wgpu's triangle pass scissors every
+        // mesh to its clip, so only the last mesh's clip was resolved:
+        // every other canvas or path of the layer was lost or showed the
+        // resolve texture's stale texels from an earlier draw (two canvases
+        // side by side: the first one missing on GL, present on Vulkan).
+        // Single-sampled meshes draw straight into the target and are
+        // exact; their edges are aliased on GL only.
+        let requested = antialiasing.filter(|_| adapter.get_info().backend != wgpu::Backend::Gl);
         let antialiasing_for = |format: wgpu::TextureFormat| {
             let format_flags = adapter.get_texture_format_features(format).flags;
             finest_antialiasing(requested, |samples| {
@@ -214,13 +269,23 @@ mod gpu {
         };
         let antialiasing = antialiasing_for(presented);
         let cache_antialiasing = antialiasing_for(crate::CACHE_FORMAT);
-        let format = frame_for(presented);
+        let format = presented;
         if let Some(antialiasing) = antialiasing {
             log::info!("antialiasing: {}x MSAA", antialiasing.sample_count());
         }
 
         let adapter_limits = adapter.limits();
-        for limits in [wgpu::Limits::default(), wgpu::Limits::downlevel_defaults()] {
+        if let Err(missing) = supported(adapter) {
+            errors.push(missing);
+            return Err(errors);
+        }
+        // The adapter's own limits last: a GL adapter without compute
+        // shaders cannot grant `downlevel_defaults`' compute limits.
+        for limits in [
+            wgpu::Limits::default(),
+            wgpu::Limits::downlevel_defaults(),
+            adapter_limits.clone(),
+        ] {
             let required_limits = device_limits(&limits, &adapter_limits);
 
             match adapter
@@ -264,7 +329,7 @@ mod gpu {
                     );
                     drop(engine_span);
                     // Caches are recorded in `CACHE_FORMAT` whatever the
-                    // window presents to (D58, D60): one engine when the
+                    // window presents to: one engine when the
                     // two agree, else a second one for recordings.
                     let shared_engine =
                         format == crate::CACHE_FORMAT && antialiasing == cache_antialiasing;
@@ -286,14 +351,13 @@ mod gpu {
                             shell,
                         )
                     };
-                    if std::env::var_os("LUMINATE_BENCH_PIPELINES").is_some() {
-                        eprintln!(
-                            "overview Engine configuration: presented={presented:?} frame={format:?} window_samples={} cache_samples={} shared={shared_engine}",
-                            antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count),
-                            cache_antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count),
-                        );
-                    }
-
+                    log::debug!(
+                        "engine configuration: presented={presented:?} frame={format:?} window_samples={} cache_samples={} shared={shared_engine}",
+                        antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count),
+                        cache_antialiasing.map_or(1, iced_graphics::Antialiasing::sample_count),
+                    );
+                    watch_device(&device);
+                    let downlevel = adapter.get_downlevel_capabilities().flags;
                     return Ok(GpuContext {
                         engine,
                         cache_engine,
@@ -306,6 +370,12 @@ mod gpu {
                         filter_quality,
                         context_resources: std::sync::Arc::new(std::sync::OnceLock::new()),
                         transfer_pump: std::sync::Arc::new(crate::record::TransferPump::new()),
+                        compute: downlevel.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS),
+                        scratch: std::sync::Arc::default(),
+                        reduce: std::sync::Arc::default(),
+                        hash: std::sync::Arc::default(),
+                        change: std::sync::Arc::default(),
+                        blitter: std::sync::Arc::default(),
                     });
                 }
                 Err(error) => errors.push(format!("{required_limits:?}: {error}")),
@@ -338,230 +408,22 @@ mod gpu {
             .unwrap_or(crate::CACHE_FORMAT)
     }
 
-    /// Serialises the creation of wgpu instances and adapters in this
-    /// process: the Vulkan loader scans its drivers inside
-    /// `vkCreateInstance` without guarding against another thread doing the
-    /// same, and two concurrent probes (parallel tests each building a
-    /// headless renderer) crash it with a segfault.
-    ///
-    /// Async callers use [`Self::acquire_async`] (yielding to the executor
-    /// without busy-spinning or blocking), while synchronous callers use
-    /// [`Self::acquire`] (parking on a [`std::sync::Condvar`]). The guard is
-    /// `Send` and safe to hold across `.await` points; dropping it (unwinding
-    /// included) wakes the next queued waiter.
-    pub(crate) type ProbeLock = ProbeGuard<'static>;
-
-    /// Guard returned by [`ProbeGate`] (and [`ProbeLock`]); releases the
-    /// probe lock and wakes the next waiter on drop.
-    pub(crate) struct ProbeGuard<'a> {
-        gate: &'a ProbeGate,
-    }
-
-    #[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
-    enum ProbeWaiter {
-        Async(std::task::Waker),
-        Sync,
-    }
-
-    struct ProbeQueue {
-        locked: bool,
-        next_id: u64,
-        waiters: std::collections::VecDeque<(u64, ProbeWaiter)>,
-    }
-
-    impl ProbeQueue {
-        const fn new() -> Self {
-            Self {
-                locked: false,
-                next_id: 0,
-                waiters: std::collections::VecDeque::new(),
-            }
-        }
-
-        fn alloc_id(&mut self) -> u64 {
-            let id = self.next_id;
-            self.next_id = id.wrapping_add(1);
-            id
-        }
-
-        #[cfg(any(test, feature = "internal-testing"))]
-        fn contains(&self, id: u64) -> bool {
-            self.waiters.iter().any(|(entry_id, _)| *entry_id == id)
-        }
-
-        fn remove(&mut self, id: u64) -> Option<ProbeWaiter> {
-            let index = self
-                .waiters
-                .iter()
-                .position(|(entry_id, _)| *entry_id == id)?;
-            self.waiters.remove(index).map(|(_, waiter)| waiter)
-        }
-
-        fn update_or_push_front(
-            &mut self,
-            id: u64,
-            waker: std::task::Waker,
-        ) -> Option<std::task::Waker> {
-            if let Some((_, ProbeWaiter::Async(slot))) = self
-                .waiters
-                .iter_mut()
-                .find(|(entry_id, _)| *entry_id == id)
-            {
-                return Some(std::mem::replace(slot, waker));
-            }
-            self.waiters.push_front((id, ProbeWaiter::Async(waker)));
-            None
-        }
-
-        fn pop_next_waiter(&mut self) -> Option<ProbeWaiter> {
-            self.waiters.pop_front().map(|(_, waiter)| waiter)
-        }
-    }
-
-    struct ProbeGate {
-        queue: std::sync::Mutex<ProbeQueue>,
-        condvar: std::sync::Condvar,
-    }
-
-    impl ProbeGate {
-        const fn new() -> Self {
-            Self {
-                queue: std::sync::Mutex::new(ProbeQueue::new()),
-                condvar: std::sync::Condvar::new(),
-            }
-        }
-
-        fn lock_queue(&self) -> std::sync::MutexGuard<'_, ProbeQueue> {
-            self.queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        }
-
-        fn wake(&self, waiter: Option<ProbeWaiter>) {
-            match waiter {
-                Some(ProbeWaiter::Async(waker)) => waker.wake(),
-                Some(ProbeWaiter::Sync) => self.condvar.notify_all(),
-                None => {}
-            }
-        }
-
-        #[cfg(any(test, feature = "internal-testing"))]
-        fn acquire_blocking(&self) -> ProbeGuard<'_> {
-            let mut queue = self.lock_queue();
-            let mut waiter_id = None;
-            while queue.locked {
-                let is_retry = waiter_id.is_some();
-                let id = *waiter_id.get_or_insert_with(|| queue.alloc_id());
-                if !queue.contains(id) {
-                    if is_retry {
-                        queue.waiters.push_front((id, ProbeWaiter::Sync));
-                    } else {
-                        queue.waiters.push_back((id, ProbeWaiter::Sync));
-                    }
-                }
-                queue = self
-                    .condvar
-                    .wait(queue)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-            }
-            if let Some(id) = waiter_id {
-                let _ = queue.remove(id);
-            }
-            queue.locked = true;
-            ProbeGuard { gate: self }
-        }
-
-        async fn acquire_async(&self) -> ProbeGuard<'_> {
-            struct WaitGuard<'a> {
-                gate: &'a ProbeGate,
-                id: Option<u64>,
-            }
-
-            impl Drop for WaitGuard<'_> {
-                fn drop(&mut self) {
-                    let Some(id) = self.id.take() else {
-                        return;
-                    };
-                    let (removed, next) = {
-                        let mut queue = self.gate.lock_queue();
-                        let removed = queue.remove(id);
-                        // If we had already been popped and woken while the
-                        // lock stayed free, forward the wake to the next
-                        // waiter so cancellation never stalls the queue.
-                        let next = if removed.is_none() && !queue.locked {
-                            queue.pop_next_waiter()
-                        } else {
-                            None
-                        };
-                        (removed, next)
-                    };
-                    drop(removed);
-                    self.gate.wake(next);
-                }
-            }
-
-            let mut registration = WaitGuard {
-                gate: self,
-                id: None,
-            };
-
-            std::future::poll_fn(|cx| {
-                // Keep custom waker clone/drop outside the mutex.
-                let waker = cx.waker().clone();
-                let (acquired, replaced) = {
-                    let mut queue = self.lock_queue();
-                    if !queue.locked {
-                        let removed = registration.id.take().and_then(|id| queue.remove(id));
-                        queue.locked = true;
-                        (true, removed)
-                    } else if let Some(id) = registration.id {
-                        let replaced = queue
-                            .update_or_push_front(id, waker)
-                            .map(ProbeWaiter::Async);
-                        (false, replaced)
-                    } else {
-                        let id = queue.alloc_id();
-                        queue.waiters.push_back((id, ProbeWaiter::Async(waker)));
-                        registration.id = Some(id);
-                        (false, None)
-                    }
-                };
-                drop(replaced);
-                if acquired {
-                    std::task::Poll::Ready(ProbeGuard { gate: self })
-                } else {
-                    std::task::Poll::Pending
-                }
-            })
-            .await
-        }
-    }
-
-    static PROBE_GATE: ProbeGate = ProbeGate::new();
+    /// Serialises the creation of wgpu instances in this process: the
+    /// Vulkan loader scans its drivers inside `vkCreateInstance` without
+    /// guarding against another thread doing the same, and two concurrent
+    /// probes (parallel tests each building a headless renderer) crash it.
+    /// Held only around synchronous instance creation and adapter
+    /// enumeration, never across an `.await`.
+    pub(crate) struct ProbeLock(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
     impl ProbeLock {
-        /// Blocks the calling thread until the process-wide probe lock is
-        /// free, then takes it without busy-spinning.
-        #[cfg(any(test, feature = "internal-testing"))]
+        /// Blocks until the process-wide probe lock is free, then takes it.
         pub(crate) fn acquire() -> Self {
-            PROBE_GATE.acquire_blocking()
-        }
-
-        /// Asynchronously waits for, then takes, the process-wide probe lock
-        /// without blocking the executor thread.
-        pub(crate) async fn acquire_async() -> Self {
-            PROBE_GATE.acquire_async().await
-        }
-    }
-
-    impl Drop for ProbeGuard<'_> {
-        fn drop(&mut self) {
-            let next = {
-                let mut queue = self.gate.lock_queue();
-                queue.locked = false;
-                queue.pop_next_waiter()
-            };
-            self.gate.wake(next);
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            Self(
+                LOCK.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
         }
     }
 
@@ -569,14 +431,16 @@ mod gpu {
         backends: wgpu::Backends,
         window: impl compositor::Window + Clone,
     ) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), iced_graphics::Error> {
-        let _probe = ProbeLock::acquire_async().await;
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends,
-            flags: instance_flags(),
-            ..Default::default()
-        });
-
-        let surface = instance.create_surface(window).map_err(request_failed)?;
+        let (instance, surface) = {
+            let _probe = ProbeLock::acquire();
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends,
+                flags: instance_flags(),
+                ..Default::default()
+            });
+            let surface = instance.create_surface(window).map_err(request_failed)?;
+            (instance, surface)
+        };
 
         let adapter = if let Some(power_preference) = wgpu::PowerPreference::from_env() {
             instance
@@ -628,8 +492,7 @@ mod gpu {
         }
     }
 
-    /// A window's wgpu surface, and what presents a frame onto it (D70: an
-    /// offscreen frame when the surface cannot be drawn into exactly).
+    /// A window's wgpu surface, and what presents a frame onto it.
     ///
     /// Not constructible by user code.
     pub struct WgpuSurface {
@@ -638,7 +501,7 @@ mod gpu {
         /// `surface.get_capabilities(&adapter)` so resize ticks do not
         /// re-query capabilities on every tick.
         usage: wgpu::TextureUsages,
-        presenter: crate::blend::Presenter,
+        presenter: Presenter,
     }
 
     impl std::fmt::Debug for WgpuSurface {
@@ -649,43 +512,114 @@ mod gpu {
         }
     }
 
-    /// D70: presents the frame `renderer` holds onto `target` (a window's
-    /// surface texture, or a test's): drawn straight into it when it IS a
-    /// frame the exact blend can draw into (the frame format, `COPY_SRC`),
-    /// else drawn into `presenter`'s offscreen frame and converted onto it
-    /// (one more pass, no hardware blending). Each part is submitted.
+    /// How a frame reaches a surface it cannot be drawn into directly: a
+    /// frame with glass copies from the target it draws into, which a
+    /// surface without `COPY_SRC` (every GL surface, some Vulkan drivers)
+    /// does not allow. Such a frame is drawn into an offscreen frame of
+    /// the surface's format, then copied onto the surface (or, without
+    /// `COPY_DST`, drawn onto it by the blit).
+    ///
+    /// Not constructible by user code.
+    #[derive(Default)]
+    pub(crate) struct Presenter {
+        /// The offscreen frame, at the size and format last needed.
+        offscreen: Option<(wgpu::Texture, wgpu::TextureView)>,
+    }
+
+    impl std::fmt::Debug for Presenter {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Presenter")
+                .field(
+                    "offscreen",
+                    &self.offscreen.as_ref().map(|(texture, _)| texture.size()),
+                )
+                .finish()
+        }
+    }
+
+    impl Presenter {
+        /// The offscreen frame for a target of `size` and `format`.
+        fn frame(
+            &mut self,
+            device: &wgpu::Device,
+            format: wgpu::TextureFormat,
+            size: wgpu::Extent3d,
+        ) -> &wgpu::TextureView {
+            let fits = self
+                .offscreen
+                .as_ref()
+                .is_some_and(|(held, _)| held.format() == format && held.size() == size);
+            if !fits {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("iced_texture_cache offscreen frame"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                self.offscreen = Some((texture, view));
+            }
+            &self
+                .offscreen
+                .as_ref()
+                .expect("the offscreen frame was just made")
+                .1
+        }
+    }
+
+    /// Presents the frame `renderer` holds onto `target` (a window's
+    /// surface texture, or a test's): drawn straight into it, unless the
+    /// frame has glass and `target` has no `COPY_SRC` (see [`Presenter`]).
+    /// Each part is submitted.
     pub(crate) fn present_frame(
         renderer: &mut WgpuRenderer,
         gpu: &GpuContext,
-        presenter: &mut crate::blend::Presenter,
+        presenter: &mut Presenter,
         target: &wgpu::Texture,
         viewport: &Viewport,
         background_color: Color,
     ) {
         let _span = crate::timing::cpu_span("window present_frame");
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        if crate::blend::Presenter::direct(target, gpu.frame_format)
-            && (!gpu.is_lavapipe || target.usage().contains(wgpu::TextureUsages::COPY_DST))
-        {
+        let usage = target.usage();
+        let offscreen = crate::diagnostics::settings().gpu.uncopyable_surface
+            || (renderer.has_glass()
+                && !usage.contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST))
+            || (gpu.is_lavapipe && !usage.contains(wgpu::TextureUsages::COPY_DST));
+        if !offscreen {
             renderer.present_segments(&view, viewport, background_color);
             return;
         }
-        let frame = presenter.offscreen(&gpu.device, gpu.frame_format, target.size());
-        renderer.present_segments(&frame, viewport, background_color);
+        let frame = presenter.frame(&gpu.device, target.format(), target.size());
+        renderer.present_segments(frame, viewport, background_color);
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("iced_texture_cache presentation conversion"),
+                label: Some("iced_texture_cache offscreen frame present"),
             });
-        presenter.convert(&gpu.device, &mut encoder, &view, target.format());
+        if usage.contains(wgpu::TextureUsages::COPY_DST) {
+            encoder.copy_texture_to_texture(
+                frame.texture().as_image_copy(),
+                target.as_image_copy(),
+                target.size(),
+            );
+        } else {
+            gpu.blitter().blit(&gpu.device, &mut encoder, frame, &view);
+        }
         let _ = gpu.queue.submit([encoder.finish()]);
     }
 
     impl WgpuCompositor {
         fn surface_usage(&self, surface: &wgpu::Surface<'static>) -> wgpu::TextureUsages {
-            // Surfaces that support COPY_SRC/COPY_DST enable direct copies;
-            // surfaces without COPY_SRC (or not in the frame format) get an
-            // offscreen frame (D70).
+            // Whatever copy usages the surface offers; without COPY_SRC a
+            // frame with glass goes through `Presenter`'s offscreen frame.
             let available = surface.get_capabilities(&self.adapter).usages;
             wgpu::TextureUsages::RENDER_ATTACHMENT
                 | (available & (wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST))
@@ -766,9 +700,9 @@ mod gpu {
             let preferred = choose_format(&capabilities.formats)
                 .ok_or_else(|| request_failed("no compatible surface format"))?;
 
-            // Rendering directly into a copyable RGBA surface saves a full-frame
-            // conversion and its submission. Keep the selected window AA and
-            // the copy directions used by the exact composite paths.
+            // A frame in the cache format shares one iced engine with the
+            // caches (pipelines are per format). Only when the window's
+            // antialiasing is available in both formats.
             let sample_counts = |format| {
                 adapter
                     .get_texture_format_features(format)
@@ -855,7 +789,7 @@ mod gpu {
             let mut surface = WgpuSurface {
                 surface,
                 usage,
-                presenter: crate::blend::Presenter::new(),
+                presenter: Presenter::default(),
             };
 
             if width > 0 && height > 0 {
@@ -930,7 +864,7 @@ mod gpu {
             super::skip_mismatch(finished)?;
 
             // `iced_wgpu::window::compositor::present`, through the
-            // presenter (D70).
+            // presenter.
             present_frame(
                 renderer,
                 self.store.gpu(),
@@ -947,10 +881,10 @@ mod gpu {
                 let _span = crate::timing::cpu_span("surface present call");
                 frame.present();
             }
-            if crate::timing::cpu_enabled() {
+            if log::log_enabled!(log::Level::Debug) {
                 let after = crate::context_gpu::segment_metrics();
-                eprintln!(
-                    "overview present counters: segments={} presents={} submissions={} readbacks={} read_wait_us={}",
+                log::debug!(
+                    "present counters: segments={} presents={} submissions={} readbacks={} read_wait_us={}",
                     after.segments - before.segments,
                     after.presents - before.presents,
                     after.submissions - before.submissions,
@@ -988,20 +922,6 @@ mod gpu {
         use super::*;
         use iced_graphics::Antialiasing as Aa;
         use wgpu::TextureFormat as F;
-
-        #[test]
-        fn frame_for_presents_directly_to_every_swapchain_format() {
-            for format in [
-                F::Bgra8UnormSrgb,
-                F::Rgba8UnormSrgb,
-                F::Bgra8Unorm,
-                F::Rgba8Unorm,
-                F::Rgb10a2Unorm,
-                F::Rgba16Float,
-            ] {
-                assert_eq!(super::frame_for(format), format);
-            }
-        }
 
         #[test]
         fn antialiasing_takes_the_finest_supported_samples_up_to_eight() {
@@ -1064,122 +984,6 @@ mod gpu {
             assert_eq!(raised.max_non_sampler_bindings, 2048);
         }
 
-        #[test]
-        fn async_probe_lock_serialises_on_single_threaded_executor() {
-            use std::cell::RefCell;
-            use std::future::poll_fn;
-            use std::task::Poll;
-
-            async fn yield_once() {
-                let mut yielded = false;
-                poll_fn(|cx| {
-                    if yielded {
-                        Poll::Ready(())
-                    } else {
-                        yielded = true;
-                        cx.waker().wake_by_ref();
-                        Poll::Pending
-                    }
-                })
-                .await;
-            }
-
-            let events = RefCell::new(Vec::new());
-            let first = async {
-                let _guard = ProbeLock::acquire_async().await;
-                events.borrow_mut().push("first:enter");
-                yield_once().await;
-                events.borrow_mut().push("first:exit");
-            };
-            let second = async {
-                let _guard = ProbeLock::acquire_async().await;
-                events.borrow_mut().push("second:enter");
-                yield_once().await;
-                events.borrow_mut().push("second:exit");
-            };
-
-            iced_test::futures::futures::executor::block_on(
-                iced_test::futures::futures::future::join(first, second),
-            );
-            assert_eq!(
-                *events.borrow(),
-                vec!["first:enter", "first:exit", "second:enter", "second:exit"]
-            );
-        }
-
-        #[test]
-        fn async_probe_lock_cancelled_waiter_passes_wake_to_next_waiter() {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::task::{Context, Poll, Wake, Waker};
-
-            #[derive(Default)]
-            struct Counter(AtomicUsize);
-            impl Wake for Counter {
-                fn wake(self: Arc<Self>) {
-                    let _ = self.0.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-
-            let gate = ProbeGate::new();
-            let held = gate.acquire_blocking();
-
-            let mut cancelled = Box::pin(gate.acquire_async());
-            let mut next = Box::pin(gate.acquire_async());
-            let cancelled_waker = Arc::new(Counter::default());
-            let next_waker = Arc::new(Counter::default());
-
-            assert!(
-                Future::poll(
-                    cancelled.as_mut(),
-                    &mut Context::from_waker(&Waker::from(cancelled_waker.clone())),
-                )
-                .is_pending()
-            );
-            assert!(
-                Future::poll(
-                    next.as_mut(),
-                    &mut Context::from_waker(&Waker::from(next_waker.clone())),
-                )
-                .is_pending()
-            );
-
-            // Releasing pops and wakes `cancelled`. Dropping `cancelled`
-            // before it polls must forward the wake to `next`.
-            drop(held);
-            assert_eq!(cancelled_waker.0.load(Ordering::Relaxed), 1);
-            assert_eq!(next_waker.0.load(Ordering::Relaxed), 0);
-
-            drop(cancelled);
-            assert_eq!(next_waker.0.load(Ordering::Relaxed), 1);
-
-            let Poll::Ready(_next_guard) = Future::poll(
-                next.as_mut(),
-                &mut Context::from_waker(&Waker::from(next_waker)),
-            ) else {
-                panic!("next waiter should acquire immediately after cancelled waiter dropped");
-            };
-        }
-
-        #[test]
-        fn probe_gate_recovers_after_mutex_poison() {
-            let gate = Arc::new(ProbeGate::new());
-            let poison = Arc::clone(&gate);
-            let handle = std::thread::spawn(move || {
-                let _guard = poison.queue.lock().unwrap();
-                panic!("poison probe gate");
-            });
-            assert!(handle.join().is_err());
-            assert!(gate.queue.is_poisoned());
-
-            let blocking = gate.acquire_blocking();
-            drop(blocking);
-
-            iced_test::futures::futures::executor::block_on(async {
-                let async_guard = gate.acquire_async().await;
-                drop(async_guard);
-            });
-        }
-
         // Adapter orders observed on NVIDIA and Intel Vulkan/Wayland.
         const NVIDIA: [F; 6] = [
             F::Bgra8UnormSrgb,
@@ -1233,10 +1037,10 @@ mod gpu {
 
 #[cfg(feature = "wgpu")]
 pub use gpu::WgpuCompositor;
+#[cfg(all(feature = "wgpu", any(test, feature = "internal-testing")))]
+pub(crate) use gpu::{Presenter, force_target_format, present_frame};
 #[cfg(feature = "wgpu")]
 pub(crate) use gpu::{ProbeLock, headless_format, instance_flags, request_gpu};
-#[cfg(all(feature = "wgpu", any(test, feature = "internal-testing")))]
-pub(crate) use gpu::{force_target_format, present_frame};
 
 #[cfg(feature = "tiny-skia")]
 mod cpu {
@@ -1604,7 +1408,7 @@ mod tests {
         }
     }
 
-    /// D27: a public cache identity is a source identity, not a compositor
+    /// A public cache identity is a source identity, not a compositor
     /// entry key shared by its windows. Each top-level renderer owns its
     /// content slot and immutable snapshot clock, whichever window draws
     /// first. Nested recorders still share their owning window's slot.

@@ -10,7 +10,7 @@ use crate::context::ContextPlane;
 use crate::record::Composite;
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
-use super::picture::{Attachment, Picture};
+use super::picture::{Attachment, Picture, VisualEffects};
 use super::snapshot::Held;
 
 /// A tile generation (`TileEntry::generation`) no tile has had before.
@@ -93,11 +93,13 @@ pub(crate) fn hash_opt_rect(rect: Option<Rectangle>, hasher: &mut impl Hasher) {
     }
 }
 
-pub(crate) fn hash_radius(radius: iced_core::border::Radius, hasher: &mut impl Hasher) {
-    hash_f32(radius.top_left, hasher);
-    hash_f32(radius.top_right, hasher);
-    hash_f32(radius.bottom_right, hasher);
-    hash_f32(radius.bottom_left, hasher);
+/// Hashes corners by their radii: circular corners hash as their one radius
+/// twice, so equal shapes hash equal whichever way they were written.
+pub(crate) fn hash_corners(corners: iced_animate::Corners, hasher: &mut impl Hasher) {
+    for [x, y] in corners.radii() {
+        hash_f32(x, hasher);
+        hash_f32(y, hasher);
+    }
 }
 
 pub(crate) fn hash_homography(map: Homography, hasher: &mut impl Hasher) {
@@ -124,65 +126,10 @@ pub(super) fn hash_clip_polygon(clip: &ClipPolygon, hasher: &mut impl Hasher) {
     }
 }
 
+/// Hashes every function of `list` with every argument (`FilterList::hash_exact`,
+/// exhaustive in `iced_animate`: a new function cannot be left out).
 pub(super) fn hash_filter_list(list: &iced_animate::filter::FilterList, hasher: &mut impl Hasher) {
-    use iced_animate::filter::Filter;
-    let filters = list.filters();
-    hasher.write_usize(filters.len());
-    for filter in filters {
-        match *filter {
-            Filter::Blur(len) => {
-                hasher.write_u8(0);
-                hash_f32(len.to_px(), hasher);
-            }
-            Filter::Brightness(a) => {
-                hasher.write_u8(1);
-                hash_f32(a, hasher);
-            }
-            Filter::Contrast(a) => {
-                hasher.write_u8(2);
-                hash_f32(a, hasher);
-            }
-            Filter::Grayscale(a) => {
-                hasher.write_u8(3);
-                hash_f32(a, hasher);
-            }
-            Filter::HueRotate(deg) => {
-                hasher.write_u8(4);
-                hash_f32(deg.0, hasher);
-            }
-            Filter::Invert(a) => {
-                hasher.write_u8(5);
-                hash_f32(a, hasher);
-            }
-            Filter::Opacity(a) => {
-                hasher.write_u8(6);
-                hash_f32(a, hasher);
-            }
-            Filter::Saturate(a) => {
-                hasher.write_u8(7);
-                hash_f32(a, hasher);
-            }
-            Filter::Sepia(a) => {
-                hasher.write_u8(8);
-                hash_f32(a, hasher);
-            }
-            Filter::DropShadow(shadow) => {
-                hasher.write_u8(9);
-                hash_f32(shadow.offset().x, hasher);
-                hash_f32(shadow.offset().y, hasher);
-                hash_f32(shadow.blur().to_px(), hasher);
-                let color = shadow.color();
-                hash_f32(color.r, hasher);
-                hash_f32(color.g, hasher);
-                hash_f32(color.b, hasher);
-                hash_f32(color.a, hasher);
-            }
-            other => {
-                hasher.write_u8(255);
-                other.kind().hash(hasher);
-            }
-        }
-    }
+    list.hash_exact(hasher);
 }
 
 pub(super) fn hash_source_grid(grid: &crate::sampling::SourceGrid, hasher: &mut impl Hasher) {
@@ -204,7 +151,13 @@ pub(super) fn hash_snapshot_sampling(
     hasher: &mut impl Hasher,
 ) {
     sampling.filtered.hash(hasher);
-    (std::sync::Arc::as_ptr(&sampling.pixels) as usize).hash(hasher);
+    // The pixels' identity, never their address: a freed `Pixels`' address
+    // is reused by the next allocation of its size (ABA). A version names
+    // what a source's textures hold; the textures name the source.
+    sampling.pixels.content_version.hash(hasher);
+    for texture in &sampling.pixels.level0 {
+        texture.id().hash(hasher);
+    }
     match sampling.source_clip {
         Some(clip) => {
             hasher.write_u8(1);
@@ -216,49 +169,68 @@ pub(super) fn hash_snapshot_sampling(
     }
 }
 
+/// Hashes every field of `composite`. Destructured without `..`: a field
+/// added to `Composite` is a compile error here until it is hashed (or
+/// named as not part of what is drawn).
 pub(super) fn hash_composite(composite: &Composite, hasher: &mut impl Hasher) {
-    hash_transform(composite.transform, hasher);
-    hash_f32(composite.opacity, hasher);
-    (composite.quality as u8).hash(hasher);
-    hash_radius(composite.corners, hasher);
-    composite.warp.hash_canonical(hasher);
-    hash_opt_rect(composite.warp_frame, hasher);
-    match &composite.clip {
+    let Composite {
+        transform,
+        opacity,
+        quality,
+        corners,
+        warp,
+        warp_frame,
+        clip,
+        owned,
+        cut,
+        to_content,
+        viewport_clip,
+        sample_family,
+        sample_grid,
+        snapshot,
+    } = composite;
+    hash_transform(*transform, hasher);
+    hash_f32(*opacity, hasher);
+    (*quality as u8).hash(hasher);
+    hash_corners(*corners, hasher);
+    warp.hash_canonical(hasher);
+    hash_opt_rect(*warp_frame, hasher);
+    match clip {
         Some(clip) => {
             hasher.write_u8(1);
             hash_clip_polygon(clip, hasher);
         }
         None => hasher.write_u8(0),
     }
-    match composite.owned {
+    match owned {
         Some((owned, whole, scale)) => {
             hasher.write_u8(1);
             for v in owned {
-                hash_f32(v, hasher);
+                hash_f32(*v, hasher);
             }
-            hash_rect(whole, hasher);
-            hash_f32(scale, hasher);
+            hash_rect(*whole, hasher);
+            hash_f32(*scale, hasher);
         }
         None => hasher.write_u8(0),
     }
-    match &composite.cut {
+    match cut {
         Some(cut) => {
             hasher.write_u8(1);
             cut.hash_canonical(hasher);
         }
         None => hasher.write_u8(0),
     }
-    composite.to_content.hash(hasher);
-    composite.viewport_clip.hash(hasher);
-    composite.sample_family.hash(hasher);
-    match &composite.sample_grid {
+    to_content.hash(hasher);
+    viewport_clip.hash(hasher);
+    sample_family.hash(hasher);
+    match sample_grid {
         Some(grid) => {
             hasher.write_u8(1);
             hash_source_grid(grid, hasher);
         }
         None => hasher.write_u8(0),
     }
-    match &composite.snapshot {
+    match snapshot {
         Some(snapshot) => {
             hasher.write_u8(1);
             hash_snapshot_sampling(snapshot, hasher);
@@ -267,27 +239,60 @@ pub(super) fn hash_composite(composite: &Composite, hasher: &mut impl Hasher) {
     }
 }
 
+/// Hashes every field of `picture`. Destructured without `..`, its effects
+/// too: a field added to `Picture` or `VisualEffects` is a compile error
+/// here until it is hashed (or named as held elsewhere).
 pub(super) fn hash_picture(picture: &Picture, hasher: &mut impl Hasher) {
-    hash_point(picture.layout_origin, hasher);
-    picture.geometry.hash_canonical(hasher);
-    hash_rect(picture.content, hasher);
-    hash_opt_rect(picture.crop, hasher);
-    hash_composite(&picture.composite, hasher);
-    hash_matrix3d(picture.children, hasher);
-    match picture.perspective {
+    let Picture {
+        layout_origin,
+        geometry,
+        content,
+        crop,
+        composite,
+        children,
+        perspective,
+        preserves,
+        grouped,
+        backface,
+        hidden,
+        grown_from,
+        effects,
+    } = picture;
+    hash_point(*layout_origin, hasher);
+    geometry.hash_canonical(hasher);
+    hash_rect(*content, hasher);
+    hash_opt_rect(*crop, hasher);
+    hash_composite(composite, hasher);
+    hash_matrix3d(*children, hasher);
+    match perspective {
         Some(p) => {
             hasher.write_u8(1);
-            hash_matrix3d(p, hasher);
+            hash_matrix3d(*p, hasher);
         }
         None => hasher.write_u8(0),
     }
-    picture.preserves.hash(hasher);
-    picture.grouped.hash(hasher);
-    (picture.backface as u8).hash(hasher);
-    picture.hidden.hash(hasher);
-    hash_opt_rect(picture.grown_from, hasher);
-    hash_filter_list(&picture.effects.filter, hasher);
-    match &picture.effects.backdrop {
+    preserves.hash(hasher);
+    grouped.hash(hasher);
+    (*backface as u8).hash(hasher);
+    hidden.hash(hasher);
+    hash_opt_rect(*grown_from, hasher);
+    hash_effects(effects, hasher);
+}
+
+/// Hashes the effects a picture's composite does not already carry.
+pub(super) fn hash_effects(effects: &VisualEffects, hasher: &mut impl Hasher) {
+    let VisualEffects {
+        filter,
+        backdrop,
+        // Carried by the picture's composite (hashed with it); the morph
+        // by its crop.
+        corners: _,
+        warp: _,
+        morph: _,
+        opacity: _,
+    } = effects;
+    hash_filter_list(filter, hasher);
+    match backdrop {
         Some((list, backdrop)) => {
             hasher.write_u8(1);
             hash_filter_list(list, hasher);
@@ -354,7 +359,6 @@ pub(super) fn hash_held(held: &Held, hasher: &mut impl Hasher) {
 pub(super) fn hash_glass_plane(glass: &crate::glass_graph::GlassPlane, hasher: &mut impl Hasher) {
     glass.identity.hash(hasher);
     glass.root.hash(hasher);
-    glass.authored_scope.hash(hasher);
     glass.source.id().hash(hasher);
     glass.picture.as_ref().map(TextureCache::id).hash(hasher);
     glass.picture_version.hash(hasher);
@@ -405,7 +409,7 @@ pub(super) fn hash_context_plane(plane: &ContextPlane, hasher: &mut impl Hasher)
     hash_matrix3d(plane.transform, hasher);
     (plane.backface as u8).hash(hasher);
     hash_f32(plane.opacity, hasher);
-    hash_radius(plane.corners, hasher);
+    hash_corners(plane.corners, hasher);
     (plane.filter as u8).hash(hasher);
     match &plane.clip {
         Some(clip) => {
@@ -442,8 +446,8 @@ pub(super) fn hash_context_plane(plane: &ContextPlane, hasher: &mut impl Hasher)
         None => hasher.write_u8(0),
     }
     hash_opt_rect(plane.hit, hasher);
-    for v in plane.hit_radii {
-        hash_f32(v, hasher);
+    for v in plane.hit_radii.as_flattened() {
+        hash_f32(*v, hasher);
     }
     match plane.support {
         Some(support) => {
@@ -474,10 +478,7 @@ pub(super) fn hash_context_plane(plane: &ContextPlane, hasher: &mut impl Hasher)
     }
 }
 
-pub(super) fn hash_texel_rect(
-    rect: iced_animate::filter::chain::TexelRect,
-    hasher: &mut impl Hasher,
-) {
+pub(super) fn hash_texel_rect(rect: crate::effect::TexelRect, hasher: &mut impl Hasher) {
     (rect.x0, rect.y0, rect.x1, rect.y1).hash(hasher);
 }
 

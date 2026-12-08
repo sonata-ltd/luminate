@@ -29,8 +29,8 @@ log = "0.4"
 arc-swap = "1"
 svgtypes = "0.16"
 lyon_tessellation = "1" # the version iced_wgpu 0.14 already pulls in
-iced_animate = { version = "0.1.0", path = "animate" }
-iced_texture_cache = { version = "0.1.0", path = "texture_cache", default-features = false }
+iced_animate = { version = "=0.1.0", path = "animate" } # pinned: texture_cache uses its `__internal` items
+iced_texture_cache = { version = "=0.1.0", path = "texture_cache", default-features = false } # pinned: luminate uses its `__private` items
 iced_page_router = { version = "0.1.0", path = "router" }
 luminate_examples_support = { path = "luminate_examples_support" }
 gradient_reference = { path = "gradient_reference" }

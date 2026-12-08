@@ -1,16 +1,14 @@
 //! Static GPU 3D-context and retained glass renderer (`shader/context.wgsl`).
 //!
-//! Replaces D71's 114 dynamically-spliced pipelines, fragment RW storage
-//! buffers, spatial band streaming, and synchronous CPU correction readbacks
-//! with a single static WGSL shader module compiled once per target format:
+//! One static WGSL shader module, compiled once per target format:
 //!
 //! - Ordinary 3D contexts (`ContextPrimitive`) draw back-to-front `f64` BSP
 //!   fragments directly inside `iced_wgpu`'s render pass using hardware
 //!   `PREMULTIPLIED_ALPHA_BLENDING` (zero destination copies, zero readbacks).
 //! - Retained offscreen and glass-group renders (`render_retained_planes`)
 //!   use the same static shader module in a single GPU command submission,
-//!   handling `Over`, `Replace`, all four `GroupMode` formulas, and authored
-//!   scope underlays with zero blocking GPU→CPU readbacks.
+//!   handling `Over`, `Replace` and all four `GroupMode` formulas, with zero blocking GPU→CPU
+//!   readbacks.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,9 +23,9 @@ use crate::context::{ContextPlane, DeviceFragment};
 use crate::glass_graph::{Group, GroupMode, GroupRole, RunOp};
 
 mod glass;
-pub(crate) use glass::{FrozenSources, NativeFrameTiles, RootPrefix, RootStorage};
+pub(crate) use glass::{FrozenSources, RootPrefix};
 
-/// Per-thread GPU segment counters (for diagnostics and `LUMINATE_TIMING`).
+/// Per-thread GPU segment counters, for diagnostics.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SegmentStats {
     pub(crate) segments: u64,
@@ -35,10 +33,6 @@ pub(crate) struct SegmentStats {
     pub(crate) submissions: u64,
     pub(crate) readbacks: u64,
     pub(crate) wait_ns: u64,
-    pub(crate) scope_companions: u64,
-    pub(crate) scope_bounded_companions: u64,
-    pub(crate) scope_native_replays: u64,
-    pub(crate) scope_native_tile_copies: u64,
 }
 
 thread_local! {
@@ -284,15 +278,11 @@ pub(crate) fn canonical_role_params(
 ) -> Option<PlaneParams> {
     let read = crate::sampling::WindowRead::new(plane, to_device, texels)?;
     let [u, v, w, bounds] = read.read.uniform();
-    let ramp = plane.warp.map(|_| {
-        let map = Homography::from(to_device) * plane.transform.flatten();
-        let inverse = map.inverse().expect("a canonical warp read is invertible");
-        let local = inverse.to_affine().unwrap_or_else(|| {
-            crate::geometry::jacobian(inverse, map.bounds_of(plane.layer()).expand(1.0).center())
-        });
-        let (x, y) = crate::geometry::edge_scale(local);
-        x.min(y)
-    });
+    // A warped plane whose map cannot be inverted draws nothing: no params.
+    let warp = match plane.warp {
+        Some(warp) => Some((warp, warp_edge_scale(plane, to_device)?)),
+        None => None,
+    };
     let params = PlaneParams {
         u,
         v,
@@ -326,21 +316,12 @@ pub(crate) fn canonical_role_params(
             0,
         ],
         owned: read.owned,
-        warp: plane.warp.map_or_else(bytemuck::Zeroable::zeroed, |warp| {
-            let map = Homography::from(to_device) * plane.transform.flatten();
-            let inverse = map.inverse().expect("a canonical warp read is invertible");
-            let local = inverse.to_affine().unwrap_or_else(|| {
-                crate::geometry::jacobian(
-                    inverse,
-                    map.bounds_of(plane.layer()).expand(1.0).center(),
-                )
-            });
-            let (x, y) = crate::geometry::edge_scale(local);
-            crate::composite::Frame::new(plane.layer(), warp.content, warp.corners, x.min(y))
+        warp: warp.map_or_else(bytemuck::Zeroable::zeroed, |(warp, ramp)| {
+            crate::composite::Frame::new(plane.layer(), warp.content, warp.corners, ramp)
                 .warp_uniform(warp.warp)
         }),
-        reader: plane.warp.map_or_else(bytemuck::Zeroable::zeroed, |warp| {
-            crate::composite::Frame::reader_uniform(plane.layer(), warp, ramp.expect("warp ramp"))
+        reader: warp.map_or_else(bytemuck::Zeroable::zeroed, |(warp, ramp)| {
+            crate::composite::Frame::reader_uniform(plane.layer(), warp, ramp)
         }),
         colour_read: [[0.0; 4]; 4],
         colour_grid: [0.0; 4],
@@ -450,7 +431,15 @@ struct FragmentUniform {
     reader_bounds: [f32; 4],
     reader_rows: [f32; 4],
     reader_radius: [f32; 4],
+    /// See `context.wgsl`: the window clear under a root backdrop's
+    /// replace, as stored in the target; zero elsewhere.
+    clear: [f32; 4],
     edges: [[f32; 4]; MAX_FRAGMENT_EDGES],
+    /// The vertical radii beside `radii`, `warp_radius` and
+    /// `reader_radius` (equal for circular corners).
+    radii_y: [f32; 4],
+    warp_radius_y: [f32; 4],
+    reader_radius_y: [f32; 4],
 }
 
 const UNIFORM_SIZE: usize = std::mem::size_of::<FragmentUniform>();
@@ -531,7 +520,6 @@ impl ContextResources {
                 tex_entry(0, false),
                 tex_entry(1, false),
                 tex_entry(2, false),
-                tex_entry(3, false),
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -712,7 +700,6 @@ impl ContextResources {
         dst: &wgpu::TextureView,
         aux: Option<&wgpu::TextureView>,
         mask: Option<&wgpu::TextureView>,
-        outside: Option<&wgpu::TextureView>,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("context bg1"),
@@ -730,12 +717,6 @@ impl ContextResources {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(mask.unwrap_or(&self.dummy_view)),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(
-                        outside.unwrap_or(&self.dummy_view),
-                    ),
-                },
             ],
         })
     }
@@ -751,16 +732,10 @@ fn build_fragment_uniform(
     has_owned: bool,
     op_mode: f32,
     group_opacity: f32,
-    has_outside: bool,
 ) -> FragmentUniform {
-    let from_dev = (Homography::from(to_device) * plane.transform.flatten())
-        .inverse()
-        .map_or(
-            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
-            Homography::to_array,
-        );
+    let from_dev = from_device_rows(Homography::from(to_device) * plane.transform.flatten());
     let shape = plane.shape();
-    let radii = crate::geometry::clamp_radii(shape.size(), plane.corners.into());
+    let radii = crate::geometry::clamp_corners(shape.size(), plane.corners.radii());
     let has_warp = plane.warp.is_some();
     let layer = plane.layer();
 
@@ -799,20 +774,20 @@ fn build_fragment_uniform(
         ],
         owned: params.owned,
         from_dev_0: [
-            from_dev[0],
-            from_dev[3],
-            from_dev[6],
+            from_dev[0][0],
+            from_dev[0][1],
+            from_dev[0][2],
             if has_owned { 1.0 } else { 0.0 },
         ],
-        from_dev_1: [from_dev[1], from_dev[4], from_dev[7], 0.0],
-        from_dev_2: [from_dev[2], from_dev[5], from_dev[8], 0.0],
+        from_dev_1: [from_dev[1][0], from_dev[1][1], from_dev[1][2], 0.0],
+        from_dev_2: [from_dev[2][0], from_dev[2][1], from_dev[2][2], 0.0],
         shape: [shape.x, shape.y, shape.width, shape.height],
-        radii,
+        radii: radii.map(|[x, _]| x),
         flags: [params.extra[3], params.extra[0], 0.0, edge_count as f32],
         op_info: [
             op_mode,
             group_opacity,
-            if has_outside { 1.0 } else { 0.0 },
+            0.0,
             if has_warp { 1.0 } else { 0.0 },
         ],
         warp_phases: params.warp.phases,
@@ -824,33 +799,61 @@ fn build_fragment_uniform(
         reader_bounds: params.reader.bounds,
         reader_rows: params.reader.rows,
         reader_radius: params.reader.radius,
+        clear: [0.0; 4],
         edges,
+        radii_y: radii.map(|[_, y]| y),
+        warp_radius_y: params.warp.radius_y,
+        reader_radius_y: params.reader.radius_y,
     }
 }
 
-fn family_is_multipart(shaded: &Shaded, plane_idx: usize) -> bool {
-    let Some((_, params)) = shaded.get(plane_idx).and_then(Option::as_ref) else {
-        return false;
-    };
-    if params.family[2] != 0 {
-        return true;
-    }
-    let fam = params.family();
-    if fam == 0 {
-        return false;
-    }
-    let mut count = 0;
-    for entry in shaded {
-        if let Some((_, p)) = entry
-            && p.family() == fam
-        {
-            count += 1;
-            if count > 1 {
-                return true;
-            }
+/// How many local units a device pixel spans across a warped plane, the
+/// smaller of its two directions: the width of the warp's edge ramp. Taken
+/// at the centre of the plane's drawn layer when the map is projective.
+/// `None` when the map has no inverse or draws nothing.
+fn warp_edge_scale(plane: &ContextPlane, to_device: Affine) -> Option<f32> {
+    let map = Homography::from(to_device) * plane.transform.flatten();
+    let inverse = map.inverse()?;
+    let local = match inverse.to_affine() {
+        Some(local) => local,
+        None => {
+            crate::geometry::jacobian(inverse, map.map_bounds(plane.layer())?.expand(1.0).center())
         }
+    };
+    let (x, y) = crate::geometry::edge_scale(local);
+    Some(x.min(y))
+}
+
+/// The device→local map as the three rows `context.wgsl`'s `dev_to_local`
+/// reads (`from_dev_0` gives local x, `from_dev_1` local y, `from_dev_2` w),
+/// for the plane whose local→device map is `to_device`. The identity when that
+/// map has no inverse.
+fn from_device_rows(to_device: Homography) -> [[f32; 3]; 3] {
+    let h = to_device.inverse().map_or(
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        Homography::to_array,
+    );
+    // `Homography::to_array` is by rows: x, y, then w.
+    [[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], h[8]]]
+}
+
+/// For each plane of `shaded`, whether its texture is one part of several (a
+/// tiled or split family), so its fragments draw only the texels it owns.
+/// Counted once per frame, not per fragment.
+fn multipart_flags(shaded: &Shaded) -> Vec<bool> {
+    let mut members: HashMap<u64, usize> = HashMap::new();
+    for (_, params) in shaded.iter().flatten() {
+        *members.entry(params.family()).or_default() += 1;
     }
-    false
+    shaded
+        .iter()
+        .map(|entry| {
+            entry.as_ref().is_some_and(|(_, params)| {
+                let family = params.family();
+                params.family[2] != 0 || (family != 0 && members[&family] > 1)
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -921,7 +924,9 @@ impl ContextPrimitive {
 
 struct PreparedDraw {
     uniform_buf: wgpu::Buffer,
-    draws: Vec<(u32, wgpu::BindGroup)>,
+    bind_groups: Vec<wgpu::BindGroup>,
+    /// Each draw's uniform offset and bind group.
+    draws: Vec<(u32, usize)>,
     physical_size: (f32, f32),
 }
 
@@ -970,12 +975,13 @@ impl iced_wgpu::primitive::Primitive for ContextPrimitive {
 
         let mut uniforms: Vec<u8> = Vec::with_capacity(self.fragments.len() * stride);
         let mut active: Vec<(usize, u32)> = Vec::with_capacity(self.fragments.len());
+        let multipart = multipart_flags(&self.shaded);
 
         for frag in &self.fragments {
             let Some((_, params)) = self.shaded.get(frag.plane).and_then(Option::as_ref) else {
                 continue;
             };
-            let has_owned = family_is_multipart(&self.shaded, frag.plane);
+            let has_owned = multipart[frag.plane];
             let uniform = build_fragment_uniform(
                 frag,
                 &self.planes[frag.plane],
@@ -985,7 +991,6 @@ impl iced_wgpu::primitive::Primitive for ContextPrimitive {
                 has_owned,
                 0.0,
                 1.0,
-                false,
             );
             let offset = uniforms.len() as u32;
             uniforms.extend_from_slice(bytemuck::bytes_of(&uniform));
@@ -1004,21 +1009,30 @@ impl iced_wgpu::primitive::Primitive for ContextPrimitive {
             usage: wgpu::BufferUsages::UNIFORM,
         });
 
+        // One bind group per plane: the uniform offset is dynamic.
+        let mut bind_groups = Vec::new();
+        let mut group_of: HashMap<usize, usize> = HashMap::new();
         let mut draws = Vec::with_capacity(active.len());
         for (plane_idx, offset) in active {
             let Some((src_view, _)) = self.shaded[plane_idx].as_ref() else {
                 continue;
             };
-            let bg0 = pipeline
-                .resources
-                .create_bg0(device, &uniform_buf, src_view);
-            draws.push((offset, bg0));
+            let group = *group_of.entry(plane_idx).or_insert_with(|| {
+                bind_groups.push(
+                    pipeline
+                        .resources
+                        .create_bg0(device, &uniform_buf, src_view),
+                );
+                bind_groups.len() - 1
+            });
+            draws.push((offset, group));
         }
 
         pipeline.prepared.insert(
             self.id,
             PreparedDraw {
                 uniform_buf,
+                bind_groups,
                 draws,
                 physical_size: (physical.width as f32, physical.height as f32),
             },
@@ -1043,8 +1057,8 @@ impl iced_wgpu::primitive::Primitive for ContextPrimitive {
             1.0,
         );
         render_pass.set_pipeline(&fmts.over);
-        for (offset, bg0) in &prepared.draws {
-            render_pass.set_bind_group(0, bg0, &[*offset]);
+        for &(offset, group) in &prepared.draws {
+            render_pass.set_bind_group(0, &prepared.bind_groups[group], &[offset]);
             render_pass.draw(0..6, 0..1);
         }
         true
@@ -1064,19 +1078,21 @@ pub(crate) struct RetainedOptions<'a> {
     pub(crate) ops: &'a [RunOp],
     pub(crate) groups: &'a [Option<Group>],
     pub(crate) shaded: &'a Shaded,
-    pub(crate) first_scope: bool,
     /// When `true`, `target` is freshly allocated and cleared to transparent
     /// on first use inside the same command encoder (avoiding a separate
     /// clear submission).
     pub(crate) clear_target: bool,
-    pub(crate) underlay: Option<&'a wgpu::TextureView>,
+    /// The window clear as stored in `target` (`iced_graphics::color::pack`
+    /// of the frame's background), which a root backdrop's replace leaves
+    /// under its result (see `context.wgsl`); zero for a target that
+    /// started transparent.
+    pub(crate) clear: [f32; 4],
     pub(crate) region: crate::glass_graph::Tile,
     pub(crate) grid: [i32; 2],
 }
 
 /// Renders back-to-front BSP fragments (supporting `Over`, `Replace`, all 4
-/// `GroupMode`s, and authored scope underlays) into `target` in one GPU
-/// command submission with zero blocking readbacks.
+/// `GroupMode`s) into `target` in one GPU command submission with zero blocking readbacks.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render_retained_planes(
     gpu: &crate::record::GpuContext,
@@ -1107,6 +1123,7 @@ pub(crate) fn render_retained_planes(
         .filter(|f| opts.shaded.get(f.plane).is_some_and(Option::is_some))
         .flat_map(|f| f.split_to_max_edges(MAX_FRAGMENT_EDGES))
         .collect();
+    let multipart = multipart_flags(opts.shaded);
     if fragments.is_empty() {
         if opts.clear_target {
             let mut encoder = gpu
@@ -1134,7 +1151,7 @@ pub(crate) fn render_retained_planes(
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("luminate retained context"),
         });
-    let mut needs_clear = opts.clear_target && !opts.first_scope;
+    let mut needs_clear = opts.clear_target;
 
     let vp = [
         opts.grid[0] as f32,
@@ -1143,41 +1160,7 @@ pub(crate) fn render_retained_planes(
         target_h as f32,
     ];
 
-    // If `first_scope`, save the opening target as an underlay and clear target
-    // inside `region` so the authored scope composites cleanly before restoring
-    // the underlay behind transparent gaps.
-    let opening_copy = if opts.first_scope {
-        let copy = create_scratch_texture(&gpu.device, target_w, target_h, format, "scope opening");
-        encoder.copy_texture_to_texture(
-            target.texture().as_image_copy(),
-            copy.as_image_copy(),
-            target.texture().size(),
-        );
-        // Clear the region in target so the scope starts transparent.
-        let mut clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("scope clear"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-        });
-        clear_pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-        drop(clear_pass);
-        Some(copy.create_view(&wgpu::TextureViewDescriptor::default()))
-    } else {
-        None
-    };
-
-    let outside_view = opts.underlay.filter(|_| !opts.first_scope);
-    let mut dst_scratch: Option<(wgpu::Texture, wgpu::TextureView)> = None;
+    let mut dst_scratch: Option<crate::stored_view::StoredView> = None;
 
     let mut idx = 0;
     while idx < fragments.len() {
@@ -1216,18 +1199,12 @@ pub(crate) fn render_retained_planes(
             }
             let gw = (gx1 - gx0) as u32;
             let gh = (gy1 - gy0) as u32;
-            let f_tex = create_scratch_texture(&gpu.device, gw, gh, format, "group F");
-            let p_tex = create_scratch_texture(&gpu.device, gw, gh, format, "group P");
-            let m_tex = create_scratch_texture(
-                &gpu.device,
-                gw,
-                gh,
-                wgpu::TextureFormat::Rgba8Unorm,
-                "group mask",
-            );
-            let f_view = f_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let p_view = p_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let m_view = m_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let f_tex = scratch_texture(gpu, gw, gh, format, "group F");
+            let p_tex = scratch_texture(gpu, gw, gh, format, "group P");
+            let m_tex = scratch_texture(gpu, gw, gh, wgpu::TextureFormat::Rgba8Unorm, "group mask");
+            let f_view = f_tex.render();
+            let p_view = p_tex.render();
+            let m_view = m_tex.render();
             let group_vp = [gx0 as f32, gy0 as f32, gw as f32, gh as f32];
 
             // Build uniforms for Reader/Picture samples + masks.
@@ -1240,7 +1217,7 @@ pub(crate) fn render_retained_planes(
                     continue;
                 };
                 let role = opts.groups[frag.plane].unwrap().role;
-                let has_owned = family_is_multipart(opts.shaded, frag.plane);
+                let has_owned = multipart[frag.plane];
                 let sample_u = build_fragment_uniform(
                     frag,
                     &opts.planes[frag.plane],
@@ -1250,7 +1227,6 @@ pub(crate) fn render_retained_planes(
                     has_owned,
                     0.0,
                     1.0,
-                    false,
                 );
                 let s_off = buf_bytes.len() as u32;
                 buf_bytes.extend_from_slice(bytemuck::bytes_of(&sample_u));
@@ -1273,7 +1249,6 @@ pub(crate) fn render_retained_planes(
                     has_owned,
                     mask_op,
                     1.0,
-                    false,
                 );
                 let m_off = buf_bytes.len() as u32;
                 buf_bytes.extend_from_slice(bytemuck::bytes_of(&mask_u));
@@ -1291,12 +1266,8 @@ pub(crate) fn render_retained_planes(
             let mut combine_u: FragmentUniform = bytemuck::Zeroable::zeroed();
             combine_u.rect = [gx0 as f32, gy0 as f32, gx1 as f32, gy1 as f32];
             combine_u.viewport = vp;
-            combine_u.op_info = [
-                combine_op,
-                group.opacity.clamp(0.0, 1.0),
-                if outside_view.is_some() { 1.0 } else { 0.0 },
-                0.0,
-            ];
+            combine_u.op_info = [combine_op, group.opacity.clamp(0.0, 1.0), 0.0, 0.0];
+            combine_u.clear = opts.clear;
             let combine_off = buf_bytes.len() as u32;
             buf_bytes.extend_from_slice(bytemuck::bytes_of(&combine_u));
             buf_bytes.resize(combine_off as usize + stride, 0);
@@ -1309,74 +1280,59 @@ pub(crate) fn render_retained_planes(
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
 
-            let make_bg0 = |plane_idx: usize| {
-                let (src_view, _) = opts.shaded[plane_idx].as_ref().unwrap();
-                res.create_bg0(&gpu.device, &ubuf, src_view)
-            };
+            // One bind group per plane, shared by its three kinds of draw.
+            let bgs = plane_bind_groups(&res, gpu, &ubuf, opts.shaded, batch);
 
-            let r_bgs: Vec<_> = reader_draws
-                .iter()
-                .map(|&(p, off)| (off, make_bg0(p)))
-                .collect();
-            let p_bgs: Vec<_> = picture_draws
-                .iter()
-                .map(|&(p, off)| (off, make_bg0(p)))
-                .collect();
-            let m_bgs: Vec<_> = mask_draws
-                .iter()
-                .map(|&(p, off)| (off, make_bg0(p)))
-                .collect();
+            // Copy what the combine reads of the target to dst_scratch.
 
-            // Copy target to dst_scratch before combine pass.
             if needs_clear {
                 let _ = begin_clear_pass(&mut encoder, target, "retained target clear");
                 needs_clear = false;
             }
-            let (dst_tex, dst_view) = dst_scratch.get_or_insert_with(|| {
-                let t = create_scratch_texture(&gpu.device, target_w, target_h, format, "dst copy");
-                let v = t.create_view(&wgpu::TextureViewDescriptor::default());
-                (t, v)
+            let dst = dst_scratch.get_or_insert_with(|| {
+                scratch_texture(gpu, target_w, target_h, format, "dst copy")
             });
-            encoder.copy_texture_to_texture(
-                target.texture().as_image_copy(),
-                dst_tex.as_image_copy(),
-                target.texture().size(),
+            let (dst_tex, dst_view) = (dst.render().texture(), &**dst.render());
+            copy_window(
+                &mut encoder,
+                target.texture(),
+                dst_tex,
+                [
+                    (gx0 - opts.grid[0]) as u32,
+                    (gy0 - opts.grid[1]) as u32,
+                    (gx1 - opts.grid[0]) as u32,
+                    (gy1 - opts.grid[1]) as u32,
+                ],
             );
 
-            let combine_bg0 = res.create_bg0(&gpu.device, &ubuf, &f_view);
-            let combine_bg1 = res.create_bg1(
-                &gpu.device,
-                dst_view,
-                Some(&p_view),
-                Some(&m_view),
-                outside_view,
-            );
+            let combine_bg0 = res.create_bg0(&gpu.device, &ubuf, f_view);
+            let combine_bg1 = res.create_bg1(&gpu.device, dst_view, Some(p_view), Some(m_view));
             let fmts = res.formats.get(&format).unwrap();
 
             // Pass 1: F scratch
             {
-                let mut pass = begin_clear_pass(&mut encoder, &f_view, "group F");
+                let mut pass = begin_clear_pass(&mut encoder, f_view, "group F");
                 pass.set_pipeline(&fmts.sample_unmasked);
-                for (off, bg) in &r_bgs {
-                    pass.set_bind_group(0, bg, &[*off]);
+                for &(p, off) in &reader_draws {
+                    pass.set_bind_group(0, &bgs[&p], &[off]);
                     pass.draw(0..6, 0..1);
                 }
             }
             // Pass 2: P scratch
             {
-                let mut pass = begin_clear_pass(&mut encoder, &p_view, "group P");
+                let mut pass = begin_clear_pass(&mut encoder, p_view, "group P");
                 pass.set_pipeline(&fmts.sample_unmasked);
-                for (off, bg) in &p_bgs {
-                    pass.set_bind_group(0, bg, &[*off]);
+                for &(p, off) in &picture_draws {
+                    pass.set_bind_group(0, &bgs[&p], &[off]);
                     pass.draw(0..6, 0..1);
                 }
             }
             // Pass 3: coverage mask scratch
             {
-                let mut pass = begin_clear_pass(&mut encoder, &m_view, "group mask");
+                let mut pass = begin_clear_pass(&mut encoder, m_view, "group mask");
                 pass.set_pipeline(&res.mask_pipeline);
-                for (off, bg) in &m_bgs {
-                    pass.set_bind_group(0, bg, &[*off]);
+                for &(p, off) in &mask_draws {
+                    pass.set_bind_group(0, &bgs[&p], &[off]);
                     pass.draw(0..6, 0..1);
                 }
             }
@@ -1424,7 +1380,7 @@ pub(crate) fn render_retained_planes(
                     let Some((_, params)) = opts.shaded[frag.plane].as_ref() else {
                         continue;
                     };
-                    let has_owned = family_is_multipart(opts.shaded, frag.plane);
+                    let has_owned = multipart[frag.plane];
                     let u = build_fragment_uniform(
                         frag,
                         &opts.planes[frag.plane],
@@ -1434,7 +1390,6 @@ pub(crate) fn render_retained_planes(
                         has_owned,
                         0.0,
                         1.0,
-                        false,
                     );
                     let off = buf_bytes.len() as u32;
                     buf_bytes.extend_from_slice(bytemuck::bytes_of(&u));
@@ -1451,13 +1406,7 @@ pub(crate) fn render_retained_planes(
                         contents: &buf_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
-                let draws: Vec<_> = active
-                    .into_iter()
-                    .map(|(p, off)| {
-                        let (src_view, _) = opts.shaded[p].as_ref().unwrap();
-                        (off, res.create_bg0(&gpu.device, &ubuf, src_view))
-                    })
-                    .collect();
+                let bgs = plane_bind_groups(&res, gpu, &ubuf, opts.shaded, batch);
                 let fmts = res.formats.get(&format).unwrap();
                 let mut pass = if needs_clear {
                     needs_clear = false;
@@ -1467,60 +1416,92 @@ pub(crate) fn render_retained_planes(
                 };
                 pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
                 pass.set_pipeline(&fmts.over);
-                for (off, bg) in &draws {
-                    pass.set_bind_group(0, bg, &[*off]);
+                for &(p, off) in &active {
+                    pass.set_bind_group(0, &bgs[&p], &[off]);
                     pass.draw(0..6, 0..1);
                 }
             }
             RunOp::Replace { opacity } => {
-                let frag = &fragments[idx];
-                idx += 1;
-                let Some((src_view, params)) = opts.shaded[frag.plane].as_ref() else {
+                // The contiguous pieces of one plane: they never overlap (they
+                // meet along crisp cuts), so one copy of the target serves all.
+                let start = idx;
+                let plane = fragments[idx].plane;
+                while idx < fragments.len()
+                    && fragments[idx].plane == plane
+                    && opts.groups.get(plane).copied().flatten().is_none()
+                {
+                    idx += 1;
+                }
+                let batch = &fragments[start..idx];
+                let Some((_, params)) = opts.shaded[plane].as_ref() else {
                     continue;
                 };
+                let root_backdrop = opts.planes[plane].glass.as_ref().is_some_and(|glass| {
+                    matches!(glass.backdrop, crate::glass_graph::GlassBackdrop::Root)
+                });
+                let window = [
+                    batch.iter().map(|f| f.bbox[0]).min().unwrap_or(0) - opts.grid[0],
+                    batch.iter().map(|f| f.bbox[1]).min().unwrap_or(0) - opts.grid[1],
+                    batch.iter().map(|f| f.bbox[2]).max().unwrap_or(0) - opts.grid[0],
+                    batch.iter().map(|f| f.bbox[3]).max().unwrap_or(0) - opts.grid[1],
+                ];
+                let window = [
+                    window[0].clamp(rx0.cast_signed(), rx1.cast_signed()) as u32,
+                    window[1].clamp(ry0.cast_signed(), ry1.cast_signed()) as u32,
+                    window[2].clamp(rx0.cast_signed(), rx1.cast_signed()) as u32,
+                    window[3].clamp(ry0.cast_signed(), ry1.cast_signed()) as u32,
+                ];
+                if window[2] <= window[0] || window[3] <= window[1] {
+                    continue;
+                }
                 if needs_clear {
                     let _ = begin_clear_pass(&mut encoder, target, "retained target clear");
                     needs_clear = false;
                 }
-                let (dst_tex, dst_view) = dst_scratch.get_or_insert_with(|| {
-                    let t =
-                        create_scratch_texture(&gpu.device, target_w, target_h, format, "dst copy");
-                    let v = t.create_view(&wgpu::TextureViewDescriptor::default());
-                    (t, v)
+                let dst = dst_scratch.get_or_insert_with(|| {
+                    scratch_texture(gpu, target_w, target_h, format, "dst copy")
                 });
-                encoder.copy_texture_to_texture(
-                    target.texture().as_image_copy(),
-                    dst_tex.as_image_copy(),
-                    target.texture().size(),
-                );
-                let has_owned = family_is_multipart(opts.shaded, frag.plane);
-                let u = build_fragment_uniform(
-                    frag,
-                    &opts.planes[frag.plane],
-                    params,
-                    opts.to_device,
-                    vp,
-                    has_owned,
-                    1.0,
-                    opacity.clamp(0.0, 1.0),
-                    false,
-                );
+                let (dst_tex, dst_view) = (dst.render().texture(), &**dst.render());
+                copy_window(&mut encoder, target.texture(), dst_tex, window);
+                let mut buf_bytes = Vec::with_capacity(batch.len() * stride);
+                let mut offsets = Vec::with_capacity(batch.len());
+                for frag in batch {
+                    let mut u = build_fragment_uniform(
+                        frag,
+                        &opts.planes[plane],
+                        params,
+                        opts.to_device,
+                        vp,
+                        multipart[plane],
+                        1.0,
+                        opacity.clamp(0.0, 1.0),
+                    );
+                    if root_backdrop {
+                        u.clear = opts.clear;
+                    }
+                    let off = buf_bytes.len() as u32;
+                    buf_bytes.extend_from_slice(bytemuck::bytes_of(&u));
+                    buf_bytes.resize(off as usize + stride, 0);
+                    offsets.push(off);
+                }
                 let ubuf = gpu
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("retained replace uniform"),
-                        contents: bytemuck::bytes_of(&u),
+                        label: Some("retained replace uniforms"),
+                        contents: &buf_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
-                let bg0 = res.create_bg0(&gpu.device, &ubuf, src_view);
-                let bg1 = res.create_bg1(&gpu.device, dst_view, None, None, None);
+                let bgs = plane_bind_groups(&res, gpu, &ubuf, opts.shaded, batch);
+                let bg1 = res.create_bg1(&gpu.device, dst_view, None, None);
                 let fmts = res.formats.get(&format).unwrap();
                 let mut pass = begin_load_pass(&mut encoder, target, "retained replace");
                 pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
                 pass.set_pipeline(&fmts.replace);
-                pass.set_bind_group(0, &bg0, &[0]);
                 pass.set_bind_group(1, &bg1, &[]);
-                pass.draw(0..6, 0..1);
+                for off in offsets {
+                    pass.set_bind_group(0, &bgs[&plane], &[off]);
+                    pass.draw(0..6, 0..1);
+                }
             }
         }
     }
@@ -1529,72 +1510,39 @@ pub(crate) fn render_retained_planes(
         let _ = begin_clear_pass(&mut encoder, target, "retained target clear");
     }
 
-    // Composite scope opening underlay behind the rendered scope if `first_scope`.
-    if let Some(opening_view) = opening_copy.as_ref() {
-        let (src_tex, src_view) = dst_scratch.get_or_insert_with(|| {
-            let t = create_scratch_texture(&gpu.device, target_w, target_h, format, "scope src");
-            let v = t.create_view(&wgpu::TextureViewDescriptor::default());
-            (t, v)
-        });
-        encoder.copy_texture_to_texture(
-            target.texture().as_image_copy(),
-            src_tex.as_image_copy(),
-            target.texture().size(),
-        );
-        let mut u: FragmentUniform = bytemuck::Zeroable::zeroed();
-        u.rect = [
-            opts.grid[0] as f32,
-            opts.grid[1] as f32,
-            (opts.grid[0] + target_w.cast_signed()) as f32,
-            (opts.grid[1] + target_h.cast_signed()) as f32,
-        ];
-        u.viewport = vp;
-        u.op_info = [6.0, 1.0, 0.0, 0.0];
-        let ubuf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("scope underlay uniform"),
-                contents: bytemuck::bytes_of(&u),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let bg0 = res.create_bg0(&gpu.device, &ubuf, src_view);
-        let bg1 = res.create_bg1(&gpu.device, opening_view, None, None, None);
-        let fmts = res.formats.get(&format).unwrap();
-        let mut pass = begin_load_pass(&mut encoder, target, "scope underlay");
-        pass.set_pipeline(&fmts.replace);
-        pass.set_bind_group(0, &bg0, &[0]);
-        pass.set_bind_group(1, &bg1, &[]);
-        pass.draw(0..6, 0..1);
-    }
-
     gpu.queue.submit(Some(encoder.finish()));
     segment_stats(|s| s.submissions += 1);
 }
 
-fn create_scratch_texture(
-    device: &wgpu::Device,
+/// A scratch target from the device's pool (`ScratchPool`): reused across
+/// frames once nothing holds it, instead of allocated per group.
+fn scratch_texture(
+    gpu: &crate::record::GpuContext,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
     label: &str,
-) -> wgpu::Texture {
-    device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_array_layers: 1,
+) -> crate::stored_view::StoredView {
+    gpu.scratch.take(
+        &gpu.device,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
         },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    })
+    )
 }
 
 fn begin_clear_pass<'a>(
@@ -1639,4 +1587,100 @@ fn begin_load_pass<'a>(
         timestamp_writes: None,
         occlusion_query_set: None,
     })
+}
+
+/// One bind group for each plane drawn in `fragments`: its texture, with
+/// the dynamic-offset uniforms of `uniforms`.
+fn plane_bind_groups(
+    resources: &ContextResources,
+    gpu: &crate::record::GpuContext,
+    uniforms: &wgpu::Buffer,
+    shaded: &Shaded,
+    fragments: &[DeviceFragment],
+) -> HashMap<usize, wgpu::BindGroup> {
+    let mut groups = HashMap::new();
+    for fragment in fragments {
+        if let Some((view, _)) = shaded[fragment.plane].as_ref() {
+            groups
+                .entry(fragment.plane)
+                .or_insert_with(|| resources.create_bg0(&gpu.device, uniforms, view));
+        }
+    }
+    groups
+}
+
+/// Copies the window `[x0, y0, x1, y1]` of `source` to the same place in
+/// `destination`: what a pass reading the destination there needs, rather
+/// than the whole texture.
+fn copy_window(
+    encoder: &mut wgpu::CommandEncoder,
+    source: &wgpu::Texture,
+    destination: &wgpu::Texture,
+    [x0, y0, x1, y1]: [u32; 4],
+) {
+    let origin = wgpu::Origin3d { x: x0, y: y0, z: 0 };
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            origin,
+            ..source.as_image_copy()
+        },
+        wgpu::TexelCopyTextureInfo {
+            origin,
+            ..destination.as_image_copy()
+        },
+        wgpu::Extent3d {
+            width: x1 - x0,
+            height: y1 - y0,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced_animate::transform::Matrix3d;
+    use iced_core::{Degrees, Point};
+
+    /// `context.wgsl`'s `dev_to_local`, in f64 on the packed rows.
+    fn shader_dev_to_local(rows: [[f32; 3]; 3], device: Point) -> Option<Point> {
+        let dot = |r: [f32; 3]| {
+            f64::from(r[0]) * f64::from(device.x)
+                + f64::from(r[1]) * f64::from(device.y)
+                + f64::from(r[2])
+        };
+        let w = dot(rows[2]);
+        (w > 0.0).then(|| Point::new((dot(rows[0]) / w) as f32, (dot(rows[1]) / w) as f32))
+    }
+
+    #[test]
+    fn the_uploaded_device_map_inverts_the_plane_map() {
+        // CPU arithmetic: the rows the shader reads must send each mapped
+        // local point back to itself. Tolerance 1e-3 local px: the f32
+        // inverse rounds.
+        let planes = [
+            Matrix3d::with_translation(37.5, -12.25, 0.0),
+            Matrix3d::with_rotation_z(Degrees(30.0)) * Matrix3d::with_translation(8.0, 4.0, 0.0),
+            Matrix3d::with_perspective(Some(400.0))
+                * Matrix3d::with_rotation_y(Degrees(35.0))
+                * Matrix3d::with_translation(20.0, 10.0, 0.0),
+        ];
+        for (i, matrix) in planes.into_iter().enumerate() {
+            let to_device = Homography::from(Affine::with_scale(1.5, 1.5)) * matrix.flatten();
+            let rows = from_device_rows(to_device);
+            for local in [
+                Point::new(0.0, 0.0),
+                Point::new(13.0, 7.0),
+                Point::new(-4.0, 21.0),
+            ] {
+                let device = to_device.map_point(local).expect("in front of the eye");
+                let back = shader_dev_to_local(rows, device)
+                    .unwrap_or_else(|| panic!("plane {i}: w <= 0 at {local:?}"));
+                assert!(
+                    (back.x - local.x).abs() < 1e-3 && (back.y - local.y).abs() < 1e-3,
+                    "plane {i}: {local:?} -> {device:?} -> {back:?}"
+                );
+            }
+        }
+    }
 }

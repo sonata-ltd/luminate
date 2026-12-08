@@ -25,16 +25,21 @@ pub struct Style {
     pub border: Border,
 }
 
-catalog!(|theme| {
-    let palette = theme.extended_palette();
-    Style {
-        background: palette.background.strong.color.into(),
-        bar: palette.primary.base.color.into(),
-        error: palette.danger.base.color.into(),
-        highlight: palette.primary.weak.color,
-        border: iced::border::rounded(3),
-    }
-});
+/// Computes the [`Style`].
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme) -> Style + 'a>;
+
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class.
+    fn style(&self, class: &Self::Class<'_>) -> Style;
+}
 
 /// A progress bar. Defaults to a horizontal, determinate bar.
 pub struct ProgressBar<'a, Theme = crate::Theme>
@@ -447,7 +452,7 @@ mod tests {
         let motion = Motion::new();
         let mut clock = FrameClock::new(&motion);
         let curve = Curve::ease(
-            iced_animate::Easing::Linear,
+            iced_animate::TimingFunction::Linear,
             std::time::Duration::from_secs(1),
         );
         let mut state = State::new();

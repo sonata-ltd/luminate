@@ -937,7 +937,7 @@ pub(super) fn tiles<R: SnapshotRenderer>(
     if PLANNING.with(Cell::get) {
         return Vec::new();
     }
-    recorded(node, visible)
+    recorded(node, picture, visible)
 }
 
 pub(super) fn directly_reads<R: SnapshotRenderer>(node: &Node, renderer: &R) -> bool {
@@ -1015,11 +1015,14 @@ pub(super) fn native_tile_sampling<R: SnapshotRenderer>(
     let logical = picture.geometry.physical;
     let mut windows = Vec::new();
     for (cache, tile) in tiles {
-        assert_eq!(
-            tile.key.0, 0,
-            "a reader's output must be retained before ordinary mip reduction"
-        );
-        let sampling = renderer.reader_sampling(cache).expect("reader native tile");
+        // A reader's output is retained at level 0 only; a tile with no
+        // stored view (evicted, uncacheable, never stored) or of another
+        // level leaves the frame without the reader's lattice, never panics.
+        if tile.key.0 != 0 {
+            return None;
+        }
+        let sampling = renderer.reader_sampling(cache)?;
+        let level0 = sampling.pixels.level0.first()?;
         let origin = (
             ((f64::from(tile.texture.x) - f64::from(extent.x)) * f64::from(scale)).round() as i32,
             ((f64::from(tile.texture.y) - f64::from(extent.y)) * f64::from(scale)).round() as i32,
@@ -1041,20 +1044,21 @@ pub(super) fn native_tile_sampling<R: SnapshotRenderer>(
             continue;
         }
         let held = if start == origin && clipped == size {
-            sampling.pixels.level0[0].clone()
+            level0.clone()
         } else {
             let held = TextureCache::new();
-            assert!(
-                renderer.snapshot_reduce(
-                    &sampling.pixels.level0[0],
-                    &held,
-                    0,
-                    (origin.0 - start.0, origin.1 - start.1),
-                    clipped,
-                    scale
-                ),
-                "exact native gutter crop"
-            );
+            // The crop fails when the source entry is gone or the size does
+            // not fit: no lattice this frame.
+            if !renderer.snapshot_reduce(
+                level0,
+                &held,
+                0,
+                (origin.0 - start.0, origin.1 - start.1),
+                clipped,
+                scale,
+            ) {
+                return None;
+            }
             held
         };
         windows.push((held, start, clipped));
@@ -1092,14 +1096,46 @@ pub(super) fn want(node: &Rc<Node>, tiles: &[Tile]) {
 }
 
 /// Those of `tiles` recorded from the current content, with their textures.
-pub(super) fn recorded(node: &Node, tiles: Vec<Tile>) -> Vec<(TextureCache, Tile)> {
+/// When an exact tile is absent or stale, falls back to the finest current
+/// coarser ancestor covering the same cell, clipped to the requested tile's
+/// owned partition.
+pub(super) fn recorded(
+    node: &Node,
+    picture: &Picture,
+    tiles: Vec<Tile>,
+) -> Vec<(TextureCache, Tile)> {
     let version = node.tile_state.version.get();
     let recorded = node.tile_state.tiles.borrow();
     tiles
         .into_iter()
         .filter_map(|tile| {
-            let entry = recorded.get(&tile.key)?;
-            (entry.version == version).then(|| (entry.cache.clone(), tile))
+            if let Some(entry) = recorded.get(&tile.key)
+                && entry.version == version
+            {
+                return Some((entry.cache.clone(), tile));
+            }
+            let (mut level, mut x, mut y) = tile.key;
+            while level < MAX_TILE_LEVEL {
+                level += 1;
+                x >>= 1;
+                y >>= 1;
+                if let Some(entry) = recorded.get(&(level, x, y))
+                    && entry.version == version
+                    && let Some(ancestor) = tile_of(picture, (level, x, y))
+                {
+                    return Some((
+                        entry.cache.clone(),
+                        Tile {
+                            key: ancestor.key,
+                            scale: ancestor.scale,
+                            texture: ancestor.texture,
+                            owned: tile.owned,
+                            edges: tile.edges,
+                        },
+                    ));
+                }
+            }
+            None
         })
         .collect()
 }

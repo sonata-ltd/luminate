@@ -802,8 +802,13 @@ mod tests {
     /// and returns the messages produced.
     fn switch_then_click(motion: Option<&Motion>, frames: u64) -> Vec<Message> {
         let size = Size::new(300.0, 200.0);
-        let mut harness = Harness::new(size, two_pages(motion, 0)).rebuild(two_pages(motion, 1));
+        // The switch is declared at `start`, so the frames below are the
+        // first 16 ms steps of the slide whatever the build costs.
         let start = Instant::now();
+        if let Some(motion) = motion {
+            iced_animate::testing::declare_at(motion, Some(start));
+        }
+        let mut harness = Harness::new(size, two_pages(motion, 0)).rebuild(two_pages(motion, 1));
         for frame in 1..=frames {
             harness.redraw(start + Duration::from_millis(16 * frame));
         }
@@ -827,9 +832,9 @@ mod tests {
     #[test]
     fn mid_slide_the_outgoing_page_still_takes_the_click_it_covers() {
         let motion = Motion::new();
-        // Two frames in, page 0 has barely moved: it is still under the
+        // One frame (16 ms) in, page 0 has barely moved: it is still under the
         // cursor, and the correction has to find it there.
-        assert_eq!(switch_then_click(Some(&motion), 2), vec![Message::A]);
+        assert_eq!(switch_then_click(Some(&motion), 1), vec![Message::A]);
     }
 
     type TestStack<'a> = ContentStack<'a, (), Theme, crate::Renderer>;

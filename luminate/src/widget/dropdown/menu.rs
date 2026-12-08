@@ -4,6 +4,7 @@ use iced::keyboard::{self, key};
 use iced::{Event, Point, Size, touch};
 
 use super::{Options, Shared, sanitize_non_negative, sanitize_positive, search};
+use crate::widget::sanitize;
 use crate::widget::virtual_list::scroll_into_view;
 use crate::{Element, Renderer, Theme};
 
@@ -170,15 +171,21 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
 
         let Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(named),
-            modifiers,
             ..
         }) = event
         else {
             return;
         };
 
-        if *named == key::Named::Tab && self.on_search.is_some() {
+        // Tab closes the menu and, uncaptured, moves the focus on as it
+        // would from a closed field.
+        if *named == key::Named::Tab {
             self.close(shell);
+            return;
+        }
+
+        // A searchable field keeps Home and End for its caret.
+        if matches!(named, key::Named::Home | key::Named::End) && self.on_search.is_some() {
             return;
         }
 
@@ -197,20 +204,8 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
         let page = page_size(visible_height, self.item_height, self.count);
         let current = self.hovered.filter(|&i| i < self.count);
 
-        let next = match (named, modifiers.shift()) {
-            (key::Named::ArrowDown, _) | (key::Named::Tab, false) => {
-                Some(current.map_or(0, |i| if i >= last { 0 } else { i.saturating_add(1) }))
-            }
-            (key::Named::ArrowUp, _) | (key::Named::Tab, true) => {
-                Some(current.map_or(last, |i| if i == 0 { last } else { i.saturating_sub(1) }))
-            }
-            (key::Named::Home, _) => Some(0),
-            (key::Named::End, _) => Some(last),
-            (key::Named::PageDown, _) => {
-                Some(current.map_or(0, |i| i.saturating_add(page).min(last)))
-            }
-            (key::Named::PageUp, _) => Some(current.map_or(0, |i| i.saturating_sub(page))),
-            (key::Named::Enter | key::Named::Space, _)
+        let next = match named {
+            key::Named::Enter | key::Named::Space
                 if *named == key::Named::Enter || self.on_search.is_none() =>
             {
                 let exact = || {
@@ -236,12 +231,12 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
                 shell.capture_event();
                 return;
             }
-            (key::Named::Escape, _) => {
+            key::Named::Escape => {
                 self.close(shell);
                 shell.capture_event();
                 return;
             }
-            _ => None,
+            named => step(*named, current, last, page),
         };
 
         if let Some(position) = next {
@@ -277,18 +272,27 @@ impl<Message: Clone> overlay::Overlay<Message, Theme, Renderer> for Menu<'_, '_,
     }
 }
 
-fn page_size(visible_height: f32, item_height: f32, count: usize) -> usize {
-    let item_height = sanitize_positive(item_height, 1.0);
-    if !visible_height.is_finite() || visible_height <= 0.0 {
-        return 1;
+/// Where a navigation key takes the highlight from `current` in a menu
+/// whose last item is `last`, `page` items to a page; `None` for any other
+/// key. The arrows wrap around.
+fn step(named: key::Named, current: Option<usize>, last: usize, page: usize) -> Option<usize> {
+    match named {
+        key::Named::ArrowDown => {
+            Some(current.map_or(0, |i| if i >= last { 0 } else { i.saturating_add(1) }))
+        }
+        key::Named::ArrowUp => {
+            Some(current.map_or(last, |i| if i == 0 { last } else { i.saturating_sub(1) }))
+        }
+        key::Named::Home => Some(0),
+        key::Named::End => Some(last),
+        key::Named::PageDown => Some(current.map_or(0, |i| i.saturating_add(page).min(last))),
+        key::Named::PageUp => Some(current.map_or(0, |i| i.saturating_sub(page))),
+        _ => None,
     }
+}
 
-    let rows = (visible_height / item_height).floor();
-    if !rows.is_finite() || rows <= 1.0 {
-        1
-    } else {
-        (rows.min(count.max(1) as f32) as usize).max(1)
-    }
+fn page_size(visible_height: f32, item_height: f32, count: usize) -> usize {
+    sanitize::page_size(visible_height, sanitize_positive(item_height, 1.0), count)
 }
 
 fn option_at(count: usize, indices: Option<&[usize]>, position: usize) -> Option<usize> {

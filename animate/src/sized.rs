@@ -6,7 +6,7 @@
 //! the application next rebuilds the view, which is exactly what the motion
 //! engine exists to avoid.
 //!
-//! [`Sized`] closes that gap. It owns the layout for its child and resolves
+//! [`Sizer`] closes that gap. It owns the layout for its child and resolves
 //! its own [`AnimLength`] values inside `layout`, so the child is re-measured
 //! against fresh numbers every frame:
 //!
@@ -52,7 +52,7 @@ use iced_core::widget::{Tree, tree};
 use iced_core::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced_core::{Element, Event, Length, Padding, Rectangle, Size, Vector};
 
-use crate::{Anim, AnimLength, DeviceGrid, Tier, scale_factor, snap_between};
+use crate::{Anim, AnimLength, DeviceGrid, Tier, snap_between};
 
 /// A bouncy spring may overshoot below zero; padding cannot.
 fn non_negative(padding: Padding) -> Padding {
@@ -92,11 +92,11 @@ fn inherited(length: Length) -> Length {
 #[must_use]
 pub fn sized<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
-) -> Sized<'a, Message, Theme, Renderer>
+) -> Sizer<'a, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer,
 {
-    Sized::new(content)
+    Sizer::new(content)
 }
 
 /// The paint-only offset of the content, one track handle per axis so the
@@ -142,7 +142,7 @@ impl OffsetValue {
 /// whose content can be offset without a relayout.
 ///
 /// See the [`widget`](crate::widget) module for why this is needed at all.
-pub struct Sized<'a, Message, Theme, Renderer>
+pub struct Sizer<'a, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer,
 {
@@ -155,12 +155,12 @@ where
     content: Element<'a, Message, Theme, Renderer>,
 }
 
-impl<Message, Theme, Renderer> std::fmt::Debug for Sized<'_, Message, Theme, Renderer>
+impl<Message, Theme, Renderer> std::fmt::Debug for Sizer<'_, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer,
 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Sized")
+        f.debug_struct("Sizer")
             .field("width", &self.width)
             .field("height", &self.height)
             .field("padding", &self.padding)
@@ -171,7 +171,7 @@ where
     }
 }
 
-impl<'a, Message, Theme, Renderer> Sized<'a, Message, Theme, Renderer>
+impl<'a, Message, Theme, Renderer> Sizer<'a, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer,
 {
@@ -502,7 +502,7 @@ where
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
-    for Sized<'_, Message, Theme, Renderer>
+    for Sizer<'_, Message, Theme, Renderer>
 where
     Renderer: renderer::Renderer + DeviceGrid,
 {
@@ -554,7 +554,7 @@ where
         let scale = renderer
             .device_scale()
             .filter(|scale| scale.is_finite() && *scale > 0.0)
-            .unwrap_or_else(scale_factor);
+            .unwrap_or_else(crate::pixel::fallback_scale_factor);
 
         let width = self.resolve(&self.width, &mut rest.width, scale);
         let height = self.resolve(&self.height, &mut rest.height, scale);
@@ -755,14 +755,14 @@ where
     }
 }
 
-impl<'a, Message, Theme, Renderer> From<Sized<'a, Message, Theme, Renderer>>
+impl<'a, Message, Theme, Renderer> From<Sizer<'a, Message, Theme, Renderer>>
     for Element<'a, Message, Theme, Renderer>
 where
     Message: 'a,
     Theme: 'a,
     Renderer: renderer::Renderer + DeviceGrid + 'a,
 {
-    fn from(sized: Sized<'a, Message, Theme, Renderer>) -> Self {
+    fn from(sized: Sizer<'a, Message, Theme, Renderer>) -> Self {
         Element::new(sized)
     }
 }
@@ -777,12 +777,12 @@ mod tests {
         layout,
     };
 
-    use super::{Sized, sized};
+    use super::{Sizer, sized};
     use crate::testing::FrameClock;
     use crate::widget::shape;
     use crate::{Anim, DeviceGrid, Motion, curves::QUICK, key, snap_between};
 
-    type Boxed<'a> = Sized<'a, (), (), GridRenderer>;
+    type Boxed<'a> = Sizer<'a, (), (), GridRenderer>;
 
     fn layout_of(widget: &mut Boxed<'_>) -> layout::Node {
         layout_at_scale(widget, 1.0)
@@ -835,7 +835,7 @@ mod tests {
         }
     }
 
-    type GridBoxed<'a> = Sized<'a, (), (), GridRenderer>;
+    type GridBoxed<'a> = Sizer<'a, (), (), GridRenderer>;
 
     fn grid_box(height: Anim<f32>) -> GridBoxed<'static> {
         sized(shape().width(10.0).height(4.0))

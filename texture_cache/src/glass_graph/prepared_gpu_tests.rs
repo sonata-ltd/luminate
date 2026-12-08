@@ -31,12 +31,6 @@ fn retained_publication_rebases_translation_scale_and_projective_reader() {
     let store = WgpuCacheStore::new(gpu, iced_core::Font::DEFAULT, iced_core::Pixels(16.0));
     let old_region = Tile::new(8, 4, 16, 8);
     let destination = Tile::new(0, 0, 8, 4);
-    let node = super::super::PlanNode {
-        glass: 0,
-        excluded: super::super::GlassSet::default(),
-        tiles: vec![(destination, vec![])],
-        children: vec![],
-    };
     let source = crate::TextureCache::new();
     let mut reader = crate::ContextPlane::new(
         source,
@@ -81,7 +75,7 @@ fn retained_publication_rebases_translation_scale_and_projective_reader() {
                 &store,
                 &publication,
                 &reader,
-                &node,
+                destination,
                 Affine::IDENTITY,
                 &frozen,
             )

@@ -46,7 +46,7 @@ pub(crate) struct Settings {
     pub(crate) gpu: GpuSettings,
 }
 
-/// How a source snapshot (D19) is laid out and taken (D23):
+/// How a source snapshot is laid out and taken:
 /// `testing::snapshot_tiling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum SnapshotTiling {
@@ -92,45 +92,26 @@ impl Default for Settings {
 /// under (rebuilding what it chose when it was built when they change).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GpuSettings {
-    /// `testing::force_clip_texture`.
-    pub(crate) clip_texture: bool,
     /// `testing::simulate_clip_plane_limit`.
     pub(crate) clip_plane_limit: Option<u32>,
-    /// `testing::simulate_clip_mask_tile`.
-    pub(crate) clip_mask_tile: Option<u32>,
-    /// `testing::force_gradient_texture`.
-    pub(crate) gradient_texture: bool,
     /// `testing::simulate_gradient_store_limit`.
     pub(crate) gradient_store_limit: Option<u64>,
     /// `testing::simulate_gradient_snapshot_side`.
     pub(crate) gradient_snapshot_side: Option<u32>,
-    /// `testing::fixed_function_blend`.
-    pub(crate) fixed_function_blend: bool,
-    /// `testing::identity_copies(false)` (D72).
-    pub(crate) identity_copy_off: bool,
-    /// `testing::force_uncopyable_surface` (D70).
+    /// `testing::force_uncopyable_surface`.
     pub(crate) uncopyable_surface: bool,
-    /// `testing::gpu_timestamps` (D46): devices requested while it is on
+    /// `testing::gpu_timestamps`: devices requested while it is on
     /// ask for timestamp queries (`timing.rs`).
     pub(crate) timestamps: bool,
-    /// `testing::source_byte_reads(false)` (D76): composites read their
-    /// source through its sRGB view, decoded by search, as before.
-    pub(crate) source_bytes_off: bool,
 }
 
 impl GpuSettings {
     pub(crate) const DEFAULT: Self = Self {
-        clip_texture: false,
         clip_plane_limit: None,
-        clip_mask_tile: None,
-        gradient_texture: false,
         gradient_store_limit: None,
         gradient_snapshot_side: None,
-        fixed_function_blend: false,
-        identity_copy_off: false,
         uncopyable_surface: false,
         timestamps: false,
-        source_bytes_off: false,
     };
 }
 
@@ -161,21 +142,12 @@ pub(crate) struct Gpu {
     /// Areas found changed when drawn again: at once on the CPU, when the
     /// GPU's reading arrives on wgpu.
     pub(crate) area_changes: Counter,
-    /// Clip coverage-mask tiles rasterised.
-    #[cfg(feature = "wgpu")]
-    pub(crate) clip_masks_made: Counter,
-    /// Clip storage pages past each pipeline's first.
-    #[cfg(feature = "wgpu")]
-    pub(crate) clip_pages: Counter,
     /// Clip storages allocated (created or grown).
     #[cfg(feature = "wgpu")]
     pub(crate) clip_storage_allocations: Counter,
     /// Gradient segment stores allocated (created or grown) as buffers.
     #[cfg(feature = "wgpu")]
     pub(crate) gradient_buffer_stores: Counter,
-    /// Gradient segment stores allocated (created or grown) as textures.
-    #[cfg(feature = "wgpu")]
-    pub(crate) gradient_texture_stores: Counter,
     /// Device pixels the CPU's gradient raster computed (the software path's
     /// strips).
     #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
@@ -203,15 +175,9 @@ pub(crate) struct GpuCounters;
 static NOOP_GPU: Gpu = Gpu {
     area_changes: Counter,
     #[cfg(feature = "wgpu")]
-    clip_masks_made: Counter,
-    #[cfg(feature = "wgpu")]
-    clip_pages: Counter,
-    #[cfg(feature = "wgpu")]
     clip_storage_allocations: Counter,
     #[cfg(feature = "wgpu")]
     gradient_buffer_stores: Counter,
-    #[cfg(feature = "wgpu")]
-    gradient_texture_stores: Counter,
     gradient_raster_pixels: Counter,
     unbounded_rasters: Counter,
     frame_mismatches: Counter,
@@ -279,6 +245,9 @@ pub(crate) struct Local {
     /// Tiles of layers' group surfaces recorded.
     pub(crate) surface_tile_records: Cell<u64>,
     pub(crate) group_surface_records: Cell<u64>,
+    /// Group surfaces whose subtree evidence was walked to decide whether
+    /// they are current (the scene epoch had moved since they were built).
+    pub(crate) surface_evidence_walks: Cell<u64>,
     /// The bytes the reduction pyramids of this thread's layers hold now.
     pub(crate) pyramid_bytes: Cell<u64>,
     /// The textures the reduction pyramids of this thread's layers hold
@@ -335,23 +304,7 @@ pub(crate) struct Local {
     /// Multipart windows whose exact source support could not fit even at
     /// one owned output texel and therefore used the exact streamed path.
     pub(crate) multipart_gpu_filter_input_fallbacks: Cell<u64>,
-    /// Destination pixels integrated from version-owned native snapshot mip
-    /// windows (D44 R2-F), on either backend.
-    pub(crate) snapshot_footprint_samples: Cell<u64>,
-    /// Final retained Reader/G roles for which the WGPU graph prepared an
-    /// R4 area raster. This excludes internal F-to-C gutter resampling.
-    pub(crate) final_reader_footprint_samples: Cell<u64>,
-    pub(crate) snapshot_warp_footprints: Cell<u64>,
     pub(crate) snapshot_warp_readbacks: Cell<u64>,
-    /// Native mip windows streamed into the WGPU R2-F area integrator.
-    /// D80 capacity controls require this to exceed the shader binding
-    /// count without changing the result or imposing a hidden cap.
-    pub(crate) snapshot_area_windows: Cell<u64>,
-    pub(crate) snapshot_area_geometry: Cell<u64>,
-    pub(crate) snapshot_area_exact: Cell<u64>,
-    pub(crate) snapshot_area_templates: Cell<u64>,
-    pub(crate) snapshot_area_terms: Cell<u64>,
-    pub(crate) snapshot_area_reused: Cell<u64>,
     /// Configured grouped named reads whose source was unavailable and were
     /// therefore emitted as logical transparent glass instead of falling
     /// back to the legacy/unfiltered path.
@@ -363,7 +316,7 @@ pub(crate) struct Local {
     /// Coherent source versions submitted for foreign pixel transport.
     pub(crate) transport_exports: Cell<u64>,
     /// Retained member subtrees actually traversed while snapshot parts are
-    /// recorded. D24 compares this with the full member×part product.
+    /// recorded. Spatial culling compares this with the full member×part product.
     pub(crate) snapshot_member_draws: Cell<u64>,
     /// Cumulative RGBA8 bytes allocated for temporary/cached textures during
     /// snapshot mip reduction on this thread.
@@ -380,7 +333,7 @@ pub(crate) struct Local {
     /// glass or 3D context primitive drawn since it was last taken.
     #[cfg(feature = "wgpu")]
     pub(crate) widest_primitive: Cell<f32>,
-    /// D107: the composites drawn onto a frame (not into a recording) while
+    /// The composites drawn onto a frame (not into a recording) while
     /// `testing::log_composites` is on; `None` while it is off.
     #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) composite_log: std::cell::RefCell<Option<Vec<crate::testing::LoggedComposite>>>,
@@ -402,6 +355,7 @@ impl Local {
             tile_levels: Cell::new(0),
             surface_tile_records: Cell::new(0),
             group_surface_records: Cell::new(0),
+            surface_evidence_walks: Cell::new(0),
             pyramid_bytes: Cell::new(0),
             pyramid_textures: Cell::new(0),
             filtered_reduction: Cell::new(None),
@@ -425,16 +379,7 @@ impl Local {
             multipart_gpu_filter_input_readback_cache_evictions: Cell::new(0),
             gpu_filter_executor_fallbacks: Cell::new(0),
             multipart_gpu_filter_input_fallbacks: Cell::new(0),
-            snapshot_footprint_samples: Cell::new(0),
-            final_reader_footprint_samples: Cell::new(0),
-            snapshot_warp_footprints: Cell::new(0),
             snapshot_warp_readbacks: Cell::new(0),
-            snapshot_area_windows: Cell::new(0),
-            snapshot_area_geometry: Cell::new(0),
-            snapshot_area_exact: Cell::new(0),
-            snapshot_area_templates: Cell::new(0),
-            snapshot_area_terms: Cell::new(0),
-            snapshot_area_reused: Cell::new(0),
             transparent_grouped_reads: Cell::new(0),
             sync_readbacks: Cell::new(0),
             transport_imports: Cell::new(0),
@@ -570,3 +515,16 @@ pub(crate) fn sub(_counter: impl FnOnce(&Local) -> &Cell<u64>, _by: u64) {}
 pub(crate) fn get<T: Copy>(counter: impl FnOnce(&Local) -> &Cell<T>) -> T {
     LOCAL.with(|local| counter(local).get())
 }
+
+/// Logs at `$level` once per call site in this process: for a condition a
+/// per-frame path meets every frame until the application changes, so that
+/// one bad input is one line, not sixty a second.
+macro_rules! log_once {
+    ($level:ident, $($arg:tt)+) => {{
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::$level!($($arg)+);
+        }
+    }};
+}
+pub(crate) use log_once;

@@ -3,9 +3,6 @@
 //! back. Runs child processes of this binary (the `child` test, which does
 //! nothing unless told to) in a directory of their own, so it neither takes
 //! nor waits for the machine's permits, and needs no GPU.
-//!
-//! `count_devices` (ignored, and inert unless `LUMINATE_GPU_COUNT` is set)
-//! measures how many headless renderers the GPU holds at once.
 #![cfg(feature = "wgpu")]
 
 use std::io::{BufRead as _, BufReader};
@@ -255,39 +252,4 @@ fn a_tests_weight_is_looked_up_by_its_thread_name() {
     assert_eq!(gpu_permit::test_mib(&table, 32), 640);
     let spawned = std::thread::spawn(move || gpu_permit::test_mib(&table, 32));
     assert_eq!(spawned.join().expect("joined"), 32, "an unnamed thread");
-}
-
-/// Builds headless `wgpu` renderers until one fails or
-/// `LUMINATE_GPU_COUNT` are held, prints the count, and holds them for
-/// `LUMINATE_GPU_COUNT_HOLD` seconds. Run with `LUMINATE_GPU_PERMITS=off`
-/// to measure the driver rather than the budget.
-#[test]
-#[ignore = "measures the GPU driver; set LUMINATE_GPU_COUNT"]
-fn count_devices() {
-    use iced::advanced::renderer::Headless;
-
-    let Some(most) = std::env::var("LUMINATE_GPU_COUNT")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-    else {
-        return;
-    };
-    let hold = std::env::var("LUMINATE_GPU_COUNT_HOLD")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-    let mut held = Vec::new();
-    while held.len() < most {
-        let renderer = iced_test::futures::futures::executor::block_on(
-            <iced_texture_cache::Renderer as Headless>::new(
-                iced::Font::DEFAULT,
-                iced::Pixels(16.0),
-                Some("wgpu"),
-            ),
-        );
-        let Some(renderer) = renderer else { break };
-        held.push(renderer);
-    }
-    println!("devices held: {}", held.len());
-    std::thread::sleep(Duration::from_secs(hold));
 }

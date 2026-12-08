@@ -177,14 +177,14 @@ fn stack_pointer_clip_follows_the_painted_overflow() {
 
 #[test]
 fn rebuilt_pages_show_new_colors_during_a_slide() {
-    use iced_animate::{Curve, Easing, Motion};
+    use iced_animate::{Curve, TimingFunction, Motion};
     use iced_texture_cache::{ContentStack, Pager};
 
     for stack in [false, true] {
         let motion = Motion::new();
         let view = |current, outgoing: Color, incoming: Color| -> El<'_> {
             let pages = [outgoing, incoming].map(|color| shape().width(100).height(40).fill(color));
-            let curve = Curve::ease(Easing::Linear, Duration::from_millis(500));
+            let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(500));
             let pages: El<'_> = if stack {
                 ContentStack::new(pages)
                     .width(100)
@@ -219,7 +219,7 @@ fn rebuilt_pages_show_new_colors_during_a_slide() {
 }
 
 fn check_page_pointer_clip(content_stack: bool) {
-    use iced_animate::{Curve, Easing, Motion};
+    use iced_animate::{Curve, TimingFunction, Motion};
     use iced_texture_cache::{ContentStack, Pager};
     let motion = Motion::new();
     let view = |current| {
@@ -230,7 +230,7 @@ fn check_page_pointer_clip(content_stack: bool) {
                 .into()
         };
         let pages = [page(), page()];
-        let curve = Curve::ease(Easing::Linear, Duration::from_secs(2));
+        let curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(2));
         let pages: El<'_> = if content_stack {
             ContentStack::new(pages)
                 .current(current)
@@ -779,7 +779,7 @@ fn turned_square(filter: FilterQuality) -> El<'static> {
 /// The turned square's edges are anti-aliased: well over one partly covered
 /// pixel per step of its ~160 px perimeter's staircase, under every filter
 /// that reconstructs. An explicit `Snap` reads the nearest texel off the
-/// grid (D45, D54): the square's edge is its texture's own step from red to
+/// grid: the square's edge is its texture's own step from red to
 /// transparent, so no pixel is partly covered.
 fn assert_turned_edges_are_anti_aliased(renderer: Renderer) {
     let mut harness = Harness::new(renderer);
@@ -880,8 +880,7 @@ fn assert_the_origin_is_the_pivot(renderer: Renderer) {
 /// The same sub-pixel composite — red and blue halves, an 8 px radius,
 /// turned and merely shifted, Bilinear and Catmull-Rom — against an
 /// independent reference, every pixel, in the backend's own blending space
-/// (D62; takeover 36: replaces `gpu::the_backends_agree_on_sub_pixel_composites`,
-/// CPU vs GPU within 6, which the spaces broke by 74). The reference
+/// (each backend blends in its own). The reference
 /// (`space::resample`): the `Cached`'s texture (44 × 44, its 2 px bleed
 /// transparent, the halves solid), read where each device pixel's centre
 /// maps through the inverse of `translate(0.3px, 0.6px) [rotate(17deg)]`
@@ -1092,7 +1091,7 @@ mod gpu {
         assert_the_origin_is_the_pivot(headless_wgpu());
     }
 
-    /// The sub-pixel composites, exactly, in linear light (takeover 36).
+    /// The sub-pixel composites, exactly, in linear light.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn sub_pixel_composites_match_the_reference() {
@@ -1199,7 +1198,8 @@ fn ime_caret_follows_the_drawn_plane() {
     };
     let expected = (matrix(&parent) * matrix(&child))
         .flatten()
-        .bounds_of(upright);
+        .map_bounds(upright)
+        .expect("in front of the eye");
     let actual = focused_ime(parent, child, |layer| layer.transform_style(Preserve3d)).unwrap();
     for (got, want) in [
         (actual.x, expected.x),
@@ -1541,6 +1541,93 @@ fn a_pick_list_clipped_by_border_radius_hides_its_menu_and_ignores_clicks() {
         selected,
         Vec::<Message>::new(),
         "clicking where the clipped menu used to be must not select an option"
+    );
+}
+
+#[test]
+fn a_pick_list_hidden_by_two_opposing_rounded_masks_hides_its_menu_and_ignores_clicks() {
+    use iced::border::Radius;
+    use iced::widget::{container, pick_list};
+
+    let outer = TextureCache::new();
+    let inner = TextureCache::new();
+    let mut h = Harness::new(headless_tiny_skia());
+
+    // Two nested rounded layers whose corners jointly hide a 20×20 pick list
+    // at (0, 0) while each layer's corner individually leaves part of it visible:
+    // - Outer layer: 80×80 at (0, 0), top-left radius 40 (leaves bottom-right of [0,20]^2).
+    // - Inner layer: 80×80 translated by (-60, -60), bottom-right radius 40
+    //   (leaves top-left of [0,20]^2), with the pick list padded to (60, 60) inside it
+    //   so in window space the pick list lands at [0, 20] × [0, 20].
+    let view = |outer_tl: f32, inner_br: f32| {
+        let pick = pick_list([1, 2], None::<u8>, |v| Message::Edited(v.to_string()))
+            .padding(0)
+            .text_size(10)
+            .width(20);
+        let inner_content = container(pick)
+            .padding(iced::Padding {
+                top: 60.0,
+                left: 60.0,
+                right: 0.0,
+                bottom: 0.0,
+            })
+            .width(80)
+            .height(80);
+        let inner_layer = Layer::with_cache(inner.clone(), inner_content)
+            .border_radius(Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: inner_br,
+                bottom_left: 0.0,
+            })
+            .transform(TransformList::new().translate(-60.0, -60.0));
+        let outer_content = container(inner_layer).width(80).height(80);
+        Layer::with_cache(outer.clone(), outer_content).border_radius(Radius {
+            top_left: outer_tl,
+            top_right: 0.0,
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        })
+    };
+
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let _ = h.frame(view(0.0, 0.0));
+    // Click inside the 20×20 pick list to open its dropdown menu.
+    let _ = h.run(
+        view(0.0, 0.0),
+        mouse::Cursor::Available(Point::new(10.0, 10.0)),
+        &[press],
+    );
+    let menu_pixels = |frame: &[u8]| {
+        (24..80_u32)
+            .flat_map(|y| (0..40_u32).map(move |x| (x, y)))
+            .filter(|&(x, y)| !is_white(pixel(frame, x, y)))
+            .count()
+    };
+    let open_count = menu_pixels(&h.frame(view(0.0, 0.0)));
+    assert!(open_count > 0, "menu should paint when both radii are 0");
+
+    // Apply both opposing rounded corners: each individually overlaps [0,20]^2,
+    // but their joint intersection with [0,20]^2 is empty, so the open menu
+    // must vanish and ignore clicks.
+    let hidden_count = menu_pixels(&h.frame(view(40.0, 40.0)));
+    assert_eq!(
+        hidden_count, 0,
+        "menu must not paint once two opposing rounded masks jointly hide its owner"
+    );
+    let click_at = Point::new(10.0, 32.0);
+    let (_, selected) = h.run(
+        view(40.0, 40.0),
+        mouse::Cursor::Available(click_at),
+        &[
+            Event::Mouse(mouse::Event::CursorMoved { position: click_at }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ],
+    );
+    assert_eq!(
+        selected,
+        Vec::<Message>::new(),
+        "clicking where the jointly clipped menu used to be must not select an option"
     );
 }
 

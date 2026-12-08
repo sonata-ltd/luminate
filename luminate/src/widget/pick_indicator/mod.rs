@@ -6,7 +6,7 @@ use std::time::Duration;
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Layout, Widget, layout, mouse, renderer};
 use iced::{Background, Border, Color, Length, Rectangle, Size, border};
-use iced_animate::{Anim, Curve, Easing, Motion, MotionKey, Repeat, curves};
+use iced_animate::{Anim, Curve, Motion, MotionKey, Repeat, SpringParams, TimingFunction, curves};
 
 use crate::theme::PickIndicatorTheme;
 use crate::{Element, Renderer, Theme};
@@ -63,11 +63,13 @@ pub const BREATHE_DELAY: Duration = Duration::from_millis(300);
 /// Played from 1.0 to `PENDING_ALPHA` and back, so the alpha rests at 1.0 and
 /// breathes between the two.
 /// The delay keeps it still at first: a fast operation must not flash.
-const BREATHE: Curve = Curve::ease(Easing::EaseInOut, Duration::from_millis(700))
+const BREATHE: Curve = Curve::ease(TimingFunction::EASE_IN_OUT, Duration::from_millis(700))
     .repeat(Repeat::forever().alternate())
-    .delayed(BREATHE_DELAY);
+    .with_delay(iced_animate::Delay::after(BREATHE_DELAY));
 
-const FILL_CURVE: Curve = curves::sharp::QUICK;
+/// `curves::QUICK` at the kit's brisker desktop pace (critically damped,
+/// 99 % there at 0.22 s).
+const FILL_CURVE: Curve = Curve::spring(SpringParams::new(0.0, Duration::from_micros(138_230)));
 
 /// Colors of the indicator.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -240,16 +242,21 @@ pub fn draw(
     }
 }
 
-catalog!(status: Pick, |theme, pick| {
-    let palette = theme.extended_palette();
-    let accent = palette.primary.base.color;
+/// Computes the [`Style`] for a status.
+pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme, Pick) -> Style + 'a>;
 
-    Style {
-        ring: if pick == Pick::Off { palette.background.strong.color } else { accent },
-        dot: Color::WHITE,
-        fill: accent
-    }
-});
+/// A theme that can style this widget. Implemented by Luminate's
+/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+pub trait Catalog {
+    /// The item class of the [`Catalog`].
+    type Class<'a>;
+
+    /// The default class produced by the [`Catalog`].
+    fn default<'a>() -> Self::Class<'a>;
+
+    /// The [`Style`] of a class with the given status.
+    fn style(&self, class: &Self::Class<'_>, status: Pick) -> Style;
+}
 
 /// A standalone pick indicator.
 pub struct PickIndicator<'a> {

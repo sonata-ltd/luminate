@@ -10,11 +10,11 @@ use iced_core::{Color, Degrees, Size};
 
 use super::*;
 use crate::color::{Component, PolarSpace, RectangularSpace};
-use crate::gradient::{Extent, Side};
+use crate::gradient::{Encoding, Extent, Side};
 use crate::spring::{Spring, SpringParams};
 use crate::structured::{ColorAnimation, Shared};
 use crate::testing::FrameClock;
-use crate::{Easing, Motion, Repeat, key};
+use crate::{Motion, Repeat, TimingFunction, key};
 
 fn spring(bounce: f32, millis: u64) -> Curve {
     Curve::spring(SpringParams::new(bounce, Duration::from_millis(millis)))
@@ -171,7 +171,6 @@ fn legacy_stop_colours_move_in_srgb_as_independent_springs() {
     let _ = m.to(k, &curve, a);
     let _ = clock.run(1);
     let handle = m.to(k, &curve, b);
-    let _ = clock.run(1);
     let mut springs = [(1.0, 0.0), (0.0, 0.5), (0.0, 1.0)].map(|(from, to)| {
         let mut s = Spring::new(params, from);
         s.set_target(to);
@@ -233,7 +232,6 @@ fn a_non_legacy_pair_moves_in_oklab() {
     let _ = m.to(k, &curve, start);
     let _ = clock.run(1);
     let handle = m.to(k, &curve, end);
-    let _ = clock.run(1);
     let mut springs = [(0.2, 0.8), (0.1, -0.1), (0.0, 0.1)].map(|(from, to)| {
         let mut s = Spring::new(params, from);
         s.set_target(to);
@@ -330,6 +328,10 @@ fn an_overshooting_weight_holds_the_blend_but_not_settlement() {
 #[test]
 fn retargeting_while_clipped_is_continuous_and_bounded() {
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
     let curve = spring(0.7, 300);
     let shapes = [
@@ -338,13 +340,11 @@ fn retargeting_while_clipped_is_continuous_and_bounded() {
         conic(rgb(0.0, 0.0, 1.0), Color::BLACK),
         linear(10.0, rgb(1.0, 1.0, 0.0), Color::BLACK).stop(Color::WHITE),
     ];
-    let snapshots_before = snapshot_count();
-    let mut now = Instant::now();
+    let mut now = epoch;
     let h = Duration::from_micros(50);
     let (mut handle, mut shared) = animate(&m, k, &curve, &shapes[0]);
     let _ = m.tick(now);
     let mut retargets = 0;
-    let mut most = 0;
     let mut frames = 0;
     while retargets < 200 {
         frames += 1;
@@ -392,11 +392,8 @@ fn retargeting_while_clipped_is_continuous_and_bounded() {
         handle = new_handle;
         shared = new_shared;
         retargets += 1;
-        most = most.max(shared.published.load().state.term_count());
         assert!(shared.published.load().state.term_count() <= MAX_TERMS);
     }
-    let snapshots = snapshot_count() - snapshots_before;
-    eprintln!("200 retargets: at most {most} terms, {snapshots} snapshots");
 }
 
 /// R4.8: §7.4's px/% switch happens once, at the first frame at or after
@@ -420,12 +417,16 @@ fn a_unit_mix_switches_once_at_the_timelines_middle() {
     ];
     for pattern in steps {
         let m = Motion::new();
+        // Declarations are stamped at the first frame: what follows is
+        // timed from it, however long building the gradients takes.
+        let epoch = Instant::now();
+        crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
         // The retarget's timeline starts at the frame after it (the
         // engine's clock restarts there).
         let _ = animate(&m, k, &curve, &a);
         let (handle, _) = animate(&m, k, &curve, &b);
-        let start = Instant::now();
+        let start = epoch;
         let _ = m.tick(start);
         let mut now = start;
         let mut first = None;
@@ -455,10 +456,14 @@ fn a_unit_mix_switches_once_at_the_timelines_middle() {
     }
     // A frame exactly at the middle shows the target (62.5 ms steps, exact).
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
     let _ = animate(&m, k, &curve, &a);
     let (handle, _) = animate(&m, k, &curve, &b);
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
     let _ = m.tick(start + Duration::from_micros(62_500));
     assert_eq!(single(&handle.get()), &a);
@@ -481,9 +486,13 @@ fn reversing_before_the_switch_never_switches() {
         .stop_at(Color::WHITE, 100.0);
     let curve = spring(0.0, 250);
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
     let _ = animate(&m, k, &curve, &a);
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
     let _ = animate(&m, k, &curve, &b);
     let _ = m.tick(start);
@@ -520,11 +529,15 @@ fn interrupted_switch_eases_from_the_displayed_gradient() {
             .stop(Color::BLACK)
             .stop_at(Color::WHITE, end)
     };
-    let pixels = make(0.0, LineOffset::amount(10.0));
+    let pixels = make(0.0, LineOffset::from(LengthPercentage::px(10.0)));
     let percent = make(90.0, LineOffset::fraction(1.0));
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(200));
     for (frames, shown, target) in [
-        (3, &pixels, make(60.0, LineOffset::amount(20.0))),
+        (
+            3,
+            &pixels,
+            make(60.0, LineOffset::from(LengthPercentage::px(20.0))),
+        ),
         (9, &percent, make(150.0, LineOffset::fraction(0.5))),
     ] {
         let motion = Motion::new();
@@ -559,13 +572,13 @@ fn interrupted_switch_crossfades_from_displayed_repeating_cycle() {
     };
     // The displayed and new cycles exceed MAX_ITEMS when expanded together.
     // The pending two-stop cycle could correspond to either one.
-    let shown = make(256, LineOffset::amount(10.0));
+    let shown = make(256, LineOffset::from(LengthPercentage::px(10.0)));
     let pending = make(2, LineOffset::fraction(1.0));
-    let target = make(257, LineOffset::amount(20.0));
+    let target = make(257, LineOffset::from(LengthPercentage::px(20.0)));
     let motion = Motion::new();
     let mut clock = FrameClock::new(&motion);
     let key = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(200));
     let handle = motion.to(key, &curve, shown.clone());
     let _ = clock.run(1);
     let _ = motion.to(key, &curve, pending);
@@ -598,10 +611,10 @@ fn long_mixed_stop_lists_switch_without_materialising_prefix_maxima() {
             let at = match i % 5 {
                 0 => None,
                 1 | 3 => Some(LineOffset::fraction(i as f32 / COUNT as f32)),
-                _ => Some(LineOffset::amount(i as f32 + offset)),
+                _ => Some(LineOffset::from(LengthPercentage::px(i as f32 + offset))),
             };
             let hint = (i % 7 == 0 && i + 1 < COUNT)
-                .then(|| Item::Hint(LineOffset::amount(i as f32 + 0.5)));
+                .then(|| Item::Hint(LineOffset::from(LengthPercentage::px(i as f32 + 0.5))));
             std::iter::once(Item::Stop {
                 color: color.into(),
                 at,
@@ -614,7 +627,7 @@ fn long_mixed_stop_lists_switch_without_materialising_prefix_maxima() {
     let motion = Motion::new();
     let mut clock = FrameClock::new(&motion);
     let key = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(200));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(200));
     let handle = motion.to(key, &curve, a.clone());
     assert!(motion.track_count() <= 5 * COUNT);
     let _ = clock.run(1);
@@ -649,18 +662,25 @@ fn an_ease_switches_on_its_own_progress() {
     let b = Gradient::linear(Degrees(0.0))
         .stop_at(Color::BLACK, 0.0)
         .stop_at(Color::WHITE, 100.0);
-    let curve = Curve::ease(Easing::Custom(wavy), Duration::from_millis(1000));
+    // `wavy` as CSS `linear()`, finely sampled (its crossings of 0.5 kept).
+    let wavy = TimingFunction::linear((0..=200).map(|i| (None, wavy(i as f32 / 200.0))))
+        .expect("finite stops");
+    let curve = Curve::ease(wavy.clone(), Duration::from_millis(1000));
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
     let _ = animate(&m, k, &curve, &a);
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
     let (handle, _) = animate(&m, k, &curve, &b);
     let _ = m.tick(start);
     let (mut shown_b, mut switches, mut crossings, mut above) = (false, 0, 0, false);
     for i in 1..=200 {
         let _ = m.tick(start + Duration::from_millis(5 * i));
-        let p = wavy((5 * i) as f32 / 1000.0);
+        let p = wavy.value((5 * i) as f32 / 1000.0, false);
         if (p >= 0.5) != above {
             crossings += 1;
             above = p >= 0.5;
@@ -672,53 +692,6 @@ fn an_ease_switches_on_its_own_progress() {
         }
     }
     assert!(crossings >= 3);
-    assert_eq!(switches, crossings);
-}
-
-/// R4.8: `SpringThreshold` follows a spring's own progress: repeated
-/// crossings, repeated switches, as the spring's threshold says.
-#[test]
-fn a_spring_threshold_switches_with_every_crossing() {
-    let a = Gradient::linear(Degrees(0.0))
-        .stop_at(Color::BLACK, LineOffset::fraction(0.0))
-        .stop_at(Color::WHITE, LineOffset::fraction(1.0));
-    let b = Gradient::linear(Degrees(0.0))
-        .stop_at(Color::BLACK, 0.0)
-        .stop_at(Color::WHITE, 100.0);
-    let params = SpringParams::new(0.95, Duration::from_millis(600));
-    let curve = Curve::spring(params);
-    let options = GradientAnimation {
-        discrete: Discrete::SpringThreshold,
-        ..GradientAnimation::default()
-    };
-    let m = Motion::new();
-    let mut clock = FrameClock::new(&m);
-    let k = key!();
-    let _ = m.to_with(k, &curve, a, options.clone());
-    let _ = clock.run(1);
-    let handle = m.to_with(k, &curve, b.clone(), options);
-    let _ = clock.run(1);
-    let mut reference = Spring::new(params, 0.0);
-    reference.set_target(1.0);
-    let dt = crate::testing::FRAME.as_secs_f32();
-    let (mut switches, mut crossings, mut shown_b, mut above) = (0, 0, false, false);
-    for _ in 0..240 {
-        let _ = clock.run(1);
-        reference.tick(dt);
-        if reference.is_settled() {
-            reference.snap();
-        }
-        if (reference.position() >= 0.5) != above {
-            crossings += 1;
-            above = !above;
-        }
-        let is_b = single(&handle.get()) == &b;
-        if is_b != shown_b {
-            switches += 1;
-            shown_b = is_b;
-        }
-    }
-    assert!(crossings >= 2, "a bouncy spring crosses back: {crossings}");
     assert_eq!(switches, crossings);
 }
 
@@ -753,7 +726,10 @@ fn repeating_gradients_meet_in_their_common_cycle() {
     let resolved_a = a.resolve(Size::new(100.0, 10.0)).unwrap();
     let resolved = single(&shown).resolve(Size::new(100.0, 10.0)).unwrap();
     for t in [0.0, 3.0, 7.5, 13.0, 27.0, 55.0] {
-        let (x, y) = (resolved.sample(t), resolved_a.sample(t));
+        let (x, y) = (
+            resolved.sample(t, Encoding::Linear),
+            resolved_a.sample(t, Encoding::Linear),
+        );
         for c in 0..4 {
             assert!((x[c] - y[c]).abs() < 1e-5, "{t}: {x:?} vs {y:?}");
         }
@@ -989,8 +965,19 @@ fn missing_and_powerless_hues_carry_forward() {
             options,
         },
     );
+    // An authored hue is never powerless (CSS Color 4: only a hue made by
+    // a conversion is): the zero-chroma 40° moves to 250°. Exact: the
+    // leaf starts where it was authored.
     let leaf = shared.published.load().state.hue_leaf(0).unwrap();
-    assert_eq!(shared.leaf(leaf), (250.0, 0.0), "powerless: jumps, at rest");
+    let published = shared.published.load();
+    let mut target = [0.0];
+    published.tracks[leaf as usize]
+        .as_ref()
+        .unwrap()
+        .target_into(&mut target);
+    // 250° the shorter way from 40° is −110°.
+    assert_eq!(target[0], -110.0, "authored zero-chroma hue: moves");
+    assert_eq!(shared.leaf(leaf).0, 40.0, "from where it was authored");
 }
 
 /// 100 increasing retargets: renormalisation keeps the hue near zero and
@@ -1013,7 +1000,6 @@ fn renormalised_hues_move_as_unrenormalised_ones() {
     let mut reference = Spring::new(params, 0.0);
     let mut unwrapped = 0.0_f64;
     let dt = crate::testing::FRAME.as_secs_f32();
-    let mut first = true;
     for step in 1..=100 {
         let hue = (step * 77 % 360) as f32;
         let (handle, shared) = m.structured(
@@ -1031,10 +1017,6 @@ fn renormalised_hues_move_as_unrenormalised_ones() {
         reference.set_target(unwrapped as f32);
         for _ in 0..3 {
             let _ = clock.run(1);
-            if first {
-                first = false;
-                continue;
-            }
             reference.tick(dt);
             let leaf = shared.published.load().state.hue_leaf(0).unwrap();
             let drawn = f64::from(shared.leaf(leaf).0);
@@ -1118,16 +1100,20 @@ fn interrupted_snapshots_bound_history_and_preserve_pixels() {
     let samples = |g: &Gradient| {
         probes.map(|(w, h, x)| {
             let size = Size::new(w, h);
-            g.resolve(size).unwrap().pixel(
-                [size.width * x, size.height * 0.7],
-                [[1.0, 0.0], [0.0, 1.0]],
+            g.resolve(size).unwrap().sample_at(
+                [f64::from(size.width * x), f64::from(size.height * 0.7)],
+                Encoding::Linear,
             )
         })
     };
     for distinct in [false, true] {
         let m = Motion::new();
+        // Declarations are stamped at the first frame: what follows is
+        // timed from it, however long building the gradients takes.
+        let epoch = Instant::now();
+        crate::testing::declare_at(&m, Some(epoch));
         let key = key!();
-        let t = Instant::now();
+        let t = epoch;
         let mut previous = GradientMix::new([]);
         let mut reference = [[0.0_f64; 4]; 5];
         let mut peak = 0;
@@ -1152,7 +1138,7 @@ fn interrupted_snapshots_bound_history_and_preserve_pixels() {
                     0.25 + 0.75 * ((id + j) % 7) as f32 / 6.0,
                 );
                 let offset = if j == 1 && n > 2 {
-                    LineOffset::amount(29.0)
+                    LineOffset::from(LengthPercentage::px(29.0))
                 } else {
                     LineOffset::fraction(j as f32 / (n - 1) as f32)
                 };
@@ -1201,16 +1187,13 @@ fn interrupted_snapshots_bound_history_and_preserve_pixels() {
             m.collect();
         }
         let rms = (squared_error / f64::from(measurements)).sqrt();
-        eprintln!(
-            "distinct={distinct}, peak={peak}, max channel error={max_error:.8}, rms={rms:.8}"
-        );
         assert_eq!(peak, if distinct { MAX_SNAPSHOT_GRADIENTS } else { 13 });
         assert!(max_error < if distinct { 3.0 / 255.0 } else { 1e-5 });
         assert!(rms < 1.0 / 255.0);
     }
 }
 
-/// Review finding 8: huge finite weights normalise to a valid cross-fade.
+/// Huge finite weights normalise to a valid cross-fade.
 #[test]
 fn huge_finite_weights_normalise() {
     let white = linear(0.0, Color::WHITE, Color::WHITE);
@@ -1219,14 +1202,14 @@ fn huge_finite_weights_normalise() {
     assert_eq!(weights, vec![0.5, 0.5]);
 }
 
-/// Review finding 6: keyword directions round and round never take the
+/// Keyword directions round and round never take the
 /// long way, however many turns the angle has made.
 #[test]
 fn keyword_directions_keep_turning_the_short_way() {
     let m = Motion::new();
     let mut clock = FrameClock::new(&m);
     let k = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let side = |side: Side| Gradient::linear(side).stop(Color::BLACK).stop(Color::WHITE);
     let tour = [Side::Top, Side::Right, Side::Bottom, Side::Left];
     let _ = m.to(k, &curve, side(Side::Top));
@@ -1236,13 +1219,12 @@ fn keyword_directions_keep_turning_the_short_way() {
     }
     // Now at Left; to Top is a quarter turn clockwise (270° → 360°).
     let handle = m.to(k, &curve, side(Side::Top));
-    let _ = clock.run(1);
     let _ = clock.run(3);
     let half = angle_of(single(&handle.get())).rem_euclid(360.0);
     assert!((300.0..330.0).contains(&half), "the short way: {half}");
 }
 
-/// Review finding 5: converting for animation does not change what is
+/// Converting for animation does not change what is
 /// drawn: omitted positions follow the fix-up's order (clamp, then space).
 #[test]
 fn omitted_stops_convert_without_changing_the_gradient() {
@@ -1260,7 +1242,7 @@ fn omitted_stops_convert_without_changing_the_gradient() {
             .segments()
             .iter()
             .map(|s| s.end)
-            .collect::<Vec<f32>>()
+            .collect::<Vec<f64>>()
     };
     let m = Motion::new();
     let k = key!();
@@ -1279,17 +1261,21 @@ fn retargeted_pixel_hint_spaces_implicit_stops_at_each_box_size() {
     let gradient = |hint| {
         Gradient::linear(Side::Right)
             .stop(Color::BLACK)
-            .hint(LineOffset::amount(hint))
+            .hint(LineOffset::from(LengthPercentage::px(hint)))
             .stop(Color::WHITE)
             .stop(rgb(1.0, 0.0, 0.0))
             .stop(Color::BLACK)
     };
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let key = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let _ = m.to(key, &curve, gradient(40.0));
     let handle = m.to(key, &curve, gradient(80.0));
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
     let _ = m.tick(start + Duration::from_millis(50));
     let check = |shown: &GradientMix, hint: f32| {
@@ -1300,10 +1286,16 @@ fn retargeted_pixel_hint_spaces_implicit_stops_at_each_box_size() {
             let actual = single(shown).resolve(size).unwrap();
             let expected = Gradient::linear(Side::Right)
                 .stop(Color::BLACK)
-                .hint(LineOffset::amount(hint))
-                .stop_at(Color::WHITE, LineOffset::amount(hint + step))
-                .stop_at(rgb(1.0, 0.0, 0.0), LineOffset::amount(hint + 2.0 * step))
-                .stop_at(Color::BLACK, LineOffset::amount(end))
+                .hint(LineOffset::from(LengthPercentage::px(hint)))
+                .stop_at(
+                    Color::WHITE,
+                    LineOffset::from(LengthPercentage::px(hint + step)),
+                )
+                .stop_at(
+                    rgb(1.0, 0.0, 0.0),
+                    LineOffset::from(LengthPercentage::px(hint + 2.0 * step)),
+                )
+                .stop_at(Color::BLACK, LineOffset::from(LengthPercentage::px(end)))
                 .resolve(size)
                 .unwrap();
             for (a, b) in actual.segments().iter().zip(expected.segments()) {
@@ -1311,7 +1303,11 @@ fn retargeted_pixel_hint_spaces_implicit_stops_at_each_box_size() {
             }
             for x in 0..width as u32 {
                 let x = x as f32 + 0.5;
-                for (a, b) in actual.sample(x).into_iter().zip(expected.sample(x)) {
+                for (a, b) in actual
+                    .sample(f64::from(x), Encoding::Linear)
+                    .into_iter()
+                    .zip(expected.sample(f64::from(x), Encoding::Linear))
+                {
                     assert!((a - b).abs() < 0.0001, "width {width}, x {x}: {a} vs {b}");
                 }
             }
@@ -1336,11 +1332,15 @@ fn maximum_stop_list_keeps_midpoints_implicit() {
         }))
     };
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let _ = m.to(k, &curve, gradient(0.0));
     let handle = m.to(k, &curve, gradient(1.0));
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
     let _ = m.tick(start + Duration::from_millis(50));
     let shown = handle.get();
@@ -1352,7 +1352,7 @@ fn maximum_stop_list_keeps_midpoints_implicit() {
     else {
         panic!("expected a stop")
     };
-    assert_eq!(first.0.resolve(1.0), 0.5 / (MAX_ITEMS - 1) as f32);
+    assert_eq!(first.length.resolve(1.0), 0.5 / (MAX_ITEMS - 1) as f32);
     g.resolve(Size::new(32.0, 32.0)).unwrap();
 }
 
@@ -1364,20 +1364,26 @@ fn disjoint_hints_at_the_item_limit_cross_fade() {
         for i in 0..MAX_ITEMS - 1 {
             items.push(Item::Stop {
                 color: Color::BLACK.into(),
-                at: Some(LineOffset::amount(i as f32)),
+                at: Some(LineOffset::from(LengthPercentage::px(i as f32))),
             });
             if i == hint_after {
-                items.push(Item::Hint(LineOffset::amount(i as f32 + 0.25)));
+                items.push(Item::Hint(LineOffset::from(LengthPercentage::px(
+                    i as f32 + 0.25,
+                ))));
             }
         }
         Gradient::linear(Side::Right).with_items(items)
     };
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let _ = m.to(k, &curve, gradient(0));
     let handle = m.to(k, &curve, gradient(1));
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
     let _ = m.tick(start + Duration::from_millis(50));
     let shown = handle.get();
@@ -1397,20 +1403,24 @@ fn one_sided_hints_survive_a_moving_retarget() {
     let gradient = |first: Option<f32>, second: Option<f32>| {
         let mut g = Gradient::linear(Side::Right).stop_at(Color::BLACK, 0.0);
         if let Some(at) = first {
-            g = g.hint(LineOffset::amount(at));
+            g = g.hint(LineOffset::from(LengthPercentage::px(at)));
         }
         g = g.stop_at(Color::WHITE, 100.0);
         if let Some(at) = second {
-            g = g.hint(LineOffset::amount(at));
+            g = g.hint(LineOffset::from(LengthPercentage::px(at)));
         }
         g.stop_at(Color::BLACK, 200.0)
     };
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let _ = m.to(k, &curve, gradient(Some(20.0), None));
     let handle = m.to(k, &curve, gradient(None, None));
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
     let _ = m.tick(start + Duration::from_millis(50));
     let hints = |mix: &GradientMix| {
@@ -1418,7 +1428,7 @@ fn one_sided_hints_survive_a_moving_retarget() {
             .items()
             .iter()
             .filter_map(|item| match item {
-                Item::Hint(at) => Some(at.0.resolve(200.0)),
+                Item::Hint(at) => Some(at.length.resolve(200.0)),
                 Item::Stop { .. } => None,
             })
             .collect::<Vec<_>>()
@@ -1438,7 +1448,7 @@ fn one_sided_hints_survive_a_moving_retarget() {
 #[test]
 fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
     const COUNT: usize = 128;
-    let curve = Curve::ease(Easing::Linear, Duration::from_secs(1));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
     for pixel_hints in [true, false] {
         let gradient = |a: f32, b: f32, hint_px: f32| {
             let mut items = Vec::new();
@@ -1451,10 +1461,12 @@ fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
                 };
                 items.push(Item::Stop {
                     color: Color::BLACK.into(),
-                    at: Some(LineOffset(at)),
+                    at: Some(LineOffset::from(at)),
                 });
                 if pixel_hints && i + 1 < COUNT {
-                    items.push(Item::Hint(LineOffset::amount((i + 1) as f32 * hint_px)));
+                    items.push(Item::Hint(LineOffset::from(LengthPercentage::px(
+                        (i + 1) as f32 * hint_px,
+                    ))));
                 }
             }
             Gradient::linear(Side::Right).with_items(items)
@@ -1478,20 +1490,24 @@ fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
                         Item::Stop { at: None, .. } => panic!("expected explicit positions"),
                     };
                     assert!(
-                        (at.0.resolve(width) - expected).abs() < 0.001,
+                        (at.length.resolve(width) - expected).abs() < 0.001,
                         "item {index}, width {width}, hints {pixel_hints}: {} vs {expected}",
-                        at.0.resolve(width)
+                        at.length.resolve(width)
                     );
                 }
             }
         };
         let m = Motion::new();
+        // Declarations are stamped at the first frame: what follows is
+        // timed from it, however long building the gradients takes.
+        let epoch = Instant::now();
+        crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
         let (_, shared) = animate(&m, k, &curve, &gradient(0.125, 0.0, 1.0));
         let left = shared.leaf_count();
         let (handle, _) = animate(&m, k, &curve, &gradient(0.0, 0.125, 3.0));
         assert!(left < 24 * COUNT && shared.leaf_count() < 24 * COUNT);
-        let start = Instant::now();
+        let start = epoch;
         let _ = m.tick(start);
         let mut elapsed = 0;
         let mut advance = |to: u64| {
@@ -1530,7 +1546,7 @@ fn a_single_wide_winning_stop_shares_its_operands() {
         .chain(std::iter::repeat_n(LengthPercentage::px(1.0), COUNT - 1))
         .map(|at| Item::Stop {
             color: Color::BLACK.into(),
-            at: Some(LineOffset(at)),
+            at: Some(LineOffset::from(at)),
         });
     let g = Gradient::linear(Side::Right).with_items(items);
     let m = Motion::new();
@@ -1559,7 +1575,7 @@ fn shared_prefixes_follow_animated_operands_and_release_old_layouts() {
                 } else {
                     at
                 };
-                items.push(Item::Hint(LineOffset(at)));
+                items.push(Item::Hint(LineOffset::from(at)));
             }
         }
         Gradient::linear(Side::Right).with_items(items)
@@ -1573,13 +1589,13 @@ fn shared_prefixes_follow_animated_operands_and_release_old_layouts() {
                     Item::Stop { at: Some(at), .. } | Item::Hint(at) => at,
                     Item::Stop { at: None, .. } => panic!("expected positioned stop"),
                 };
-                largest = largest.max(at.0.resolve(width));
+                largest = largest.max(at.length.resolve(width));
                 largest
             })
             .collect::<Vec<_>>()
     };
     let start = Instant::now();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     for capped in [false, true] {
         let m = Motion::new();
         let k = key!();
@@ -1633,15 +1649,15 @@ fn shared_prefixes_follow_animated_operands_and_release_old_layouts() {
     }
 }
 
-/// Review finding 4 for gradients and transitions: a changed curve with
+/// A changed curve with
 /// the same target reaches every leaf and a transition's progress.
 #[test]
 fn a_curve_change_alone_reaches_gradients_and_transitions() {
     let m = Motion::new();
     let mut clock = FrameClock::new(&m);
     let (kg, kt) = (key!(), key!());
-    let slow = Curve::ease(Easing::Linear, Duration::from_secs(10));
-    let fast = Curve::ease(Easing::Linear, Duration::from_millis(1));
+    let slow = Curve::ease(TimingFunction::Linear, Duration::from_secs(10));
+    let fast = Curve::ease(TimingFunction::Linear, Duration::from_millis(1));
     let a = linear(0.0, rgb(1.0, 0.0, 0.0), Color::BLACK);
     let b = linear(90.0, rgb(0.0, 1.0, 0.0), Color::WHITE);
     let _ = m.to(kg, &slow, a);
@@ -1656,8 +1672,6 @@ fn a_curve_change_alone_reaches_gradients_and_transitions() {
     assert_eq!(single(&g.get()), &b);
     assert_eq!(t.get().resolve(0.0), 100.0);
 }
-
-// ---- review findings 5 and 6: the animation boundary --------------------
 
 struct Numeric<'a>(&'a crate::structured::Published<MixState>);
 
@@ -1728,8 +1742,10 @@ fn random_gradient(rng: &mut crate::gradient::tests::Rng, missing: bool) -> Grad
         };
         let at: Option<LineOffset> = match rng.below(if repeating { 3 } else { 4 }) {
             0 => Some(LineOffset::fraction(rng.unit() * 1.2 - 0.1)),
-            1 => Some(LineOffset::amount(rng.unit() * 140.0 - 10.0)),
-            2 => Some(LineOffset(
+            1 => Some(LineOffset::from(LengthPercentage::px(
+                rng.unit() * 140.0 - 10.0,
+            ))),
+            2 => Some(LineOffset::from(
                 LengthPercentage::px(rng.unit() * 30.0)
                     + LengthPercentage::fraction(rng.unit() * 0.5),
             )),
@@ -1762,10 +1778,7 @@ fn every_gradient_converts_to_leaves_unchanged() {
     let mut rng = crate::gradient::tests::Rng::new(5);
     let size = Size::new(120.0, 80.0);
     let mut compared = 0;
-    let cases: usize = std::env::var("BOUNDARY_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(400);
+    let cases = 400;
     for case in 0..cases {
         let g = random_gradient(&mut rng, false);
         let Ok(original) = g.resolve(size) else {
@@ -1777,18 +1790,21 @@ fn every_gradient_converts_to_leaves_unchanged() {
         let shown = MixState::read_term(&published.state, &Numeric(&published));
         let converted = shown.resolve(size).expect("the converted form resolves");
         let length = original.line_length().max(1.0);
-        let near_a_stop = |t: f32| {
+        let near_a_stop = |t: f64| {
             original
                 .segments()
                 .iter()
                 .any(|s| (s.start - t).abs() < 1e-3 * length || (s.end - t).abs() < 1e-3 * length)
         };
         for i in 0..300 {
-            let t = (i as f32 / 300.0 * 1.4 - 0.2) * length + 0.37;
+            let t = (f64::from(i) / 300.0 * 1.4 - 0.2) * length + 0.37;
             if near_a_stop(t) {
                 continue;
             }
-            let (a, b) = (original.sample(t), converted.sample(t));
+            let (a, b) = (
+                original.sample(t, Encoding::Linear),
+                converted.sample(t, Encoding::Linear),
+            );
             for c in 0..4 {
                 assert!(
                     (a[c] - b[c]).abs() < 2e-4,
@@ -1809,9 +1825,9 @@ fn every_gradient_converts_to_leaves_unchanged() {
                             Item::Stop { at, color } => format!(
                                 "stop {:?} {:?}",
                                 color.space(),
-                                at.as_ref().map(|a| a.0.as_offset())
+                                at.as_ref().map(|a| a.length.as_offset())
                             ),
-                            Item::Hint(h) => format!("hint {:?}", h.0.as_offset()),
+                            Item::Hint(h) => format!("hint {:?}", h.length.as_offset()),
                         })
                         .collect::<Vec<_>>()
                 );
@@ -1848,15 +1864,13 @@ fn an_untouched_part_reads_as_authored() {
     }
 }
 
-// ---- review round 3 -------------------------------------------------------
-
 fn conic_at(x: LengthPercentage) -> Gradient {
     Gradient::conic(Degrees(0.0), Position::new(x, LengthPercentage::px(5.0)))
         .stop(Color::BLACK)
         .stop(Color::WHITE)
 }
 
-/// Review finding 3: retired expression nodes in a gradient's geometry,
+/// Retired expression nodes in a gradient's geometry,
 /// stops and hints go once settled, so returning to a simple target leaves
 /// exactly that target's leaves.
 #[test]
@@ -1887,7 +1901,7 @@ fn retired_expressions_inside_gradients_are_pruned() {
     );
 }
 
-/// Review finding 4 (and its class): leaves made from existing ones carry
+/// Leaves made from existing ones carry
 /// their motion. Expanding a repeating gradient to its common cycle copies
 /// stops and hints with their velocity plus the moving period's share; a
 /// boundary hint (a cycle's own interval end) moves with its two stops.
@@ -1900,7 +1914,7 @@ fn expanded_cycles_carry_velocity() {
     let two = |end: f32| {
         Gradient::linear(Degrees(90.0))
             .stop_at(Color::BLACK, 0.0)
-            .hint(LineOffset::amount(0.5 * end))
+            .hint(LineOffset::from(LengthPercentage::px(0.5 * end)))
             .stop_at(Color::WHITE, end)
             .with_repeating(true)
     };
@@ -2087,8 +2101,6 @@ fn retired_structure_goes_once_settled() {
     }
 }
 
-// ---- review round 4: expression-valued copies ----------------------------
-
 /// Reads leaves `dt` seconds on at their current velocities.
 struct AheadOf<'a>(&'a Shared<Animated>, f32);
 
@@ -2121,7 +2133,7 @@ fn expression_end(end: f32) -> LengthPercentage {
     LengthPercentage::min([LengthPercentage::px(end), LengthPercentage::px(1000.0)])
 }
 
-/// Review findings 2 and 7: copies made by expanding a repeating gradient
+/// Copies made by expanding a repeating gradient
 /// to its common cycle carry the motion of expression-valued positions —
 /// a `min()` endpoint's coefficient and operands as well as its affine
 /// part — and so does a boundary hint made between two such stops.
@@ -2133,7 +2145,7 @@ fn expression_copies_carry_velocity() {
     let curve = spring(0.0, 400);
     let two = |end: f32| {
         Gradient::linear(Degrees(90.0))
-            .stop_at(Color::BLACK, LineOffset::amount(0.0))
+            .stop_at(Color::BLACK, LineOffset::from(LengthPercentage::px(0.0)))
             .stop_at(Color::WHITE, LineOffset::from(expression_end(end)))
             .with_repeating(true)
     };
@@ -2269,8 +2281,6 @@ fn expanded_expression_cycles_keep_displayed_velocity() {
     assert!(checked > 100, "{checked}");
 }
 
-// ---- review round 4: representable animation state -----------------------
-
 /// Every leaf the published state holds: (value, velocity, target).
 fn published_leaves(shared: &Shared<Animated>) -> Vec<(f32, f32, f32)> {
     shared
@@ -2296,7 +2306,7 @@ fn assert_finite_leaves(shared: &Shared<Animated>, context: &str) {
     }
 }
 
-/// Review finding (P2): a repeating gradient whose common cycle is not
+/// A repeating gradient whose common cycle is not
 /// representable in `f32` (its period, `f32::MAX − (−f32::MAX)`, or a stop
 /// copied a period on, past `f32`) does not materialise it: as a period
 /// past `f32` draws without repeating, the pair does not correspond and
@@ -2557,7 +2567,7 @@ fn midpoints_of_far_apart_stops_are_finite() {
     );
 }
 
-/// Review finding (P2, round 6): an eased gradient whose stops and hints
+/// An eased gradient whose stops and hints
 /// move from `−f32::MAX` to `f32::MAX` blended them in `f32`, and the span
 /// is past `f32`: infinite stops and hints by the fourth frame. Blended in
 /// `f64`, every frame is finite and it rests exactly on the target.
@@ -2570,7 +2580,7 @@ fn an_eased_move_across_f32_stays_finite() {
             .stop_at(Color::WHITE, at)
     };
     let (a, b) = (g(-f32::MAX), g(f32::MAX));
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(300));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(300));
     let m = Motion::new();
     let mut clock = FrameClock::new(&m);
     let k = key!();
@@ -2688,10 +2698,10 @@ fn extreme_gradient(
         .unwrap();
         g = match rng.below(4) {
             0 => g.stop(color),
-            _ => g.stop_at(color, LineOffset(lp(rng))),
+            _ => g.stop_at(color, LineOffset::from(lp(rng))),
         };
         if i + 1 < count && rng.below(3) == 0 {
-            g = g.hint(LineOffset(lp(rng)));
+            g = g.hint(LineOffset::from(lp(rng)));
         }
     }
     g.with_interpolation(method).with_repeating(repeating)
@@ -2722,9 +2732,9 @@ fn gradient_finite(g: &Gradient) -> bool {
             Item::Stop { color, at } => {
                 color.components().into_iter().all(component)
                     && component(color.alpha())
-                    && at.as_ref().is_none_or(|at| at.0.is_finite())
+                    && at.as_ref().is_none_or(|at| at.length.is_finite())
             }
-            Item::Hint(at) => at.0.is_finite(),
+            Item::Hint(at) => at.length.is_finite(),
         })
 }
 
@@ -2782,7 +2792,7 @@ fn assert_copies_shifted(shared: &Shared<Animated>, stops: &[LpState], n: usize,
     }
 }
 
-/// The class of the review finding (P2), as a property: random gradients
+/// The class of the above, as a property: random gradients
 /// with extreme finite positions, hints, colours and angles, retargeted
 /// across shape changes and stop counts (repeating ones through their
 /// common cycle). Every published leaf (value, velocity, target) and every
@@ -2799,12 +2809,8 @@ fn extreme_retargets(
     curves: Curves,
 ) {
     let mut rng = super::super::tests::Rng::new(seed);
-    let cases: usize = std::env::var("EXTREME_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(300);
+    let cases = 300;
     let mut expanded = 0;
-    let mut faded = 0;
     for case in 0..cases {
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
@@ -2838,7 +2844,6 @@ fn extreme_retargets(
                     ColorAnimation::In(Interpolation::Polar(PolarSpace::Oklch, HueMethod::Shorter))
                 }
             },
-            discrete: Discrete::Default,
         };
         let mut options = options_of(&mut rng);
         let (handle, shared) = animate_with(&m, k, &curve, &first, &options);
@@ -2859,7 +2864,7 @@ fn extreme_retargets(
             let before = shared.published.load().state.stop_count();
             let alone = shared.published.load().state.term_count() == 1;
             let (handle, shared) = animate_with(&m, k, &curve, &target, &options);
-            let context = format!("case {case} step {step}: {last:?} → {target:?}");
+            let context = format!("case {case} step {step} under {curve:?}: {last:?} → {target:?}");
             assert_finite_display(&handle, &shared, &context);
             for (g, _) in flat(&shared.read(true)) {
                 assert!(gradient_finite(&g), "{context}: target read {g:?}");
@@ -2868,10 +2873,21 @@ fn extreme_retargets(
             // is stop kk mod n a period on.
             let (stops, _) = shared.published.load().state.position_states();
             let terms = shared.published.load().state.term_count();
-            if alone && repeating && terms > 1 {
-                faded += 1;
-            }
-            if alone && terms == 1 && repeating && before > 0 && stops.len() > before {
+            // Only while the leaves still show the retarget instant's values:
+            // a timing function that jumps at its start (`steps(1,
+            // jump-start)`) shows each leaf's new target at once, so a copy
+            // and its source no longer sit a period apart in what is shown.
+            let shows_retarget_instant = match curve.kind() {
+                crate::CurveKind::Ease { timing, .. } => timing.value(0.0, false) == 0.0,
+                crate::CurveKind::Spring(_) => true,
+            };
+            if alone
+                && terms == 1
+                && repeating
+                && before > 0
+                && stops.len() > before
+                && shows_retarget_instant
+            {
                 expanded += 1;
                 assert_copies_shifted(&shared, &stops, before, &context);
             }
@@ -2893,13 +2909,12 @@ fn extreme_retargets(
             // An even number of alternating runs comes back to where the
             // last cycle started, as a scalar track does; any other rests
             // at the target.
-            if !curve.repetition().rests_at_start() {
+            if !curve.repetition().ends_at_start() {
                 assert_eq!(single(&handle.get()), &last, "case {case}: at rest");
             }
         }
     }
     assert!(expanded > 10, "{expanded} cycles materialised");
-    eprintln!("{expanded} cycles materialised, {faded} repeating retargets cross-faded");
 }
 
 /// The curves an [`extreme_retargets`] case runs under.
@@ -2907,7 +2922,7 @@ fn extreme_retargets(
 enum Curves {
     /// Springs of up to 0.5 bounce, run once: rounds 4 and 5.
     Springs,
-    /// Review round 6: every curve family — springs of every bounce up to
+    /// Every curve family — springs of every bounce up to
     /// the 0.9 maximum, every easing `iced` has and custom ones that
     /// overshoot far either way, delays — each run once or repeated
     /// (counted, alternating, with gaps; for ever when no frame runs).
@@ -2916,51 +2931,37 @@ enum Curves {
 
 impl Curves {
     fn pick(self, rng: &mut super::super::tests::Rng, frames: bool) -> Curve {
-        // CSS has no easing past these; a custom one may: it is a function.
-        fn far(p: f32) -> f32 {
-            p + 3.0 * (std::f32::consts::PI * p).sin()
-        }
-        fn below(p: f32) -> f32 {
-            p - 3.0 * (std::f32::consts::PI * p).sin()
-        }
-        fn wavy(p: f32) -> f32 {
-            p + 0.4 * (3.0 * std::f32::consts::PI * p).sin()
-        }
-        const EASINGS: [Easing; 34] = [
-            Easing::Linear,
-            Easing::EaseIn,
-            Easing::EaseOut,
-            Easing::EaseInOut,
-            Easing::EaseInQuad,
-            Easing::EaseOutQuad,
-            Easing::EaseInOutQuad,
-            Easing::EaseInCubic,
-            Easing::EaseOutCubic,
-            Easing::EaseInOutCubic,
-            Easing::EaseInQuart,
-            Easing::EaseOutQuart,
-            Easing::EaseInOutQuart,
-            Easing::EaseInQuint,
-            Easing::EaseOutQuint,
-            Easing::EaseInOutQuint,
-            Easing::EaseInExpo,
-            Easing::EaseOutExpo,
-            Easing::EaseInOutExpo,
-            Easing::EaseInCirc,
-            Easing::EaseOutCirc,
-            Easing::EaseInOutCirc,
-            Easing::EaseInBack,
-            Easing::EaseOutBack,
-            Easing::EaseInOutBack,
-            Easing::EaseInElastic,
-            Easing::EaseOutElastic,
-            Easing::EaseInOutElastic,
-            Easing::EaseInBounce,
-            Easing::EaseOutBounce,
-            Easing::EaseInOutBounce,
-            Easing::Custom(far),
-            Easing::Custom(below),
-            Easing::Custom(wavy),
+        // CSS keywords, overshooting `cubic-bezier`s (back in, out, in-out,
+        // and far past either end), steps, and `linear()` bounces.
+        let easings = [
+            TimingFunction::Linear,
+            TimingFunction::EASE,
+            TimingFunction::EASE_IN,
+            TimingFunction::EASE_OUT,
+            TimingFunction::EASE_IN_OUT,
+            TimingFunction::CubicBezier(0.36, 0.0, 0.66, -0.56),
+            TimingFunction::CubicBezier(0.34, 1.56, 0.64, 1.0),
+            TimingFunction::CubicBezier(0.68, -0.6, 0.32, 1.6),
+            TimingFunction::CubicBezier(0.3, 4.0, 0.7, -3.0),
+            TimingFunction::CubicBezier(0.3, -3.0, 0.7, 4.0),
+            TimingFunction::STEP_START,
+            TimingFunction::STEP_END,
+            TimingFunction::linear([
+                (None, 0.0),
+                (None, 1.3),
+                (None, 0.8),
+                (None, 1.1),
+                (None, 1.0),
+            ])
+            .expect("finite stops"),
+            TimingFunction::linear([
+                (None, 0.0),
+                (None, 0.9),
+                (None, 0.1),
+                (None, 0.7),
+                (None, 1.0),
+            ])
+            .expect("finite stops"),
         ];
         match self {
             Curves::Springs => spring(rng.unit() * 0.5, 100 + rng.below(300)),
@@ -2969,7 +2970,10 @@ impl Curves {
                 let base = if rng.below(3) == 0 {
                     spring(rng.pick(&[0.0, 0.3, 0.6, 0.9]), millis)
                 } else {
-                    Curve::ease(rng.pick(&EASINGS), Duration::from_millis(millis))
+                    Curve::ease(
+                        easings[rng.below(easings.len() as u64) as usize].clone(),
+                        Duration::from_millis(millis),
+                    )
                 };
                 let base = if rng.below(4) == 0 {
                     base.delayed(Duration::from_millis(rng.below(50)))
@@ -3017,7 +3021,7 @@ fn extreme_retargets_move_and_settle_finite() {
 }
 
 /// [`extreme_retargets_build_finite_state`] under every curve family,
-/// eased and repeating ones too (review round 6).
+/// eased and repeating ones too.
 #[test]
 fn extreme_retargets_build_finite_state_under_every_curve() {
     extreme_retargets(
@@ -3029,40 +3033,35 @@ fn extreme_retargets_build_finite_state_under_every_curve() {
 }
 
 /// [`extreme_retargets_move_and_settle_finite`] under every curve family,
-/// eased and repeating ones too (review round 6): an eased move across
+/// eased and repeating ones too: an eased move across
 /// `f32` blends in `f64`, an overshoot past it saturates.
 #[test]
 fn extreme_retargets_move_and_settle_finite_under_every_curve() {
     extreme_retargets(4545, (&EXTREMES, &EXTREMES, &EXTREMES), true, Curves::Every);
 }
 
-/// Round 7, decision 1, through a gradient animation: an easing that
-/// returns `NaN` holds the gradient currently shown — from the start (the
-/// one it moves from) and in the middle (the last one shown) — then moves
-/// on where it is finite again, and comes to rest on the target.
+/// Through a gradient animation: a timing function that yields `NaN` (a
+/// `cubic-bezier` with a `NaN` control point) holds the gradient
+/// currently shown, the one it moves from, and comes to rest on the target.
 #[test]
 fn an_easing_returning_nan_holds_the_gradient_shown() {
-    /// Linear, except `NaN` on `[0.3, 0.6)` of the run.
-    fn nan_window(p: f32) -> f32 {
-        if (0.3..0.6).contains(&p) { f32::NAN } else { p }
-    }
-    /// `NaN` until the run's end.
-    fn nan_until_the_end(p: f32) -> f32 {
-        if p < 1.0 { f32::NAN } else { 1.0 }
-    }
     let a = linear(0.0, rgb(1.0, 0.0, 0.0), rgb(0.0, 0.0, 1.0));
     let b = linear(80.0, rgb(0.0, 1.0, 0.0), rgb(1.0, 1.0, 1.0));
-    for (easing, window) in [
-        (nan_window as fn(f32) -> f32, 0.3..0.6),
-        (nan_until_the_end, 0.0..1.0),
-    ] {
+    for (easing, window) in [(
+        TimingFunction::CubicBezier(0.5, f32::NAN, 0.5, 0.5),
+        0.0..1.0,
+    )] {
         // Progress in exact eighths (frames of 1/16 s, under the longest
         // frame the engine spends).
-        let curve = Curve::ease(Easing::Custom(easing), Duration::from_millis(500));
+        let curve = Curve::ease(easing.clone(), Duration::from_millis(500));
         let m = Motion::new();
+        // Declarations are stamped at the first frame: what follows is
+        // timed from it, however long building the gradients takes.
+        let epoch = Instant::now();
+        crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
         let _ = animate(&m, k, &curve, &a);
-        let start = Instant::now();
+        let start = epoch;
         let _ = m.tick(start);
         let (handle, _) = animate(&m, k, &curve, &b);
         let _ = m.tick(start);
@@ -3102,7 +3101,7 @@ fn gradient_angle_and_target_follow_the_scalar_through_finite_repeats() {
         let m = Motion::new();
         let mut clock = FrameClock::new(&m);
         let (k, scalar_key) = (key!(), key!());
-        let curve = Curve::ease(Easing::Linear, Duration::from_millis(100)).repeat(repeat);
+        let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100)).repeat(repeat);
         let gradient = |angle| linear(angle, Color::BLACK, Color::WHITE);
         let handle = m.to(k, &curve, gradient(0.0));
         let scalar = m.to(scalar_key, &curve, 0.0);
@@ -3114,7 +3113,7 @@ fn gradient_angle_and_target_follow_the_scalar_through_finite_repeats() {
             assert_eq!(angle_of(single(&handle.get())), scalar.get());
         }
         assert!(!handle.is_animating());
-        if !repeat.rests_at_start() {
+        if !repeat.ends_at_start() {
             assert_eq!(single(&handle.get()), &gradient(90.0));
         }
     }
@@ -3125,7 +3124,7 @@ fn rebuilding_a_returned_repeating_gradient_keeps_its_common_cycle() {
     let m = Motion::new();
     let mut clock = FrameClock::new(&m);
     let k = key!();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100))
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100))
         .repeat(Repeat::times(2).alternate());
     let start = Gradient::linear(Degrees(0.0))
         .stop_at(Color::BLACK, 0.0)
@@ -3152,7 +3151,7 @@ fn a_returned_crossfade_can_recurve_toward_its_declaration() {
     let m = Motion::new();
     let mut clock = FrameClock::new(&m);
     let k = key!();
-    let once = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let once = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let alternate = once.clone().repeat(Repeat::times(2).alternate());
     let start = linear(0.0, Color::BLACK, Color::WHITE);
     let goal = radial(Color::WHITE, Color::BLACK);
@@ -3179,8 +3178,8 @@ fn check_ring_samples(shown: &GradientMix, expected: &Gradient, center_x: f32) {
     assert!((actual.line_length() - expected.line_length()).abs() < 1e-4);
     for [dx, dy] in [[0.0, 15.0], [0.0, 4.0], [3.0, 4.0], [5.0, 0.0]] {
         let point = [center_x + dx, 30.0 + dy];
-        let actual = actual.sample(actual.field().t(point));
-        let expected = expected.sample(expected.field().t(point));
+        let actual = actual.sample_at(point.map(f64::from), Encoding::Linear);
+        let expected = expected.sample_at(point.map(f64::from), Encoding::Linear);
         for (a, b) in actual.into_iter().zip(expected) {
             assert!(
                 (a - b).abs() < 1e-4,
@@ -3226,8 +3225,12 @@ fn circle_and_ellipse_interpolate_both_axes_and_keep_their_endpoints() {
     for (rx, ry) in [(0.0, 0.0), (20.0, 10.0)] {
         for reverse in [false, true] {
             let m = Motion::new();
+            // Declarations are stamped at the first frame: what follows is
+            // timed from it, however long building the gradients takes.
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
             let k = key!();
-            let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+            let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
             let expected = |t| {
                 let shape = if t == 0.0 {
                     circle.clone()
@@ -3245,7 +3248,7 @@ fn circle_and_ellipse_interpolate_both_axes_and_keep_their_endpoints() {
             };
             let _ = m.to(k, &curve, expected(progress(0)));
             let handle = m.to(k, &curve, expected(progress(100)));
-            let start = Instant::now();
+            let start = epoch;
             for ms in [0, 25, 50, 75, 100] {
                 let _ = m.tick(start + Duration::from_millis(ms));
                 let t = progress(ms);
@@ -3279,9 +3282,13 @@ fn vivid_hwb_and_hsl_colours_animate_their_hue() {
         ..Default::default()
     };
     let m = Motion::new();
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let k = key!();
-    let start = Instant::now();
+    let start = epoch;
     let _ = animate_with(&m, k, &curve, &a, &options);
     let (handle, shared) = animate_with(&m, k, &curve, &b, &options);
     let _ = m.tick(start);
@@ -3300,8 +3307,9 @@ fn vivid_hwb_and_hsl_colours_animate_their_hue() {
     );
     assert_eq!(single(&handle.get()), &b);
 
-    // HSL with lightness 0 (black) has a powerless hue and jumps to the vivid
-    // target's hue rather than sweeping from 0°.
+    // HSL with lightness 0 (black): its authored hue is not powerless (only
+    // a converted one is), so it turns from 10° to 200° the shorter way,
+    // down through 0°.
     let hsl = |h: f32, s: f32, l: f32| {
         StopColor::new(
             ColorSpace::Hsl,
@@ -3331,8 +3339,8 @@ fn vivid_hwb_and_hsl_colours_animate_their_hue() {
     let hue_leaf2 = shared2.published.load().state.hue_leaf(0).unwrap();
     let jumped_hue = shared2.leaf(hue_leaf2).0;
     assert!(
-        (jumped_hue - 200.0).abs() < 1e-3,
-        "powerless HSL l=0 hue should jump to 200°, got {jumped_hue}"
+        (-160.0..10.0).contains(&jumped_hue),
+        "authored HSL l=0 hue should turn the short way from 10°, got {jumped_hue}"
     );
 }
 
@@ -3342,19 +3350,20 @@ fn prune_never_leaves_terms_empty() {
 
     use crate::structured::{Leaves, Structure};
 
-    let curve = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let mut map = HashMap::new();
     let mut tracks = Vec::new();
     let mut ordinals = Vec::new();
     let mut free = Vec::new();
     let mut salt = 0;
+    let cx = crate::track::Context::detached();
     let mut leaves = Leaves {
         key: key!(),
         group: 1,
         curve,
-        build: 1,
         tier: None,
         clock: 0,
+        cx: &cx,
         map: &mut map,
         tracks: &mut tracks,
         ordinals: &mut ordinals,
@@ -3385,20 +3394,24 @@ fn prune_never_leaves_terms_empty() {
 
 #[test]
 fn rebase_if_clipped_preserves_anticipating_active_term() {
-    fn anticipate(t: f32) -> f32 {
-        // Dips to -0.125 at t = 0.25 before rising to 1.0 at t = 1.0.
-        t * (2.0 * t - 1.0)
-    }
+    // `t·(2t − 1)` exactly, as a `cubic-bezier` (its x linear in its
+    // parameter): dips to -0.125 at t = 0.25 before rising to 1.0 at t = 1.0.
+    let anticipate = TimingFunction::CubicBezier(1.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0, 0.0);
 
     let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
-    let ease = Curve::ease(Easing::Custom(anticipate), Duration::from_millis(200));
+    let ease = Curve::ease(anticipate, Duration::from_millis(200));
     let start_grad = conic(rgb(1.0, 0.0, 0.0), Color::BLACK);
     let linear_0 = linear(0.0, rgb(0.0, 1.0, 0.0), Color::WHITE);
     let linear_90 = linear(90.0, rgb(0.0, 1.0, 0.0), Color::WHITE);
 
     let _ = animate(&m, k, &ease, &start_grad);
-    let start = Instant::now();
+    let start = epoch;
     let _ = m.tick(start);
 
     // Cross-fade from conic to linear_0 under an anticipating easing.
@@ -3420,7 +3433,7 @@ fn rebase_if_clipped_preserves_anticipating_active_term() {
     let (_, shared2) = animate(
         &m,
         k,
-        Curve::ease(Easing::Linear, Duration::from_millis(100)),
+        Curve::ease(TimingFunction::Linear, Duration::from_millis(100)),
         &linear_90,
     );
     let _ = m.tick(start + Duration::from_millis(51));
@@ -3469,7 +3482,7 @@ fn non_positive_reference_keeps_corner_as_keyword() {
     ));
 }
 
-/// Issue #11: settling on a legacy colour after a Display-P3 transition must
+/// Settling on a legacy colour after a Display-P3 transition must
 /// refresh `LeafSpace` back to legacy sRGB so a subsequent legacy→legacy
 /// transition matches a fresh key bit-for-bit.
 #[test]
@@ -3497,17 +3510,22 @@ fn settled_legacy_stop_after_wide_gamut_interpolates_in_srgb_like_a_fresh_key() 
         .stop(legacy_blue)
         .stop(Color::WHITE);
 
-    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let ease = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
 
     let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k_reused = key!();
     let k_fresh = key!();
 
     // 1. Transition Display-P3 green → legacy red, then settle completely.
     let _ = animate(&m, k_reused, &ease, &g_p3);
     let _ = animate(&m, k_reused, &ease, &g_red);
-    let mut t = Instant::now();
-    let _ = m.tick(t); // establish clock
+    let mut t = epoch;
+    let _ = m.tick(t);
     for _ in 0..4 {
         t += Duration::from_millis(40);
         let _ = m.tick(t);
@@ -3518,9 +3536,8 @@ fn settled_legacy_stop_after_wide_gamut_interpolates_in_srgb_like_a_fresh_key() 
     let (h_reused, _) = animate(&m, k_reused, &ease, &g_blue);
     let (h_fresh, _) = animate(&m, k_fresh, &ease, &g_blue);
 
-    // 3. Advance to exact t = 0.5 (50ms).
-    t += Duration::from_millis(1);
-    let _ = m.tick(t); // wake from idle (dt = 0)
+    // 3. Advance to exact t = 0.5 (50ms): declarations made while idle
+    // are stamped at the last frame.
     t += Duration::from_millis(50);
     let _ = m.tick(t);
 
@@ -3537,6 +3554,10 @@ fn settled_legacy_stop_after_wide_gamut_interpolates_in_srgb_like_a_fresh_key() 
     // Oklab that switches back to `ColorAnimation::Default` on retarget to
     // legacy blue must also interpolate in sRGB identically to `fresh_mid`.
     let m_opt = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m_opt, Some(epoch));
     let k_opt = key!();
     let oklab_opts = GradientAnimation {
         stops: ColorAnimation::In(Interpolation::Rectangular(RectangularSpace::Oklab)),
@@ -3544,7 +3565,7 @@ fn settled_legacy_stop_after_wide_gamut_interpolates_in_srgb_like_a_fresh_key() 
     };
     let _ = m_opt.to_with(k_opt, &ease, g_red, oklab_opts);
     let h_opt = m_opt.to_with(k_opt, &ease, g_blue, GradientAnimation::default());
-    let t_opt = Instant::now();
+    let t_opt = epoch;
     let _ = m_opt.tick(t_opt);
     let _ = m_opt.tick(t_opt + Duration::from_millis(50));
     assert_eq!(
@@ -3554,7 +3575,7 @@ fn settled_legacy_stop_after_wide_gamut_interpolates_in_srgb_like_a_fresh_key() 
     );
 }
 
-/// Round 4 Issue #11 (gradient stop equivalent): switching a moving red stop
+/// Switching a moving red stop
 /// near the `0°/360°` hue boundary into a polar space unwraps its hue velocity
 /// (no yellow flash, no cross-fade fallback).
 #[test]
@@ -3639,7 +3660,7 @@ fn gradient_stop_polar_space_switch_unwraps_hue_velocity() {
     }
 }
 
-/// Round 4 Issue #11 (gradient stop equivalent): switching a moving achromatic
+/// Switching a moving achromatic
 /// stop into any polar space keeps one live term without `NaN` cross-fade
 /// fallback.
 #[test]
@@ -3692,7 +3713,7 @@ fn gradient_stop_achromatic_polar_space_switch_stays_live() {
     }
 }
 
-/// Helper for Issue #12: animates stop 0 linearly over 100ms from `from` to
+/// Helper: animates stop 0 linearly over 100ms from `from` to
 /// `to` and returns stop 0's colour at exact `t = 0.5`.
 fn linear_midpoint_stop_color(from: StopColor, to: StopColor) -> StopColor {
     let grad = |c: StopColor| {
@@ -3700,18 +3721,22 @@ fn linear_midpoint_stop_color(from: StopColor, to: StopColor) -> StopColor {
             .stop(c)
             .stop(StopColor::oklab(1.0, 0.0, 0.0))
     };
-    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let ease = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
     let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
     let _ = animate(&m, k, &ease, &grad(from));
     let (h, _) = animate(&m, k, &ease, &grad(to));
-    let t0 = Instant::now();
+    let t0 = epoch;
     let _ = m.tick(t0);
     let _ = m.tick(t0 + Duration::from_millis(50));
     stop_color(single(&h.get()), 0)
 }
 
-/// Round 4 Issue #12: missing gradient-stop components and missing alpha on a
+/// Missing gradient-stop components and missing alpha on a
 /// settled stop must carry forward per CSS Color 4 §13.4–13.5 for same-space,
 /// missing-alpha, and cross-space analogous missing transitions.
 #[test]
@@ -3811,7 +3836,7 @@ fn missing_gradient_stop_components_and_alpha_carry_forward() {
     );
 }
 
-/// Round 4 Issue #12: mid-flight doubly-missing colour channel `a` stays
+/// Mid-flight doubly-missing colour channel `a` stays
 /// `Component::Missing` on read and carries forward cleanly when retargeted to
 /// a present target.
 #[test]
@@ -3823,9 +3848,14 @@ fn mid_flight_doubly_missing_gradient_stop_channel_carries_forward() {
             .stop(c)
             .stop(StopColor::oklab(1.0, 0.0, 0.0))
     };
-    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let ease = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
 
     let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
     let _ = animate(
         &m,
@@ -3849,7 +3879,7 @@ fn mid_flight_doubly_missing_gradient_stop_channel_carries_forward() {
             Component::Value(1.0),
         )),
     );
-    let mut t = Instant::now();
+    let mut t = epoch;
     let _ = m.tick(t);
     t += Duration::from_millis(50);
     let _ = m.tick(t);
@@ -3888,7 +3918,7 @@ fn mid_flight_doubly_missing_gradient_stop_channel_carries_forward() {
     assert!(b2.abs() < 1e-4);
 }
 
-/// Round 4 Issue #12: mid-flight doubly-missing alpha stays `Component::Missing`
+/// Mid-flight doubly-missing alpha stays `Component::Missing`
 /// (unpremultiplied) on read, then carries forward and re-premultiplies cleanly
 /// when retargeted to a present alpha.
 #[test]
@@ -3900,9 +3930,14 @@ fn mid_flight_doubly_missing_gradient_stop_alpha_carries_forward() {
             .stop(c)
             .stop(StopColor::oklab(1.0, 0.0, 0.0))
     };
-    let ease = Curve::ease(Easing::Linear, Duration::from_millis(100));
+    let ease = Curve::ease(TimingFunction::Linear, Duration::from_millis(100));
 
     let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
     let k = key!();
     let _ = animate(
         &m,
@@ -3926,7 +3961,7 @@ fn mid_flight_doubly_missing_gradient_stop_alpha_carries_forward() {
             Component::Missing,
         )),
     );
-    let mut t = Instant::now();
+    let mut t = epoch;
     let _ = m.tick(t);
     t += Duration::from_millis(50);
     let _ = m.tick(t);
@@ -3964,5 +3999,585 @@ fn mid_flight_doubly_missing_gradient_stop_alpha_carries_forward() {
     assert!(
         (alpha2 - 0.8).abs() < 1e-4,
         "expected alpha = 0.8, got {alpha2}"
+    );
+}
+
+/// Mixed-unit gradient discrete switches respect
+/// `Repeat::ONCE.reverse()`, delayed reversal, and
+/// `Repeat::times(2).alternate()`.
+#[test]
+fn reversed_and_alternating_mixed_unit_gradient_switch_respects_direction() {
+    let a = Gradient::linear(Degrees(0.0))
+        .stop_at(Color::BLACK, LineOffset::fraction(0.0))
+        .stop_at(Color::WHITE, LineOffset::fraction(1.0));
+    let b = Gradient::linear(Degrees(0.0))
+        .stop_at(Color::BLACK, 0.0)
+        .stop_at(Color::WHITE, 100.0);
+
+    // 1. Reversed linear ease: starts at `b` at t = 0, stays `b` at 25 ms,
+    // switches to `a` past 50 ms, settles at `a` at 100 ms.
+    let rev = Curve::ease(TimingFunction::Linear, Duration::from_millis(100))
+        .repeat(Repeat::ONCE.reverse());
+    let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = m.to(k, &rev, a.clone());
+    let handle = m.to(k, &rev, b.clone());
+    assert_eq!(single(&handle.target()), &a);
+    assert_eq!(single(&handle.get()), &b, "t = 0 must show target `b`");
+    let t0 = epoch;
+    let _ = m.tick(t0);
+    let _ = m.tick(t0 + Duration::from_millis(25));
+    assert_eq!(single(&handle.get()), &b, "at 25 ms must still show `b`");
+    let _ = m.tick(t0 + Duration::from_millis(60));
+    assert_eq!(single(&handle.get()), &a, "at 60 ms must switch to `a`");
+    let _ = m.tick(t0 + Duration::from_millis(100));
+    assert_eq!(single(&handle.get()), &a, "at 100 ms must settle at `a`");
+    assert!(!handle.is_animating());
+
+    // 2. Delayed reversed: holds `a` during 50 ms delay, then `b -> a`.
+    let delayed_rev = rev.clone().delayed(Duration::from_millis(50));
+    let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = m.to(k, &delayed_rev, a.clone());
+    let handle = m.to(k, &delayed_rev, b.clone());
+    assert_eq!(single(&handle.get()), &a);
+    let t0 = epoch;
+    let _ = m.tick(t0);
+    let _ = m.tick(t0 + Duration::from_millis(40));
+    assert_eq!(single(&handle.get()), &a, "holds `a` during delay");
+    let _ = m.tick(t0 + Duration::from_millis(51));
+    assert_eq!(single(&handle.get()), &b, "jumps to `b` when delay ends");
+    let _ = m.tick(t0 + Duration::from_millis(110));
+    assert_eq!(
+        single(&handle.get()),
+        &a,
+        "switches back to `a` past 100 ms"
+    );
+    let _ = m.tick(t0 + Duration::from_millis(151));
+    assert_eq!(single(&handle.get()), &a);
+    assert!(!handle.is_animating());
+
+    // 3. Alternating 2-run: `a -> b -> a`.
+    let alt = Curve::ease(TimingFunction::Linear, Duration::from_millis(100))
+        .repeat(Repeat::times(2).alternate());
+    let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = m.to(k, &alt, a.clone());
+    let handle = m.to(k, &alt, b.clone());
+    assert_eq!(single(&handle.target()), &a);
+    let mut t = epoch;
+    let _ = m.tick(t);
+    t += Duration::from_millis(25);
+    let _ = m.tick(t);
+    assert_eq!(single(&handle.get()), &a);
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    assert_eq!(single(&handle.get()), &b);
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    assert_eq!(single(&handle.get()), &b);
+    t += Duration::from_millis(50);
+    let _ = m.tick(t);
+    assert_eq!(single(&handle.get()), &a);
+    t += Duration::from_millis(30);
+    let _ = m.tick(t);
+    assert_eq!(single(&handle.get()), &a);
+    assert!(!handle.is_animating());
+}
+
+/// Curve-only update mid-reversed-switch, and a switch under a reversed
+/// spring, for mixed-unit gradients.
+#[test]
+fn curve_only_update_and_discrete_modes_for_reversed_mixed_unit_gradient() {
+    use crate::timing::TimingFunction;
+
+    let a = Gradient::linear(Degrees(0.0))
+        .stop_at(Color::BLACK, LineOffset::fraction(0.0))
+        .stop_at(Color::WHITE, LineOffset::fraction(1.0));
+    let b = Gradient::linear(Degrees(0.0))
+        .stop_at(Color::BLACK, 0.0)
+        .stop_at(Color::WHITE, 100.0);
+    let rev = Curve::ease(TimingFunction::Linear, Duration::from_millis(100))
+        .repeat(Repeat::ONCE.reverse());
+    let rev_200 = Curve::ease(TimingFunction::Linear, Duration::from_millis(200))
+        .repeat(Repeat::ONCE.reverse());
+
+    // 1. Curve-only update mid-reversed-switch does not abort.
+    let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = m.to(k, &rev, a.clone());
+    let handle = m.to(k, &rev, b.clone());
+    let mut t = epoch;
+    let _ = m.tick(t);
+    t += Duration::from_millis(25);
+    let _ = m.tick(t);
+    assert_eq!(single(&handle.get()), &b);
+    let _ = m.to(k, &rev_200, b.clone());
+    assert!(handle.is_animating());
+    assert_eq!(single(&handle.get()), &b);
+    for _ in 0..3 {
+        t += Duration::from_millis(25);
+        let _ = m.tick(t);
+    }
+    assert_eq!(single(&handle.get()), &b, "still `b` before 100 ms");
+    for _ in 0..2 {
+        t += Duration::from_millis(25);
+        let _ = m.tick(t);
+    }
+    assert_eq!(single(&handle.get()), &a, "switches to `a` past 100 ms");
+    for _ in 0..4 {
+        t += Duration::from_millis(25);
+        let _ = m.tick(t);
+    }
+    assert_eq!(single(&handle.get()), &a);
+    assert!(!handle.is_animating());
+
+    // 2. A switch under a spring that asks for a reversal: a spring has no
+    // iterations, so its repeat and direction are ignored and the switch
+    // plays forwards, from `a` to `b`.
+    let curve = spring(0.0, 100).repeat(Repeat::ONCE.reverse());
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let _ = m.to(k, &curve, a.clone());
+    let handle = m.to(k, &curve, b.clone());
+    assert_eq!(single(&handle.target()), &b);
+    assert_eq!(single(&handle.get()), &a);
+    let _ = clock.run_until_settled();
+    assert_eq!(single(&handle.get()), &b);
+}
+
+/// Advances `motion` from `*t` by `total` in 25 ms steps.
+fn advance_by(motion: &Motion, t: &mut Instant, total: Duration) {
+    let step = Duration::from_millis(25);
+    let mut left = total;
+    while !left.is_zero() {
+        let dt = left.min(step);
+        *t += dt;
+        let _ = motion.tick(*t);
+        left -= dt;
+    }
+}
+
+/// Samples a solid gradient at its midpoint in linear sRGB.
+fn sample_linear_rgb(g: &Gradient) -> [f32; 4] {
+    let resolved = g.resolve(Size::new(100.0, 100.0)).expect("resolvable");
+    resolved.sample(0.5, Encoding::Linear)
+}
+
+/// Retargeting `oklab(0.5 none 0)` -> `oklab(0.6 0.2 0)` with
+/// a 1 s delay must keep linear sRGB at `(0.125, 0.125, 0.125)` throughout the
+/// entire delay, then smoothly interpolate `L: 0.5 -> 0.6` with carried `a = 0.2`.
+#[test]
+fn delayed_missing_oklab_component_holds_displayed_color_during_delay() {
+    let oklab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Oklab, [l, a, b], alpha).expect("valid Oklab");
+    let solid = |c: StopColor| Gradient::linear(Degrees(90.0)).stop(c).stop(c);
+
+    let from = oklab_c(
+        Component::Value(0.5),
+        Component::Missing,
+        Component::Value(0.0),
+        Component::Value(1.0),
+    );
+    let to = oklab_c(
+        Component::Value(0.6),
+        Component::Value(0.2),
+        Component::Value(0.0),
+        Component::Value(1.0),
+    );
+    let curve =
+        Curve::ease(TimingFunction::Linear, Duration::from_secs(1)).delayed(Duration::from_secs(1));
+
+    let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let (_, shared) = animate(&m, k, &curve, &solid(from));
+    let baseline_leaves = shared.leaf_count();
+    let (handle, shared) = animate(&m, k, &curve, &solid(to));
+
+    // Target already reports `to`.
+    assert_eq!(stop_color(single(&handle.target()), 0), to);
+
+    let mut t = epoch;
+    let _ = m.tick(t); // t = 0
+
+    let check_neutral_grey = |label: &str, mix: &GradientMix| {
+        let g = single(mix);
+        assert_eq!(
+            stop_color(g, 0),
+            from,
+            "{label}: stop colour must remain `oklab(0.5 none 0)` during delay"
+        );
+        let [r, gr, b, a] = sample_linear_rgb(g);
+        for (ch, v) in [("r", r), ("g", gr), ("b", b)] {
+            assert!(
+                (v - 0.125).abs() < 1e-4,
+                "{label}: linear sRGB {ch} jumped to {v} (expected 0.125)"
+            );
+        }
+        assert!((a - 1.0).abs() < 1e-4);
+    };
+
+    check_neutral_grey("t = 0", &handle.get());
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    check_neutral_grey("t = 0.5s", &handle.get());
+    advance_by(&m, &mut t, Duration::from_millis(490));
+    check_neutral_grey("t = 0.99s", &handle.get());
+
+    // Advance to t = 1.5s (midpoint of interpolation).
+    advance_by(&m, &mut t, Duration::from_millis(510));
+    let mid = stop_color(single(&handle.get()), 0);
+    let [
+        Component::Value(l),
+        Component::Value(a),
+        Component::Value(b),
+    ] = mid.components()
+    else {
+        panic!("expected present Oklab components at t = 1.5s, got {mid:?}");
+    };
+    assert!((l - 0.55).abs() < 1e-3, "t = 1.5s L = {l}");
+    assert!((a - 0.20).abs() < 1e-3, "t = 1.5s a = {a}");
+    assert!(b.abs() < 1e-3, "t = 1.5s b = {b}");
+
+    // Advance to t = 2.0s (+ small margin for float accumulation) -> settles at `to`.
+    advance_by(&m, &mut t, Duration::from_millis(525));
+    assert!(!handle.is_animating());
+    assert_eq!(stop_color(single(&handle.get()), 0), to);
+    assert_eq!(
+        shared.leaf_count(),
+        baseline_leaves,
+        "delay gate leaves must be pruned once elapsed"
+    );
+}
+
+/// When ONLY a missing component changes under a 1 s delay
+/// (`oklab(0.5 none 0)` -> `oklab(0.5 0.2 0)`), the animation stays alive and
+/// unchanged for the full 1 s delay and transitions only once the delay expires.
+#[test]
+fn delayed_only_missing_component_change_waits_for_full_delay() {
+    let oklab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Oklab, [l, a, b], alpha).expect("valid Oklab");
+    let solid = |c: StopColor| Gradient::linear(Degrees(90.0)).stop(c).stop(c);
+
+    let from = oklab_c(
+        Component::Value(0.5),
+        Component::Missing,
+        Component::Value(0.0),
+        Component::Value(1.0),
+    );
+    let to = oklab_c(
+        Component::Value(0.5),
+        Component::Value(0.2),
+        Component::Value(0.0),
+        Component::Value(1.0),
+    );
+    let curve =
+        Curve::ease(TimingFunction::Linear, Duration::from_secs(1)).delayed(Duration::from_secs(1));
+
+    let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = animate(&m, k, &curve, &solid(from));
+    let (handle, _) = animate(&m, k, &curve, &solid(to));
+
+    assert!(
+        handle.is_animating(),
+        "must not settle in 0 ms while delay is pending"
+    );
+    assert_eq!(stop_color(single(&handle.target()), 0), to);
+
+    let mut t = epoch;
+    let _ = m.tick(t);
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    assert!(handle.is_animating());
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+
+    advance_by(&m, &mut t, Duration::from_millis(490));
+    assert!(handle.is_animating());
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+
+    advance_by(&m, &mut t, Duration::from_millis(35));
+    assert_eq!(stop_color(single(&handle.get()), 0), to);
+    assert!(!handle.is_animating());
+}
+
+/// Retargeting mid-delay from `oklab(0.5 none 0) -> oklab(0.6 0.2 0)`
+/// to `oklab(0.6 -0.1 0)` preserves the original `missing` mask and carries
+/// `-0.1` (never `0.2`!).
+#[test]
+fn mid_delay_retarget_preserves_original_missing_mask() {
+    let oklab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Oklab, [l, a, b], alpha).expect("valid Oklab");
+    let solid = |c: StopColor| Gradient::linear(Degrees(90.0)).stop(c).stop(c);
+
+    let from = oklab_c(
+        Component::Value(0.5),
+        Component::Missing,
+        Component::Value(0.0),
+        Component::Value(1.0),
+    );
+    let first_to = oklab_c(
+        Component::Value(0.6),
+        Component::Value(0.2),
+        Component::Value(0.0),
+        Component::Value(1.0),
+    );
+    let second_to = oklab_c(
+        Component::Value(0.6),
+        Component::Value(-0.1),
+        Component::Value(0.0),
+        Component::Value(1.0),
+    );
+    let delayed =
+        Curve::ease(TimingFunction::Linear, Duration::from_secs(1)).delayed(Duration::from_secs(1));
+    let immediate = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
+
+    // Case 1: second retarget is also delayed (1 s).
+    let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = animate(&m, k, &delayed, &solid(from));
+    let (handle, _) = animate(&m, k, &delayed, &solid(first_to));
+    let mut t = epoch;
+    let _ = m.tick(t);
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+
+    let _ = animate(&m, k, &delayed, &solid(second_to));
+    // Still holds `from` throughout the new 1 s delay.
+    advance_by(&m, &mut t, Duration::from_millis(950));
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+
+    // At 1.5 s after second retarget (midpoint of interpolation): L = 0.55, a = -0.1.
+    advance_by(&m, &mut t, Duration::from_millis(550));
+    let mid = stop_color(single(&handle.get()), 0);
+    let [
+        Component::Value(l),
+        Component::Value(a),
+        Component::Value(b),
+    ] = mid.components()
+    else {
+        panic!("expected present components, got {mid:?}");
+    };
+    assert!((l - 0.55).abs() < 1e-3, "expected L = 0.55, got {l}");
+    assert!(
+        (a - (-0.10)).abs() < 1e-3,
+        "expected carried a = -0.10 (not 0.20), got {a}"
+    );
+    assert!(b.abs() < 1e-3);
+
+    // Case 2: second retarget has zero delay -> immediately carries `-0.1`.
+    let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = animate(&m, k, &delayed, &solid(from));
+    let (handle, _) = animate(&m, k, &delayed, &solid(first_to));
+    let mut t = epoch;
+    let _ = m.tick(t);
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    let _ = animate(&m, k, &immediate, &solid(second_to));
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    let mid = stop_color(single(&handle.get()), 0);
+    let [Component::Value(l), Component::Value(a), _] = mid.components() else {
+        panic!("expected present components, got {mid:?}");
+    };
+    assert!((l - 0.55).abs() < 1e-3, "expected L = 0.55, got {l}");
+    assert!(
+        (a - (-0.10)).abs() < 1e-3,
+        "expected carried a = -0.10, got {a}"
+    );
+
+    // Case 3: curve-only update mid-delay (delay 1 s -> 0 s) releases the gate cleanly.
+    let m = Motion::new();
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = animate(&m, k, &delayed, &solid(from));
+    let (handle, _) = animate(&m, k, &delayed, &solid(first_to));
+    let mut t = epoch;
+    let _ = m.tick(t);
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+    let _ = animate(&m, k, &immediate, &solid(first_to));
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    let mid = stop_color(single(&handle.get()), 0);
+    let [Component::Value(l), Component::Value(a), _] = mid.components() else {
+        panic!("expected present components, got {mid:?}");
+    };
+    assert!((l - 0.55).abs() < 1e-3, "expected L = 0.55, got {l}");
+    assert!(
+        (a - 0.20).abs() < 1e-3,
+        "expected carried a = 0.20, got {a}"
+    );
+}
+
+/// Missing alpha (`oklab(0.5 0.2 0 / none)`) -> present alpha
+/// (`oklab(0.6 0.2 0 / 0.8)`) with a 1 s delay holds the prior colour during
+/// the delay and interpolates cleanly with carried alpha afterwards.
+#[test]
+fn delayed_missing_alpha_holds_prior_color_during_delay() {
+    let oklab_c =
+        |l, a, b, alpha| StopColor::new(ColorSpace::Oklab, [l, a, b], alpha).expect("valid Oklab");
+    let solid = |c: StopColor| Gradient::linear(Degrees(90.0)).stop(c).stop(c);
+
+    let from = oklab_c(
+        Component::Value(0.5),
+        Component::Value(0.2),
+        Component::Value(0.0),
+        Component::Missing,
+    );
+    let to = oklab_c(
+        Component::Value(0.6),
+        Component::Value(0.2),
+        Component::Value(0.0),
+        Component::Value(0.8),
+    );
+    let curve =
+        Curve::ease(TimingFunction::Linear, Duration::from_secs(1)).delayed(Duration::from_secs(1));
+
+    let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = animate(&m, k, &curve, &solid(from));
+    let (handle, _) = animate(&m, k, &curve, &solid(to));
+
+    let mut t = epoch;
+    let _ = m.tick(t);
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+
+    advance_by(&m, &mut t, Duration::from_millis(500));
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+
+    advance_by(&m, &mut t, Duration::from_millis(490));
+    assert_eq!(stop_color(single(&handle.get()), 0), from);
+
+    // At t = 1.5s: midpoint with carried alpha 0.8.
+    advance_by(&m, &mut t, Duration::from_millis(510));
+    let mid = stop_color(single(&handle.get()), 0);
+    let [
+        Component::Value(l),
+        Component::Value(a),
+        Component::Value(b),
+    ] = mid.components()
+    else {
+        panic!("expected present components at t = 1.5s, got {mid:?}");
+    };
+    let Component::Value(alpha) = mid.alpha() else {
+        panic!("expected carried alpha 0.8, got {:?}", mid.alpha());
+    };
+    assert!((l - 0.55).abs() < 1e-3, "expected L = 0.55, got {l}");
+    assert!((a - 0.20).abs() < 1e-3, "expected a = 0.20, got {a}");
+    assert!(b.abs() < 1e-3, "expected b = 0.0, got {b}");
+    assert!(
+        (alpha - 0.8).abs() < 1e-3,
+        "expected alpha = 0.8, got {alpha}"
+    );
+
+    advance_by(&m, &mut t, Duration::from_millis(525));
+    assert!(!handle.is_animating());
+    assert_eq!(stop_color(single(&handle.get()), 0), to);
+}
+
+/// Reading an animated gradient with thousands of stops and
+/// one 4-operand `min()` (activating `PrefixValues`) must run in `O(N)` time
+/// rather than `O(N^2)` inside `PrefixValues::snapshot` / `Node::summary`.
+#[test]
+fn reading_large_animated_gradient_with_prefix_is_linear_time() {
+    let build = |shift: f32, n: usize| {
+        let mut g = Gradient::linear(Degrees(90.0));
+        for i in 0..n {
+            let color = if i % 2 == 0 {
+                Color::from_rgb(1.0, 0.0, 0.0)
+            } else {
+                Color::from_rgb(0.0, 0.0, 1.0)
+            };
+            let pos = if i == 1 {
+                // 4-operand `min()` activates `PrefixValues` on the gradient.
+                LengthPercentage::min([
+                    LengthPercentage::px(10.0 + shift),
+                    LengthPercentage::fraction(0.01),
+                    LengthPercentage::px(20.0) + LengthPercentage::fraction(0.005),
+                    LengthPercentage::px(30.0),
+                ])
+            } else {
+                LengthPercentage::fraction((i as f32 + shift * 0.001) / n as f32)
+            };
+            g = g.stop_at(color, LineOffset::from(pos));
+        }
+        g
+    };
+
+    let n = 4_096;
+    let from = build(0.0, n);
+    let to = build(10.0, n);
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
+
+    let m = Motion::new();
+
+    // Declarations are stamped at the first frame: what follows is
+    // timed from it, however long building the gradients takes.
+    let epoch = Instant::now();
+    crate::testing::declare_at(&m, Some(epoch));
+    let k = key!();
+    let _ = animate(&m, k, &curve, &from);
+    let (handle, _) = animate(&m, k, &curve, &to);
+
+    let mut t = epoch;
+    let _ = m.tick(t);
+    advance_by(&m, &mut t, Duration::from_millis(500));
+
+    let start = Instant::now();
+    let mix = handle.get();
+    let elapsed = start.elapsed();
+
+    let shown = single(&mix);
+    assert_eq!(shown.items().len(), n);
+    // Verify the midpoint stop positions resolve sensibly (including the
+    // 4-operand `min()` stop and the final stop).
+    let resolved = shown.resolve(Size::new(1000.0, 10.0)).expect("resolves");
+    assert!(resolved.sample(500.0, Encoding::Linear)[3].is_finite());
+
+    // Previously O(N^2) took ~11 ms in release and >100 ms in debug; O(N) is
+    // a tiny fraction of a second even in unoptimised debug builds.
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "4096-stop Anim::get() took {elapsed:?}"
     );
 }

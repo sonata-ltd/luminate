@@ -14,15 +14,15 @@ use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::TextureCacheId;
 
 use super::{
-    BoundedGroupFilter, Chunks, ContextPart, ContextSource, DemandRegion, Filtered, Node, PLANNING,
-    Picture, Strategy, addressed, authored_scope, backdrop_path, backdrop_rect,
-    bounded_group_filter, contains, empty_group_reader, filter_picture, filtered_chunks,
+    BoundedGroupFilter, Chunks, ContextPart, ContextSource, DemandRegion, FilterDemand, Filtered,
+    Node, OutputDemand, PLANNING, Picture, Strategy, addressed, backdrop_path, backdrop_rect,
+    bounded_group_filter, contains, empty_group_reader, filter_demand_decision, filtered_chunks,
     forget_context, forget_for_glass, grouped_backdrops, grouped_frost, in_own_pixels,
     is_sparse_disconnected, isolates_backdrop_reads, matrix_of, note_for_glass, note_reader,
-    output_demand, overflowing, own_depth, owned_rect, pane_from_root, prepare_grouped_glass_read,
-    reader_tile_sampling, record_at, record_list, recorded_grid, refuse, render_members,
-    render_prefix, surface_evidence, surface_minified, surface_tiles, then, tiles, to_window,
-    with_plan_scale, with_store_runtime_mut,
+    output_demand, overflowing, own_depth, owned_rect, pane_from_root, plan_filtered,
+    prepare_grouped_glass_read, reader_tile_sampling, record_at, record_list, recorded_grid,
+    refuse, render_members, render_prefix, run_planned, surface_evidence, surface_minified,
+    surface_tiles, then, tiles, to_window, with_plan_scale, with_store_runtime_mut,
 };
 
 /// Collects the planes of the 3D rendering context `node` establishes, in
@@ -41,6 +41,7 @@ pub(super) fn render_context<R: SnapshotRenderer>(
         renderer,
         to_current,
         to_current.unwrap_or(Matrix3d::IDENTITY),
+        None,
         &[],
         clip,
         true,
@@ -55,7 +56,7 @@ pub(super) fn render_context<R: SnapshotRenderer>(
         renderer.draw_context(&planes, viewport);
         return;
     }
-    // D81/D109: a context stays one depth-ordered run block. Backdrop panes
+    // A context stays one depth-ordered run block. Backdrop panes
     // inside it are logical Reader/P groups in that block, not legacy
     // prefix textures baked piece by piece (which both introduced stores and
     // lost the reverse dependency of crossing planes). Named inputs are
@@ -182,7 +183,6 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
             context_group_filter(&picture, renderer, planes, &indices, &indices, viewport);
         let opacity = picture.composite.opacity.clamp(0.0, 1.0);
         let frost = grouped_frost(&picture, list);
-        let authored_scope = authored_scope(&pane, &backdrops[0]);
         let mut owns_reader = true;
         let mut reader_template = None;
         for &index in &indices {
@@ -206,7 +206,6 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
                 // The renderer replaces this placeholder with the actual
                 // target root immediately before enqueueing the context.
                 root: identity.id(),
-                authored_scope,
                 backdrop: backdrops[0].clone(),
                 reader: Box::new(reader),
                 source: source.clone(),
@@ -234,7 +233,6 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
                 outer.glass = Some(crate::glass_graph::GlassPlane {
                     identity: identity.id(),
                     root: identity.id(),
-                    authored_scope,
                     backdrop,
                     reader: Box::new(reader.clone()),
                     source,
@@ -259,7 +257,7 @@ pub(super) fn context_filter_outputs(
     source_bounds: Rectangle,
     scale: f32,
 ) -> Vec<ContextPlane> {
-    let local = |rect: iced_animate::filter::chain::TexelRect| Rectangle {
+    let local = |rect: crate::effect::TexelRect| Rectangle {
         x: (f64::from(source_bounds.x) + rect.x0 as f64 / f64::from(scale)) as f32,
         y: (f64::from(source_bounds.y) + rect.y0 as f64 / f64::from(scale)) as f32,
         width: ((rect.x1 as f64 - rect.x0 as f64) / f64::from(scale)) as f32,
@@ -288,7 +286,7 @@ pub(super) fn context_filter_outputs(
         .map(|part| {
             let mut output = plane.clone();
             output.bounds = local(part.output);
-            output.corners = iced_core::border::Radius::default();
+            output.corners = iced_animate::Corners::ZERO;
             output.opacity = 1.0;
             output.op = crate::glass_graph::RunOp::Over;
             output.glass = None;
@@ -448,8 +446,8 @@ pub(super) fn find_layer(root: &Rc<Node>, id: TextureCacheId) -> Option<Rc<Node>
 
 /// The planes of a 3D context (`ids` per plane) with a backdrop filter:
 /// their layers, by plane index — whether they read their backdrop root or
-/// a named source (review r1 finding 8), and the context's own root, whose
-/// backdrop `render` prepares (finding 9).
+/// a named source, and the context's own root, whose
+/// backdrop `render` prepares.
 pub(super) fn backdrop_planes(
     context: &Rc<Node>,
     ids: &[TextureCacheId],
@@ -474,8 +472,8 @@ pub(super) fn backdrop_planes(
 }
 
 /// How a 3D plane's composite is drawn: the map from its layout space to
-/// the space the context is drawn into, and its clip — what
-/// `prepare_backdrop` places a named source by.
+/// the space the context is drawn into, and its clip: where a named
+/// backdrop source is placed for the plane.
 pub(super) fn plane_composite(plane: &ContextPlane) -> Composite {
     Composite::new(plane.filter)
         .transform(Transform::from(plane.transform))
@@ -484,8 +482,8 @@ pub(super) fn plane_composite(plane: &ContextPlane) -> Composite {
 
 /// Planning: what a 3D plane's backdrop needs from outside the context —
 /// the tiles of the layers painted before the context, or of a named
-/// source, as `prepare_backdrop` plans them. (The context's root plans its
-/// own in `render`.)
+/// source, so that they are drawn at the level of detail the backdrop reads
+/// them at. (The context's root plans its own in `render`.)
 pub(super) fn plan_backdrops_3d<R: SnapshotRenderer>(
     context: &Rc<Node>,
     renderer: &mut R,
@@ -543,10 +541,9 @@ pub(super) fn plan_backdrops_3d<R: SnapshotRenderer>(
 pub(super) fn context_extent(planes: &[ContextPlane], viewport: Rectangle) -> Option<Rectangle> {
     let mut covered: Option<Rectangle> = None;
     for plane in planes {
-        let bounds = plane.transform.flatten().bounds_of(plane.content);
-        if !crate::geometry::is_finite(bounds) {
+        let Some(bounds) = plane.transform.flatten().map_bounds(plane.draw_rect()) else {
             continue;
-        }
+        };
         covered = Some(covered.map_or(bounds, |c| c.union(&bounds)));
     }
     let extent = covered?.intersection(&viewport)?;
@@ -571,16 +568,20 @@ pub(super) struct ContextOrder {
 
 /// Adds `node`'s plane, and its members' when it keeps them in 3D, to a
 /// context; `to_current` is from the node's parent's layout space to the
-/// current space, its perspective included. `frame` (D110) is a matrix
+/// current space, its perspective included. `frame` is a matrix
 /// whose image of `z = 0` is the image of `to_current`'s: the complete
 /// effective matrix of the nearest ancestor from which every step down to
-/// here was in-plane.
+/// here was in-plane. `facing`, for a node flattened into an ancestor's
+/// plane, is from its parent's layout space to that plane: CSS judges its
+/// back there, not through the flattening (which keeps no depth to judge
+/// by); `None` for a node kept in the context's depth.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn collect<R: SnapshotRenderer>(
     node: &Rc<Node>,
     renderer: &mut R,
     to_current: Option<Matrix3d>,
     frame: Matrix3d,
+    facing: Option<Matrix3d>,
     order: &[ContextOrder],
     clip: Option<&ClipPolygon>,
     root: bool,
@@ -611,6 +612,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
     let keeps = root || picture.preserves;
     let warped = picture.composite.warp.is_live();
     let to_plane = then(to_current, picture.composite.transform.to_matrix());
+    let culled = is_culled(&picture, to_plane, facing);
     let flattens =
         !members.is_empty() && (picture.grouped || isolates_backdrop_reads(node, &picture));
     let mut order = order.to_vec();
@@ -690,14 +692,16 @@ pub(super) fn collect<R: SnapshotRenderer>(
     };
     let (shown, bounds, content) = match flat {
         Some(region) => {
-            // What of the members overflows it shows too; a morph's crop
-            // as it is.
-            let content =
-                if picture.crop.is_none() && !contains(picture.geometry.cache_bounds, region) {
-                    picture.content.union(&region)
-                } else {
-                    picture.content
-                };
+            // What of the members overflows it shows too, unless a morph's
+            // crop or rounded corners clip to the layer's own box.
+            let content = if picture.crop.is_none()
+                && !picture.effects.has_corners()
+                && !contains(picture.geometry.cache_bounds, region)
+            {
+                picture.content.union(&region)
+            } else {
+                picture.content
+            };
             (node.surface(), region, content)
         }
         None => (own.clone(), picture.geometry.cache_bounds, picture.content),
@@ -759,49 +763,90 @@ pub(super) fn collect<R: SnapshotRenderer>(
         // (A filter forces a texture: not reached.)
         let _ = refuse(node, "a filtered plane of a 3D context drawn live");
         (shown, bounds, content)
-    } else if is_sparse_disconnected(&picture, bounds) {
-        run_chunks(
-            renderer,
-            &mut hit,
-            &mut corners_cut,
-            &mut empty,
-            &mut chunked,
-        );
-        (shown, bounds, content)
     } else {
-        // The plane's picture is already recorded: nothing to prepare.
-        match filter_picture(
-            node,
-            &picture,
-            renderer,
-            &shown,
+        let demand = output_demand(
+            &placed.clone().warp(picture.composite.warp),
+            viewport,
             bounds,
-            content,
-            &mut |r| {
-                !deferred_flat || build_flat_surface(node, &picture, r, keeps, false).is_some()
-            },
-        ) {
-            Filtered::Done { filtered, bounds } => {
-                hit = Some(content);
-                corners_cut = true;
-                (filtered, bounds, bounds)
+            picture.geometry.texture_scale,
+        );
+        if demand == OutputDemand::Empty {
+            empty = true;
+            (shown, bounds, content)
+        } else if is_sparse_disconnected(&picture, bounds) {
+            run_chunks(
+                renderer,
+                &mut hit,
+                &mut corners_cut,
+                &mut empty,
+                &mut chunked,
+            );
+            (shown, bounds, content)
+        } else {
+            match plan_filtered(node, &picture, renderer, &shown, bounds, content) {
+                Ok(planned) => {
+                    let glass = renderer.note_flattened(&own, Some(&planned.filtered));
+                    match filter_demand_decision(node, renderer, &planned, demand, glass) {
+                        FilterDemand::Empty => {
+                            empty = true;
+                            (shown, bounds, content)
+                        }
+                        FilterDemand::Windowed => {
+                            run_chunks(
+                                renderer,
+                                &mut hit,
+                                &mut corners_cut,
+                                &mut empty,
+                                &mut chunked,
+                            );
+                            (shown, bounds, content)
+                        }
+                        FilterDemand::Full => {
+                            match run_planned(node, renderer, &shown, planned, &mut |r| {
+                                !deferred_flat
+                                    || build_flat_surface(node, &picture, r, keeps, false).is_some()
+                            }) {
+                                Filtered::Done { filtered, bounds } => {
+                                    hit = Some(content);
+                                    corners_cut = true;
+                                    (filtered, bounds, bounds)
+                                }
+                                Filtered::Nothing => {
+                                    // The filter's output is empty: no plane to show.
+                                    empty = true;
+                                    (shown, bounds, content)
+                                }
+                                Filtered::PastOneTexture | Filtered::Unprepared => {
+                                    run_chunks(
+                                        renderer,
+                                        &mut hit,
+                                        &mut corners_cut,
+                                        &mut empty,
+                                        &mut chunked,
+                                    );
+                                    (shown, bounds, content)
+                                }
+                                Filtered::Failed => (shown, bounds, content),
+                            }
+                        }
+                    }
+                }
+                Err(Filtered::Nothing) => {
+                    empty = true;
+                    (shown, bounds, content)
+                }
+                Err(Filtered::PastOneTexture | Filtered::Unprepared) => {
+                    run_chunks(
+                        renderer,
+                        &mut hit,
+                        &mut corners_cut,
+                        &mut empty,
+                        &mut chunked,
+                    );
+                    (shown, bounds, content)
+                }
+                Err(Filtered::Failed | Filtered::Done { .. }) => (shown, bounds, content),
             }
-            Filtered::Nothing => {
-                // The filter's output is empty: no plane to show.
-                empty = true;
-                (shown, bounds, content)
-            }
-            Filtered::PastOneTexture | Filtered::Unprepared => {
-                run_chunks(
-                    renderer,
-                    &mut hit,
-                    &mut corners_cut,
-                    &mut empty,
-                    &mut chunked,
-                );
-                (shown, bounds, content)
-            }
-            Filtered::Failed => (shown, bounds, content),
         }
     };
     let shows_own = shown.id() == own.id();
@@ -812,7 +857,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
         let _ = renderer.note_flattened(&own, (!shows_own).then_some(&shown));
         renderer.note_placed(&shown, bounds, Transform::from(to_plane));
     }
-    // D96: the picture is the recorded texture, including its reconstruction
+    // The picture is the recorded texture, including its reconstruction
     // gutter. Cutting it again at the layout box multiplies partial-edge
     // coverage already recorded there and differs from the flat composite.
     let mut plane = ContextPlane::new(shown, bounds, bounds, to_plane);
@@ -827,19 +872,25 @@ pub(super) fn collect<R: SnapshotRenderer>(
             picture.geometry.texture_scale,
         ));
     }
-    plane.backface = picture.backface;
+    // Judged here when its back is judged in a flat ancestor's plane: the
+    // matrix it is drawn under has lost the depth that judgement needs.
+    plane.backface = if facing.is_some() {
+        iced_animate::transform::scene::BackfaceVisibility::Visible
+    } else {
+        picture.backface
+    };
     plane.opacity = picture.composite.opacity.clamp(0.0, 1.0);
     plane.corners = if corners_cut {
-        iced_core::border::Radius::default()
+        iced_animate::Corners::ZERO
     } else {
         picture.composite.corners
     };
-    if <[f32; 4]>::from(plane.corners).iter().any(|r| *r > 0.0) {
+    if crate::geometry::rounds(plane.corners.radii()) {
         plane.shape = Some(content);
     }
     if let Some(source) = hit {
         plane.hit_radii =
-            crate::geometry::clamp_radii(source.size(), picture.composite.corners.into());
+            crate::geometry::clamp_corners(source.size(), picture.composite.corners.radii());
     }
     plane.hit = hit.or(Some(content));
     plane.filter = picture.composite.quality;
@@ -856,11 +907,11 @@ pub(super) fn collect<R: SnapshotRenderer>(
                 corners: plane.corners,
                 reader: None,
             });
-            plane.corners = iced_core::border::Radius::default();
+            plane.corners = iced_animate::Corners::ZERO;
             plane.shape = None;
         }
     }
-    // D110: ordered by its plane-defining ancestor's plane when its own
+    // Ordered by its plane-defining ancestor's plane when its own
     // step is in-plane; else it defines its own.
     plane.support = supports.first().map(|(_, support)| *support);
     plane.nested_order = supports.iter().skip(1).copied().collect();
@@ -906,7 +957,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
         }
         (false, _) => None,
     };
-    if shows && !empty {
+    if shows && !empty && !culled {
         match node.lifecycle_state.strategy.get() {
             _ if chunked.is_some() => {
                 let chunks = chunked.take().expect("checked");
@@ -928,8 +979,10 @@ pub(super) fn collect<R: SnapshotRenderer>(
                 if !flattens {
                     plane.snapshot = reader_tile_sampling(&grid, renderer, &pieces);
                 }
-                // A flattened group's overflow shows too.
+                // A flattened group's overflow shows too, unless a morph's
+                // crop or rounded corners clip to the layer's own box.
                 let shown = if picture.crop.is_none()
+                    && !picture.effects.has_corners()
                     && !contains(picture.geometry.cache_bounds, grid.geometry.cache_bounds)
                 {
                     plane.content.union(&grid.geometry.cache_bounds)
@@ -974,72 +1027,32 @@ pub(super) fn collect<R: SnapshotRenderer>(
             }
         }
     }
-    if flattens {
+    if flattens || (culled && !keeps) {
         return;
     }
-    let carried = then(to_current, picture.children)
-        * if keeps {
-            Matrix3d::IDENTITY
-        } else {
-            Matrix3d::IDENTITY.flattened()
-        };
     for member in &members {
-        let attachment = member.attachment.get();
-        let member_clip = attachment
-            .clip
-            .and_then(|rect| ClipPolygon::mapped_rect(carried.flatten(), rect));
-        let member_clip = match (clip.cloned(), member_clip, attachment.clip) {
-            (_, None, Some(_)) => continue,
-            (Some(a), Some(b), _) => match a.intersect(&b) {
-                Some(both) => ClipPolygon::reuse(Some(both), &member.lifecycle_state.clips[0]),
-                None => continue,
-            },
-            (a, b, _) => ClipPolygon::reuse(a.or(b), &member.lifecycle_state.clips[0]),
-        };
-        let to_member = carried
-            * picture.perspective.unwrap_or(Matrix3d::IDENTITY)
-            * matrix_of(attachment.relative);
-        // D110: the member's frame stays this one's while every step to it
-        // is in-plane (a perspective maps `z = 0` onto itself).
-        let member_frame = crate::context::support_through(
+        let Some(place) = place_member(
+            &picture,
+            keeps,
+            to_current,
             frame,
-            &[
-                picture.children,
-                picture.perspective.unwrap_or(Matrix3d::IDENTITY),
-                matrix_of(attachment.relative),
-            ],
-        )
-        .unwrap_or(to_member);
-        let member_order: Vec<_> = order
-            .iter()
-            .zip(&supports)
-            .map(|(o, (_, support))| {
-                if o.flat.is_some() || !keeps {
-                    ContextOrder {
-                        flat: Some(*support),
-                        ..*o
-                    }
-                } else {
-                    let steps = [
-                        picture.children,
-                        picture.perspective.unwrap_or(Matrix3d::IDENTITY),
-                        matrix_of(attachment.relative),
-                    ];
-                    let map = o.map * steps[0] * steps[1] * steps[2];
-                    ContextOrder {
-                        map,
-                        frame: crate::context::support_through(o.frame, &steps).unwrap_or(map),
-                        ..*o
-                    }
-                }
-            })
-            .collect();
+            &order,
+            &supports,
+            facing,
+            clip,
+            member.attachment.get(),
+            member,
+        ) else {
+            continue;
+        };
+        let member_clip = ClipPolygon::reuse(place.clip, &member.lifecycle_state.clips[0]);
         collect(
             member,
             renderer,
-            Some(to_member),
-            member_frame,
-            &member_order,
+            Some(place.to_member),
+            place.frame,
+            place.facing,
+            &place.order,
             member_clip.as_ref(),
             false,
             viewport,
@@ -1047,6 +1060,132 @@ pub(super) fn collect<R: SnapshotRenderer>(
             ids,
         );
     }
+}
+
+/// Where a member of a layer goes in its context.
+struct MemberPlace {
+    /// From the member's parent's layout space to the current space.
+    to_member: Matrix3d,
+    frame: Matrix3d,
+    order: Vec<ContextOrder>,
+    /// The clips of every ancestor, its attachment's included, in the
+    /// current space.
+    clip: Option<ClipPolygon>,
+    /// See [`collect`]'s `facing`.
+    facing: Option<Matrix3d>,
+}
+
+/// Places a member of the layer `picture` shows: `None` when its
+/// attachment's clips leave nothing of it.
+///
+/// A clipping box between a `preserve-3d` layer and its member is a
+/// grouping property in CSS: the member is flattened into the layer's plane,
+/// as a member of a flat layer is, rather than kept in depth and cut by a
+/// clip that lies at another depth. Only a clip that cuts the member, as drawn flat
+/// in the parent's layout space, counts: iced opens layers that cut nothing
+/// (`Stack` draws each child after the first in one the size of its
+/// viewport), and those must not flatten what they hold.
+#[allow(clippy::too_many_arguments)]
+fn place_member(
+    picture: &Picture,
+    keeps: bool,
+    to_current: Option<Matrix3d>,
+    frame: Matrix3d,
+    order: &[ContextOrder],
+    supports: &[(u64, Matrix3d)],
+    facing: Option<Matrix3d>,
+    clip: Option<&ClipPolygon>,
+    attachment: super::Attachment,
+    member: &Node,
+) -> Option<MemberPlace> {
+    let keeps = keeps && attachment.clip.is_none_or(|clip| holds(clip, member));
+    let carried = then(to_current, picture.children)
+        * if keeps {
+            Matrix3d::IDENTITY
+        } else {
+            Matrix3d::IDENTITY.flattened()
+        };
+    let clip = match (clip.cloned(), attachment.clip) {
+        (outer, None) => outer,
+        (outer, Some(rect)) => {
+            let own = ClipPolygon::mapped_rect(carried.flatten(), rect)?;
+            match outer {
+                Some(outer) => Some(outer.intersect(&own)?),
+                None => Some(own),
+            }
+        }
+    };
+    let steps = [
+        picture.children,
+        picture.perspective.unwrap_or(Matrix3d::IDENTITY),
+        matrix_of(attachment.relative),
+    ];
+    let to_member = carried * steps[1] * steps[2];
+    // The member's frame stays this one's while every step to it is
+    // in-plane (a perspective maps `z = 0` onto itself).
+    let member_frame = crate::context::support_through(frame, &steps).unwrap_or(to_member);
+    let member_order = order
+        .iter()
+        .zip(supports)
+        .map(|(o, (_, support))| {
+            if o.flat.is_some() || !keeps {
+                ContextOrder {
+                    flat: Some(*support),
+                    ..*o
+                }
+            } else {
+                let map = o.map * steps[0] * steps[1] * steps[2];
+                ContextOrder {
+                    map,
+                    frame: crate::context::support_through(o.frame, &steps).unwrap_or(map),
+                    ..*o
+                }
+            }
+        })
+        .collect();
+    // A member flattened into this layer's plane faces as it does in that
+    // plane; one kept in depth, as the chain it is kept through.
+    let facing = if keeps {
+        facing.map(|f| f * steps[0] * steps[1] * steps[2])
+    } else {
+        Some(steps[1] * steps[2])
+    };
+    Some(MemberPlace {
+        to_member,
+        frame: member_frame,
+        order: member_order,
+        clip,
+        facing,
+    })
+}
+
+/// Whether `clip`, in the parent's layout space, holds all of `member` as
+/// drawn flat there (its content through its own map, `z` dropped), to
+/// within a thousandth of a unit: then it cuts nothing of it. A member
+/// with nothing to draw, or no finite extent, is held.
+fn holds(clip: Rectangle, member: &Node) -> bool {
+    const SLACK: f32 = 1e-3;
+    let Some(picture) = member.picture.get() else {
+        return true;
+    };
+    let Some(drawn) = picture.composite.transform.map_bounds(picture.content) else {
+        return true;
+    };
+    clip.x <= drawn.x + SLACK
+        && clip.y <= drawn.y + SLACK
+        && clip.x + clip.width >= drawn.x + drawn.width - SLACK
+        && clip.y + clip.height >= drawn.y + drawn.height - SLACK
+}
+
+/// Whether a layer with `backface-visibility: hidden` shows its back, and so
+/// is culled with whatever is flattened into it. `facing` is the map its
+/// back is judged under up to its own transform (see [`collect`]); `None`
+/// judges its whole placement `to_plane`.
+fn is_culled(picture: &Picture, to_plane: Matrix3d, facing: Option<Matrix3d>) -> bool {
+    picture.backface == iced_animate::transform::scene::BackfaceVisibility::Hidden
+        && !facing
+            .map_or(to_plane, |f| f * picture.composite.transform.to_matrix())
+            .is_front_facing()
 }
 
 /// Whether `build_flat_surface` fits its surface — the layer's extent and,
@@ -1133,7 +1272,7 @@ pub(super) fn build_flat_surface<R: SnapshotRenderer>(
     // recorded, so that an unchanged surface leaves that texture unused
     // (and freed) rather than recording it again (`kept`).
     let mut kept = true;
-    // A window of the layer's texel grid from its corner (D44 R1'). Its
+    // A window of the layer's texel grid from its corner. Its
     // owner (a 3D context's plane, glass) knows no one composite: placed
     // where it was last composited.
     let record = record_at(
@@ -1204,6 +1343,7 @@ pub(super) fn update_last_context(node: &Rc<Node>, backend: crate::Backend, scal
         backend,
         initial,
         initial.unwrap_or(Matrix3d::IDENTITY),
+        None,
         &[],
         None,
         true,
@@ -1223,6 +1363,7 @@ pub(super) fn collect_hit_planes(
     backend: crate::Backend,
     to_current: Option<Matrix3d>,
     frame: Matrix3d,
+    facing: Option<Matrix3d>,
     order: &[ContextOrder],
     clip: Option<&ClipPolygon>,
     root: bool,
@@ -1240,6 +1381,7 @@ pub(super) fn collect_hit_planes(
     let keeps = root || picture.preserves;
     let warped = picture.composite.warp.is_live();
     let to_plane = then(to_current, picture.composite.transform.to_matrix());
+    let culled = is_culled(&picture, to_plane, facing);
     let flattens =
         !members.is_empty() && (picture.grouped || isolates_backdrop_reads(node, &picture));
     let mut order = order.to_vec();
@@ -1272,7 +1414,9 @@ pub(super) fn collect_hit_planes(
         } else {
             overflowing(node, &picture)
         };
-        let content = if picture.crop.is_none() && !contains(picture.geometry.cache_bounds, region)
+        let content = if picture.crop.is_none()
+            && !picture.effects.has_corners()
+            && !contains(picture.geometry.cache_bounds, region)
         {
             picture.content.union(&region)
         } else {
@@ -1287,18 +1431,15 @@ pub(super) fn collect_hit_planes(
     let warp_content = picture.composite.warp_frame(picture.content);
     let mut transform = to_plane;
     let mut corners = if filtered {
-        iced_core::border::Radius::default()
+        iced_animate::Corners::ZERO
     } else {
         picture.composite.corners
     };
-    let mut shape = <[f32; 4]>::from(corners)
-        .iter()
-        .any(|r| *r > 0.0)
-        .then_some(content);
+    let mut shape = crate::geometry::rounds(corners.radii()).then_some(content);
     let hit_radii = if filtered {
-        crate::geometry::clamp_radii(content.size(), picture.composite.corners.into())
+        crate::geometry::clamp_corners(content.size(), picture.composite.corners.radii())
     } else {
-        [0.0; 4]
+        [[0.0; 2]; 4]
     };
     let mut warp = None;
     let mut valid_warp = true;
@@ -1316,7 +1457,7 @@ pub(super) fn collect_hit_planes(
                 corners,
                 reader: None,
             });
-            corners = iced_core::border::Radius::default();
+            corners = iced_animate::Corners::ZERO;
             shape = None;
         }
     }
@@ -1339,13 +1480,17 @@ pub(super) fn collect_hit_planes(
         }
     };
 
-    if shows && valid_warp {
+    if shows && valid_warp && !culled {
         planes.push(crate::context::HitPlane {
             owner: own_id,
             bounds,
             content: bounds,
             transform,
-            backface: picture.backface,
+            backface: if facing.is_some() {
+                iced_animate::transform::scene::BackfaceVisibility::Visible
+            } else {
+                picture.backface
+            },
             corners,
             clip: plane_clip,
             shape,
@@ -1358,72 +1503,32 @@ pub(super) fn collect_hit_planes(
         });
     }
 
-    if flattens {
+    if flattens || (culled && !keeps) {
         return;
     }
-
-    let carried = then(to_current, picture.children)
-        * if keeps {
-            Matrix3d::IDENTITY
-        } else {
-            Matrix3d::IDENTITY.flattened()
-        };
     for member in &members {
-        let attachment = member.attachment.get();
-        let member_clip = attachment
-            .clip
-            .and_then(|rect| ClipPolygon::mapped_rect(carried.flatten(), rect));
-        let member_clip = match (clip.cloned(), member_clip, attachment.clip) {
-            (_, None, Some(_)) => continue,
-            (Some(a), Some(b), _) => match a.intersect(&b) {
-                Some(both) => Some(both),
-                None => continue,
-            },
-            (a, b, _) => a.or(b),
-        };
-        let to_member = carried
-            * picture.perspective.unwrap_or(Matrix3d::IDENTITY)
-            * matrix_of(attachment.relative);
-        let member_frame = crate::context::support_through(
+        let Some(place) = place_member(
+            &picture,
+            keeps,
+            to_current,
             frame,
-            &[
-                picture.children,
-                picture.perspective.unwrap_or(Matrix3d::IDENTITY),
-                matrix_of(attachment.relative),
-            ],
-        )
-        .unwrap_or(to_member);
-        let member_order: Vec<_> = order
-            .iter()
-            .zip(&supports)
-            .map(|(o, (_, support))| {
-                if o.flat.is_some() || !keeps {
-                    ContextOrder {
-                        flat: Some(*support),
-                        ..*o
-                    }
-                } else {
-                    let steps = [
-                        picture.children,
-                        picture.perspective.unwrap_or(Matrix3d::IDENTITY),
-                        matrix_of(attachment.relative),
-                    ];
-                    let map = o.map * steps[0] * steps[1] * steps[2];
-                    ContextOrder {
-                        map,
-                        frame: crate::context::support_through(o.frame, &steps).unwrap_or(map),
-                        ..*o
-                    }
-                }
-            })
-            .collect();
+            &order,
+            &supports,
+            facing,
+            clip,
+            member.attachment.get(),
+            member,
+        ) else {
+            continue;
+        };
         collect_hit_planes(
             member,
             backend,
-            Some(to_member),
-            member_frame,
-            &member_order,
-            member_clip.as_ref(),
+            Some(place.to_member),
+            place.frame,
+            place.facing,
+            &place.order,
+            place.clip.as_ref(),
             false,
             planes,
             captures,
@@ -1432,7 +1537,7 @@ pub(super) fn collect_hit_planes(
 }
 
 /// The plane of a context drawn under `point` (in the context's own
-/// local/parent space), and the point of that plane's box there: D78, the
+/// local/parent space), and the point of that plane's box there: the
 /// plane whose footprint holds the point and which is front-most there, by the
 /// drawing's own geometry and per-point depth (`context::LastContext::hit`).
 pub(crate) fn context_hit(node: &Node, point: Point) -> Option<(TextureCacheId, Point)> {
@@ -1460,4 +1565,30 @@ pub(crate) fn context_capture_plane(
         .borrow()
         .as_ref()?
         .capture_plane(owner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TextureCache;
+    use crate::warp::{Genie, GenieShape, SampleWarp, Warp};
+
+    /// A warped plane is measured by the area it draws (`bounds`, where a
+    /// genie may bulge), not by its unwarped content.
+    #[test]
+    fn a_warped_plane_extends_the_context_by_what_it_draws() {
+        let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(200.0, 100.0));
+        let content = Rectangle::new(Point::new(50.0, 25.0), Size::new(100.0, 50.0));
+        let mut plane = ContextPlane::new(TextureCache::new(), bounds, content, Matrix3d::IDENTITY);
+        let viewport = Rectangle::new(Point::new(0.0, 0.0), Size::new(400.0, 400.0));
+        // Exact: CPU arithmetic on whole pixels.
+        assert_eq!(context_extent(&[plane.clone()], viewport), Some(content));
+        plane.warp = Some(SampleWarp {
+            warp: Warp::Genie(Genie::new(0.5, GenieShape::default())),
+            content,
+            corners: iced_animate::Corners::ZERO,
+            reader: None,
+        });
+        assert_eq!(context_extent(&[plane], viewport), Some(bounds));
+    }
 }

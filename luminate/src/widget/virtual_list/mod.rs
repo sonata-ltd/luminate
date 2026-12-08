@@ -21,6 +21,7 @@ use iced::widget::operation::AbsoluteOffset;
 use iced::{Event, Length, Padding, Rectangle, Size, Vector};
 
 use crate::widget::fading_scrollable::Glide;
+use crate::widget::sanitize::{non_negative as sanitize_non_negative, padding as sanitize_padding};
 use crate::{Element, Renderer, Theme};
 
 /// The first layout comes before the first `update`, when the visible range is unknown.
@@ -34,23 +35,6 @@ fn sanitize_item_height(height: f32) -> f32 {
         height.max(1.0)
     } else {
         1.0
-    }
-}
-
-fn sanitize_non_negative(value: f32) -> f32 {
-    if value.is_finite() {
-        value.max(0.0)
-    } else {
-        0.0
-    }
-}
-
-fn sanitize_padding(padding: Padding) -> Padding {
-    Padding {
-        top: sanitize_non_negative(padding.top),
-        right: sanitize_non_negative(padding.right),
-        bottom: sanitize_non_negative(padding.bottom),
-        left: sanitize_non_negative(padding.left),
     }
 }
 
@@ -74,9 +58,13 @@ pub struct VirtualList<'a, Message> {
     view: Box<dyn Fn(usize) -> Element<'a, Message> + 'a>,
     key: Option<Box<dyn Fn(usize) -> u64 + 'a>>,
     built: Vec<Built<'a, Message>>,
+    /// The items and the item size `built` holds; a layout asking for the
+    /// same again (iced lays an overlay out on every event batch) lays the
+    /// built items out again instead of building them anew.
+    built_for: Option<(Range<usize>, Size)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ItemKey {
     Unique(u64),
     Indexed(u64, usize),
@@ -112,6 +100,7 @@ impl<'a, Message> VirtualList<'a, Message> {
             view: Box::new(view),
             key: None,
             built: Vec::new(),
+            built_for: None,
         }
     }
 
@@ -123,6 +112,9 @@ impl<'a, Message> VirtualList<'a, Message> {
     }
 
     /// Key of an item, so that its state follows the data when items are reordered. Defaults to the index.
+    ///
+    /// Keys should be unique across the list; duplicate keys fall back to index-scoped state
+    /// without scanning offscreen items.
     #[must_use]
     pub fn key(mut self, key: impl Fn(usize) -> u64 + 'a) -> Self {
         self.key = Some(Box::new(key));
@@ -212,6 +204,32 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
         let item = Size::new(item_width, item_height);
         let item_limits = layout::Limits::new(item, item);
 
+        if self.built_for == Some((wanted.clone(), item))
+            && self
+                .built
+                .iter()
+                .all(|built| state.trees.contains_key(&built.key))
+        {
+            let nodes = self
+                .built
+                .iter_mut()
+                .zip(wanted)
+                .map(|(built, index)| {
+                    let child = state
+                        .trees
+                        .get_mut(&built.key)
+                        .expect("every built item has a tree");
+                    built
+                        .element
+                        .as_widget_mut()
+                        .layout(child, renderer, &item_limits)
+                        .move_to((padding.left, index as f32 * item_height + padding.top))
+                })
+                .collect();
+            return layout::Node::with_children(size, nodes);
+        }
+        self.built_for = Some((wanted.clone(), item));
+
         self.built.clear();
         let keys: Vec<(usize, u64)> = wanted.map(|index| (index, self.key_of(index))).collect();
         let mut freq: HashMap<u64, usize> = HashMap::with_capacity(keys.len());
@@ -224,7 +242,11 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
 
         for (index, raw_key) in keys {
             let mut element = (self.view)(index);
-            let key = if freq.get(&raw_key).copied().unwrap_or(0) > 1 {
+            let is_duplicate = freq.get(&raw_key).copied().unwrap_or(0) > 1
+                || prev_unique.get(&raw_key).is_some_and(|&prev_idx| {
+                    prev_idx != index && prev_idx < self.count && self.key_of(prev_idx) == raw_key
+                });
+            let key = if is_duplicate {
                 if !state.warned_duplicate_keys {
                     state.warned_duplicate_keys = true;
                     log::warn!(
@@ -397,19 +419,24 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualList<'_, Message> {
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let state = tree.state.downcast_mut::<State>();
 
-        // One `&mut` into a `HashMap` per item: split it into independent ones.
-        let mut trees: HashMap<ItemKey, &'b mut Tree> = state
+        // One `&mut` into the map per item: split it into independent ones,
+        // ordered by key so each built item finds its own by binary search.
+        let mut trees: Vec<(ItemKey, Option<&'b mut Tree>)> = state
             .trees
             .iter_mut()
-            .map(|(key, tree)| (*key, tree))
+            .map(|(key, tree)| (*key, Some(tree)))
             .collect();
+        trees.sort_unstable_by_key(|(key, _)| *key);
 
         let children: Vec<_> = self
             .built
             .iter_mut()
             .zip(layout.children())
             .filter_map(|(built, layout)| {
-                let child = trees.remove(&built.key)?;
+                let at = trees
+                    .binary_search_by_key(&built.key, |(key, _)| *key)
+                    .ok()?;
+                let child = trees[at].1.take()?;
                 built.element.as_widget_mut().overlay(
                     child,
                     layout,
