@@ -89,6 +89,7 @@ pub(crate) fn working_to_cache(texel: [f32; 4]) -> [u8; 4] {
 use std::sync::{Arc, Mutex};
 
 use iced_animate::filter::FilterList;
+use iced_animate::shadow::TextShadowList;
 use iced_core::{Rectangle, Size};
 
 /// The filter executor: a list resolved for a texel grid ([`Plan`]), its
@@ -122,8 +123,8 @@ pub use run::{AlphaImage, Image, blur_alpha, try_blur_alpha};
 /// with room (a plan is a few hundred bytes to a few kilobytes).
 const PLAN_CACHE: usize = 128;
 
-/// Recently resolved plans: `(hash, list, scale bits, plan, last use)`.
-type PlanCache = Vec<(u64, FilterList, u32, Arc<Plan>, u64)>;
+/// Recently resolved plans: `(hash, text_shadows, list, scale bits, plan, last use)`.
+type PlanCache = Vec<(u64, TextShadowList, FilterList, u32, Arc<Plan>, u64)>;
 
 static PLANS: Mutex<(PlanCache, u64)> = Mutex::new((Vec::new(), 0));
 
@@ -133,8 +134,19 @@ static PLANS: Mutex<(PlanCache, u64)> = Mutex::new((Vec::new(), 0));
 /// filtered layer has in a frame (its extent, damage, input and job) pay for
 /// one resolution between them.
 pub(crate) fn plan(list: &FilterList, scale: f32) -> Arc<Plan> {
+    plan_with_text_shadows(&TextShadowList::none(), list, scale)
+}
+
+/// `text_shadows` followed by `list`, resolved for a grid of `scale` texels per
+/// logical pixel and cached in the shared plan cache.
+pub(crate) fn plan_with_text_shadows(
+    text_shadows: &TextShadowList,
+    list: &FilterList,
+    scale: f32,
+) -> Arc<Plan> {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text_shadows.hash_exact(&mut hasher);
     list.hash_exact(&mut hasher);
     scale.to_bits().hash(&mut hasher);
     let hash = hasher.finish();
@@ -144,10 +156,12 @@ pub(crate) fn plan(list: &FilterList, scale: f32) -> Arc<Plan> {
         cache
             .0
             .iter_mut()
-            .find(|(h, l, s, _, _)| *h == hash && *s == scale.to_bits() && l.exact_eq(list))
+            .find(|(h, ts, l, s, _, _)| {
+                *h == hash && *s == scale.to_bits() && ts.exact_eq(text_shadows) && l.exact_eq(list)
+            })
             .map(|entry| {
-                entry.4 = now;
-                Arc::clone(&entry.3)
+                entry.5 = now;
+                Arc::clone(&entry.4)
             })
     };
     let lock = || {
@@ -160,7 +174,11 @@ pub(crate) fn plan(list: &FilterList, scale: f32) -> Arc<Plan> {
     }
     // Resolved outside the lock: two threads may both resolve one list,
     // which costs time, never correctness.
-    let resolved = Arc::new(Plan::new(list, scale));
+    let resolved = Arc::new(if text_shadows.is_invisible() {
+        Plan::new(list, scale)
+    } else {
+        Plan::new_with_text_shadows(text_shadows, list, scale).unwrap_or_default()
+    });
     let mut cache = lock();
     if let Some(found) = find(&mut cache) {
         return found;
@@ -171,13 +189,14 @@ pub(crate) fn plan(list: &FilterList, scale: f32) -> Arc<Plan> {
             .0
             .iter()
             .enumerate()
-            .min_by_key(|(_, entry)| entry.4)
+            .min_by_key(|(_, entry)| entry.5)
             .map(|(at, _)| at)
     {
         cache.0.swap_remove(oldest);
     }
     cache.0.push((
         hash,
+        text_shadows.clone(),
         list.clone(),
         scale.to_bits(),
         Arc::clone(&resolved),
@@ -192,7 +211,17 @@ pub(crate) fn plan(list: &FilterList, scale: f32) -> Arc<Plan> {
 /// Conservative: rounded outward to whole texels, plus one for the grid's
 /// unknown phase.
 pub(crate) fn extent(list: &FilterList, bounds: Rectangle, scale: f32) -> Rectangle {
-    layout_region(list, bounds, scale, Plan::extent)
+    layout_region(&TextShadowList::none(), list, bounds, scale, Plan::extent)
+}
+
+/// [`extent`] for `text_shadows` followed by `list`.
+pub(crate) fn extent_with_text_shadows(
+    text_shadows: &TextShadowList,
+    list: &FilterList,
+    bounds: Rectangle,
+    scale: f32,
+) -> Rectangle {
+    layout_region(text_shadows, list, bounds, scale, Plan::extent)
 }
 
 /// What `list` reads to draw its output within `bounds` (logical pixels, on a
@@ -201,13 +230,20 @@ pub(crate) fn extent(list: &FilterList, bounds: Rectangle, scale: f32) -> Rectan
 /// Conservative as `extent` is. What a backdrop filter must capture to draw
 /// its pane.
 pub(crate) fn input_for(list: &FilterList, bounds: Rectangle, scale: f32) -> Rectangle {
-    layout_region(list, bounds, scale, Plan::input_for)
+    layout_region(
+        &TextShadowList::none(),
+        list,
+        bounds,
+        scale,
+        Plan::input_for,
+    )
 }
 
 /// `bounds` (logical pixels) carried through `region` on the texel grid of
 /// `scale`, conservatively: rounded outward to whole texels, plus one for
 /// the grid's unknown phase, and the result's bounding box.
 fn layout_region(
+    text_shadows: &TextShadowList,
     list: &FilterList,
     bounds: Rectangle,
     scale: f32,
@@ -218,7 +254,7 @@ fn layout_region(
     } else {
         1.0
     };
-    let plan = plan(list, s as f32);
+    let plan = plan_with_text_shadows(text_shadows, list, s as f32);
     if plan.is_identity() {
         return bounds;
     }
@@ -267,16 +303,14 @@ pub(crate) fn reduction_block(list: &FilterList, scale: f32) -> u64 {
 }
 
 fn plan_block(plan: &Plan) -> u64 {
-    plan.passes()
-        .iter()
-        .flat_map(|pass| match pass {
-            Pass::Blur(blur) => [Some(blur.x()), Some(blur.y())],
-            Pass::Shadow(shadow) => [Some(shadow.x()), Some(shadow.y())],
-            Pass::Matrix(_) => [None, None],
-        })
-        .flatten()
-        .map(Axis::downscale)
-        .fold(1, u64::max)
+    plan.passes().iter().fold(1_u64, |acc, pass| match pass {
+        Pass::Blur(blur) => acc.max(blur.x().downscale()).max(blur.y().downscale()),
+        Pass::Shadow(shadow) => acc.max(shadow.x().downscale()).max(shadow.y().downscale()),
+        Pass::TextShadows(shadows) => shadows.iter().fold(acc, |a, shadow| {
+            a.max(shadow.x().downscale()).max(shadow.y().downscale())
+        }),
+        Pass::Matrix(_) => acc,
+    })
 }
 
 /// Frames a derived texture of a pane of glass ([`Frost`](crate::Frost)) may

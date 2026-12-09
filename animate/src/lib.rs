@@ -5,6 +5,7 @@ pub mod curves;
 pub mod filter;
 pub mod gradient;
 pub mod path;
+pub mod shadow;
 pub mod structured;
 pub mod transform;
 pub mod values;
@@ -78,6 +79,10 @@ pub mod __internal {
     /// sRGB premultiplied validity caps.
     pub mod premultiplied {
         pub use crate::premultiplied::*;
+    }
+    /// Closed-form rounded-rectangle box-shadow evaluation and spread geometry.
+    pub mod shadow {
+        pub use crate::shadow::eval::*;
     }
 }
 

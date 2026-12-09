@@ -11,6 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use iced_animate::filter::FilterList;
+use iced_animate::shadow::{BoxShadowList, TextShadowList};
 
 use crate::effect::Backdrop;
 use iced_animate::transform::scene::{BackfaceVisibility, TransformStyle};
@@ -21,8 +22,8 @@ use iced_animate::{Anim, Tier, settle};
 use iced_core::layout::{self, Layout};
 use iced_core::widget::{Operation, Tree, Widget, tree};
 use iced_core::{
-    Clipboard, Element, Event, Length, Point, Rectangle, Shell, Size, Vector, mouse, overlay,
-    renderer, window,
+    Clipboard, Element, Event, Length, Padding, Point, Rectangle, Shell, Size, Vector, mouse,
+    overlay, renderer, window,
 };
 
 use crate::ancestors;
@@ -322,8 +323,9 @@ impl Default for LayerTransform {
     }
 }
 
-/// Boxed visual-effect configuration (filters, backdrop, warp, morph, corners)
-/// allocated on demand so plain layers stay compact on the stack.
+/// Boxed visual-effect configuration (filters, backdrop, shadows, ink
+/// overflow, warp, morph, corners) allocated on demand so plain layers stay
+/// compact on the stack.
 pub(super) struct LayerEffects {
     /// See [`Layer::filter`].
     pub(super) filter: Anim<FilterList>,
@@ -331,6 +333,12 @@ pub(super) struct LayerEffects {
     pub(super) backdrop_filter: Anim<FilterList>,
     /// See [`Layer::backdrop`].
     pub(super) backdrop: Backdrop,
+    /// See [`Layer::box_shadow`].
+    pub(super) box_shadow: Anim<BoxShadowList>,
+    /// See [`Layer::text_shadow`].
+    pub(super) text_shadow: Anim<TextShadowList>,
+    /// See [`Layer::ink_overflow`].
+    pub(super) ink_overflow: Padding,
     /// The shape a genie collapses with, or `None` for no warp at all.
     pub(super) warp_shape: Option<GenieShape>,
     /// Genie progress. Meaningless without an anchor.
@@ -349,6 +357,9 @@ impl Default for LayerEffects {
             filter: Anim::constant(FilterList::none()),
             backdrop_filter: Anim::constant(FilterList::none()),
             backdrop: Backdrop::default(),
+            box_shadow: Anim::constant(BoxShadowList::none()),
+            text_shadow: Anim::constant(TextShadowList::none()),
+            ink_overflow: Padding::ZERO,
             warp_shape: None,
             warp_progress: Anim::constant(1.0),
             morph: None,
@@ -399,6 +410,9 @@ where
             s.field("filter", &effects.filter)
                 .field("backdrop_filter", &effects.backdrop_filter)
                 .field("backdrop", &effects.backdrop)
+                .field("box_shadow", &effects.box_shadow)
+                .field("text_shadow", &effects.text_shadow)
+                .field("ink_overflow", &effects.ink_overflow)
                 .field("warp_shape", &effects.warp_shape)
                 .field("warp_progress", &effects.warp_progress)
                 .field("morph", &effects.morph.is_some())
@@ -515,6 +529,12 @@ impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
         self.effects
             .as_deref()
             .map_or(iced_animate::Corners::ZERO, |e| e.corners.get())
+    }
+
+    pub(super) fn ink_overflow_padding(&self) -> Padding {
+        self.effects
+            .as_deref()
+            .map_or(Padding::ZERO, |e| e.ink_overflow)
     }
 
     pub(super) fn warp_progress_value(&self) -> f32 {
@@ -744,6 +764,58 @@ where
     #[must_use]
     pub fn backdrop(mut self, backdrop: impl Into<Backdrop>) -> Self {
         self.effects_mut().backdrop = backdrop.into();
+        self
+    }
+
+    /// CSS `box-shadow`: outer shadows painted behind the layer's border box
+    /// (knocked out underneath it) and inset shadows painted inside it,
+    /// sharing [`border_radius`](Self::border_radius).
+    ///
+    /// Painted front-to-back in CSS list order (the first shadow on top).
+    /// Shadows do not establish a backdrop root, do not flatten
+    /// `preserve-3d`, and do not capture pointer hits. Animating the list
+    /// redraws the shadow at the composite tier ([`Tier::Composite`]) without
+    /// re-recording the layer's content texture.
+    #[must_use]
+    pub fn box_shadow(mut self, shadow: impl Into<Anim<BoxShadowList>>) -> Self {
+        let shadow = shadow.into();
+        shadow.mark_tier(Tier::Composite);
+        self.effects_mut().box_shadow = shadow;
+        self
+    }
+
+    /// CSS `text-shadow`: blurred, tinted, offset copies of the layer's
+    /// recorded content alpha painted beneath the content in CSS front-to-back
+    /// order.
+    ///
+    /// Text shadows do not establish a backdrop root, do not flatten
+    /// `preserve-3d`, and do not capture pointer hits. Animating the list runs
+    /// at the composite tier ([`Tier::Composite`]) without re-recording the
+    /// layer's content texture.
+    #[must_use]
+    pub fn text_shadow(mut self, shadow: impl Into<Anim<TextShadowList>>) -> Self {
+        let shadow = shadow.into();
+        shadow.mark_tier(Tier::Composite);
+        self.effects_mut().text_shadow = shadow;
+        self
+    }
+
+    /// Declares host-known ink overflow extending outside this layer's layout
+    /// box (in logical pixels, sanitised to non-negative finite values).
+    ///
+    /// Expands the layer's recorded texture padding (while keeping its layout
+    /// content box unchanged), live-draw clip, culling footprint, and damage
+    /// region so overflowing strokes, outlines, or custom paint outside the
+    /// layout box are never clipped.
+    #[must_use]
+    pub fn ink_overflow(mut self, overflow: impl Into<Padding>) -> Self {
+        let sanitised = scene_node::InkOutset::from_padding(overflow.into());
+        self.effects_mut().ink_overflow = Padding {
+            top: sanitised.top,
+            right: sanitised.right,
+            bottom: sanitised.bottom,
+            left: sanitised.left,
+        };
         self
     }
 
@@ -1106,10 +1178,16 @@ where
             .get();
         let transform = iced_core::Transformation::translate(carried.x, carried.y) * transform;
         let placed = Affine::with_translation(carried) * affine;
-        // Its own plane is cut to its box, as its texture would be; its
-        // members are not (overflow is visible), only by the viewport.
+        // Its own plane is cut to its box (grown by any declared ink outset),
+        // as its texture would be; its members are not (overflow is visible),
+        // only by the viewport.
         let inset = geom::bleed_inset(BLEED, renderer.scale_factor());
-        let own_clip = geom::composite_clip(bounds.expand(inset), placed, viewport);
+        let own_bounds = self
+            .visual_effects()
+            .ink_outset()
+            .expand_rect(bounds)
+            .expand(inset);
+        let own_clip = geom::composite_clip(own_bounds, placed, viewport);
         let members_viewport = *viewport * transform.inverse();
         if let Some(clip) = own_clip {
             renderer.with_layer(clip, |r| {
@@ -1513,7 +1591,13 @@ where
         // draws for less, only where every container reported how it draws:
         // a clip opened there cuts members as it does for the box
         // (`report::clip`).
-        let viewport = culling.map_or_else(|| layout.bounds(), |culling| culling.viewport);
+        let viewport = culling.map_or_else(
+            || {
+                scene_node::InkOutset::from_padding(self.ink_overflow_padding())
+                    .expand_rect(layout.bounds())
+            },
+            |culling| culling.viewport,
+        );
         let parent = layer_context::Parent {
             node: Rc::clone(node),
             origin: renderer.transformation(),
@@ -1663,8 +1747,8 @@ where
         // (up to ½ device pixel) instead of resampling it. The content is
         // drawn in full, for its box (`draw_own_plane`): the texture holds
         // all of it.
-        // `inset` is `BLEED` made whole texels.
-        let origin = Vector::new(composite.inset - bounds.x, composite.inset - bounds.y);
+        // `inset_x`/`inset_y` are `BLEED` (+ host `ink_overflow`) made whole texels.
+        let origin = Vector::new(composite.inset_x - bounds.x, composite.inset_y - bounds.y);
 
         let state = tree.state.downcast_ref::<State>();
         #[cfg(any(test, feature = "internal-testing"))]
@@ -1895,6 +1979,10 @@ pub(super) struct State {
     /// re-recording this texture, so an enclosing texture that bakes it in
     /// must be told about them separately.
     last_composite: Option<(Homography, f32, f32, f32)>,
+    /// Hash of composite-tier visual effects (filters, corners, box/text
+    /// shadows, ink overflow) seen on the previous `RedrawRequested`, so
+    /// animating them notifies non-layer recording ancestors too.
+    last_effects_hash: Option<u64>,
     /// Whether the previous frame was drawn live ([`Cached::live_at_rest`]).
     /// Starts `true`, so a layer that is moving from its very first frame
     /// records afresh even with a cache that holds another tree's picture.
@@ -1952,6 +2040,7 @@ impl State {
             at_rest: false,
             propagated_generation: 0,
             last_composite: None,
+            last_effects_hash: None,
             live: true,
             shape: None,
             unsettled: Cell::new(None),
@@ -2508,10 +2597,10 @@ where
             &ancestors::Source::of(&state.node),
         );
 
-        // A composite change (a genie, a morph, a fade or a move) changes our
-        // picture without invalidating our texture: the ancestors must
-        // re-record whenever it differs from the previous frame, including
-        // the frame it settles on.
+        // A composite change (a genie, a morph, a fade, a move, or animated
+        // shadows/effects) changes our picture without invalidating our
+        // texture: the ancestors must re-record whenever it differs from the
+        // previous frame, including the frame it settles on.
         if redraw_now.is_some() {
             let composite = (
                 user_transform,
@@ -2519,10 +2608,26 @@ where
                 self.warp_progress_value(),
                 self.morph_progress_value(),
             );
-            if state.last_composite.is_some_and(|last| last != composite) {
+            let effects_hash = {
+                use std::hash::Hasher;
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                let effects = self.visual_effects();
+                effects.filter.hash_exact(&mut hasher);
+                scene_node::hash_corners(effects.corners, &mut hasher);
+                effects.box_shadow.hash_exact(&mut hasher);
+                effects.text_shadow.hash_exact(&mut hasher);
+                effects.ink_overflow.hash_exact(&mut hasher);
+                hasher.finish()
+            };
+            if state.last_composite.is_some_and(|last| last != composite)
+                || state
+                    .last_effects_hash
+                    .is_some_and(|last| last != effects_hash)
+            {
                 ancestors::invalidate_from_layer(Some(&state.node));
             }
             state.last_composite = Some(composite);
+            state.last_effects_hash = Some(effects_hash);
         }
 
         // A frame that draws some of the layer soft-edged as moving asks for

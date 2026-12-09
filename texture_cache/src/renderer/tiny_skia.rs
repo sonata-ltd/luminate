@@ -21,8 +21,8 @@ use crate::texture_cache::TextureCache;
 
 use super::core::{
     RecordingTarget, RendererCore, ReplayTarget, device_clip, device_map, frame_mismatch,
-    oversized_raster, past_simulated_limit, replay_display_list, tiles_forced, visible_pixels,
-    whole_pixels,
+    oversized_raster, past_simulated_limit, replay_display_list, tiles_forced,
+    visible_device_pixels, visible_pixels, whole_pixels,
 };
 use super::placement::{
     Placed, append_grouped_reader_backdrops, frosted_live_element, frosted_snapshot_elements,
@@ -1580,6 +1580,57 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
             crate::diagnostics::add(|local| &local.transport_imports, 1);
         }
         imported
+    }
+    fn draw_box_shadow(
+        &mut self,
+        paint: &crate::shadow_paint::ShadowPaint,
+        cache: &crate::shadow_paint::ShadowCache,
+    ) {
+        if self.core.keep(&mut self.capture, || {
+            crate::display_list::Command::BoxShadow(paint.clone(), cache.clone())
+        }) {
+            return;
+        }
+        if !self.core.draws() || !self.core.bounded() {
+            return;
+        }
+        self.flush_run();
+        let (scale, offset) =
+            device_map(self.core.transformations.current(), self.core.scale_factor);
+        let Some(device) = paint.device(scale, offset) else {
+            return;
+        };
+        let target = self.core.target.as_ref().map(|target| target.size);
+        let Some(pixels) = visible_device_pixels(
+            device.pixels,
+            paint.clip(),
+            &self.core.clips,
+            target,
+            self.core.viewport,
+            self.core.grid,
+            scale,
+            offset,
+            self.core.scale_factor,
+        ) else {
+            return;
+        };
+        for (handle, rect) in cache.strips(paint, device, pixels) {
+            // 1:1 on whole device pixels: nearest sampling copies the bytes.
+            let bounds = crate::gradient::logical(rect, scale, offset);
+            image::Renderer::draw_image(
+                self.drawing(),
+                image::Image {
+                    handle,
+                    filter_method: image::FilterMethod::Nearest,
+                    rotation: iced_core::Radians(0.0),
+                    border_radius: iced_core::border::Radius::default(),
+                    opacity: 1.0,
+                    snap: false,
+                },
+                bounds,
+                bounds,
+            );
+        }
     }
 }
 

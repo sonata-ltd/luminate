@@ -156,6 +156,63 @@ mod corners_tests {
     }
 }
 
+/// CSS Backgrounds 3, "Overlapping Curves", in `f64`.
+///
+/// Mirrors [`normalise_radii`] without `f32` width/height overflow so huge
+/// device-pixel boxes (whose span exceeds [`f32::MAX`]) still normalise corner
+/// radii cleanly before clamping. Returns all zeros when `width` or `height`
+/// is non-positive or non-finite.
+#[must_use]
+pub fn normalise_radii_f64(width: f64, height: f64, radii: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
+    if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
+        return [[0.0; 2]; 4];
+    }
+    if radii.iter().flatten().any(|&v| v == f64::INFINITY) {
+        return infinite_radii_f64(width, height, radii);
+    }
+    let radii = radii.map(|r| r.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
+    let [tl, tr, br, bl] = radii;
+    let ratio = |length: f64, a: f64, b: f64| {
+        let sum = a + b;
+        if sum.is_infinite() {
+            (0.5 * length) / (0.5 * a + 0.5 * b)
+        } else if sum > 0.0 {
+            length / sum
+        } else {
+            f64::INFINITY
+        }
+    };
+    let f = ratio(width, tl[0], tr[0])
+        .min(ratio(width, bl[0], br[0]))
+        .min(ratio(height, tl[1], bl[1]))
+        .min(ratio(height, tr[1], br[1]));
+    if f < 1.0 {
+        radii.map(|r| r.map(|v| v * f))
+    } else {
+        radii
+    }
+}
+
+/// [`normalise_radii_f64`] where some radius is `+∞`: a box whose every radius
+/// is infinite is a capsule, `min(width, height) / 2` at each corner, and a
+/// lone infinite circular corner is the largest circle that fits it.
+fn infinite_radii_f64(width: f64, height: f64, radii: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
+    let [tl, tr, br, bl] = radii;
+    let side = |length: f64, a: f64, b: f64| {
+        let n = u8::from(a == f64::INFINITY) + u8::from(b == f64::INFINITY);
+        if n > 0 {
+            length / f64::from(n)
+        } else {
+            f64::INFINITY
+        }
+    };
+    let lambda = side(width, tl[0], tr[0])
+        .min(side(width, bl[0], br[0]))
+        .min(side(height, tl[1], bl[1]))
+        .min(side(height, tr[1], br[1]));
+    radii.map(|r| r.map(|v| if v == f64::INFINITY { lambda } else { 0.0 }))
+}
+
 /// CSS Backgrounds 3, "Overlapping Curves": if adjacent radii overlap,
 /// every radius is scaled by the same `f = min(L / S)`. In `f64`, where
 /// the sum `S` of two `f32` radii cannot overflow (in `f32`, `f32::MAX + f32::MAX` would make `f`
@@ -169,49 +226,12 @@ mod corners_tests {
 /// NaN radius is 0.
 #[must_use]
 pub fn normalise_radii(width: f32, height: f32, radii: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
-    if radii.iter().flatten().any(|&v| v == f32::INFINITY) {
-        return infinite_radii(width, height, radii);
-    }
-    let radii = radii.map(|r| r.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }));
-    let [tl, tr, br, bl] = radii;
-    let ratio = |length: f32, a: f32, b: f32| {
-        let sum = f64::from(a) + f64::from(b);
-        if sum > 0.0 {
-            f64::from(length) / sum
-        } else {
-            f64::INFINITY
-        }
-    };
-    let f = ratio(width, tl[0], tr[0])
-        .min(ratio(width, bl[0], br[0]))
-        .min(ratio(height, tl[1], bl[1]))
-        .min(ratio(height, tr[1], br[1]));
-    if f < 1.0 {
-        radii.map(|r| r.map(|v| (f64::from(v) * f) as f32))
-    } else {
-        radii
-    }
-}
-
-/// [`normalise_radii`] where some radius is `+∞` (see there): a box whose
-/// every radius is infinite is a capsule, `min(width, height) / 2` at each
-/// corner, and a lone infinite circular corner the largest circle that
-/// fits it.
-fn infinite_radii(width: f32, height: f32, radii: [[f32; 2]; 4]) -> [[f32; 2]; 4] {
-    let [tl, tr, br, bl] = radii;
-    let side = |length: f32, a: f32, b: f32| {
-        let n = u8::from(a == f32::INFINITY) + u8::from(b == f32::INFINITY);
-        if n > 0 {
-            f64::from(length) / f64::from(n)
-        } else {
-            f64::INFINITY
-        }
-    };
-    let lambda = side(width, tl[0], tr[0])
-        .min(side(width, bl[0], br[0]))
-        .min(side(height, tl[1], bl[1]))
-        .min(side(height, tr[1], br[1])) as f32;
-    radii.map(|r| r.map(|v| if v == f32::INFINITY { lambda } else { 0.0 }))
+    normalise_radii_f64(
+        f64::from(width),
+        f64::from(height),
+        radii.map(|r| r.map(f64::from)),
+    )
+    .map(|r| r.map(|v| v as f32))
 }
 
 /// A corner whose smaller radius is under this share of the square

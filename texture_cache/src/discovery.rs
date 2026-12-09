@@ -325,6 +325,7 @@ pub(crate) fn discover(
                         crate::node::hash_f32(component, &mut hasher);
                     }
                     crate::node::hash_rect(picture.geometry.cache_bounds, &mut hasher);
+                    picture.effects.ink_outset().hash_exact(&mut hasher);
                     for component in picture.children.to_array() {
                         crate::node::hash_f32(component, &mut hasher);
                     }
@@ -447,15 +448,24 @@ fn footprint(node: &Node, depth: usize) -> Footprint {
     if picture.composite.warp.is_live() || picture.preserves {
         return Footprint::Anywhere;
     }
-    // Its ink, as the damage path counts it (`node::tree::covered`): the
-    // texture's extent grown by own-plane ink overflow and its reach.
-    let own = Footprint::At(
-        picture
-            .effects
-            .ink_outset()
-            .expand_rect(picture.geometry.cache_bounds)
-            .expand(node.reach()),
-    );
+    // Its ink, as the damage path counts it (`node::tree::covered`):
+    // `cache_bounds` already includes `ink_overflow`; expand only by shadow
+    // outsets (omitting `text_shadow` when `extent_with_text_shadows` applies
+    // below) and reach.
+    let runs_filter_or_text_shadow =
+        !picture.effects.filter.is_identity() || picture.effects.has_text_shadow();
+    let own_base = if runs_filter_or_text_shadow {
+        picture.effects.pre_filter_painted_bounds(
+            picture.geometry.content_bounds,
+            picture.geometry.cache_bounds,
+        )
+    } else {
+        picture.effects.painted_bounds(
+            picture.geometry.content_bounds,
+            picture.geometry.cache_bounds,
+        )
+    };
+    let own = Footprint::At(own_base.expand(node.reach()));
     let perspective = picture.perspective.unwrap_or(Matrix3d::IDENTITY);
     // Its members: those its own walk found, or those that joined it in a
     // full pass; otherwise unknown.
@@ -481,13 +491,14 @@ fn footprint(node: &Node, depth: usize) -> Footprint {
         }
         None => Footprint::Anywhere,
     };
-    if !picture.effects.filter.is_identity() {
+    if !picture.effects.filter.is_identity() || picture.effects.has_text_shadow() {
         // Drawn through its filter as one picture in its own layout space
         // (`node::tree::filtered_covered`): everything it and its members
         // show there, grown by every blur's and shadow's reach.
         let local = own.union(members);
         let grown = match local {
-            Footprint::At(at) => Footprint::At(crate::effect::extent(
+            Footprint::At(at) => Footprint::At(crate::effect::extent_with_text_shadows(
+                &picture.effects.text_shadow,
                 &picture.effects.filter,
                 at,
                 picture.geometry.texture_scale,
@@ -525,7 +536,10 @@ pub(crate) fn may_cull(node: &Node) -> bool {
     let Some(picture) = node.picture.get() else {
         return false;
     };
-    if picture.preserves || !picture.effects.filter.is_none() || picture.effects.backdrop.is_some()
+    if picture.preserves
+        || !picture.effects.filter.is_none()
+        || !picture.effects.text_shadow.is_none()
+        || picture.effects.backdrop.is_some()
     {
         return false;
     }
@@ -539,6 +553,7 @@ pub(crate) fn may_cull(node: &Node) -> bool {
         if around.own.borrow().is_glass_source()
             || around_picture.is_some_and(|p| {
                 !p.effects.filter.is_none()
+                    || !p.effects.text_shadow.is_none()
                     || p.effects.backdrop.is_some()
                     || (first && p.preserves)
             })
@@ -1011,6 +1026,48 @@ mod footprint_tests {
         node.picture
             .set(Some(picture(boxed, VisualEffects::default())));
         assert!(!footprint(&node, 0).meets(visible));
+    }
+
+    #[test]
+    fn s10_ink_overflow_is_not_double_counted_in_footprint() {
+        use crate::geometry::composite_geometry_with_overflow;
+        use crate::node::InkOutset;
+        use iced_core::Padding;
+
+        let node = Node::new(TextureCache::new());
+        node.discovery_state.joined.set(true);
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let overflow = Padding::new(100.0);
+        let geometry = composite_geometry_with_overflow(2, overflow, bounds, 1.0, 1.0, None);
+        let effects = VisualEffects {
+            ink_overflow: InkOutset::from_padding(overflow),
+            ..VisualEffects::default()
+        };
+        let pic = Picture {
+            layout_origin: bounds.position(),
+            geometry,
+            content: geometry.content_bounds,
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            preserves: false,
+            grouped: false,
+            backface: BackfaceVisibility::Visible,
+            hidden: false,
+            grown_from: None,
+            effects,
+        };
+        node.picture.set(Some(pic));
+
+        let Footprint::At(fp) = footprint(&node, 0) else {
+            panic!("expected bounded footprint");
+        };
+        // 200 + 2*100 + 2*bleed(2) = 404 (not 604 from double-counting ink_overflow!).
+        assert!(
+            fp.width <= 410.0 && fp.height <= 410.0,
+            "discovery::footprint double-counted ink_overflow: got {fp:?}"
+        );
     }
 }
 

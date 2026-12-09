@@ -10,7 +10,7 @@ use iced_core::{Point, Rectangle, Size, Vector, renderer};
 use crate::filter::FilterQuality;
 use crate::geometry;
 use crate::morph::MorphFrame;
-use crate::node::{self as scene_node, Picture, VisualEffects};
+use crate::node::{self as scene_node, InkOutset, Picture, VisualEffects};
 use crate::record::{Composite, SnapshotRenderer};
 use crate::renderer::Backend;
 use crate::warp::{Genie, Warp};
@@ -225,6 +225,9 @@ where
             filter: effects.filter.get(),
             backdrop: (!backdrop_list.is_none())
                 .then_some((backdrop_list, effects.backdrop.clone())),
+            box_shadow: effects.box_shadow.get(),
+            text_shadow: effects.text_shadow.get(),
+            ink_overflow: InkOutset::from_padding(effects.ink_overflow),
             corners: effects.corners.get(),
             warp: self.warp(),
             morph: self.is_morphing(),
@@ -238,8 +241,9 @@ where
         self.policy.live_at_rest
             && !self.is_moving()
             && !self.opacity.is_animating()
-            // A filter needs the picture's pixels.
+            // A filter or shadow needs the picture's pixels or analytic paint.
             && !self.filter_animating()
+            && !self.shadow_animating()
             && self.visual_effects().supports_live_draw()
             // Live drawing goes through iced's own transformations, which
             // only translate and scale uniformly: the map must be one of
@@ -331,6 +335,9 @@ where
         let VisualEffects {
             filter: filter_list,
             backdrop,
+            box_shadow,
+            text_shadow,
+            ink_overflow,
             corners: _,
             warp: _,
             morph: _,
@@ -352,6 +359,9 @@ where
             let effects = VisualEffects {
                 filter: filter_list.clone(),
                 backdrop: backdrop.clone(),
+                box_shadow: box_shadow.clone(),
+                text_shadow: text_shadow.clone(),
+                ink_overflow,
                 corners: composite.corners,
                 warp: composite.warp,
                 morph: crop.is_some(),
@@ -446,8 +456,14 @@ where
         // position by definition.
         let layout_anchor = (self.policy.pixel_snap == PixelSnap::LayoutOnly)
             .then(|| state.snap_anchor.unwrap_or_else(|| bounds.position()));
-        let composite =
-            geometry::composite_geometry(BLEED, bounds, scale, supersample, layout_anchor);
+        let composite = geometry::composite_geometry_with_overflow(
+            BLEED,
+            self.ink_overflow_padding(),
+            bounds,
+            scale,
+            supersample,
+            layout_anchor,
+        );
         let snap = geometry::snap_decision(
             snaps_by,
             self.policy.pixel_snap,
@@ -587,7 +603,14 @@ where
         );
         let layout_anchor = (self.policy.pixel_snap == PixelSnap::LayoutOnly)
             .then(|| state.snap_anchor.unwrap_or_else(|| bounds.position()));
-        geometry::composite_geometry(BLEED, bounds, scale, supersample, layout_anchor)
+        geometry::composite_geometry_with_overflow(
+            BLEED,
+            self.ink_overflow_padding(),
+            bounds,
+            scale,
+            supersample,
+            layout_anchor,
+        )
     }
 
     /// The quad drawn under perspective, in the space `bounds` is laid out
@@ -651,5 +674,11 @@ where
         self.effects
             .as_deref()
             .is_some_and(|e| e.filter.is_animating())
+    }
+
+    fn shadow_animating(&self) -> bool {
+        self.effects
+            .as_deref()
+            .is_some_and(|e| e.box_shadow.is_animating() || e.text_shadow.is_animating())
     }
 }

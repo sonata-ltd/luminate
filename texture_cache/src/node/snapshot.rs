@@ -146,9 +146,256 @@ pub(super) fn in_own_pixels<R: SnapshotRenderer>(renderer: &R, to_grid: Homograp
     shift * to_grid
 }
 
+/// Paints a named source's own plane for [`render_source`], applying any
+/// `text_shadow` over the recorded own plane before compositing.
+#[allow(clippy::too_many_lines)]
+fn draw_source_own_plane<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    drawn: Composite,
+    viewport: Rectangle,
+) {
+    if !picture.effects.has_text_shadow() {
+        draw_own_plane(node, picture, renderer, Some(drawn), viewport);
+        return;
+    }
+    let strategy = node.lifecycle_state.strategy.get();
+    let tiled = strategy == Strategy::Tiled;
+    let cache_bounds = picture.geometry.cache_bounds;
+    let scale = picture.geometry.texture_scale;
+    let warp_frame = drawn.warp_frame(picture.content);
+    let mut unwarped = Composite::new(drawn.quality);
+    unwarped.sample_family = drawn.sample_family;
+    let mut final_composite = drawn.clone().corners(iced_animate::Corners::ZERO);
+    if final_composite.warp.is_live() {
+        final_composite.warp_frame = Some(warp_frame);
+    }
+
+    if !tiled {
+        let ready =
+            strategy != Strategy::Live || super::render::record_list(node, picture, renderer);
+        if ready
+            && let Some((shadowed, shadowed_bounds)) = super::render::prepare_surface_text_shadow(
+                node,
+                picture,
+                renderer,
+                &node.own.borrow().clone(),
+                cache_bounds,
+                picture.effects.has_corners(),
+                node.filtered_version(),
+            )
+        {
+            renderer.draw_cached_in_viewport(
+                &shadowed,
+                shadowed_bounds,
+                shadowed_bounds,
+                viewport,
+                final_composite,
+            );
+            return;
+        }
+        draw_own_plane(node, picture, renderer, Some(drawn), viewport);
+        return;
+    }
+
+    let shadow_bounds = picture
+        .effects
+        .text_shadow_outset()
+        .expand_rect(cache_bounds);
+    let origin = cache_bounds.position();
+    let sx0 = ((shadow_bounds.x - origin.x) * scale).floor() as i64;
+    let sy0 = ((shadow_bounds.y - origin.y) * scale).floor() as i64;
+    let sx1 = ((shadow_bounds.x + shadow_bounds.width - origin.x) * scale).ceil() as i64;
+    let sy1 = ((shadow_bounds.y + shadow_bounds.height - origin.y) * scale).ceil() as i64;
+    let snapped_shadow_bounds = Rectangle {
+        x: origin.x + sx0 as f32 / scale,
+        y: origin.y + sy0 as f32 / scale,
+        width: (sx1 - sx0).max(1) as f32 / scale,
+        height: (sy1 - sy0).max(1) as f32 / scale,
+    };
+    let target = if drawn.warp.is_live() {
+        let content_stamp = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            node.tile_state.version.get().hash(&mut hasher);
+            tile_generations(node, None).hash(&mut hasher);
+            hasher.finish()
+        };
+        if let Some((shadowed, shadowed_bounds)) =
+            super::render::prepare_recorded_surface_text_shadow(
+                node,
+                picture,
+                renderer,
+                cache_bounds,
+                picture.effects.has_corners(),
+                content_stamp,
+                None,
+                |r| {
+                    super::render::draw_own_plane_checked(
+                        node,
+                        picture,
+                        r,
+                        Some(unwarped.clone()),
+                        cache_bounds,
+                    )
+                },
+            )
+        {
+            renderer.draw_cached_in_viewport(
+                &shadowed,
+                shadowed_bounds,
+                shadowed_bounds,
+                viewport,
+                final_composite,
+            );
+            return;
+        }
+        match drawn.warp.inverse_demand_bounds(warp_frame, viewport) {
+            crate::warp::InverseDemand::Bounds([x0, y0, x1, y1]) => {
+                let Some(rect) = Rectangle {
+                    x: x0 as f32,
+                    y: y0 as f32,
+                    width: (x1 - x0) as f32,
+                    height: (y1 - y0) as f32,
+                }
+                .intersection(&shadow_bounds) else {
+                    return;
+                };
+                rect
+            }
+            crate::warp::InverseDemand::Empty => return,
+            crate::warp::InverseDemand::Unbounded => shadow_bounds,
+        }
+    } else {
+        let Some(rect) = viewport.intersection(&shadow_bounds) else {
+            return;
+        };
+        rect
+    };
+
+    let tx0 = (((target.x - origin.x) * scale).floor() as i64).clamp(sx0, sx1);
+    let ty0 = (((target.y - origin.y) * scale).floor() as i64).clamp(sy0, sy1);
+    let tx1 = (((target.x + target.width - origin.x) * scale).ceil() as i64).clamp(tx0, sx1);
+    let ty1 = (((target.y + target.height - origin.y) * scale).ceil() as i64).clamp(ty0, sy1);
+    let snapped_target = Rectangle {
+        x: origin.x + tx0 as f32 / scale,
+        y: origin.y + ty0 as f32 / scale,
+        width: (tx1 - tx0).max(1) as f32 / scale,
+        height: (ty1 - ty0).max(1) as f32 / scale,
+    };
+
+    if let Some((shadowed, shadowed_bounds)) = super::render::prepare_windowed_text_shadow(
+        node,
+        picture,
+        renderer,
+        snapped_target,
+        scale,
+        origin,
+        picture.effects.has_corners(),
+        None,
+        |r, input_rect| {
+            draw_own_plane(node, picture, r, Some(unwarped.clone()), input_rect);
+        },
+    ) {
+        let mut composite = final_composite;
+        let content = if composite.warp.is_live() {
+            let owned = [
+                shadowed_bounds.x,
+                shadowed_bounds.y,
+                shadowed_bounds.x + shadowed_bounds.width,
+                shadowed_bounds.y + shadowed_bounds.height,
+            ];
+            composite = composite.owned(Some((owned, snapped_shadow_bounds, scale)));
+            snapped_shadow_bounds
+        } else {
+            shadowed_bounds
+        };
+        renderer.draw_cached_in_viewport(&shadowed, shadowed_bounds, content, viewport, composite);
+        return;
+    }
+
+    // Target + text_shadow input exceeded one texture (e.g. a wide tiled source
+    // under `force_tiles` or a live warp): subdivide `target` on the layer's
+    // texel grid into bounded overlapping chunks with disjoint ownership.
+    let gutter = 2_i64;
+
+    let mut chunk_texels = 512_i64;
+    while chunk_texels >= 16 {
+        let mut prepared_chunks = Vec::new();
+        let mut ok = true;
+        let mut cy = ty0;
+        while cy < ty1 && ok {
+            let cy1 = (cy + chunk_texels).min(ty1);
+            let mut cx = tx0;
+            while cx < tx1 && ok {
+                let cx1 = (cx + chunk_texels).min(tx1);
+                let gx0 = (cx - gutter).max(sx0);
+                let gy0 = (cy - gutter).max(sy0);
+                let gx1 = (cx1 + gutter).min(sx1);
+                let gy1 = (cy1 + gutter).min(sy1);
+                let chunk_rect = Rectangle {
+                    x: origin.x + gx0 as f32 / scale,
+                    y: origin.y + gy0 as f32 / scale,
+                    width: (gx1 - gx0).max(1) as f32 / scale,
+                    height: (gy1 - gy0).max(1) as f32 / scale,
+                };
+                let owned = [
+                    origin.x + cx as f32 / scale,
+                    origin.y + cy as f32 / scale,
+                    origin.x + cx1 as f32 / scale,
+                    origin.y + cy1 as f32 / scale,
+                ];
+                let chunk_content = TextureCache::new();
+                let chunk_target = TextureCache::new();
+                if let Some((tex, bounds)) = super::render::prepare_windowed_text_shadow_into(
+                    picture,
+                    renderer,
+                    chunk_rect,
+                    scale,
+                    origin,
+                    picture.effects.has_corners(),
+                    None,
+                    &chunk_content,
+                    &chunk_target,
+                    |r, input_rect| {
+                        draw_own_plane(node, picture, r, Some(unwarped.clone()), input_rect);
+                    },
+                ) {
+                    prepared_chunks.push((tex, bounds, owned));
+                } else {
+                    ok = false;
+                }
+                cx = cx1;
+            }
+            cy = cy1;
+        }
+        if ok && !prepared_chunks.is_empty() {
+            let chunk_family = crate::sampling::fresh_family();
+            for (tex, bounds, owned) in prepared_chunks {
+                let mut composite = final_composite.clone();
+                composite.sample_family = chunk_family;
+                composite = composite.owned(Some((owned, snapped_shadow_bounds, scale)));
+                renderer.draw_cached_in_viewport(
+                    &tex,
+                    bounds,
+                    snapped_shadow_bounds,
+                    viewport,
+                    composite,
+                );
+            }
+            return;
+        }
+        chunk_texels /= 2;
+    }
+
+    draw_own_plane(node, picture, renderer, Some(drawn), viewport);
+}
+
 /// Draws a named source's layer as a backdrop root is drawn behind its
-/// panes (`render_prefix`'s root): its own plane without its own effects,
-/// then all its members, in its parent's layout space carried by `map`.
+/// panes (`render_prefix`'s root): its own outer box shadows, its own plane
+/// (with any text shadows applied), all its members, and its own inset box
+/// shadows, in its parent's layout space carried by `map`.
 pub(super) fn render_source<R: SnapshotRenderer>(
     node: &Rc<Node>,
     renderer: &mut R,
@@ -162,12 +409,24 @@ pub(super) fn render_source<R: SnapshotRenderer>(
     if picture.hidden {
         return;
     }
+    if picture.effects.has_outer_box_shadow() {
+        let outer = crate::shadow_paint::ShadowPaint::new(
+            picture.effects.box_shadow.clone(),
+            picture.geometry.content_bounds,
+            crate::shadow_paint::ShadowMode::Outer,
+        )
+        .with_corners(picture.effects.corners)
+        .with_clip(viewport);
+        renderer.with_layer(viewport, |r| {
+            r.draw_box_shadow(&outer, &node.shadow_state.outer);
+        });
+    }
     let mut own = picture.composite.clone().opacity(1.0);
     // A snapshot part reads the source's own tiles as one picture.
     own.sample_family = crate::sampling::fresh_family();
     let to_own = map * own.transform.to_matrix();
     let drawn = own.transform(Transform::from(to_own)).clip(None);
-    draw_own_plane(node, &picture, renderer, Some(drawn), viewport);
+    draw_source_own_plane(node, &picture, renderer, drawn, viewport);
     let carried = map * picture.children;
     let members = node.members.borrow().clone();
     // A snapshot part used to visit every retained member, even when only
@@ -210,6 +469,18 @@ pub(super) fn render_source<R: SnapshotRenderer>(
             );
         }
     }
+    if picture.effects.has_inset_box_shadow() {
+        let inset = crate::shadow_paint::ShadowPaint::new(
+            picture.effects.box_shadow.clone(),
+            picture.geometry.content_bounds,
+            crate::shadow_paint::ShadowMode::Inset,
+        )
+        .with_corners(picture.effects.corners)
+        .with_clip(viewport);
+        renderer.with_layer(viewport, |r| {
+            r.draw_box_shadow(&inset, &node.shadow_state.inset);
+        });
+    }
 }
 
 /// Whether a retained subtree can affect only its conservative painted
@@ -225,6 +496,7 @@ pub(super) fn independently_spatial(node: &Node) -> bool {
         || picture.perspective.is_some()
         || picture.effects.backdrop.is_some()
         || !picture.effects.filter.is_identity()
+        || picture.effects.has_text_shadow()
         || !matches!(picture.composite.warp, crate::warp::Warp::None)
         || picture
             .composite
@@ -1718,10 +1990,19 @@ pub(super) fn surface_evidence(
             // Every field named: one added to `VisualEffects` is a compile
             // error here until it is decided whether it applies before P
             // (kept) or after it (reset).
+            let keep_corners =
+                picture.effects.has_box_shadow() || picture.effects.has_text_shadow();
             picture.effects = crate::node::picture::VisualEffects {
                 filter: iced_animate::filter::FilterList::none(),
                 backdrop,
-                corners: iced_animate::Corners::ZERO,
+                box_shadow: picture.effects.box_shadow.clone(),
+                text_shadow: picture.effects.text_shadow.clone(),
+                ink_overflow: picture.effects.ink_overflow,
+                corners: if keep_corners {
+                    picture.effects.corners
+                } else {
+                    iced_animate::Corners::ZERO
+                },
                 warp: crate::warp::Warp::None,
                 morph: false,
                 opacity: 1.0,
@@ -2431,11 +2712,12 @@ pub(super) fn elements_of(node: &Rc<Node>, picture: &Picture, map: Matrix3d) -> 
         })
     };
     let to_own = map * picture.composite.transform.to_matrix();
-    let plane_rect = ClipPolygon::mapped_rect(
-        to_own.flatten(),
-        picture.geometry.cache_bounds.expand(node.reach()),
-    )
-    .map_or(picture.geometry.cache_bounds, |shown| shown.bounds());
+    let own_painted = picture.effects.painted_bounds(
+        picture.geometry.content_bounds,
+        picture.geometry.cache_bounds,
+    );
+    let plane_rect = ClipPolygon::mapped_rect(to_own.flatten(), own_painted.expand(node.reach()))
+        .map_or(own_painted, |shown| shown.bounds());
     let carried = map * picture.children;
     let members = node
         .members
@@ -2881,10 +3163,15 @@ fn subtree_has_incomplete_tiles<R: SnapshotRenderer>(
             .clone()
             .transform(Transform::from(own_map))
             .clip(own_clip);
-        let needed = if super::directly_reads(node, renderer) {
-            super::native_visible_tiles(&grid, &composite, viewport)
+        let check_viewport = if picture.effects.has_text_shadow() {
+            super::render::text_shadow_input_rect(&picture, viewport)
         } else {
-            super::visible_tiles(&grid, &composite, viewport, device_scale)
+            viewport
+        };
+        let needed = if super::directly_reads(node, renderer) {
+            super::native_visible_tiles(&grid, &composite, check_viewport)
+        } else {
+            super::visible_tiles(&grid, &composite, check_viewport, device_scale)
         };
         let version = node.tile_state.version.get();
         let recorded = node.tile_state.tiles.borrow();
@@ -4821,5 +5108,154 @@ mod snapshot_part_tests {
         assert_eq!(grids[1], (-2, 510));
         assert_eq!(grids[2], (-2, 1022));
         assert_eq!(grids[3], (1855 * 512 - 2, -2));
+    }
+
+    /// F7: In `draw_source_own_plane`, a `Strategy::Tiled` named source with
+    /// `text_shadow` and live `Warp::Genie` fitting one texture whose offscreen
+    /// tile (`y >= 1024`) was missing on Frame 1 must NOT permanently cache
+    /// Frame 1's blank capture under `node.tile_state.version` — once the
+    /// missing tile is recorded on Frame 2 (bumping `tile.generation` without
+    /// changing `node.tile_state.version`), re-capture must invalidate and
+    /// render the recorded content + text shadow.
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn f7_tiled_source_text_shadow_genie_re_renders_after_missing_tile_recorded() {
+        use iced_animate::shadow::{TextShadow, TextShadowList};
+        use iced_animate::transform::scene::BackfaceVisibility;
+        use iced_core::{Color, Renderer as _};
+
+        use crate::geometry::CompositeGeometry;
+        use crate::node::picture::VisualEffects;
+        use crate::node::tiles::{TileEntry, tile_of};
+        use crate::record::TextureRenderer as _;
+        use crate::warp::{Genie, GenieShape, Warp};
+
+        let mut renderer = crate::renderer::headless_tiny_skia();
+        let node = Node::new(TextureCache::new());
+        node.lifecycle_state.strategy.set(Strategy::Tiled);
+        node.tile_state.version.set(1);
+
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 1200.0));
+        let warp = Warp::Genie(Genie::new(0.5, GenieShape::default()));
+        let effects = VisualEffects {
+            text_shadow: TextShadowList::from(TextShadow::new(
+                Vector::new(10.0, 0.0),
+                Color::from_rgb8(20, 40, 230),
+            )),
+            warp,
+            ..VisualEffects::default()
+        };
+
+        let picture = Picture {
+            layout_origin: Point::ORIGIN,
+            geometry: CompositeGeometry {
+                physical: Size::new(200, 1200),
+                texture_scale: 1.0,
+                cache_bounds: bounds,
+                content_bounds: bounds,
+                inset_x: 0.0,
+                inset_y: 0.0,
+            },
+            content: bounds,
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear).warp(warp),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            grouped: true,
+            preserves: false,
+            backface: BackfaceVisibility::Visible,
+            hidden: false,
+            grown_from: None,
+            effects,
+        };
+        node.picture.set(Some(picture.clone()));
+
+        // Helper: record a solid-filled tile into `node.tile_state.tiles` at
+        // `version = 1` with the given `generation`.
+        let record_tile = |renderer: &mut crate::Renderer,
+                           key: TileKey,
+                           fill: Option<Color>,
+                           generation: u64| {
+            let tile = tile_of(&picture, key).expect("tile key within 200x1200 grid");
+            let tex = TextureCache::new();
+            let size = Size::new(
+                tile.texture.width.round().max(1.0) as u32,
+                tile.texture.height.round().max(1.0) as u32,
+            );
+            let _ = renderer.record(&tex, size, 1.0, |r| {
+                if let Some(colour) = fill {
+                    r.fill_quad(
+                        iced_core::renderer::Quad {
+                            bounds: Rectangle::new(Point::new(40.0, 40.0), Size::new(80.0, 80.0)),
+                            ..Default::default()
+                        },
+                        colour,
+                    );
+                }
+            });
+            let mut entry = TileEntry::new();
+            entry.cache = tex;
+            entry.version = 1;
+            entry.generation = generation;
+            node.tile_state.tiles.borrow_mut().insert(key, entry);
+        };
+
+        // Frame 1: record ONLY tile `(0, 0, 0)` (blank); tile `(0, 0, 1)` at
+        // `y = 1024..1200` is STILL MISSING!
+        record_tile(&mut renderer, (0, 0, 0), None, 1);
+
+        let drawn = Composite::new(FilterQuality::Bilinear).warp(warp);
+        let target_f1 = TextureCache::new();
+        let _ = renderer.record(&target_f1, Size::new(200, 1200), 1.0, |r| {
+            draw_source_own_plane(&node, &picture, r, drawn.clone(), bounds);
+        });
+        assert!(
+            node.shadow_state.text_shadow_stamp.get().is_none(),
+            "F7: Frame 1 with missing tile (0, 0, 1) must NOT cache incomplete text_shadowed surface"
+        );
+
+        // Frame 2: record missing tile `(0, 0, 1)` with a solid RED patch,
+        // bumping `tile.generation` WITHOUT changing `node.tile_state.version`!
+        let runs_before_f2 = crate::testing::surface_text_shadow_runs();
+        record_tile(
+            &mut renderer,
+            (0, 0, 1),
+            Some(Color::from_rgb8(230, 20, 20)),
+            2,
+        );
+        let target_f2 = TextureCache::new();
+        let _ = renderer.record(&target_f2, Size::new(200, 1200), 1.0, |r| {
+            draw_source_own_plane(&node, &picture, r, drawn.clone(), bounds);
+        });
+        let runs_after_f2 = crate::testing::surface_text_shadow_runs();
+        let stamp_f2 = node.shadow_state.text_shadow_stamp.get();
+        assert!(
+            runs_after_f2 > runs_before_f2 && stamp_f2.is_some(),
+            "F7: Frame 2 must re-render and cache complete text_shadowed surface once \
+             missing tile (0, 0, 1) is recorded (runs {runs_before_f2} -> {runs_after_f2}, stamp={stamp_f2:?})"
+        );
+
+        // Frame 3: bump tile `(0, 0, 1)`'s `generation` again (still keeping
+        // `node.tile_state.version == 1`) -> `content_stamp` must change and
+        // re-render rather than hitting Frame 2's stale cache!
+        record_tile(
+            &mut renderer,
+            (0, 0, 1),
+            Some(Color::from_rgb8(20, 220, 20)),
+            3,
+        );
+        let target_f3 = TextureCache::new();
+        let _ = renderer.record(&target_f3, Size::new(200, 1200), 1.0, |r| {
+            draw_source_own_plane(&node, &picture, r, drawn, bounds);
+        });
+        let runs_after_f3 = crate::testing::surface_text_shadow_runs();
+        let stamp_f3 = node.shadow_state.text_shadow_stamp.get();
+        assert!(
+            runs_after_f3 > runs_after_f2 && stamp_f3 != stamp_f2,
+            "F7: bumping tile.generation without changing tile_state.version must invalidate \
+             content_stamp and re-render (runs {runs_after_f2} -> {runs_after_f3}, \
+             stamp {stamp_f2:?} -> {stamp_f3:?})"
+        );
     }
 }

@@ -14,10 +14,10 @@ that applications could depend on through git was `2b25b50`, "document header
 and button customization"). Each crate's README describes what it provides as a
 whole.
 
-The headline features are the first four items of the CSS work: general 2D
-transforms, 3D transforms with preserve-3d contexts, CSS gradients, and CSS
-filters with `backdrop-filter`, all on both the wgpu and the tiny-skia
-backends, all animatable.
+The headline features are the first five items of the CSS work: general 2D
+transforms, 3D transforms with preserve-3d contexts, CSS gradients, CSS filters
+with `backdrop-filter`, and CSS `box-shadow` / `text-shadow` with host
+`ink_overflow`, all on both the wgpu and the tiny-skia backends, all animatable.
 
 ### Added
 
@@ -55,6 +55,15 @@ backends, all animatable.
   `Filter::exact_eq`/`hash_exact` and `FilterList::exact_eq`/`hash_exact`
   compare programs bit for bit. `DropShadow::with_blur` takes σ; a CSS
   box-shadow or text-shadow blur radius r is σ = r / 2.
+- **Shadows** (`shadow`, item 5): CSS Backgrounds 3 §7.1 `box-shadow` and CSS
+  Text Decoration 3 §4 `text-shadow` as backend-free arithmetic: `BoxShadow`,
+  `BoxShadowList`, `TextShadow`, `TextShadowList`, `BLUR_OUTSET_SIGMAS`
+  (`3.5`), and `spread_radii`. Builders take CSS blur radius `r = 2σ`
+  (`with_blur_radius`, `sigma()`), eagerly sanitise non-finite or negative
+  inputs, compare bit for bit (`exact_eq`, `hash_exact`), and implement
+  `Interpolate`, `Target`, and `Playable` (padding shorter lists with
+  transparent zero shadows; inset vs outer switching discretely at 0.5;
+  `Motion::to_with` accepts `ColorAnimation`).
 - **CSS values** (`values`): `Length` and `LengthPercentage`
   (`calc(px + %)` and `min()`/`max()`/`clamp()` expressions), resolved against
   a reference length and blended as CSS Values 4 §10.14 says.
@@ -113,6 +122,14 @@ backends, all animatable.
   - `filter` and `backdrop_filter` with `backdrop(Backdrop::root() |
     Backdrop::of(source))` (item 4): every CSS filter function, animatable,
     on recorded content and on what lies behind the layer.
+  - `box_shadow`, `text_shadow`, and `ink_overflow` (item 5): analytic
+    closed-form rounded-rectangle box shadows (outer with border-box knockout,
+    inset clipped to the border box, elliptical corners, spread, arbitrary
+    list lengths, hybrid direct/surface compositing, adapting to
+    `iced/web-colors`), independent multi-entry `text_shadow` over recorded
+    alpha via `Pass::TextShadows`, and host-declared `ink_overflow(Padding)`
+    feeding extent, culling, damage, and live/cached recording without
+    flattening `Preserve3d`, isolating backdrops, or capturing pointer hits.
   - `border_radius` takes `impl Into<Anim<Corners>>`: elliptical and animated
     corner radii (an animated radius redraws the composite and never
     re-records). Overlapping radii scale down together as CSS Backgrounds 3
@@ -156,7 +173,8 @@ backends, all animatable.
   `PickIndicator`/`pick_indicator`, `InteractionOverride`/`interaction_override`,
   `AnimatedText`/`animated_text`, `Header`/`header`, `Sidebar`/`sidebar`,
   `ProgressBar`/`progress_bar`), and `widget::compositing` holds the
-  compositing vocabulary with Luminate's default `Theme` and `Renderer`.
+  compositing vocabulary (including `BoxShadow`, `BoxShadowList`, `TextShadow`,
+  and `TextShadowList`) with Luminate's default `Theme` and `Renderer`.
 - `iced_luminate::application` and `daemon` put every window's view in its
   publication scope.
 - `Tabs`: `id(..)`; the bar is focusable, and Left/Right/Home/End select.

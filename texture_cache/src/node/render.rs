@@ -12,6 +12,7 @@ use crate::context::ContextPlane;
 use crate::filter::FilterQuality;
 use crate::geometry::Cut;
 use crate::record::{Composite, Record, SnapshotRenderer};
+use crate::shadow_paint::{ShadowMode, ShadowPaint};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
 use super::frame::{capturing, planning};
@@ -207,6 +208,65 @@ pub(crate) fn render<R: SnapshotRenderer>(
     // does, and the composite applies to that picture. With none, the own
     // plane and the members are drawn each on its own.
     let grouped = picture.grouped || (!run_group && isolates_backdrop_reads(node, &picture));
+    let direct_shadow = picture.effects.has_box_shadow()
+        && !run_group
+        && (!grouped || members.is_empty())
+        && picture.effects.opacity >= 1.0
+        && picture.effects.filter.is_identity()
+        && !picture.effects.has_text_shadow()
+        && !picture.effects.warp.is_live()
+        && picture.crop.is_none()
+        && node.lifecycle_state.strategy.get() != Strategy::Tiled
+        && drawn_here.is_some();
+    if direct_shadow
+        && let Some(drawn) = &drawn_here
+        && let Some((transformation, shadow_clip)) =
+            direct_shadow_transform(renderer, &picture, drawn, viewport)
+    {
+        if !planning()
+            && picture.effects.has_outer_box_shadow()
+            && let Some(clip_rect) = shadow_clip
+        {
+            let outer = ShadowPaint::new(
+                picture.effects.box_shadow.clone(),
+                picture.geometry.content_bounds,
+                ShadowMode::Outer,
+            )
+            .with_corners(picture.effects.corners);
+            renderer.with_layer(clip_rect, |r| {
+                r.with_transformation(transformation, |r| {
+                    r.draw_box_shadow(&outer, &node.shadow_state.outer);
+                });
+            });
+        }
+        draw_own_plane(node, &picture, renderer, drawn_here, viewport);
+        render_members(
+            node,
+            renderer,
+            Some(then(to_current, picture.children)),
+            picture.perspective,
+            clip,
+            viewport,
+        );
+        if !planning()
+            && picture.effects.has_inset_box_shadow()
+            && let Some(clip_rect) = shadow_clip
+        {
+            let inset = ShadowPaint::new(
+                picture.effects.box_shadow.clone(),
+                picture.geometry.content_bounds,
+                ShadowMode::Inset,
+            )
+            .with_corners(picture.effects.corners);
+            renderer.with_layer(clip_rect, |r| {
+                r.with_transformation(transformation, |r| {
+                    r.draw_box_shadow(&inset, &node.shadow_state.inset);
+                });
+            });
+        }
+        return;
+    }
+    let surface_grouped = grouped || picture.effects.has_box_shadow();
     for op in picture.effects.group_ops(grouped, !members.is_empty()) {
         match op {
             // Through its CSS filter: one picture of it and its members,
@@ -231,7 +291,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
                     viewport,
                     &members,
                     &own,
-                    grouped,
+                    surface_grouped,
                     grouped_read.take(),
                 ) {
                     return;
@@ -322,7 +382,12 @@ fn draw_group<R: SnapshotRenderer>(
             // A backdrop-only leaf already has its complete P on the
             // layer's own grid. Copying it would only duplicate the
             // texture that the graph is about to read.
-            if run_group && !picture.grouped && members.is_empty() {
+            if run_group
+                && !picture.grouped
+                && !picture.effects.has_box_shadow()
+                && !picture.effects.has_text_shadow()
+                && members.is_empty()
+            {
                 let ready = planning()
                     || node.lifecycle_state.strategy.get() != Strategy::Live
                     || record_list(node, picture, renderer);
@@ -335,11 +400,13 @@ fn draw_group<R: SnapshotRenderer>(
         });
         if let Some((surface, region)) = prepared {
             // What the surface shows: the content, and what of the
-            // members overflows it; a morph's crop or rounded corners
-            // clip to the layer's own box.
+            // members or outer/text shadows overflows it; a morph's crop
+            // or outer rounded corners clip to the layer's own box.
+            let shadow_expands = shadow_expands_surface(picture);
             let (shown, reader_is_outer_content) = if picture.crop.is_none()
-                && !picture.effects.has_corners()
-                && !contains(picture.geometry.cache_bounds, region)
+                && (shadow_expands
+                    || (!picture.effects.has_corners()
+                        && !contains(picture.geometry.cache_bounds, region)))
             {
                 (picture.content.union(&region), false)
             } else {
@@ -348,6 +415,9 @@ fn draw_group<R: SnapshotRenderer>(
             if let Some(composite) = drawn {
                 let shape = painted_shape(node, picture);
                 let mut composite = composite.cut(cut_for(shape.as_ref(), region));
+                if corners_in_surface(picture) {
+                    composite = composite.corners(iced_animate::Corners::ZERO);
+                }
                 composite.sample_grid = Some(recorded_grid(
                     picture.geometry.cache_bounds.position(),
                     region.position(),
@@ -901,8 +971,9 @@ pub(super) fn grouped_backdrops(
 
 pub(super) fn grouped_surface_content(picture: &Picture, surface: &Picture) -> Rectangle {
     if picture.crop.is_none()
-        && !picture.effects.has_corners()
-        && !contains(picture.geometry.cache_bounds, surface.geometry.cache_bounds)
+        && (shadow_expands_surface(picture)
+            || (!picture.effects.has_corners()
+                && !contains(picture.geometry.cache_bounds, surface.geometry.cache_bounds)))
     {
         picture.content.union(&surface.geometry.cache_bounds)
     } else {
@@ -923,8 +994,16 @@ pub(super) fn grouped_surface_picture_planes(
     let mut planes = Vec::new();
     let mut pictures = Vec::new();
     let picture_family = crate::sampling::fresh_family();
+    let mut tile_drawn = if corners_in_surface(picture) {
+        drawn.clone().corners(iced_animate::Corners::ZERO)
+    } else {
+        drawn.clone()
+    };
+    if tile_drawn.warp.is_live() {
+        tile_drawn.warp_frame = Some(tile_drawn.warp_frame(picture.content));
+    }
     for (texture, tile) in shown {
-        let composite = tile_composite(drawn, surface, &tile).cut(shape.clone());
+        let composite = tile_composite(&tile_drawn, surface, &tile).cut(shape.clone());
         for mut plane in crate::glass_graph::planes_of(
             &texture,
             tile.texture,
@@ -983,6 +1062,99 @@ pub(super) fn empty_group_reader(reader: &mut ContextPlane) {
     reader.sample_family = 0;
 }
 
+/// Applies a live warp and its source-space reader mask onto an outer grouped
+/// backdrop reader plane (`GroupRole::Reader` on shader backends).
+pub(super) fn apply_outer_reader_warp(
+    outer: &mut ContextPlane,
+    mut warp: crate::warp::SampleWarp,
+    reader_bounds: Rectangle,
+    frost_corners: iced_animate::Corners,
+) {
+    // `warp.reader` applies `frost_corners` once in destination space; keeping
+    // `warp.corners` zero avoids multiplying the corner mask twice (`cov * cov`).
+    warp.corners = iced_animate::Corners::ZERO;
+    warp.reader = Some(crate::warp::SampleReader {
+        bounds: reader_bounds,
+        corners: frost_corners,
+    });
+    outer.warp = Some(warp);
+    outer.corners = iced_animate::Corners::ZERO;
+    outer.shape = None;
+}
+
+/// Resolves the backend-appropriate composite for a tiled grouped backdrop
+/// surface: `TinySkia` folds a live genie warp into its approved affine
+/// stand-in while `Wgpu` retains the live warp anchored to `warp_content`.
+fn effective_grouped_surface_drawn(
+    drawn: &Composite,
+    warp_content: Rectangle,
+    backend: crate::Backend,
+) -> Option<Composite> {
+    if !drawn.warp.is_live() {
+        return Some(drawn.clone());
+    }
+    if backend == crate::Backend::TinySkia {
+        let fallback = drawn.warp.affine_transform(warp_content)?;
+        let mut software = drawn.clone();
+        software.transform = Transform::from(
+            drawn.transform.to_matrix()
+                * Matrix3d::from(iced_animate::transform::Affine::from(fallback)),
+        );
+        software.warp = crate::warp::Warp::None;
+        Some(software)
+    } else {
+        let mut warped = drawn.clone();
+        warped.warp_frame = Some(warp_content);
+        Some(warped)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_grouped_surface_readers(
+    planes: &mut Vec<ContextPlane>,
+    reader: &ContextPlane,
+    backdrops: Vec<crate::glass_graph::GlassBackdrop>,
+    fallback_source: &TextureCache,
+    warp: crate::warp::Warp,
+    warp_content: Rectangle,
+    reader_bounds: Rectangle,
+    frost_corners: iced_animate::Corners,
+    opacity: f32,
+    mut glass_plane: impl FnMut(
+        crate::glass_graph::GlassBackdrop,
+        ContextPlane,
+        TextureCache,
+    ) -> crate::glass_graph::GlassPlane,
+) {
+    let outer_warp = warp.is_live().then_some(crate::warp::SampleWarp {
+        warp,
+        content: warp_content,
+        corners: frost_corners,
+        reader: None,
+    });
+    for (index, backdrop) in backdrops.into_iter().enumerate() {
+        let source = match &backdrop {
+            crate::glass_graph::GlassBackdrop::Named(named) => named.cache.clone(),
+            crate::glass_graph::GlassBackdrop::NamedTransparent
+            | crate::glass_graph::GlassBackdrop::Prepared(_)
+            | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
+            | crate::glass_graph::GlassBackdrop::Root => fallback_source.clone(),
+        };
+        let mut outer = reader.clone();
+        if let Some(warp) = outer_warp {
+            apply_outer_reader_warp(&mut outer, warp, reader_bounds, frost_corners);
+        }
+        // Every source window is retained for one logical backdrop sample.
+        // Only the first carries the pane's final Reader role; the rest are
+        // data witnesses, never duplicate full-pane draws.
+        outer.sample_only = index != 0;
+        outer.op = crate::glass_graph::RunOp::Replace { opacity };
+        outer.opacity = 1.0;
+        outer.glass = Some(glass_plane(backdrop, reader.clone(), source));
+        planes.push(outer);
+    }
+}
+
 /// Emits a tiled picture-only surface as one logical glass operation. Tile
 /// boundaries select storage windows only; group opacity and the Reader are
 /// folded once at the shared painting position.
@@ -994,11 +1166,17 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
     drawn: &Composite,
     viewport: Rectangle,
 ) {
+    let warp_content = drawn.warp_frame(picture.content);
+    let Some(effective_drawn) =
+        effective_grouped_surface_drawn(drawn, warp_content, renderer.backend())
+    else {
+        return;
+    };
     let (shown, surface) = surface_tiles(
         node,
         picture,
         renderer,
-        drawn,
+        &effective_drawn,
         viewport,
         false,
         crate::warp::Warp::None,
@@ -1023,8 +1201,15 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
     let identity = node.surface();
     let opacity = picture.composite.opacity.clamp(0.0, 1.0);
     let frost = grouped_frost(picture, list);
-    let (mut planes, pictures) =
-        grouped_surface_picture_planes(node, picture, drawn, shown, &surface, content, opacity);
+    let (mut planes, pictures) = grouped_surface_picture_planes(
+        node,
+        picture,
+        &effective_drawn,
+        shown,
+        &surface,
+        content,
+        opacity,
+    );
     // `pictures` are the visible semantic P roles that receive a glass
     // payload. C additionally needs every storage-only witness retained by
     // `planes_of`: they own source texels even though they paint no role.
@@ -1038,62 +1223,51 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
         viewport,
     );
     let backdrop = backdrops[0].clone();
-    let mut owns_reader = true;
     let mut reader_template = None;
+    let glass_plane = |backdrop, reader, source, picture_cache| crate::glass_graph::GlassPlane {
+        identity: identity.id(),
+        root: identity.id(),
+        backdrop,
+        reader: Box::new(reader),
+        source,
+        picture: picture_cache,
+        post_filter: post_filter.clone(),
+        picture_version: node.picture_version(),
+        publication: node.glass_state.publication.borrow().clone(),
+        frost: frost.clone(),
+        mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
+        filtered: None,
+    };
     for &index in &pictures {
         let plane = &mut planes[index];
-        let mut reader = surface_group_reader(plane, picture, drawn);
-        if owns_reader {
+        let mut reader = surface_group_reader(plane, picture, &effective_drawn);
+        if reader_template.is_none() {
             reader_template = Some(reader.clone());
         }
         // P storage windows may be culled independently by a later target
         // recording. The semantic Reader is emitted separately below, so
         // no physical P tile owns the only surviving backdrop geometry.
         empty_group_reader(&mut reader);
-        owns_reader = false;
-        plane.glass = Some(crate::glass_graph::GlassPlane {
-            identity: identity.id(),
-            root: identity.id(),
-            backdrop: backdrop.clone(),
-            reader: Box::new(reader),
-            source: source.clone(),
-            picture: Some(plane.cache.clone()),
-            post_filter: post_filter.clone(),
-            picture_version: node.picture_version(),
-            publication: node.glass_state.publication.borrow().clone(),
-            frost: frost.clone(),
-            mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
-            filtered: None,
-        });
+        plane.glass = Some(glass_plane(
+            backdrop.clone(),
+            reader,
+            source.clone(),
+            Some(plane.cache.clone()),
+        ));
     }
     if let Some(reader) = reader_template {
-        for backdrop in backdrops {
-            let source = match &backdrop {
-                crate::glass_graph::GlassBackdrop::Named(named) => named.cache.clone(),
-                crate::glass_graph::GlassBackdrop::NamedTransparent
-                | crate::glass_graph::GlassBackdrop::Prepared(_)
-                | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
-                | crate::glass_graph::GlassBackdrop::Root => source.clone(),
-            };
-            let mut outer = reader.clone();
-            outer.op = crate::glass_graph::RunOp::Replace { opacity };
-            outer.opacity = 1.0;
-            outer.glass = Some(crate::glass_graph::GlassPlane {
-                identity: identity.id(),
-                root: identity.id(),
-                backdrop,
-                reader: Box::new(reader.clone()),
-                source,
-                picture: None,
-                post_filter: post_filter.clone(),
-                picture_version: node.picture_version(),
-                publication: node.glass_state.publication.borrow().clone(),
-                frost: frost.clone(),
-                mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
-                filtered: None,
-            });
-            planes.push(outer);
-        }
+        push_grouped_surface_readers(
+            &mut planes,
+            &reader,
+            backdrops,
+            &source,
+            effective_drawn.warp,
+            warp_content,
+            picture.content,
+            frost.corners,
+            opacity,
+            |backdrop, reader, source| glass_plane(backdrop, reader, source, None),
+        );
     }
     renderer.draw_context(&planes, viewport);
 }
@@ -1207,7 +1381,7 @@ pub(super) fn draw_grouped_backdrop<R: SnapshotRenderer>(
     };
     let frost = crate::record::Frost {
         radius: 0.0,
-        corners: composite.corners,
+        corners: picture.composite.corners,
         filter: list.clone(),
     };
     let call = |renderer: &mut R, mut backdrops: Vec<crate::glass_graph::GlassBackdrop>| {
@@ -1353,14 +1527,16 @@ fn plan_snapshot_demands<R: SnapshotRenderer>(
 }
 
 /// Draws `node`'s own plane under `drawn` (its composite in the current
-/// space; `None`: nothing of it shows), by its strategy.
-pub(super) fn draw_own_plane<R: SnapshotRenderer>(
+/// space; `None`: nothing of it shows), by its strategy, returning whether
+/// every visible tile of a tiled plane was already recorded at its requested
+/// key and current version.
+pub(super) fn draw_own_plane_checked<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
     drawn: Option<Composite>,
     viewport: Rectangle,
-) {
+) -> bool {
     let own = node.own.borrow().clone();
     if let Some(composite) = &drawn {
         note_past_exact(node, picture, &*renderer, composite, viewport);
@@ -1395,6 +1571,7 @@ pub(super) fn draw_own_plane<R: SnapshotRenderer>(
                     ),
                 }
             }
+            true
         }
         Strategy::Live => {
             // Live, members or not: its list keeps its place among the
@@ -1415,29 +1592,45 @@ pub(super) fn draw_own_plane<R: SnapshotRenderer>(
                     );
                 }
             }
+            true
         }
         Strategy::Tiled => {
-            if let Some(mut composite) = drawn {
-                let shown = tiles(node, picture, renderer, &composite, viewport);
-                let grid = addressed(node, picture);
-                composite.snapshot = reader_tile_sampling(&grid, renderer, &shown);
-                if composite.snapshot.is_some() {
-                    composite.sample_family = crate::sampling::fresh_family();
-                }
-                for (texture, tile) in shown {
-                    draw_tile(
-                        renderer,
-                        &texture,
-                        &grid,
-                        &tile,
-                        picture.content,
-                        viewport,
-                        &composite,
-                    );
-                }
+            let Some(mut composite) = drawn else {
+                return true;
+            };
+            let (shown, complete) =
+                super::tiles::tiles_checked(node, picture, renderer, &composite, viewport);
+            let grid = addressed(node, picture);
+            composite.snapshot = reader_tile_sampling(&grid, renderer, &shown);
+            if composite.snapshot.is_some() {
+                composite.sample_family = crate::sampling::fresh_family();
             }
+            for (texture, tile) in shown {
+                draw_tile(
+                    renderer,
+                    &texture,
+                    &grid,
+                    &tile,
+                    picture.content,
+                    viewport,
+                    &composite,
+                );
+            }
+            complete
         }
     }
+}
+
+/// Draws `node`'s own plane under `drawn` (its composite in the current
+/// space; `None`: nothing of it shows), by its strategy.
+pub(super) fn draw_own_plane<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    drawn: Option<Composite>,
+    viewport: Rectangle,
+) {
+    let _ = draw_own_plane_checked(node, picture, renderer, drawn, viewport);
 }
 
 /// Draws `node`'s members: `carried` is from the node's own layout space to
@@ -1740,7 +1933,11 @@ pub(super) fn surface_stamp(
             ),
             shown.composite.transform.to_matrix(),
         );
-        if !lands(to_node, shown.geometry.cache_bounds) {
+        let extent = shown
+            .effects
+            .bounds_outset(shown.geometry.texture_scale)
+            .expand_rect(shown.geometry.cache_bounds);
+        if !lands(to_node, extent) {
             continue;
         }
         member.id.hash(&mut hasher);
@@ -1797,72 +1994,275 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
     // Its own tiles' grid: the window of the layer's around what is in view.
     let grid = addressed(node, picture);
     let surface = if keeps {
-        grid.clone()
+        if picture.effects.has_shadow_outset() {
+            surface_picture_keeps(picture, visible_part(picture, drawn, viewport))
+        } else {
+            grid.clone()
+        }
     } else {
         surface_picture(node, picture, visible_part(picture, drawn, viewport))
     };
     let scale = device_scale(renderer);
     let visible = visible_tiles(&surface, drawn, viewport, scale);
+    let runs_text_shadow = surface_runs_text_shadow(picture);
     let own_visible = if tiled {
-        visible_tiles(&grid, drawn, viewport, scale)
+        let mut tiles_needed = visible_tiles(&grid, drawn, viewport, scale);
+        if runs_text_shadow
+            && let Some(shadow_input) = visible
+                .iter()
+                .map(|tile| text_shadow_input_rect(picture, tile.texture))
+                .reduce(|whole, rect| whole.union(&rect))
+            && let Some(clipped) = shadow_input.intersection(&grid.geometry.cache_bounds)
+        {
+            let own_scale = tiles_needed
+                .first()
+                .map_or(picture.geometry.texture_scale, |tile| tile.scale);
+            let extra = visible_tiles(
+                &grid,
+                &Composite::new(FilterQuality::Bilinear),
+                clipped,
+                own_scale,
+            );
+            for tile in extra {
+                if !tiles_needed.iter().any(|kept| kept.key == tile.key) {
+                    tiles_needed.push(tile);
+                }
+            }
+        }
+        tiles_needed
     } else {
         Vec::new()
     };
     want(node, &own_visible);
     let own_texture = node.own.borrow().clone();
-    let draw = |r: &mut R, tile: &Tile, own: &[(TextureCache, Tile)]| {
-        let mut flat = Composite::new(FilterQuality::Bilinear).warp(warp);
-        if tiled {
-            // All own tiles contributing to this surface tile share its centre read.
-            flat.sample_family = crate::sampling::fresh_family();
-            for (texture, part) in own {
-                if !warp.is_live() && part.texture.intersection(&tile.texture).is_none() {
-                    continue;
+    let has_members = !keeps && !node.members.borrow().is_empty();
+    let round_inside = corners_in_surface(picture);
+    let target_origin = surface.grown_from.map_or_else(
+        || surface.geometry.cache_bounds.position(),
+        |extent| extent.position(),
+    );
+    let whole_text_shadow_content = if round_inside || keeps {
+        picture.geometry.cache_bounds
+    } else {
+        overflowing_without_ink(node, picture)
+    };
+    let placed = owner_placement(renderer, drawn);
+    let placed_bits = placed_stamp(node, placed);
+    let draw = |r: &mut R,
+                tile: &Tile,
+                own: &[(TextureCache, Tile)],
+                whole_text_shadow_stamp: u64| {
+        let draw_own = |r: &mut R, clip_rect: Rectangle, flat: Composite| {
+            if tiled {
+                // All own tiles contributing to this surface region share its centre read.
+                let mut flat = flat;
+                flat.sample_family = crate::sampling::fresh_family();
+                for (texture, part) in own {
+                    if !warp.is_live() && part.texture.intersection(&clip_rect).is_none() {
+                        continue;
+                    }
+                    draw_tile(
+                        r,
+                        texture,
+                        &grid,
+                        part,
+                        picture.geometry.content_bounds,
+                        clip_rect,
+                        &flat,
+                    );
                 }
-                draw_tile(
+            } else {
+                // A group too large for one surface, in one texture itself.
+                // A coarse group tile reads the same prefiltered own level as
+                // the tiled-source route. Reading the full texture bilinearly
+                // here aliases, even though the surface itself is one group.
+                let reduced = (!planning())
+                    .then(|| mip(node, picture, r, &flat, clip_rect))
+                    .flatten();
+                let (source, flat) = match reduced {
+                    Some((texture, scale)) => (
+                        texture,
+                        flat.owned(Some((
+                            everything(picture.geometry.cache_bounds),
+                            picture.geometry.cache_bounds,
+                            scale,
+                        ))),
+                    ),
+                    None => (own_texture.clone(), flat),
+                };
+                r.draw_cached_in_viewport(
+                    &source,
+                    picture.geometry.cache_bounds,
+                    picture.geometry.content_bounds,
+                    clip_rect,
+                    flat,
+                );
+            }
+        };
+        if planning() {
+            let flat = Composite::new(FilterQuality::Bilinear).warp(warp);
+            let plan_rect = if runs_text_shadow {
+                text_shadow_input_rect(picture, tile.texture)
+            } else {
+                tile.texture
+            };
+            draw_own(r, plan_rect, flat);
+            if !keeps {
+                render_members(node, r, None, picture.perspective, None, plan_rect);
+            }
+            return;
+        }
+        if picture.effects.has_outer_box_shadow() {
+            let outer = ShadowPaint::new(
+                picture.effects.box_shadow.clone(),
+                picture.geometry.content_bounds,
+                ShadowMode::Outer,
+            )
+            .with_corners(picture.effects.corners)
+            .with_clip(tile.texture);
+            r.with_layer(tile.texture, |r| {
+                r.draw_box_shadow(&outer, &node.shadow_state.outer);
+            });
+        }
+        if runs_text_shadow {
+            let whole = if !tiled && !has_members && !warp.is_live() {
+                // Tile-independent stamp (`0`): `own_texture`'s id, record count,
+                // and generation are hashed inside `prepare_surface_text_shadow`,
+                // so every tile in the surface shares one cached pass.
+                prepare_surface_text_shadow(
+                    node,
+                    picture,
                     r,
-                    texture,
-                    &grid,
-                    part,
+                    &own_texture,
+                    picture.geometry.cache_bounds,
+                    round_inside,
+                    0,
+                )
+            } else {
+                prepare_recorded_surface_text_shadow(
+                    node,
+                    picture,
+                    r,
+                    whole_text_shadow_content,
+                    round_inside,
+                    whole_text_shadow_stamp,
+                    placed,
+                    |inner| {
+                        draw_own(
+                            inner,
+                            whole_text_shadow_content,
+                            Composite::new(FilterQuality::Bilinear).warp(warp),
+                        );
+                        if has_members {
+                            render_members(
+                                node,
+                                inner,
+                                None,
+                                picture.perspective,
+                                None,
+                                whole_text_shadow_content,
+                            );
+                        }
+                        true
+                    },
+                )
+            };
+            if let Some((shadowed, shadowed_bounds)) = whole {
+                r.draw_cached_in_viewport(
+                    &shadowed,
+                    shadowed_bounds,
+                    shadowed_bounds,
+                    tile.texture,
+                    Composite::new(FilterQuality::Bilinear),
+                );
+            } else if !draw_windowed_text_shadow(
+                node,
+                picture,
+                r,
+                tile.texture,
+                tile.scale,
+                target_origin,
+                round_inside,
+                placed,
+                |inner, input_rect| {
+                    draw_own(
+                        inner,
+                        input_rect,
+                        Composite::new(FilterQuality::Bilinear).warp(warp),
+                    );
+                    if has_members {
+                        render_members(node, inner, None, picture.perspective, None, input_rect);
+                    }
+                },
+            ) {
+                let mut flat = Composite::new(FilterQuality::Bilinear).warp(warp);
+                if round_inside {
+                    flat = flat.corners(picture.effects.corners);
+                }
+                draw_own(r, tile.texture, flat);
+                if !keeps {
+                    render_members(node, r, None, picture.perspective, None, tile.texture);
+                }
+            }
+        } else if round_inside && has_members {
+            let content_cache = node.shadow_state.content_surface.borrow().clone();
+            content_cache.invalidate();
+            let physical = Size::new(
+                (tile.texture.width * tile.scale).round().max(1.0) as u32,
+                (tile.texture.height * tile.scale).round().max(1.0) as u32,
+            );
+            let record = record_at(
+                r,
+                &content_cache,
+                physical,
+                tile.scale,
+                target_origin,
+                tile.texture.position(),
+                None,
+                |inner| {
+                    draw_own(
+                        inner,
+                        tile.texture,
+                        Composite::new(FilterQuality::Bilinear).warp(warp),
+                    );
+                    render_members(node, inner, None, picture.perspective, None, tile.texture);
+                },
+            );
+            if !matches!(record, Record::Uncacheable) {
+                r.draw_cached_in_viewport(
+                    &content_cache,
+                    tile.texture,
                     picture.geometry.content_bounds,
                     tile.texture,
-                    &flat,
+                    Composite::new(FilterQuality::Bilinear).corners(picture.effects.corners),
                 );
             }
         } else {
-            // A group too large for one surface, in one texture itself.
-            // A coarse group tile reads the same prefiltered own level as
-            // the tiled-source route. Reading the full texture bilinearly
-            // here aliases, even though the surface itself is one group.
-            let reduced = (!planning())
-                .then(|| mip(node, picture, r, &flat, tile.texture))
-                .flatten();
-            let (source, flat) = match reduced {
-                Some((texture, scale)) => (
-                    texture,
-                    flat.owned(Some((
-                        everything(picture.geometry.cache_bounds),
-                        picture.geometry.cache_bounds,
-                        scale,
-                    ))),
-                ),
-                None => (own_texture.clone(), flat),
-            };
-            r.draw_cached_in_viewport(
-                &source,
-                picture.geometry.cache_bounds,
-                picture.geometry.content_bounds,
-                tile.texture,
-                flat,
-            );
+            let mut flat = Composite::new(FilterQuality::Bilinear).warp(warp);
+            if round_inside {
+                flat = flat.corners(picture.effects.corners);
+            }
+            draw_own(r, tile.texture, flat);
+            if !keeps {
+                render_members(node, r, None, picture.perspective, None, tile.texture);
+            }
         }
-        if !keeps {
-            render_members(node, r, None, picture.perspective, None, tile.texture);
+        if picture.effects.has_inset_box_shadow() {
+            let inset = ShadowPaint::new(
+                picture.effects.box_shadow.clone(),
+                picture.geometry.content_bounds,
+                ShadowMode::Inset,
+            )
+            .with_corners(picture.effects.corners)
+            .with_clip(tile.texture);
+            r.with_layer(tile.texture, |r| {
+                r.draw_box_shadow(&inset, &node.shadow_state.inset);
+            });
         }
     };
     if planning() {
         for tile in &visible {
-            with_plan_scale(tile.scale, || draw(renderer, tile, &[]));
+            with_plan_scale(tile.scale, || draw(renderer, tile, &[], 0));
         }
         return (Vec::new(), surface);
     }
@@ -1886,31 +2286,69 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
     // What its members' changes damaged, in its layout space, each member
     // accounted for on its own: the surface tiles there record again.
     let damage = member_damage(node, picture);
-    // The surface's texel grid starts at the layer's corner (`anchored`);
-    // its own tiles' grid, kept by a surface of planes kept in 3D, at its
-    // content's.
-    let target_origin = surface.grown_from.map_or_else(
-        || surface.geometry.cache_bounds.position(),
-        |extent| extent.position(),
-    );
-    // Where its tiles are composited this frame (`draw_tile`, under
-    // `drawn`): what a snapshot reader inside is placed by, the same for
-    // every tile; a tile holding one is recorded again when it
-    // moves.
-    let placed = owner_placement(renderer, drawn);
-    let placed_bits = placed_stamp(node, placed);
+    // Tile-independent content stamp shared by every surface tile for whole-
+    // content text_shadow caching (zero stamp thrashing across tiles).
+    let whole_text_shadow_stamp = if runs_text_shadow && (tiled || has_members || warp.is_live()) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        surface_stamp(
+            node,
+            picture,
+            whole_text_shadow_content,
+            everything_rect(picture.geometry.cache_bounds),
+            &|member| total_records(member),
+        )
+        .hash(&mut hasher);
+        placed_bits.hash(&mut hasher);
+        if tiled {
+            for (texture, part) in &own {
+                if warp.is_live()
+                    || part
+                        .texture
+                        .intersection(&whole_text_shadow_content)
+                        .is_some()
+                {
+                    (
+                        part.key,
+                        texture.id(),
+                        texture.record_count(),
+                        texture.generation(),
+                    )
+                        .hash(&mut hasher);
+                }
+            }
+        } else {
+            (
+                own_texture.id(),
+                own_texture.record_count(),
+                own_texture.generation(),
+            )
+                .hash(&mut hasher);
+        }
+        warp.hash_canonical(&mut hasher);
+        round_inside.hash(&mut hasher);
+        hasher.finish()
+    } else {
+        0
+    };
     let mut out = Vec::new();
     for tile in visible {
-        // Under a warp every own tile can land anywhere in it.
-        let owned = if warp.is_live() {
+        // Under a warp or text_shadow, own tiles outside `tile.owned` can
+        // contribute to this tile.
+        let owned = if warp.is_live() || runs_text_shadow {
             everything_rect(picture.geometry.cache_bounds)
         } else {
             tile.owned
         };
+        let damage_rect = if runs_text_shadow {
+            text_shadow_input_rect(picture, tile.texture)
+        } else {
+            tile.texture
+        };
         let stamp = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            surface_stamp(node, picture, tile.texture, owned, &|_| 0).hash(&mut hasher);
+            surface_stamp(node, picture, damage_rect, owned, &|_| 0).hash(&mut hasher);
             placed_bits.hash(&mut hasher);
             // Where it lies: a surface's grid moves with a window over a far
             // overflow (`surface_picture`), and a key then names another
@@ -1933,9 +2371,14 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
                 )
                     .hash(&mut hasher);
             }
+            picture.effects.box_shadow.hash_exact(&mut hasher);
+            picture.effects.text_shadow.hash_exact(&mut hasher);
+            if round_inside {
+                super::hash_corners(picture.effects.corners, &mut hasher);
+            }
             hasher.finish()
         };
-        let damaged = damage.meets(tile.texture);
+        let damaged = damage.meets(damage_rect);
         let cache = {
             let mut tiles = node.surface_state.tiles.borrow_mut();
             let entry = tiles
@@ -1963,7 +2406,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
             placed,
             |r| {
                 crate::diagnostics::add(|local| &local.surface_tile_records, 1);
-                draw(r, &tile, &own);
+                draw(r, &tile, &own, whole_text_shadow_stamp);
             },
         );
         if matches!(record, Record::Uncacheable) {
@@ -1998,8 +2441,9 @@ pub(super) fn draw_surface_tiles<R: SnapshotRenderer>(
         crate::warp::Warp::None,
     );
     let content = if picture.crop.is_none()
-        && !picture.effects.has_corners()
-        && !contains(picture.geometry.cache_bounds, surface.geometry.cache_bounds)
+        && (shadow_expands_surface(picture)
+            || (!picture.effects.has_corners()
+                && !contains(picture.geometry.cache_bounds, surface.geometry.cache_bounds)))
     {
         picture.content.union(&surface.geometry.cache_bounds)
     } else {
@@ -2008,6 +2452,14 @@ pub(super) fn draw_surface_tiles<R: SnapshotRenderer>(
     // What the group paints, the same for every tile and whatever the
     // tiles are: each tile's composite is cut to it (`draw_tile`).
     let shape = painted_shape(node, picture);
+    let mut tile_drawn = if corners_in_surface(picture) {
+        drawn.clone().corners(iced_animate::Corners::ZERO)
+    } else {
+        drawn.clone()
+    };
+    if tile_drawn.warp.is_live() {
+        tile_drawn.warp_frame = Some(tile_drawn.warp_frame(picture.content));
+    }
     for (texture, tile) in shown {
         draw_tile(
             renderer,
@@ -2016,7 +2468,7 @@ pub(super) fn draw_surface_tiles<R: SnapshotRenderer>(
             &tile,
             content,
             viewport,
-            &drawn.clone().cut(shape.clone()),
+            &tile_drawn.clone().cut(shape.clone()),
         );
     }
 }
@@ -2038,13 +2490,38 @@ pub(super) fn surface_minified<R: SnapshotRenderer>(
     keeps: bool,
 ) -> bool {
     let surface = if keeps {
-        addressed(node, picture)
+        if picture.effects.has_shadow_outset() {
+            surface_picture_keeps(picture, visible_part(picture, drawn, viewport))
+        } else {
+            addressed(node, picture)
+        }
     } else {
         surface_picture(node, picture, visible_part(picture, drawn, viewport))
     };
     visible_tiles(&surface, drawn, viewport, device_scale(renderer))
         .iter()
         .any(|tile| tile.key.0 > 0)
+}
+
+/// [`surface_picture`] for a 3D `preserve-3d` layer whose members stay as
+/// separate 3D planes (`keeps == true`), growing only by its own ink outset.
+pub(super) fn surface_picture_keeps(picture: &Picture, shown: Rectangle) -> Picture {
+    let extent = picture.geometry.cache_bounds;
+    let scale = picture.geometry.texture_scale;
+    let grown = aligned(overflow_edges_of(None, picture, true), extent, scale);
+    let mut surface = if grown.fits(scale) {
+        let grown = grown.rect();
+        if grown == extent {
+            picture.clone()
+        } else {
+            regrid(picture, grown, scale)
+        }
+    } else {
+        let (region, fitted) = window_around(grown, Some(shown), extent, scale);
+        regrid(picture, region, fitted)
+    };
+    surface.grown_from = Some(extent);
+    surface
 }
 
 /// `picture` with its extent grown to hold its members' overflow (see
@@ -2431,28 +2908,36 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
         (region.height * scale).round().max(1.0) as u32,
     );
     let tiled = node.lifecycle_state.strategy.get() == Strategy::Tiled;
-    let draw_own = |r: &mut R| {
+    let draw_own = |r: &mut R, flat: Composite| {
         if tiled {
-            let flat = Composite::new(FilterQuality::Bilinear);
             let shown = tiles(node, picture, r, &flat, region);
             let grid = addressed(node, picture);
+            let tile_content = if crate::cached::has_corners(flat.corners) {
+                picture.geometry.content_bounds
+            } else {
+                region
+            };
             for (texture, tile) in shown {
-                draw_tile(r, &texture, &grid, &tile, tile.texture, region, &flat);
+                let content = if crate::cached::has_corners(flat.corners) {
+                    tile_content
+                } else {
+                    tile.texture
+                };
+                draw_tile(r, &texture, &grid, &tile, content, region, &flat);
             }
         } else {
             let own = node.own.borrow().clone();
-            r.draw_cached_in_viewport(
-                &own,
-                extent,
-                extent,
-                region,
-                Composite::new(FilterQuality::Bilinear),
-            );
+            let content = if crate::cached::has_corners(flat.corners) {
+                picture.geometry.content_bounds
+            } else {
+                extent
+            };
+            r.draw_cached_in_viewport(&own, extent, content, region, flat);
         }
     };
     if planning() {
         // What the surface will show, as it will draw it.
-        draw_own(renderer);
+        draw_own(renderer, Composite::new(FilterQuality::Bilinear));
         render_members(node, renderer, None, picture.perspective, None, region);
         return Some(region);
     }
@@ -2501,9 +2986,7 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
                 kept = false;
                 return;
             }
-            draw_own(r);
-            // The layer's own map is applied to the surface as a whole.
-            render_members(node, r, None, picture.perspective, None, region);
+            draw_surface_layers(node, picture, r, region, false, placed, version, &draw_own);
         },
     );
     if !kept {
@@ -2641,6 +3124,9 @@ pub(super) fn plan_filtered<R: SnapshotRenderer>(
         node.filtered_version().hash(&mut hasher);
         source.id().hash(&mut hasher);
         hash_filter_list(&picture.effects.filter, &mut hasher);
+        if picture.effects.has_text_shadow() && !surface_runs_text_shadow(picture) {
+            picture.effects.text_shadow.hash_exact(&mut hasher);
+        }
         hash_rect(region, &mut hasher);
         hash_rect(shown, &mut hasher);
         match &mask {
@@ -2718,7 +3204,7 @@ pub(super) fn filter_job<R: SnapshotRenderer>(
     let scale = picture.geometry.texture_scale;
     let width = (region.width * scale).round().max(1.0) as i64;
     let height = (region.height * scale).round().max(1.0) as i64;
-    let plan = crate::effect::plan(&picture.effects.filter, scale);
+    let plan = effective_filter_plan(picture);
     let extent = plan
         .extent(&[TexelRect::new(0, 0, width, height)])
         .into_iter()
@@ -2754,7 +3240,7 @@ pub(super) fn filter_job<R: SnapshotRenderer>(
     }
     let corners = picture.composite.corners;
     let radii = corners.radii();
-    let mask = crate::cached::has_corners(corners).then(|| {
+    let mask = (!corners_in_surface(picture) && crate::cached::has_corners(corners)).then(|| {
         crate::effect::CornerMask::elliptical(
             [
                 (shown.x - region.x) * scale,
@@ -2779,7 +3265,7 @@ pub(super) fn is_sparse_disconnected(picture: &Picture, region: Rectangle) -> bo
     let scale = picture.geometry.texture_scale;
     let width = (region.width * scale).round().max(1.0) as i64;
     let height = (region.height * scale).round().max(1.0) as i64;
-    let plan = crate::effect::plan(&picture.effects.filter, scale);
+    let plan = effective_filter_plan(picture);
     let regions = plan.extent(&[TexelRect::new(0, 0, width, height)]);
     regions.len() > 1
         && bounding_texels(regions.iter().copied()).is_some_and(|bbox| {
@@ -2820,7 +3306,7 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
 ) -> bool {
     let scale = picture.geometry.texture_scale;
     let own = node.own.borrow().clone();
-    let alone = members.is_empty();
+    let alone = members.is_empty() && !picture.effects.has_box_shadow();
     let (source, region) = if alone {
         if node.lifecycle_state.strategy.get() == Strategy::Tiled {
             return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
@@ -2859,11 +3345,11 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
     // What the layer shows of the picture, as the unfiltered composite
     // would cut it: its content, and its members' overflow unless rounded
     // corners or a morph's crop clip it to the layer's own box.
-    let shown = if members.is_empty() {
+    let shown = if alone {
         picture.content
     } else if picture.crop.is_none()
-        && !picture.effects.has_corners()
-        && !contains(picture.geometry.cache_bounds, region)
+        && (picture.effects.has_outer_box_shadow()
+            || (!picture.effects.has_corners() && !contains(picture.geometry.cache_bounds, region)))
     {
         picture.content.union(&region)
     } else {
@@ -3198,7 +3684,7 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
         texels(source_bounds.width).max(1),
         texels(source_bounds.height).max(1),
     );
-    let plan = crate::effect::plan(&picture.effects.filter, scale);
+    let plan = effective_filter_plan(picture);
     let mut regions: Vec<(TexelRect, TexelRect)> = plan
         .extent(&[source_texels])
         .into_iter()
@@ -3263,17 +3749,18 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
             };
             let part_source = local(input);
             let streamed = !fits(input);
-            let mask = crate::cached::has_corners(corners).then(|| {
-                crate::effect::CornerMask::elliptical(
-                    [
-                        (output_content.x - part_source.x) * scale,
-                        (output_content.y - part_source.y) * scale,
-                        (output_content.x + output_content.width - part_source.x) * scale,
-                        (output_content.y + output_content.height - part_source.y) * scale,
-                    ],
-                    radii.map(|pair| pair.map(|radius| radius * scale)),
-                )
-            });
+            let mask =
+                (!corners_in_surface(picture) && crate::cached::has_corners(corners)).then(|| {
+                    crate::effect::CornerMask::elliptical(
+                        [
+                            (output_content.x - part_source.x) * scale,
+                            (output_content.y - part_source.y) * scale,
+                            (output_content.x + output_content.width - part_source.x) * scale,
+                            (output_content.y + output_content.height - part_source.y) * scale,
+                        ],
+                        radii.map(|pair| pair.map(|radius| radius * scale)),
+                    )
+                });
             let job = crate::effect::FilterJob::new(
                 std::sync::Arc::clone(&plan),
                 (output.x0 - input.x0, output.y0 - input.y0),
@@ -3509,7 +3996,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     use crate::effect::TexelRect;
 
     let scale = picture.geometry.texture_scale;
-    let grouped = !members.is_empty();
+    let grouped = !members.is_empty() || picture.effects.has_box_shadow();
     let region = if grouped {
         overflowing(node, picture)
     } else {
@@ -3522,7 +4009,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         texels(region.width).max(1),
         texels(region.height).max(1),
     );
-    let plan = crate::effect::plan(&picture.effects.filter, scale);
+    let plan = effective_filter_plan(picture);
     let demand_rect = match output_demand(drawn, viewport, region, scale) {
         OutputDemand::Empty => return Err(true),
         OutputDemand::Unbounded => None,
@@ -3642,7 +4129,15 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         aim(
             node,
             picture,
-            reads.and_then(|reads| local(reads).intersection(&picture.geometry.cache_bounds)),
+            reads.and_then(|reads| {
+                let rect = local(reads);
+                let rect = if surface_runs_text_shadow(picture) {
+                    text_shadow_input_rect(picture, rect)
+                } else {
+                    rect
+                };
+                rect.intersection(&picture.geometry.cache_bounds)
+            }),
         );
     }
     if planning() {
@@ -3659,11 +4154,11 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     {
         return Err(false);
     }
-    let shown = if !grouped || members.is_empty() {
+    let shown = if !grouped {
         picture.content
     } else if picture.crop.is_none()
-        && !picture.effects.has_corners()
-        && !contains(picture.geometry.cache_bounds, region)
+        && (picture.effects.has_outer_box_shadow()
+            || (!picture.effects.has_corners() && !contains(picture.geometry.cache_bounds, region)))
     {
         picture.content.union(&region)
     } else {
@@ -3671,6 +4166,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     };
     let corners = picture.composite.corners;
     let radii = corners.radii();
+    let skip_mask = corners_in_surface(picture);
     let mut parts = Vec::with_capacity(jobs.len());
     let keys: Vec<[i64; 4]> = jobs
         .iter()
@@ -3683,7 +4179,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     let own = node.own.borrow().clone();
     for (&(part, out, input, streamed), key) in jobs.iter().zip(keys) {
         let input_local = local(input);
-        let mask = crate::cached::has_corners(corners).then(|| {
+        let mask = (!skip_mask && crate::cached::has_corners(corners)).then(|| {
             crate::effect::CornerMask::elliptical(
                 [
                     (shown.x - input_local.x) * scale,
@@ -3711,6 +4207,12 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                 total_records(member).hash(&mut hasher);
             }
             hash_filter_list(&picture.effects.filter, &mut hasher);
+            picture.effects.box_shadow.hash_exact(&mut hasher);
+            picture.effects.text_shadow.hash_exact(&mut hasher);
+            skip_mask.hash(&mut hasher);
+            if skip_mask {
+                super::hash_corners(picture.effects.corners, &mut hasher);
+            }
             hash_rect(region, &mut hasher);
             hash_texel_rect(out, &mut hasher);
             hash_texel_rect(input, &mut hasher);
@@ -3988,19 +4490,15 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
     })
 }
 
-/// Draws what a picture holds over `rect` (its layout space, the current
-/// space): its backdrop, its own plane (its tiles there, or its texture),
-/// and, `grouped`, its members. `false` when some own tile there is not
-/// recorded yet.
-pub(super) fn draw_window<R: SnapshotRenderer>(
+/// Draws a layer's own tiles or single texture over `rect` in its own space.
+fn draw_window_own<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &mut R,
     rect: Rectangle,
-    grouped: bool,
-) -> bool {
-    let flat = Composite::new(FilterQuality::Bilinear);
-    let mut complete = true;
+    flat: Composite,
+    complete: &mut bool,
+) {
     if node.lifecycle_state.strategy.get() == Strategy::Tiled {
         let grid = addressed(node, picture);
         let visible = visible_tiles(&grid, &flat, rect, device_scale(renderer));
@@ -4008,16 +4506,22 @@ pub(super) fn draw_window<R: SnapshotRenderer>(
         if !planning() {
             let wanted_keys: Vec<TileKey> = visible.iter().map(|tile| tile.key).collect();
             let shown = recorded(node, &grid, visible);
-            complete = shown.len() == wanted_keys.len()
+            *complete = shown.len() == wanted_keys.len()
                 && shown
                     .iter()
                     .zip(&wanted_keys)
                     .all(|((_, tile), key)| tile.key == *key);
+            let rounded = crate::cached::has_corners(flat.corners);
             for (texture, tile) in shown {
                 if renderer.reader_derived(&texture) {
                     renderer.mark_reader_recording();
                 }
-                draw_tile(renderer, &texture, &grid, &tile, tile.texture, rect, &flat);
+                let content = if rounded {
+                    picture.geometry.content_bounds
+                } else {
+                    tile.texture
+                };
+                draw_tile(renderer, &texture, &grid, &tile, content, rect, &flat);
             }
         }
     } else {
@@ -4026,10 +4530,232 @@ pub(super) fn draw_window<R: SnapshotRenderer>(
         if renderer.reader_derived(&own) {
             renderer.mark_reader_recording();
         }
-        renderer.draw_cached_in_viewport(&own, extent, extent, rect, flat);
+        let content = if crate::cached::has_corners(flat.corners) {
+            picture.geometry.content_bounds
+        } else {
+            extent
+        };
+        renderer.draw_cached_in_viewport(&own, extent, content, rect, flat);
     }
-    if grouped {
-        render_members(node, renderer, None, picture.perspective, None, rect);
+}
+
+fn window_text_shadow_stamp(
+    node: &Rc<Node>,
+    picture: &Picture,
+    whole_content: Rectangle,
+    tiled: bool,
+    round_inside: bool,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    surface_stamp(
+        node,
+        picture,
+        whole_content,
+        everything_rect(picture.geometry.cache_bounds),
+        &|member| total_records(member),
+    )
+    .hash(&mut hasher);
+    if tiled {
+        node.tile_state.version.get().hash(&mut hasher);
+    } else {
+        let own = node.own.borrow();
+        (own.id(), own.record_count(), own.generation()).hash(&mut hasher);
+    }
+    round_inside.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_window_text_shadow<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    rect: Rectangle,
+    tiled: bool,
+    has_members: bool,
+    round_inside: bool,
+    complete: &mut bool,
+) {
+    let whole = if !tiled && !has_members {
+        let own = node.own.borrow().clone();
+        prepare_surface_text_shadow(
+            node,
+            picture,
+            renderer,
+            &own,
+            picture.geometry.cache_bounds,
+            round_inside,
+            0,
+        )
+    } else {
+        let whole_content = if round_inside {
+            picture.geometry.cache_bounds
+        } else {
+            overflowing_without_ink(node, picture)
+        };
+        let whole_stamp =
+            window_text_shadow_stamp(node, picture, whole_content, tiled, round_inside);
+        prepare_recorded_surface_text_shadow(
+            node,
+            picture,
+            renderer,
+            whole_content,
+            round_inside,
+            whole_stamp,
+            None,
+            |inner| {
+                draw_window_own(
+                    node,
+                    picture,
+                    inner,
+                    whole_content,
+                    Composite::new(FilterQuality::Bilinear),
+                    complete,
+                );
+                if has_members {
+                    render_members(node, inner, None, picture.perspective, None, whole_content);
+                }
+                *complete
+            },
+        )
+    };
+    if let Some((shadowed, shadowed_bounds)) = whole {
+        renderer.draw_cached_in_viewport(
+            &shadowed,
+            shadowed_bounds,
+            shadowed_bounds,
+            rect,
+            Composite::new(FilterQuality::Bilinear),
+        );
+    } else if !draw_windowed_text_shadow(
+        node,
+        picture,
+        renderer,
+        rect,
+        picture.geometry.texture_scale,
+        picture.geometry.cache_bounds.position(),
+        round_inside,
+        None,
+        |inner, input_rect| {
+            draw_window_own(
+                node,
+                picture,
+                inner,
+                input_rect,
+                Composite::new(FilterQuality::Bilinear),
+                complete,
+            );
+            if has_members {
+                render_members(node, inner, None, picture.perspective, None, input_rect);
+            }
+        },
+    ) {
+        let mut flat = Composite::new(FilterQuality::Bilinear);
+        if round_inside {
+            flat = flat.corners(picture.effects.corners);
+        }
+        draw_window_own(node, picture, renderer, rect, flat, complete);
+        if has_members {
+            render_members(node, renderer, None, picture.perspective, None, rect);
+        }
+    }
+}
+
+/// Draw `node` into the current recording target across `rect` (in its own
+/// space): its outer box shadows (if any), its own plane (its tiles there, or
+/// its texture), and, `grouped`, its members, followed by inset box shadows.
+/// `false` when some own tile there is not recorded yet.
+pub(super) fn draw_window<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    rect: Rectangle,
+    grouped: bool,
+) -> bool {
+    let mut complete = true;
+    let tiled = node.lifecycle_state.strategy.get() == Strategy::Tiled;
+    let has_members = grouped && !node.members.borrow().is_empty();
+    let runs_text_shadow = surface_runs_text_shadow(picture);
+    if planning() || (!picture.effects.has_box_shadow() && !runs_text_shadow) {
+        let own_rect = if planning() && runs_text_shadow {
+            text_shadow_input_rect(picture, rect)
+        } else {
+            rect
+        };
+        draw_window_own(
+            node,
+            picture,
+            renderer,
+            own_rect,
+            Composite::new(FilterQuality::Bilinear),
+            &mut complete,
+        );
+        if has_members {
+            render_members(node, renderer, None, picture.perspective, None, own_rect);
+        }
+        return complete;
+    }
+    if picture.effects.has_outer_box_shadow() {
+        draw_box_shadow_pass(
+            renderer,
+            picture,
+            &node.shadow_state.outer,
+            ShadowMode::Outer,
+            rect,
+        );
+    }
+    let round_inside = corners_in_surface(picture);
+    if runs_text_shadow {
+        draw_window_text_shadow(
+            node,
+            picture,
+            renderer,
+            rect,
+            tiled,
+            has_members,
+            round_inside,
+            &mut complete,
+        );
+    } else if round_inside && has_members {
+        if let Some(content_cache) =
+            record_content_surface(node, picture, renderer, rect, None, true, |inner| {
+                draw_window_own(
+                    node,
+                    picture,
+                    inner,
+                    rect,
+                    Composite::new(FilterQuality::Bilinear),
+                    &mut complete,
+                );
+            })
+        {
+            renderer.draw_cached_in_viewport(
+                &content_cache,
+                rect,
+                picture.geometry.content_bounds,
+                rect,
+                Composite::new(FilterQuality::Bilinear).corners(picture.effects.corners),
+            );
+        }
+    } else {
+        let mut flat = Composite::new(FilterQuality::Bilinear);
+        if round_inside {
+            flat = flat.corners(picture.effects.corners);
+        }
+        draw_window_own(node, picture, renderer, rect, flat, &mut complete);
+        if has_members {
+            render_members(node, renderer, None, picture.perspective, None, rect);
+        }
+    }
+    if picture.effects.has_inset_box_shadow() {
+        draw_box_shadow_pass(
+            renderer,
+            picture,
+            &node.shadow_state.inset,
+            ShadowMode::Inset,
+            rect,
+        );
     }
     complete
 }
@@ -4172,6 +4898,20 @@ pub(super) fn overflowing(node: &Node, picture: &Picture) -> Rectangle {
     overflow_edges(node, picture).rect()
 }
 
+/// `picture`'s own extent grown by its `ink_outset` (without members), snapped
+/// to its texel grid: used for `preserve-3d` layers whose own plane carries a
+/// box shadow while their members remain separate 3D planes.
+pub(super) fn own_with_ink(picture: &Picture) -> Rectangle {
+    overflow_edges_of(None, picture, true).rect()
+}
+
+/// `node`'s extent grown only by its members' overflow (excluding own-plane
+/// shadow ink outset): used for 3D hit-plane geometry so shadows never capture
+/// pointer hits.
+pub(super) fn overflowing_without_ink(node: &Node, picture: &Picture) -> Rectangle {
+    overflow_edges_of(Some(node), picture, false).rect()
+}
+
 /// The shape a group paints, in its layout space: its own extent and each
 /// member's footprint cut by the member's explicit clip, gathered as
 /// [`overflow_edges`] gathers them. It depends on what is painted alone —
@@ -4180,12 +4920,17 @@ pub(super) fn overflowing(node: &Node, picture: &Picture) -> Rectangle {
 /// allocated (`tests/overflow_cut.rs`, `far_edges`). See [`cut_for`] for
 /// when a composite takes it.
 pub(super) fn painted_shape(node: &Node, picture: &Picture) -> Option<Cut> {
-    let own = picture
-        .effects
-        .ink_outset()
-        .expand_rect(picture.geometry.cache_bounds);
+    let own = picture.effects.painted_bounds(
+        picture.geometry.content_bounds,
+        picture.geometry.cache_bounds,
+    );
     let mut rects = vec![Cut::edges_of(own)];
     if !picture.effects.has_corners() {
+        let member_text_outset = if surface_runs_text_shadow(picture) {
+            picture.effects.text_shadow_outset()
+        } else {
+            super::InkOutset::ZERO
+        };
         for member in node.members.borrow().iter() {
             let attachment = member.attachment.get();
             let to_member = then(picture.perspective, matrix_of(attachment.relative));
@@ -4194,7 +4939,11 @@ pub(super) fn painted_shape(node: &Node, picture: &Picture) -> Option<Cut> {
                 attachment.clip,
                 Matrix3d::IDENTITY,
             ) {
-                rects.extend(regions.into_iter().map(Cut::edges_of));
+                rects.extend(
+                    regions
+                        .into_iter()
+                        .map(|region| Cut::edges_of(member_text_outset.expand_rect(region))),
+                );
             }
         }
     }
@@ -4211,15 +4960,20 @@ pub(super) fn cut_for(shape: Option<&Cut>, layer: Rectangle) -> Option<Cut> {
 /// [`overflowing`] by its edges, each exact however far the opposite one
 /// lies: a member far to the left does not round away the right edge.
 pub(super) fn overflow_edges(node: &Node, picture: &Picture) -> Edges {
+    overflow_edges_of(Some(node), picture, true)
+}
+
+pub(super) fn overflow_edges_of(
+    node: Option<&Node>,
+    picture: &Picture,
+    include_ink: bool,
+) -> Edges {
     let geometry = picture.geometry;
     let extent = Edges::of(geometry.cache_bounds);
-    let mut grown = Edges::of(
-        picture
-            .effects
-            .ink_outset()
-            .expand_rect(geometry.cache_bounds),
-    );
-    if !picture.effects.has_corners() {
+    let mut content_edges = extent;
+    if let Some(node) = node
+        && !picture.effects.has_corners()
+    {
         for member in node.members.borrow().iter() {
             let attachment = member.attachment.get();
             let to_member = then(picture.perspective, matrix_of(attachment.relative));
@@ -4232,7 +4986,7 @@ pub(super) fn overflow_edges(node: &Node, picture: &Picture) -> Edges {
             ) {
                 Damage::Regions(regions) => {
                     for region in regions {
-                        grown = grown.union(Edges::of(region));
+                        content_edges = content_edges.union(Edges::of(region));
                     }
                 }
                 // Bounds are "everything" only under a map that is not finite,
@@ -4241,6 +4995,31 @@ pub(super) fn overflow_edges(node: &Node, picture: &Picture) -> Edges {
             }
         }
     }
+    let grown = if include_ink {
+        let mut ink = if surface_runs_text_shadow(picture) {
+            let outset = picture.effects.text_shadow_outset();
+            Edges {
+                x0: (content_edges.x0 - f64::from(outset.left)).max(-f64::from(f32::MAX)),
+                y0: (content_edges.y0 - f64::from(outset.top)).max(-f64::from(f32::MAX)),
+                x1: (content_edges.x1 + f64::from(outset.right)).min(f64::from(f32::MAX)),
+                y1: (content_edges.y1 + f64::from(outset.bottom)).min(f64::from(f32::MAX)),
+            }
+        } else {
+            content_edges.union(Edges::of(
+                picture
+                    .effects
+                    .text_shadow_outset()
+                    .expand_rect(geometry.cache_bounds),
+            ))
+        };
+        let box_outset = picture.effects.box_shadow_outset();
+        if !box_outset.is_zero() {
+            ink = ink.union(Edges::of(box_outset.expand_rect(geometry.content_bounds)));
+        }
+        ink
+    } else {
+        content_edges
+    };
     if grown == extent {
         return extent;
     }
@@ -4257,6 +5036,674 @@ pub(super) fn overflow_edges(node: &Node, picture: &Picture) -> Edges {
         y0: snap(grown.y0, extent.y0, false),
         x1: snap(grown.x1, extent.x0, true),
         y1: snap(grown.y1, extent.y0, true),
+    }
+}
+
+/// Whether `text_shadow` must be applied inside the layer's pre-composite
+/// surface rather than fused into [`effective_filter_plan`].
+pub(super) fn surface_runs_text_shadow(picture: &Picture) -> bool {
+    picture.effects.has_text_shadow()
+        && (picture.effects.has_box_shadow() || picture.effects.backdrop.is_some())
+}
+
+/// Whether corners are applied inside the layer's pre-composite surface (and
+/// must therefore be cleared on the outer composite and omitted from the outer
+/// `FilterJob`'s `CornerMask`).
+pub(super) fn corners_in_surface(picture: &Picture) -> bool {
+    if picture.crop.is_some() || !picture.effects.has_corners() {
+        return false;
+    }
+    picture.effects.has_outer_box_shadow() || surface_runs_text_shadow(picture)
+}
+
+/// Whether outer box shadows or text shadows allow the surface's drawn content
+/// rectangle to expand beyond `picture.content`.
+pub(super) fn shadow_expands_surface(picture: &Picture) -> bool {
+    picture.effects.has_outer_box_shadow() || picture.effects.has_text_shadow()
+}
+
+/// The filter plan executed by `GroupOp::Filter` / `bounded_group_filter`:
+/// fuses `text_shadow` ahead of `filter` in one pass when neither `box_shadow`
+/// nor `backdrop_filter` is present; otherwise runs `filter` alone (since
+/// `text_shadow` already ran over the content inside the pre-composite
+/// surface).
+pub(super) fn effective_filter_plan(picture: &Picture) -> std::sync::Arc<crate::effect::Plan> {
+    let scale = picture.geometry.texture_scale;
+    if picture.effects.has_text_shadow() && !surface_runs_text_shadow(picture) {
+        crate::effect::plan_with_text_shadows(
+            &picture.effects.text_shadow,
+            &picture.effects.filter,
+            scale,
+        )
+    } else {
+        crate::effect::plan(&picture.effects.filter, scale)
+    }
+}
+
+/// Local logical-pixel source rectangle whose content can contribute to
+/// `target` (either directly or through any visible `text_shadow`).
+pub(super) fn text_shadow_input_rect(picture: &Picture, target: Rectangle) -> Rectangle {
+    let max_sigma = crate::effect::kernel::MAX_SIGMA;
+    let mut out = target;
+    for s in picture.effects.text_shadow.shadows() {
+        if s.is_invisible() {
+            continue;
+        }
+        let sigma = f64::from(s.sigma()).min(max_sigma);
+        let pad = (f64::from(iced_animate::shadow::BLUR_OUTSET_SIGMAS) * sigma + 1.0) as f32;
+        let shifted = Rectangle {
+            x: target.x - s.offset().x - pad,
+            y: target.y - s.offset().y - pad,
+            width: target.width + 2.0 * pad,
+            height: target.height + 2.0 * pad,
+        };
+        out = out.union(&shifted);
+    }
+    out
+}
+
+/// Checks whether a box shadow can take the direct (zero extra texture) fast
+/// path under `composite`: requires an expressible translation/uniform-scale
+/// transform over the full shadow extent and an axis-aligned clip rectangle.
+///
+/// Returns `Some((transformation, Some(clip_rect)))` when direct drawing is
+/// possible and visible, `Some((transformation, None))` when clipped away, and
+/// `None` when the surface path is required.
+fn direct_shadow_transform<R: SnapshotRenderer>(
+    renderer: &R,
+    picture: &Picture,
+    composite: &Composite,
+    viewport: Rectangle,
+) -> Option<(Transformation, Option<Rectangle>)> {
+    let map = composite.transform.to_affine()?;
+    let extent = picture.effects.painted_bounds(
+        picture.geometry.content_bounds,
+        picture.geometry.cache_bounds,
+    );
+    let transformation = crate::geometry::expressible(map, extent, renderer.scale_factor())?;
+    let mut clip = viewport;
+    if let Some(polygon) = &composite.clip {
+        let bounds = polygon.bounds();
+        let Some(rect) = ClipPolygon::rect(bounds) else {
+            return Some((transformation, None));
+        };
+        let axis_aligned = polygon.points().iter().all(|p| {
+            rect.points()
+                .iter()
+                .any(|q| (p.x - q.x).abs() < 1e-3 && (p.y - q.y).abs() < 1e-3)
+        });
+        if !axis_aligned {
+            return None;
+        }
+        let Some(cut) = clip.intersection(&bounds) else {
+            return Some((transformation, None));
+        };
+        clip = cut;
+    }
+    Some((transformation, Some(clip)))
+}
+
+fn text_shadow_corner_mask(
+    picture: &Picture,
+    source_bounds: Rectangle,
+    scale: f32,
+    apply_corners: bool,
+) -> Option<crate::effect::CornerMask> {
+    (apply_corners && picture.effects.has_corners()).then(|| {
+        let shown = picture.geometry.content_bounds;
+        let radii = picture.effects.corners.radii();
+        crate::effect::CornerMask::elliptical(
+            [
+                (shown.x - source_bounds.x) * scale,
+                (shown.y - source_bounds.y) * scale,
+                (shown.x + shown.width - source_bounds.x) * scale,
+                (shown.y + shown.height - source_bounds.y) * scale,
+            ],
+            radii.map(|pair| pair.map(|r| r * scale)),
+        )
+    })
+}
+
+struct PlannedTextShadow {
+    plan: std::sync::Arc<crate::effect::Plan>,
+    extent: crate::effect::TexelRect,
+    size: Size<u32>,
+    mask: Option<crate::effect::CornerMask>,
+    output_bounds: Rectangle,
+}
+
+fn plan_surface_text_shadow<R: SnapshotRenderer>(
+    picture: &Picture,
+    renderer: &R,
+    source_bounds: Rectangle,
+    scale: f32,
+    apply_corners: bool,
+) -> Option<PlannedTextShadow> {
+    use crate::effect::TexelRect;
+
+    let plan = crate::effect::plan_with_text_shadows(
+        &picture.effects.text_shadow,
+        &iced_animate::filter::FilterList::none(),
+        scale,
+    );
+    if plan.is_identity() {
+        return None;
+    }
+    let width = (source_bounds.width * scale).round().max(1.0) as i64;
+    let height = (source_bounds.height * scale).round().max(1.0) as i64;
+    let extent = plan
+        .extent(&[TexelRect::new(0, 0, width, height)])
+        .into_iter()
+        .reduce(|a, b| {
+            TexelRect::new(
+                a.x0.min(b.x0),
+                a.y0.min(b.y0),
+                a.x1.max(b.x1),
+                a.y1.max(b.y1),
+            )
+        })?;
+    let w = extent
+        .x1
+        .checked_sub(extent.x0)
+        .and_then(|s| u32::try_from(s).ok())?;
+    let h = extent
+        .y1
+        .checked_sub(extent.y0)
+        .and_then(|s| u32::try_from(s).ok())?;
+    let size = Size::new(w, h);
+    if !renderer.fits(size) {
+        return None;
+    }
+    let mask = text_shadow_corner_mask(picture, source_bounds, scale, apply_corners);
+    let output_bounds = Rectangle {
+        x: source_bounds.x + extent.x0 as f32 / scale,
+        y: source_bounds.y + extent.y0 as f32 / scale,
+        width: w as f32 / scale,
+        height: h as f32 / scale,
+    };
+    Some(PlannedTextShadow {
+        plan,
+        extent,
+        size,
+        mask,
+        output_bounds,
+    })
+}
+
+/// Runs `text_shadow` alone over `source` into `node.shadow_state.text_shadowed`,
+/// reusing the cached texture while its stamp holds. Used when `text_shadow` is
+/// combined with `box_shadow` or `backdrop_filter`.
+pub(super) fn prepare_surface_text_shadow<R: SnapshotRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &mut R,
+    source: &TextureCache,
+    source_bounds: Rectangle,
+    apply_corners: bool,
+    content_stamp: u64,
+) -> Option<(TextureCache, Rectangle)> {
+    use std::hash::{Hash, Hasher};
+
+    let scale = picture.geometry.texture_scale;
+    if !picture.effects.has_text_shadow() {
+        return Some((source.clone(), source_bounds));
+    }
+    let planned = plan_surface_text_shadow(picture, renderer, source_bounds, scale, apply_corners)?;
+    let stamp = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        0_u8.hash(&mut hasher);
+        content_stamp.hash(&mut hasher);
+        source.id().hash(&mut hasher);
+        source.record_count().hash(&mut hasher);
+        source.generation().hash(&mut hasher);
+        picture.effects.text_shadow.hash_exact(&mut hasher);
+        hash_rect(source_bounds, &mut hasher);
+        match &planned.mask {
+            Some(mask) => {
+                1_u8.hash(&mut hasher);
+                mask.hash_canonical(&mut hasher);
+            }
+            None => 0_u8.hash(&mut hasher),
+        }
+        hash_f32(scale, &mut hasher);
+        hasher.finish()
+    };
+    let target = node.shadow_state.text_shadowed.borrow().clone();
+    if node.shadow_state.text_shadow_stamp.get() != Some(stamp) || !renderer.holds(&target) {
+        let job = crate::effect::FilterJob::new(
+            planned.plan,
+            (planned.extent.x0, planned.extent.y0),
+            planned.size,
+            scale,
+            planned.mask,
+        );
+        crate::diagnostics::add(|local| &local.surface_text_shadow_runs, 1);
+        if !renderer.filter_texture(source, &target, &job) {
+            node.shadow_state.text_shadow_stamp.set(None);
+            return None;
+        }
+        node.shadow_state.text_shadow_stamp.set(Some(stamp));
+    }
+    Some((target, planned.output_bounds))
+}
+
+/// Records the layer's whole content surface lazily and runs `text_shadow` into
+/// `node.shadow_state.text_shadowed`, caching by a tile/window-independent
+/// `content_stamp` so multi-tile surfaces never thrash `text_shadow_stamp`.
+///
+/// `record_content` returns whether the recorded content is complete and safe
+/// to cache (pass `false` when an own tile is still missing).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_recorded_surface_text_shadow<R: SnapshotRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &mut R,
+    content_region: Rectangle,
+    apply_corners: bool,
+    content_stamp: u64,
+    placed: Option<Homography>,
+    record_content: impl FnOnce(&mut R) -> bool,
+) -> Option<(TextureCache, Rectangle)> {
+    use std::hash::{Hash, Hasher};
+
+    let scale = picture.geometry.texture_scale;
+    let content_physical = Size::new(
+        (content_region.width * scale).round().max(1.0) as u32,
+        (content_region.height * scale).round().max(1.0) as u32,
+    );
+    if !renderer.fits(content_physical) {
+        return None;
+    }
+    let planned =
+        plan_surface_text_shadow(picture, renderer, content_region, scale, apply_corners)?;
+    let stamp = {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        1_u8.hash(&mut hasher);
+        content_stamp.hash(&mut hasher);
+        picture.effects.text_shadow.hash_exact(&mut hasher);
+        hash_rect(content_region, &mut hasher);
+        match &planned.mask {
+            Some(mask) => {
+                1_u8.hash(&mut hasher);
+                mask.hash_canonical(&mut hasher);
+            }
+            None => 0_u8.hash(&mut hasher),
+        }
+        hash_f32(scale, &mut hasher);
+        hasher.finish()
+    };
+    let target = node.shadow_state.text_shadowed.borrow().clone();
+    if node.shadow_state.text_shadow_stamp.get() != Some(stamp) || !renderer.holds(&target) {
+        let content_cache = node.shadow_state.content_surface.borrow().clone();
+        content_cache.invalidate();
+        let mut cacheable = true;
+        let record = record_at(
+            renderer,
+            &content_cache,
+            content_physical,
+            scale,
+            picture.geometry.cache_bounds.position(),
+            content_region.position(),
+            placed,
+            |r| {
+                cacheable = record_content(r);
+            },
+        );
+        if matches!(record, Record::Uncacheable) {
+            node.shadow_state.text_shadow_stamp.set(None);
+            return None;
+        }
+        let job = crate::effect::FilterJob::new(
+            planned.plan,
+            (planned.extent.x0, planned.extent.y0),
+            planned.size,
+            scale,
+            planned.mask,
+        );
+        crate::diagnostics::add(|local| &local.surface_text_shadow_runs, 1);
+        if !renderer.filter_texture(&content_cache, &target, &job) {
+            node.shadow_state.text_shadow_stamp.set(None);
+            return None;
+        }
+        node.shadow_state
+            .text_shadow_stamp
+            .set(cacheable.then_some(stamp));
+    }
+    Some((target, planned.output_bounds))
+}
+
+/// Per-tile / per-window `text_shadow` preparation into caller-chosen
+/// intermediate and output texture caches.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_windowed_text_shadow_into<R: SnapshotRenderer>(
+    picture: &Picture,
+    renderer: &mut R,
+    target_rect: Rectangle,
+    scale: f32,
+    grid_origin: Point,
+    apply_corners: bool,
+    placed: Option<Homography>,
+    content_cache: &TextureCache,
+    target: &TextureCache,
+    record_input: impl FnOnce(&mut R, Rectangle),
+) -> Option<(TextureCache, Rectangle)> {
+    use crate::effect::TexelRect;
+
+    let plan = crate::effect::plan_with_text_shadows(
+        &picture.effects.text_shadow,
+        &iced_animate::filter::FilterList::none(),
+        scale,
+    );
+    if plan.is_identity() {
+        return None;
+    }
+    let out_x0 = ((target_rect.x - grid_origin.x) * scale).round() as i64;
+    let out_y0 = ((target_rect.y - grid_origin.y) * scale).round() as i64;
+    let out_w = (target_rect.width * scale).round().max(1.0) as i64;
+    let out_h = (target_rect.height * scale).round().max(1.0) as i64;
+    let out_texels = TexelRect::new(out_x0, out_y0, out_x0 + out_w, out_y0 + out_h);
+    let input_texels = bounding_texels(plan.input_for(&[out_texels]))?;
+    let (Some(in_w), Some(in_h), Some(out_wu), Some(out_hu)) = (
+        input_texels
+            .x1
+            .checked_sub(input_texels.x0)
+            .and_then(|s| u32::try_from(s).ok()),
+        input_texels
+            .y1
+            .checked_sub(input_texels.y0)
+            .and_then(|s| u32::try_from(s).ok()),
+        u32::try_from(out_w).ok(),
+        u32::try_from(out_h).ok(),
+    ) else {
+        return None;
+    };
+    let in_size = Size::new(in_w, in_h);
+    let out_size = Size::new(out_wu, out_hu);
+    if !renderer.fits(in_size) || !renderer.fits(out_size) {
+        return None;
+    }
+    let input_rect = Rectangle {
+        x: grid_origin.x + input_texels.x0 as f32 / scale,
+        y: grid_origin.y + input_texels.y0 as f32 / scale,
+        width: in_w as f32 / scale,
+        height: in_h as f32 / scale,
+    };
+    content_cache.invalidate();
+    let record = record_at(
+        renderer,
+        content_cache,
+        in_size,
+        scale,
+        grid_origin,
+        input_rect.position(),
+        placed,
+        |r| record_input(r, input_rect),
+    );
+    if matches!(record, Record::Uncacheable) {
+        return None;
+    }
+    let mask = text_shadow_corner_mask(picture, input_rect, scale, apply_corners);
+    let job = crate::effect::FilterJob::new(
+        plan,
+        (
+            out_texels.x0 - input_texels.x0,
+            out_texels.y0 - input_texels.y0,
+        ),
+        out_size,
+        scale,
+        mask,
+    )
+    .with_anchor((input_texels.x0, input_texels.y0));
+    crate::diagnostics::add(|local| &local.surface_text_shadow_runs, 1);
+    if !renderer.filter_texture(content_cache, target, &job) {
+        return None;
+    }
+    let out_rect = Rectangle {
+        x: grid_origin.x + out_texels.x0 as f32 / scale,
+        y: grid_origin.y + out_texels.y0 as f32 / scale,
+        width: out_wu as f32 / scale,
+        height: out_hu as f32 / scale,
+    };
+    Some((target.clone(), out_rect))
+}
+
+/// Per-tile / per-window `text_shadow` preparation used when the layer's whole
+/// content plus `text_shadow` outset exceeds one texture or when rendering a
+/// bounded snapshot window.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_windowed_text_shadow<R: SnapshotRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &mut R,
+    target_rect: Rectangle,
+    scale: f32,
+    grid_origin: Point,
+    apply_corners: bool,
+    placed: Option<Homography>,
+    record_input: impl FnOnce(&mut R, Rectangle),
+) -> Option<(TextureCache, Rectangle)> {
+    let content_cache = node.shadow_state.content_surface.borrow().clone();
+    let target = node.shadow_state.text_shadowed.borrow().clone();
+    node.shadow_state.text_shadow_stamp.set(None);
+    prepare_windowed_text_shadow_into(
+        picture,
+        renderer,
+        target_rect,
+        scale,
+        grid_origin,
+        apply_corners,
+        placed,
+        &content_cache,
+        &target,
+        record_input,
+    )
+}
+
+/// Per-tile / per-window `text_shadow` fallback used only when the layer's
+/// whole content plus `text_shadow` outset exceeds one texture.
+#[allow(clippy::too_many_arguments)]
+fn draw_windowed_text_shadow<R: SnapshotRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &mut R,
+    target_rect: Rectangle,
+    scale: f32,
+    grid_origin: Point,
+    apply_corners: bool,
+    placed: Option<Homography>,
+    record_input: impl FnOnce(&mut R, Rectangle),
+) -> bool {
+    let Some((target, out_rect)) = prepare_windowed_text_shadow(
+        node,
+        picture,
+        renderer,
+        target_rect,
+        scale,
+        grid_origin,
+        apply_corners,
+        placed,
+        record_input,
+    ) else {
+        return false;
+    };
+    renderer.draw_cached_in_viewport(
+        &target,
+        out_rect,
+        out_rect,
+        target_rect,
+        Composite::new(FilterQuality::Bilinear),
+    );
+    true
+}
+
+fn draw_box_shadow_pass<R: SnapshotRenderer>(
+    renderer: &mut R,
+    picture: &Picture,
+    cache: &crate::shadow_paint::ShadowCache,
+    mode: ShadowMode,
+    clip: Rectangle,
+) {
+    let paint = ShadowPaint::new(
+        picture.effects.box_shadow.clone(),
+        picture.geometry.content_bounds,
+        mode,
+    )
+    .with_corners(picture.effects.corners)
+    .with_clip(clip);
+    renderer.with_layer(clip, |r| {
+        r.draw_box_shadow(&paint, cache);
+    });
+}
+
+pub(super) fn record_content_surface<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    content_region: Rectangle,
+    placed: Option<Homography>,
+    include_members: bool,
+    draw_own: impl FnOnce(&mut R),
+) -> Option<TextureCache> {
+    let scale = picture.geometry.texture_scale;
+    let physical = Size::new(
+        (content_region.width * scale).round().max(1.0) as u32,
+        (content_region.height * scale).round().max(1.0) as u32,
+    );
+    let content_cache = node.shadow_state.content_surface.borrow().clone();
+    content_cache.invalidate();
+    let record = record_at(
+        renderer,
+        &content_cache,
+        physical,
+        scale,
+        picture.geometry.cache_bounds.position(),
+        content_region.position(),
+        placed,
+        |r| {
+            draw_own(r);
+            if include_members {
+                render_members(node, r, None, picture.perspective, None, content_region);
+            }
+        },
+    );
+    (!matches!(record, Record::Uncacheable)).then_some(content_cache)
+}
+
+/// Paints a layer's surface contents in local untransformed space:
+/// 1. Outer box shadows (if any),
+/// 2. Content (`own` + optional `members`), optionally text-shadowed and/or
+///    corner-rounded so outer box shadows outside the corners stay unclipped,
+/// 3. Inset box shadows (if any).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_surface_layers<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    region: Rectangle,
+    keeps: bool,
+    placed: Option<Homography>,
+    content_stamp: u64,
+    draw_own: &dyn Fn(&mut R, Composite),
+) {
+    if picture.effects.has_outer_box_shadow() {
+        draw_box_shadow_pass(
+            renderer,
+            picture,
+            &node.shadow_state.outer,
+            ShadowMode::Outer,
+            region,
+        );
+    }
+
+    let has_members = !keeps && !node.members.borrow().is_empty();
+    let round_inside = corners_in_surface(picture);
+    let tiled = node.lifecycle_state.strategy.get() == Strategy::Tiled;
+    let extent = picture.geometry.cache_bounds;
+
+    if surface_runs_text_shadow(picture) {
+        let source = if !has_members && !tiled {
+            Some((node.own.borrow().clone(), extent, 0))
+        } else {
+            let content_region = if round_inside || keeps {
+                extent
+            } else {
+                overflowing_without_ink(node, picture)
+            };
+            record_content_surface(
+                node,
+                picture,
+                renderer,
+                content_region,
+                placed,
+                has_members,
+                |r| draw_own(r, Composite::new(FilterQuality::Bilinear)),
+            )
+            .map(|cache| (cache, content_region, content_stamp))
+        };
+        if let Some((src_tex, src_bounds, stamp)) = source {
+            if let Some((shadowed, shadowed_bounds)) = prepare_surface_text_shadow(
+                node,
+                picture,
+                renderer,
+                &src_tex,
+                src_bounds,
+                round_inside,
+                stamp,
+            ) {
+                renderer.draw_cached_in_viewport(
+                    &shadowed,
+                    shadowed_bounds,
+                    shadowed_bounds,
+                    region,
+                    Composite::new(FilterQuality::Bilinear),
+                );
+            } else {
+                let mut flat = Composite::new(FilterQuality::Bilinear);
+                if round_inside {
+                    flat = flat.corners(picture.effects.corners);
+                }
+                let content = if round_inside {
+                    picture.geometry.content_bounds
+                } else {
+                    src_bounds
+                };
+                renderer.draw_cached_in_viewport(&src_tex, src_bounds, content, region, flat);
+            }
+        }
+    } else if round_inside && has_members {
+        if let Some(content_cache) =
+            record_content_surface(node, picture, renderer, extent, placed, true, |r| {
+                draw_own(r, Composite::new(FilterQuality::Bilinear));
+            })
+        {
+            renderer.draw_cached_in_viewport(
+                &content_cache,
+                extent,
+                picture.geometry.content_bounds,
+                region,
+                Composite::new(FilterQuality::Bilinear).corners(picture.effects.corners),
+            );
+        }
+    } else if round_inside {
+        draw_own(
+            renderer,
+            Composite::new(FilterQuality::Bilinear).corners(picture.effects.corners),
+        );
+    } else {
+        draw_own(renderer, Composite::new(FilterQuality::Bilinear));
+        if !keeps {
+            render_members(node, renderer, None, picture.perspective, None, region);
+        }
+    }
+
+    if picture.effects.has_inset_box_shadow() {
+        draw_box_shadow_pass(
+            renderer,
+            picture,
+            &node.shadow_state.inset,
+            ShadowMode::Inset,
+            region,
+        );
     }
 }
 
@@ -4305,5 +5752,86 @@ mod reader_chunk_tests {
             scale: 1.0,
         };
         assert!(chunks.reader_sampling(&renderer).is_none());
+    }
+}
+
+#[cfg(test)]
+mod outer_reader_tests {
+    use super::*;
+    use crate::glass_graph::{GlassBackdrop, GlassPlane};
+    use crate::warp::{Genie, GenieShape, SampleWarp, Warp};
+
+    #[test]
+    fn f3_push_grouped_surface_readers_marks_trailing_backdrops_sample_only() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let cache = TextureCache::new();
+        let reader = ContextPlane::new(cache.clone(), bounds, bounds, Matrix3d::IDENTITY);
+        let backdrops = vec![
+            GlassBackdrop::NamedTransparent,
+            GlassBackdrop::NamedTransparent,
+            GlassBackdrop::NamedTransparent,
+        ];
+        let mut planes = Vec::new();
+        push_grouped_surface_readers(
+            &mut planes,
+            &reader,
+            backdrops,
+            &cache,
+            Warp::None,
+            bounds,
+            bounds,
+            iced_animate::Corners::ZERO,
+            1.0,
+            |backdrop, inner_reader, source| GlassPlane {
+                identity: cache.id(),
+                root: cache.id(),
+                backdrop,
+                reader: Box::new(inner_reader),
+                source,
+                picture: None,
+                post_filter: None,
+                picture_version: 0,
+                publication: None,
+                frost: crate::Frost::new(0.0),
+                mirror: false,
+                filtered: None,
+            },
+        );
+        assert_eq!(planes.len(), 3);
+        let non_sample_only = planes.iter().filter(|plane| !plane.sample_only).count();
+        assert_eq!(
+            non_sample_only, 1,
+            "F3: multi-part named backdrops must emit exactly 1 non-sample_only outer reader plane, got {non_sample_only}"
+        );
+        assert!(!planes[0].sample_only);
+        assert!(planes[1].sample_only);
+        assert!(planes[2].sample_only);
+    }
+
+    #[test]
+    fn f4_apply_outer_reader_warp_does_not_square_frost_corners() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let frost_corners = iced_animate::Corners::uniform(20.0, 20.0);
+        let mut outer = ContextPlane::new(TextureCache::new(), bounds, bounds, Matrix3d::IDENTITY);
+        let warp = SampleWarp {
+            warp: Warp::Genie(Genie::new(0.5, GenieShape::default())),
+            content: bounds,
+            corners: frost_corners,
+            reader: None,
+        };
+        apply_outer_reader_warp(&mut outer, warp, bounds, frost_corners);
+        let applied = outer.warp.expect("outer reader must carry live warp");
+        assert_eq!(
+            applied.corners,
+            iced_animate::Corners::ZERO,
+            "F4: warp.corners must be ZERO when warp.reader carries frost_corners (avoiding cov*cov squaring)"
+        );
+        assert_eq!(
+            applied
+                .reader
+                .expect("outer reader warp must carry SampleReader")
+                .corners,
+            frost_corners,
+        );
     }
 }

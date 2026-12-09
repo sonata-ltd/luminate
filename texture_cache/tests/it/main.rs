@@ -24,6 +24,7 @@ mod presentation;
 mod retention;
 mod sampling;
 mod scene;
+mod shadows;
 mod tiling;
 mod transform2d;
 mod transform3d;

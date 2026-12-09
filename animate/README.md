@@ -82,8 +82,8 @@ makes exit animations possible.
 
 | Call | Meaning |
 |---|---|
-| `to(key, curve, target)` | Animate any `Target` (`Animatable` values, `TransformList`, `LengthPercentage`, `TransformOrigin`, `Gradient`, `FilterList`) towards `target`; idempotent per rebuild. |
-| `to_with(key, curve, target, options)` | Same with explicit per-target options (`Option<Size>` for `TransformList`, `GradientAnimation` for `Gradient`, `FilterAnimation` for `FilterList`). |
+| `to(key, curve, target)` | Animate any `Target` (`Animatable` values, `TransformList`, `LengthPercentage`, `TransformOrigin`, `Gradient`, `FilterList`, `BoxShadowList`, `TextShadowList`) towards `target`; idempotent per rebuild. |
+| `to_with(key, curve, target, options)` | Same with explicit per-target options (`Option<Size>` for `TransformList`, `GradientAnimation` for `Gradient`, `FilterAnimation` for `FilterList`, `ColorAnimation` for `BoxShadowList` / `TextShadowList`). |
 | `to_set(key, curve, set)` | Same for a `motion_set!` struct: every field gets its own track under one curve. |
 | `play(key, curve, from, to)` | One-shot: restart from `from` every time it is called. |
 | `enter(key, curve, from, to)` | Like `play`, but replays only the first time the key is seen. |
@@ -298,10 +298,15 @@ gradient: `sample(t, encoding)` and `sample_at(point, encoding)` are the exact
 colour at a position on the gradient line or a point of the box, and
 `gradient::bake` turns it into the piecewise-linear ramp a renderer filters
 per pixel. `filter` is CSS Filter Effects 1 (`Filter`, `FilterList`,
-`DropShadow`) as used values, with their animation. `iced_texture_cache`
-paints both on its wgpu and software backends, with one gradient evaluator
-shared by the two. `docs/design/gradient.md` and `docs/design/filter.md` pin
-the CSS drafts the semantics follow and list every extension and departure.
+`DropShadow`) as used values, with their animation. `shadow` is CSS
+`box-shadow` and `text-shadow` (CSS Backgrounds 3 §7.1, CSS Text Decoration 3
+§4): `BoxShadow`, `BoxShadowList`, `TextShadow`, and `TextShadowList`, taking
+CSS blur radius `r = 2σ` (`with_blur_radius`), spread distance, and `inset`,
+with Web Animations list interpolation and spread-radius geometry.
+`iced_texture_cache` paints gradients, filters, and shadows on both its wgpu
+and software backends, with shared evaluators. `docs/design/gradient.md`,
+`docs/design/filter.md`, and `docs/design/shadows.md` pin the CSS drafts the
+semantics follow and list every extension and departure.
 
 `color` (CSS Color 4 colour spaces, interpolation and Ray Trace gamut mapping)
 and `TimingFunction` / `StepPosition` (CSS Easing Functions Levels 1 & 2) are

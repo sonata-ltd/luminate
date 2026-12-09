@@ -306,6 +306,13 @@ pub(super) fn grouped_glass_elements(
             iced_animate::transform::Matrix3d::IDENTITY,
         );
         local_reader.opacity = 1.0;
+        // When the post-filter omits its own CornerMask (because P already
+        // rounded its corners inside its surface to preserve outer box_shadow
+        // or text_shadow), clip the frosted backdrop reader itself to the
+        // authored rounded corners before composing C.
+        if filter.parts.iter().all(|part| part.job.corners().is_none()) {
+            local_reader.corners = frost.corners;
+        }
         local_reader.filter = composite.quality;
         local_reader.shape = Some(pane_bounds);
         local_reader.support = Some(crate::glass_graph::FLAT_SUPPORT);
@@ -434,7 +441,7 @@ pub(super) fn grouped_glass_elements(
         software_final_transform.unwrap_or(transform),
     );
     reader.opacity = 1.0;
-    reader.corners = composite.corners;
+    reader.corners = frost.corners;
     reader.filter = composite.quality;
     reader.clip.clone_from(&composite.clip);
     reader.shape = Some(pane_bounds);
@@ -501,13 +508,17 @@ pub(super) fn grouped_glass_elements(
         outer.opacity = 1.0;
         if let Some(warp) = outer.warp.as_mut() {
             warp.content = pane_bounds;
+            // `warp.reader` applies `frost.corners` once in destination space;
+            // keeping `warp.corners` zero avoids multiplying the corner mask
+            // twice (`cov * cov`).
+            warp.corners = iced_animate::Corners::ZERO;
             warp.reader = Some(crate::warp::SampleReader {
                 bounds: if reader_is_outer_content {
                     warp.content
                 } else {
                     pane_bounds
                 },
-                corners: composite.corners,
+                corners: frost.corners,
             });
         }
         outer.glass = Some(payload(reader.clone(), None));
@@ -752,4 +763,89 @@ pub(super) fn frosted_snapshot_elements(
             crate::glass_graph::RunElement { plane, block }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glass_graph::{GlassBackdrop, GlassPublication};
+    use crate::warp::{Genie, GenieShape, Warp};
+
+    #[test]
+    fn f8_grouped_glass_elements_outer_reader_warp_clears_warp_corners() {
+        let pane_bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let frost_corners = iced_animate::Corners::uniform(20.0, 20.0);
+        let frost = Frost::new(8.0).with_corners(frost_corners);
+        let composite = Composite::new(crate::FilterQuality::Bilinear)
+            .corners(frost_corners)
+            .warp(Warp::Genie(Genie::new(0.5, GenieShape::default())));
+        let picture = TextureCache::new();
+        let source = TextureCache::new();
+        let publication = GlassPublication::default();
+
+        let elements = grouped_glass_elements(
+            picture.id(),
+            &publication,
+            1,
+            None,
+            source.id(),
+            &GlassBackdrop::Root,
+            &source,
+            &picture,
+            pane_bounds,
+            pane_bounds,
+            pane_bounds,
+            composite,
+            &frost,
+            false,
+            1.0,
+            1,
+            false,
+            None,
+        );
+
+        let outer_readers: Vec<_> = elements
+            .iter()
+            .filter(|element| {
+                element
+                    .plane
+                    .glass
+                    .as_ref()
+                    .is_some_and(|glass| glass.picture.is_none())
+            })
+            .collect();
+        assert_eq!(outer_readers.len(), 1);
+        let reader_warp = outer_readers[0]
+            .plane
+            .warp
+            .expect("outer reader must carry live warp");
+        assert_eq!(
+            reader_warp.corners,
+            iced_animate::Corners::ZERO,
+            "F8: warp.corners must be ZERO when warp.reader carries frost.corners (avoiding cov*cov squaring)"
+        );
+        let sample_reader = reader_warp
+            .reader
+            .expect("outer reader warp must carry SampleReader");
+        assert_eq!(sample_reader.corners, frost_corners);
+        assert_eq!(sample_reader.bounds, pane_bounds);
+
+        let pictures: Vec<_> = elements
+            .iter()
+            .filter(|element| {
+                element
+                    .plane
+                    .glass
+                    .as_ref()
+                    .is_some_and(|glass| glass.picture.is_some())
+            })
+            .collect();
+        assert_eq!(pictures.len(), 1);
+        let picture_warp = pictures[0]
+            .plane
+            .warp
+            .expect("picture plane must carry live warp");
+        assert_eq!(picture_warp.corners, frost_corners);
+        assert!(picture_warp.reader.is_none());
+    }
 }

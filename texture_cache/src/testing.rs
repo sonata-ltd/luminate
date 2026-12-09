@@ -251,6 +251,13 @@ pub fn filter_runs() -> u64 {
     crate::diagnostics::get(|local| &local.filter_runs)
 }
 
+/// Surface `text_shadow` filter passes executed on this thread so far.
+/// Diagnostics only.
+#[must_use]
+pub fn surface_text_shadow_runs() -> u64 {
+    crate::diagnostics::get(|local| &local.surface_text_shadow_runs)
+}
+
 /// Completed canonical GPU F evaluations on this thread. Includes root
 /// and named sources; excludes prepared/shared reuse and post-C filters.
 /// Named executions are also counted by `named_gpu_filter_runs`, so that

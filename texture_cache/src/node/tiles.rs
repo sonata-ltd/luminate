@@ -891,15 +891,15 @@ pub(super) fn children((level, x, y): TileKey) -> [TileKey; 4] {
 }
 
 /// The tiles of a tiled node shown within `viewport`, each recorded texture
-/// with its tile. Planning, it notes them as wanted instead, and asks for
-/// the node to be reached if any is missing or stale.
-pub(super) fn tiles<R: SnapshotRenderer>(
+/// with its tile, paired with whether every visible tile was recorded at its
+/// exact requested key and current version.
+pub(super) fn tiles_checked<R: SnapshotRenderer>(
     node: &Rc<Node>,
     picture: &Picture,
     renderer: &R,
     composite: &Composite,
     viewport: Rectangle,
-) -> Vec<(TextureCache, Tile)> {
+) -> (Vec<(TextureCache, Tile)>, bool) {
     aim(node, picture, visible_local(picture, composite, viewport));
     let picture = &addressed(node, picture);
     let visible = if directly_reads(node, renderer) {
@@ -909,9 +909,29 @@ pub(super) fn tiles<R: SnapshotRenderer>(
     };
     want(node, &visible);
     if planning() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    recorded(node, picture, visible)
+    let wanted_keys: Vec<TileKey> = visible.iter().map(|tile| tile.key).collect();
+    let shown = recorded(node, picture, visible);
+    let complete = shown.len() == wanted_keys.len()
+        && shown
+            .iter()
+            .zip(&wanted_keys)
+            .all(|((_, tile), key)| tile.key == *key);
+    (shown, complete)
+}
+
+/// The tiles of a tiled node shown within `viewport`, each recorded texture
+/// with its tile. Planning, it notes them as wanted instead, and asks for
+/// the node to be reached if any is missing or stale.
+pub(super) fn tiles<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &R,
+    composite: &Composite,
+    viewport: Rectangle,
+) -> Vec<(TextureCache, Tile)> {
+    tiles_checked(node, picture, renderer, composite, viewport).0
 }
 
 pub(super) fn directly_reads<R: SnapshotRenderer>(node: &Node, renderer: &R) -> bool {

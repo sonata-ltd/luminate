@@ -1140,6 +1140,14 @@ pub(crate) trait InternalRenderer: TextureRenderer {
     /// Imports a canonical transport image into this renderer's private cache namespace.
     fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache>;
 
+    /// Draws analytic CSS box shadows ([`ShadowPaint`](crate::shadow_paint::ShadowPaint))
+    /// under the renderer's current clip and transformation.
+    fn draw_box_shadow(
+        &mut self,
+        paint: &crate::shadow_paint::ShadowPaint,
+        cache: &crate::shadow_paint::ShadowCache,
+    );
+
     /// Completes and publishes one coherent source snapshot.
     fn complete_source_transfer(
         &self,

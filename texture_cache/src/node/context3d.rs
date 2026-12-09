@@ -16,13 +16,15 @@ use super::frame::planning;
 use super::{
     BoundedGroupFilter, Chunks, ContextPart, ContextSource, DemandRegion, FilterDemand, Filtered,
     Node, OutputDemand, Picture, Strategy, addressed, backdrop_path, backdrop_rect,
-    bounded_group_filter, contains, empty_group_reader, filter_demand_decision, filtered_chunks,
-    forget_context, forget_for_glass, grouped_backdrops, grouped_frost, in_own_pixels,
-    is_sparse_disconnected, isolates_backdrop_reads, matrix_of, note_for_glass, note_reader,
-    output_demand, overflowing, own_depth, owned_rect, pane_from_root, plan_filtered,
-    prepare_grouped_glass_read, reader_tile_sampling, record_at, record_list, recorded_grid,
-    refuse, render_members, render_prefix, run_planned, surface_evidence, surface_minified,
-    surface_tiles, then, tiles, to_window, with_plan_scale, with_store_runtime_mut,
+    bounded_group_filter, contains, corners_in_surface, draw_surface_layers, empty_group_reader,
+    filter_demand_decision, filtered_chunks, forget_context, forget_for_glass, grouped_backdrops,
+    grouped_frost, in_own_pixels, is_sparse_disconnected, isolates_backdrop_reads, matrix_of,
+    note_for_glass, note_reader, output_demand, overflowing, overflowing_without_ink, own_depth,
+    own_with_ink, owned_rect, pane_from_root, plan_filtered, prepare_grouped_glass_read,
+    reader_tile_sampling, record_at, record_list, recorded_grid, refuse, render_members,
+    render_prefix, run_planned, shadow_expands_surface, surface_evidence, surface_minified,
+    surface_runs_text_shadow, surface_tiles, then, tiles, to_window, with_plan_scale,
+    with_store_runtime_mut,
 };
 
 /// Collects the planes of the 3D rendering context `node` establishes, in
@@ -187,43 +189,50 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
             context_group_filter(&picture, renderer, planes, &indices, &indices, viewport);
         let opacity = picture.composite.opacity.clamp(0.0, 1.0);
         let frost = grouped_frost(&picture, list);
-        let mut owns_reader = true;
         let mut reader_template = None;
-        for &index in &indices {
-            let Some(output) = planes.get_mut(index) else {
-                continue;
-            };
-            let mut reader = context_group_reader(output, &picture);
-            if owns_reader {
-                reader_template = Some(reader.clone());
-            }
-            // Keep the logical Reader independent of physical P windows:
-            // selecting a later tile must not cull the group's only reader.
-            empty_group_reader(&mut reader);
-            reader.sample_only = false;
-            owns_reader = false;
-
-            output.opacity = 1.0;
-            output.op = crate::glass_graph::RunOp::Replace { opacity };
-            output.glass = Some(crate::glass_graph::GlassPlane {
+        let mut outer_warp = None;
+        let glass_plane =
+            |backdrop, reader, source, picture_cache| crate::glass_graph::GlassPlane {
                 identity: identity.id(),
                 // The renderer replaces this placeholder with the actual
                 // target root immediately before enqueueing the context.
                 root: identity.id(),
-                backdrop: backdrops[0].clone(),
+                backdrop,
                 reader: Box::new(reader),
-                source: source.clone(),
-                picture: Some(output.cache.clone()),
+                source,
+                picture: picture_cache,
                 post_filter: post_filter.clone(),
                 picture_version: pane.picture_version(),
                 publication: pane.glass_state.publication.borrow().clone(),
                 frost: frost.clone(),
                 mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
                 filtered: None,
-            });
+            };
+        for &index in &indices {
+            let Some(output) = planes.get_mut(index) else {
+                continue;
+            };
+            let mut reader = context_group_reader(output, &picture);
+            if reader_template.is_none() {
+                reader_template = Some(reader.clone());
+                outer_warp = output.warp;
+            }
+            // Keep the logical Reader independent of physical P windows:
+            // selecting a later tile must not cull the group's only reader.
+            empty_group_reader(&mut reader);
+            reader.sample_only = false;
+
+            output.opacity = 1.0;
+            output.op = crate::glass_graph::RunOp::Replace { opacity };
+            output.glass = Some(glass_plane(
+                backdrops[0].clone(),
+                reader,
+                source.clone(),
+                Some(output.cache.clone()),
+            ));
         }
         if let Some(reader) = reader_template {
-            for backdrop in backdrops {
+            for (index, backdrop) in backdrops.into_iter().enumerate() {
                 let source = match &backdrop {
                     crate::glass_graph::GlassBackdrop::Named(named) => named.cache.clone(),
                     crate::glass_graph::GlassBackdrop::Prepared(_)
@@ -232,22 +241,21 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
                     | crate::glass_graph::GlassBackdrop::Root => source.clone(),
                 };
                 let mut outer = reader.clone();
+                if let Some(warp) = outer_warp {
+                    super::render::apply_outer_reader_warp(
+                        &mut outer,
+                        warp,
+                        picture.content,
+                        frost.corners,
+                    );
+                }
+                // Every source window is retained for one logical backdrop sample.
+                // Only the first carries the pane's final Reader role; the rest are
+                // data witnesses, never duplicate full-pane draws.
+                outer.sample_only = index != 0;
                 outer.opacity = 1.0;
                 outer.op = crate::glass_graph::RunOp::Replace { opacity };
-                outer.glass = Some(crate::glass_graph::GlassPlane {
-                    identity: identity.id(),
-                    root: identity.id(),
-                    backdrop,
-                    reader: Box::new(reader.clone()),
-                    source,
-                    picture: None,
-                    post_filter: post_filter.clone(),
-                    picture_version: pane.picture_version(),
-                    publication: pane.glass_state.publication.borrow().clone(),
-                    frost: frost.clone(),
-                    mirror: effect.edge() == crate::effect::BackdropEdge::Mirror,
-                    filtered: None,
-                });
+                outer.glass = Some(glass_plane(backdrop, reader.clone(), source, None));
                 planes.push(outer);
                 ids.push(pane.own.borrow().id());
             }
@@ -291,6 +299,9 @@ pub(super) fn context_filter_outputs(
             let mut output = plane.clone();
             output.bounds = local(part.output);
             output.corners = iced_animate::Corners::ZERO;
+            if let Some(warp) = &mut output.warp {
+                warp.corners = iced_animate::Corners::ZERO;
+            }
             output.opacity = 1.0;
             output.op = crate::glass_graph::RunOp::Over;
             output.glass = None;
@@ -393,6 +404,7 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
         plane.nested_order.clear();
         plane.clip = None;
         plane.warp = None;
+        plane.corners = iced_animate::Corners::ZERO;
         plane.block = 0;
         plane.op = crate::glass_graph::RunOp::Over;
         plane.opacity = 1.0;
@@ -403,6 +415,9 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
     local_reader.bounds = picture.geometry.cache_bounds;
     local_reader.content = picture.content;
     local_reader.shape = Some(picture.content);
+    if corners_in_surface(picture) {
+        local_reader.corners = picture.composite.corners;
+    }
     local_reader.window = None;
     local_reader.sample_grid = None;
     local_reader.sample_owned = None;
@@ -619,6 +634,8 @@ pub(super) fn collect<R: SnapshotRenderer>(
     let culled = is_culled(&picture, to_plane, facing);
     let flattens =
         !members.is_empty() && (picture.grouped || isolates_backdrop_reads(node, &picture));
+    let needs_surface =
+        flattens || picture.effects.has_box_shadow() || surface_runs_text_shadow(&picture);
     let mut order = order.to_vec();
     if root || (keeps && order.last().is_some_and(|o| o.flat.is_some())) {
         let map = own_depth(to_current).unwrap_or(Matrix3d::IDENTITY);
@@ -661,7 +678,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
     // anywhere it shows, too, as a group drawn flat is (see `render`): one
     // texture is read at full resolution only, so whether its overflow
     // fits one never changes how it is minified.
-    let oversized = flattens
+    let oversized = needs_surface
         && !tiled
         && (!flat_surface_fits(node, &picture, renderer, keeps)
             || surface_minified(
@@ -673,18 +690,20 @@ pub(super) fn collect<R: SnapshotRenderer>(
                 keeps,
             ));
     let in_tiles = tiled || oversized;
-    let deferred_flat = flattens
-        && !in_tiles
-        && !root
-        && !picture.effects.filter.is_identity()
-        && picture.effects.backdrop.is_none()
-        && !planning();
-    let flat = if flattens && !in_tiles {
+    // Composition-run context glass retains canonical P here; its authored
+    // CSS filter is the graph's one intentional C→G stage, never an eager
+    // filter of P followed by another grouped filter.
+    let context_run_group = picture.effects.backdrop.is_some() && !root;
+    let filtered = (!picture.effects.filter.is_identity()
+        || (picture.effects.has_text_shadow() && !surface_runs_text_shadow(&picture)))
+        && !context_run_group;
+    let deferred_flat = needs_surface && !in_tiles && filtered && !planning();
+    let flat = if needs_surface && !in_tiles {
         if deferred_flat {
             // As in the flat renderer, a current G does not need P to be
             // allocated or recorded merely to discover its source extent.
             Some(if keeps {
-                picture.geometry.cache_bounds
+                own_with_ink(&picture)
             } else {
                 overflowing(node, &picture)
             })
@@ -694,13 +713,29 @@ pub(super) fn collect<R: SnapshotRenderer>(
     } else {
         None
     };
+    let hit_box = if flattens && picture.crop.is_none() && !picture.effects.has_corners() {
+        let member_region = if keeps {
+            picture.geometry.cache_bounds
+        } else {
+            overflowing_without_ink(node, &picture)
+        };
+        if contains(picture.geometry.cache_bounds, member_region) {
+            picture.content
+        } else {
+            picture.content.union(&member_region)
+        }
+    } else {
+        picture.content
+    };
     let (shown, bounds, content) = match flat {
         Some(region) => {
-            // What of the members overflows it shows too, unless a morph's
-            // crop or rounded corners clip to the layer's own box.
+            // What of the members or outer/text shadows overflows it shows too,
+            // unless a morph's crop or outer rounded corners clip to the
+            // layer's own box.
             let content = if picture.crop.is_none()
-                && !picture.effects.has_corners()
-                && !contains(picture.geometry.cache_bounds, region)
+                && (shadow_expands_surface(&picture)
+                    || (!picture.effects.has_corners()
+                        && !contains(picture.geometry.cache_bounds, region)))
             {
                 picture.content.union(&region)
             } else {
@@ -716,17 +751,13 @@ pub(super) fn collect<R: SnapshotRenderer>(
     // its corners already cut; hit as its original rounded box. A planning pass
     // filters nothing.
     let warp_content = picture.composite.warp_frame(picture.content);
-    let mut hit = None;
-    let mut corners_cut = false;
+    let mut corners_cut = corners_in_surface(&picture);
+    let mut hit = corners_cut.then_some(hit_box);
     let mut empty = false;
     // In tiles: filtered in chunks as a layer drawn flat is
     // (`filtered_chunks`), each chunk a piece of the plane.
     let mut chunked = None;
-    // Composition-run context glass retains canonical P here; its authored
-    // CSS filter is the graph's one intentional C→G stage, never an eager
-    // filter of P followed by another grouped filter.
-    let context_run_group = picture.effects.backdrop.is_some() && !root;
-    let filtered = !picture.effects.filter.is_identity() && !root && !context_run_group;
+    let filter_members: &[Rc<Node>] = if keeps { &[] } else { &members };
     let run_chunks = |renderer: &mut R,
                       hit: &mut Option<Rectangle>,
                       corners_cut: &mut bool,
@@ -738,10 +769,10 @@ pub(super) fn collect<R: SnapshotRenderer>(
             renderer,
             &placed.clone().warp(picture.composite.warp),
             viewport,
-            &members,
+            filter_members,
         ) {
             Ok(chunks) => {
-                *hit = Some(content);
+                *hit = Some(hit_box);
                 *corners_cut = true;
                 *chunked = Some(chunks);
                 note_for_glass(node, renderer, to_plane, &own);
@@ -811,7 +842,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
                                     || build_flat_surface(node, &picture, r, keeps, false).is_some()
                             }) {
                                 Filtered::Done { filtered, bounds } => {
-                                    hit = Some(content);
+                                    hit = Some(hit_box);
                                     corners_cut = true;
                                     (filtered, bounds, bounds)
                                 }
@@ -896,7 +927,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
         plane.hit_radii =
             crate::geometry::clamp_corners(source.size(), picture.composite.corners.radii());
     }
-    plane.hit = hit.or(Some(content));
+    plane.hit = hit.or(Some(hit_box));
     plane.filter = picture.composite.quality;
     if warped {
         if renderer.backend() == crate::Backend::TinySkia {
@@ -941,7 +972,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
     };
     // A plane per tile, coplanar, in the plane's own order: the tiles of its
     // flattened surface, or of its own plane.
-    let pieces = match (in_tiles && chunked.is_none() && !empty, flattens) {
+    let pieces = match (in_tiles && chunked.is_none() && !empty, needs_surface) {
         (true, true) => Some(surface_tiles(
             node,
             &picture,
@@ -980,15 +1011,19 @@ pub(super) fn collect<R: SnapshotRenderer>(
             }
             _ if in_tiles => {
                 let (pieces, grid) = pieces.unwrap_or_else(|| (Vec::new(), picture.clone()));
-                if !flattens {
+                if !needs_surface {
                     plane.snapshot = reader_tile_sampling(&grid, renderer, &pieces);
                 }
-                // A flattened group's overflow shows too, unless a morph's
-                // crop or rounded corners clip to the layer's own box.
+                // A flattened group's overflow or outer/text shadows show too,
+                // unless a morph's crop or outer rounded corners clip to the
+                // layer's own box.
                 let shown = if picture.crop.is_none()
-                    && !picture.effects.has_corners()
-                    && !contains(picture.geometry.cache_bounds, grid.geometry.cache_bounds)
-                {
+                    && (shadow_expands_surface(&picture)
+                        || (!picture.effects.has_corners()
+                            && !contains(
+                                picture.geometry.cache_bounds,
+                                grid.geometry.cache_bounds,
+                            ))) {
                     plane.content.union(&grid.geometry.cache_bounds)
                 } else {
                     plane.content
@@ -1005,7 +1040,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
                     piece.shape = Some(shown);
                     piece.window = Some((grid.geometry.cache_bounds, tile.scale));
                     piece.sample_owned = Some(tile.edges);
-                    if flattens && !filtered {
+                    if needs_surface && !filtered {
                         let origin = grid
                             .grown_from
                             .map_or(grid.geometry.cache_bounds.position(), |extent| {
@@ -1182,7 +1217,8 @@ fn holds(
         return true;
     };
     let map = then(perspective, matrix_of(relative)) * picture.composite.transform.to_matrix();
-    let Some(drawn) = map.flatten().map_bounds(picture.content) else {
+    let rect = picture.effects.ink_outset().expand_rect(picture.content);
+    let Some(drawn) = map.flatten().map_bounds(rect) else {
         return true;
     };
     clip.x <= drawn.x + SLACK
@@ -1212,7 +1248,7 @@ pub(super) fn flat_surface_fits<R: SnapshotRenderer>(
     keeps: bool,
 ) -> bool {
     let grown = if keeps {
-        picture.geometry.cache_bounds
+        own_with_ink(picture)
     } else {
         overflowing(node, picture)
     };
@@ -1237,10 +1273,11 @@ pub(super) fn build_flat_surface<R: SnapshotRenderer>(
     let geometry = picture.geometry;
     let extent = geometry.cache_bounds;
     let scale = geometry.texture_scale;
-    // Its extent and what of its members overflows it (overflow is
-    // visible); members kept in 3D are planes of their own, not part of it.
+    // Its extent (plus own ink outset) and what of its members overflows it
+    // (overflow is visible); members kept in 3D are planes of their own, not
+    // part of it.
     let grown = if keeps {
-        extent
+        own_with_ink(picture)
     } else {
         overflowing(node, picture)
     };
@@ -1257,18 +1294,17 @@ pub(super) fn build_flat_surface<R: SnapshotRenderer>(
     } else {
         return None;
     };
-    let draw = |r: &mut R| {
+    let draw_own = |r: &mut R, flat: Composite| {
         let own = node.own.borrow().clone();
         // This is the genuine unwarped P store. The final plane applies
         // the outer warp after members and the authored CSS filter.
-        let flat = Composite::new(FilterQuality::Bilinear);
         r.draw_cached_in_viewport(&own, extent, geometry.content_bounds, region, flat);
-        if !keeps {
-            render_members(node, r, None, picture.perspective, None, region);
-        }
     };
     if planning() {
-        draw(renderer);
+        draw_own(renderer, Composite::new(FilterQuality::Bilinear));
+        if !keeps {
+            render_members(node, renderer, None, picture.perspective, None, region);
+        }
         return renderer.fits(physical).then_some(region);
     }
     let version = node.filtered_version();
@@ -1304,7 +1340,7 @@ pub(super) fn build_flat_surface<R: SnapshotRenderer>(
                 kept = false;
                 return;
             }
-            draw(r);
+            draw_surface_layers(node, picture, r, region, keeps, None, version, &draw_own);
         },
     );
     if !kept {
@@ -1429,7 +1465,7 @@ pub(super) fn collect_hit_planes(
         let region = if keeps {
             picture.geometry.cache_bounds
         } else {
-            overflowing(node, &picture)
+            overflowing_without_ink(node, &picture)
         };
         let content = if picture.crop.is_none()
             && !picture.effects.has_corners()
@@ -1444,16 +1480,21 @@ pub(super) fn collect_hit_planes(
         (picture.geometry.cache_bounds, picture.content)
     };
 
-    let filtered = !picture.effects.filter.is_identity();
+    let corners_in_source = if picture.crop.is_none() {
+        picture.effects.rounds_corners_before_warp()
+    } else {
+        !picture.effects.filter.is_identity()
+            || (picture.effects.has_text_shadow() && !surface_runs_text_shadow(&picture))
+    };
     let warp_content = picture.composite.warp_frame(picture.content);
     let mut transform = to_plane;
-    let mut corners = if filtered {
+    let mut corners = if corners_in_source {
         iced_animate::Corners::ZERO
     } else {
         picture.composite.corners
     };
     let mut shape = crate::geometry::rounds(corners.radii()).then_some(content);
-    let hit_radii = if filtered {
+    let hit_radii = if corners_in_source {
         crate::geometry::clamp_corners(content.size(), picture.composite.corners.radii())
     } else {
         [[0.0; 2]; 4]
@@ -1607,5 +1648,48 @@ mod tests {
             reader: None,
         });
         assert_eq!(context_extent(&[plane], viewport), Some(bounds));
+    }
+
+    #[test]
+    fn r4_context_filter_outputs_clears_warp_corners() {
+        let bounds = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let mut plane = ContextPlane::new(TextureCache::new(), bounds, bounds, Matrix3d::IDENTITY);
+        plane.warp = Some(SampleWarp {
+            warp: Warp::Genie(Genie::new(0.5, GenieShape::default())),
+            content: bounds,
+            corners: iced_animate::Corners::from(16.0),
+            reader: None,
+        });
+        let part_rect = crate::effect::TexelRect::new(-10, -10, 120, 120);
+        let output_bounds = Rectangle::new(Point::new(-10.0, -10.0), Size::new(130.0, 130.0));
+        let planned = BoundedGroupFilter {
+            source_bounds: bounds,
+            output_bounds,
+            output_content: bounds,
+            parts: vec![crate::node::render::BoundedGroupFilterPart {
+                job: crate::effect::FilterJob::new(
+                    crate::effect::plan(&iced_animate::filter::FilterList::none(), 1.0),
+                    (-10, -10),
+                    Size::new(130, 130),
+                    1.0,
+                    None,
+                ),
+                source_bounds: bounds,
+                output: part_rect,
+                owned: part_rect,
+                region_index: 0,
+                region_bounds: output_bounds,
+                streamed: false,
+            }],
+        };
+        let outputs = context_filter_outputs(&plane, &planned, bounds, 1.0);
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs[0].corners, iced_animate::Corners::ZERO);
+        let warp = outputs[0].warp.expect("output retains live warp");
+        assert_eq!(
+            warp.corners,
+            iced_animate::Corners::ZERO,
+            "context_filter_outputs must clear warp.corners so G is not double-clipped after CornerMask"
+        );
     }
 }

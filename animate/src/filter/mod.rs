@@ -35,7 +35,6 @@ use std::sync::Arc;
 
 use iced_core::{Color, Degrees, Vector};
 
-use crate::color::{self, HueMethod, Interpolation, StopColor};
 use crate::structured::{self, ColorAnimation};
 use crate::values::Length;
 use crate::{Anim, Interpolate, InterpolateContext, track};
@@ -602,29 +601,14 @@ pub(crate) fn corresponds(a: &[Filter], b: &[Filter]) -> bool {
 /// gamma-encoded sRGB, CSS Color 4's rule for two legacy colours).
 fn blend(a: Filter, b: Filter, t: f32, colors: ColorAnimation) -> Filter {
     match (a, b) {
-        (Filter::DropShadow(a), Filter::DropShadow(b)) => {
-            let space = structured::leaf_space(colors, true, true);
-            let method = match colors {
-                ColorAnimation::In(Interpolation::Polar(_, method)) => method,
-                _ => HueMethod::Shorter,
-            };
-            let (pa, pb) = color::pair(
-                &color::convert(&StopColor::from(a.color), space.space),
-                &color::convert(&StopColor::from(b.color), space.space),
-                space.space,
-                method,
-            );
-            let t64 = f64::from(t);
-            let p: [f32; 4] = std::array::from_fn(|i| (pa[i] + (pb[i] - pa[i]) * t64) as f32);
-            Filter::DropShadow(DropShadow {
-                offset: Vector::new(
-                    track::lerp(a.offset.x, b.offset.x, t),
-                    track::lerp(a.offset.y, b.offset.y, t),
-                ),
-                blur: Length::px(track::lerp(a.blur.to_px(), b.blur.to_px(), t)),
-                color: motion::read_color(space, p),
-            })
-        }
+        (Filter::DropShadow(a), Filter::DropShadow(b)) => Filter::DropShadow(DropShadow {
+            offset: Vector::new(
+                track::lerp(a.offset.x, b.offset.x, t),
+                track::lerp(a.offset.y, b.offset.y, t),
+            ),
+            blur: Length::px(track::lerp(a.blur.to_px(), b.blur.to_px(), t)),
+            color: structured::interpolate_color(a.color, b.color, t, colors),
+        }),
         (a, b) => with_number(a.kind(), track::lerp(number(&a), number(&b), t)),
     }
 }

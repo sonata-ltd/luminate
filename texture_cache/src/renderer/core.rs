@@ -775,6 +775,47 @@ pub(super) fn device_map(transformation: Transformation, scale_factor: f32) -> (
 /// (into no texture) as the target bounds a recording: a paint billions of
 /// pixels across rasterises only what a frame can show.
 #[allow(clippy::too_many_arguments)] // one paint's placement and every bound on it
+pub(super) fn visible_device_pixels(
+    mut pixels: [i32; 4],
+    visible: Option<Rectangle>,
+    clips: &[(Rectangle, ClipKind)],
+    target: Option<Size<u32>>,
+    viewport: Option<Rectangle>,
+    grid: Vector,
+    scale: f32,
+    offset: [f32; 2],
+    scale_factor: f32,
+) -> Option<[i32; 4]> {
+    use crate::gradient::{device_rect, intersect};
+    let grid_offset = [grid.x, grid.y];
+    if let Some(viewport) = viewport {
+        pixels = intersect(pixels, device_rect(viewport, scale_factor, grid_offset))?;
+    }
+    for (clip, _) in clips {
+        pixels = intersect(pixels, device_rect(*clip, scale_factor, [0.0, 0.0]))?;
+    }
+    if let Some(size) = target {
+        let gx = grid.x.round() as i32;
+        let gy = grid.y.round() as i32;
+        let side = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+        pixels = intersect(
+            pixels,
+            [
+                gx,
+                gy,
+                gx.saturating_add(side(size.width)),
+                gy.saturating_add(side(size.height)),
+            ],
+        )?;
+    }
+    if let Some(visible) = visible {
+        pixels = intersect(pixels, device_rect(visible, scale, offset))?;
+    }
+    Some(pixels)
+}
+
+/// [`visible_device_pixels`] for a [`crate::gradient::Device`].
+#[allow(clippy::too_many_arguments)] // one paint's placement and every bound on it
 pub(super) fn visible_pixels(
     device: &crate::gradient::Device,
     visible: Option<Rectangle>,
@@ -785,22 +826,17 @@ pub(super) fn visible_pixels(
     offset: [f32; 2],
     scale_factor: f32,
 ) -> Option<[i32; 4]> {
-    use crate::gradient::{device_rect, intersect};
-    let mut pixels = device.pixels;
-    if let Some(viewport) = viewport {
-        pixels = intersect(pixels, device_rect(viewport, scale_factor, [0.0, 0.0]))?;
-    }
-    for (clip, _) in clips {
-        pixels = intersect(pixels, device_rect(*clip, scale_factor, [0.0, 0.0]))?;
-    }
-    if let Some(size) = target {
-        let side = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
-        pixels = intersect(pixels, [0, 0, side(size.width), side(size.height)])?;
-    }
-    if let Some(visible) = visible {
-        pixels = intersect(pixels, device_rect(visible, scale, offset))?;
-    }
-    Some(pixels)
+    visible_device_pixels(
+        device.pixels,
+        visible,
+        clips,
+        target,
+        viewport,
+        Vector::ZERO,
+        scale,
+        offset,
+        scale_factor,
+    )
 }
 
 /// Internal hooks needed to replay a captured [`crate::DisplayList`] into a
@@ -899,6 +935,9 @@ where
                     Command::Context(planes, clip) => renderer.draw_context(&planes, clip),
                     Command::Gradient(paint, cache) => {
                         crate::GradientRenderer::draw_gradient(renderer, &paint, &cache);
+                    }
+                    Command::BoxShadow(paint, cache) => {
+                        renderer.draw_box_shadow(&paint, &cache);
                     }
                 }
             }

@@ -286,6 +286,9 @@ pub mod compositing {
     pub use iced_animate::filter::{DropShadow, Filter, FilterList};
     /// CSS gradients for [`GradientLayer`].
     pub use iced_animate::gradient::Gradient;
+    /// CSS box and text shadows for [`Layer::box_shadow`] and
+    /// [`Layer::text_shadow`].
+    pub use iced_animate::shadow::{BoxShadow, BoxShadowList, TextShadow, TextShadowList};
     /// 2D and 3D transforms for [`Layer::transform`], [`Layer::perspective`],
     /// and [`Layer::transform_style`].
     pub use iced_animate::transform::scene::{BackfaceVisibility, TransformStyle};

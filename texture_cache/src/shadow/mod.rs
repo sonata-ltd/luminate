@@ -1,0 +1,2039 @@
+//! Analytic CSS `box-shadow` rendering ([`iced_animate::shadow`]) on both
+//! backends.
+//!
+//! Both backends evaluate the same closed-form Gaussian rounded-rectangle
+//! integral ([`iced_animate::__internal::shadow`]) with border-box knockout
+//! (for outer shadows) or border-box clipping (for inset shadows), back-to-front
+//! premultiplied source-over accumulation across arbitrary shadow counts, and
+//! deterministic blue-noise dithering:
+//!
+//! - `wgpu` runs `shader/shadow.wgsl` directly inside iced's active render pass
+//!   with hardware `PREMULTIPLIED_ALPHA_BLENDING`.
+//! - `tiny-skia` evaluates the same Rust arithmetic into a retained strip image
+//!   cached on [`ShadowCache`] and drawn 1:1 with nearest sampling.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use iced_animate::__internal::dither;
+use iced_animate::__internal::geometry::{self, RoundedRect};
+#[cfg(test)]
+use iced_animate::__internal::shadow::spread_shape;
+use iced_animate::__internal::shadow::{box_shadow_alpha, rounded_rect_shadow, spread_shape_f64};
+use iced_animate::Corners;
+use iced_animate::gradient::Encoding;
+use iced_animate::shadow::{BLUR_OUTSET_SIGMAS, BoxShadow, BoxShadowList};
+use iced_core::Rectangle;
+
+use crate::gradient::{CELL, dither_phase, pixel_phase};
+
+#[cfg(feature = "wgpu")]
+pub(crate) mod gpu;
+#[cfg(feature = "tiny-skia")]
+pub(crate) mod software;
+
+/// Safe coordinate clamp in `f64` before narrowing to `f32` so CPU and GPU
+/// shadow preparation agree bit-for-bit on extreme spreads, offsets, and blurs.
+pub(crate) const SAFE_F32_LIMIT: f64 = 1e35;
+
+/// Clamps an `f64` coordinate or shadow length into `[-SAFE_F32_LIMIT, SAFE_F32_LIMIT]`
+/// before narrowing to `f32` (mapping `NaN` to `0.0`).
+pub(crate) fn clamp_f32(v: f64) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-SAFE_F32_LIMIT, SAFE_F32_LIMIT) as f32
+    }
+}
+
+/// Which pass of a layer's CSS `box-shadow` list is being painted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ShadowMode {
+    /// Outer shadows painted behind the layer's border box (knocked out inside
+    /// the border box).
+    Outer,
+    /// Inset shadows painted inside the layer's border box (clipped to the
+    /// border box).
+    Inset,
+}
+
+/// One box-shadow draw call: a CSS [`BoxShadowList`] painted for a rounded
+/// border box in logical coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShadowPaint {
+    shadows: BoxShadowList,
+    border_box: Rectangle,
+    corners: Corners,
+    mode: ShadowMode,
+    dither: bool,
+    clip: Option<Rectangle>,
+}
+
+fn drawable_bounds(rect: Rectangle) -> bool {
+    [rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|value| value.is_finite())
+        && rect.width > 0.0
+        && rect.height > 0.0
+}
+
+impl ShadowPaint {
+    /// Creates a shadow paint for `shadows` around or inside `border_box` in
+    /// `mode`, with square corners, dithering enabled, and no extra clip.
+    #[must_use]
+    pub(crate) fn new(shadows: BoxShadowList, border_box: Rectangle, mode: ShadowMode) -> Self {
+        Self {
+            shadows,
+            border_box,
+            corners: Corners::ZERO,
+            mode,
+            dither: true,
+            clip: None,
+        }
+    }
+
+    /// Sets the border box's corner radii.
+    #[must_use]
+    pub(crate) fn with_corners(mut self, corners: impl Into<Corners>) -> Self {
+        self.corners = corners.into();
+        self
+    }
+
+    /// Sets whether blue-noise dithering is enabled (on by default).
+    #[must_use]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_dither(mut self, dither: bool) -> Self {
+        self.dither = dither;
+        self
+    }
+
+    /// Sets an optional logical clip rectangle.
+    #[must_use]
+    pub(crate) fn with_clip(mut self, clip: Rectangle) -> Self {
+        self.clip = Some(clip);
+        self
+    }
+
+    /// The CSS box-shadow list (front-to-back order).
+    #[must_use]
+    pub(crate) fn shadows(&self) -> &BoxShadowList {
+        &self.shadows
+    }
+
+    /// The border box in logical coordinates.
+    #[must_use]
+    #[cfg_attr(not(any(feature = "wgpu", test)), allow(dead_code))]
+    pub(crate) fn border_box(&self) -> Rectangle {
+        self.border_box
+    }
+
+    /// The border box's corners.
+    #[must_use]
+    #[cfg_attr(not(any(feature = "wgpu", test)), allow(dead_code))]
+    pub(crate) fn corners(&self) -> Corners {
+        self.corners
+    }
+
+    /// Outer or inset mode.
+    #[must_use]
+    #[cfg_attr(not(any(feature = "wgpu", test)), allow(dead_code))]
+    pub(crate) fn mode(&self) -> ShadowMode {
+        self.mode
+    }
+
+    /// Whether blue-noise dithering is enabled.
+    #[must_use]
+    #[cfg_attr(not(any(feature = "wgpu", test)), allow(dead_code))]
+    pub(crate) fn dither(&self) -> bool {
+        self.dither
+    }
+
+    /// Optional logical clip rectangle.
+    #[must_use]
+    pub(crate) fn clip(&self) -> Option<Rectangle> {
+        self.clip
+    }
+
+    /// Whether this paint can produce any visible pixels.
+    #[must_use]
+    pub(crate) fn drawable(&self) -> bool {
+        if !drawable_bounds(self.border_box) {
+            return false;
+        }
+        let want_inset = self.mode == ShadowMode::Inset;
+        self.shadows
+            .shadows()
+            .iter()
+            .any(|s| s.is_inset() == want_inset && !s.is_invisible())
+    }
+
+    /// Places the shadow paint into device pixels under `d = p * scale + offset`
+    /// in `f64`, returning `None` when nothing is drawn.
+    #[must_use]
+    pub(crate) fn device(&self, scale: f32, offset: [f32; 2]) -> Option<Device> {
+        if !self.drawable() || !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        if !offset.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let scale64 = f64::from(scale);
+        let offset64 = offset.map(f64::from);
+        let border_box = map_rect_f64(self.border_box, scale64, offset64);
+        if !(border_box[2] > border_box[0] && border_box[3] > border_box[1]) {
+            return None;
+        }
+        let bounds = paint_bounds_f64(&self.shadows, border_box, scale64, self.mode)?;
+        let pixels = f64_rect_to_pixels(bounds);
+        if !(pixels[2] > pixels[0] && pixels[3] > pixels[1]) {
+            return None;
+        }
+        let radii = border_radii_f64(border_box, self.corners, scale64);
+        Some(Device {
+            border_box,
+            radii,
+            scale: scale64,
+            pixels,
+            anchor: [0, 1].map(|i| dither_phase(border_box[i])),
+            mode: self.mode,
+            dither: self.dither,
+        })
+    }
+}
+
+/// Normalises border-box corner radii in device-pixel `f64` coordinates before
+/// any `f32` clamping so huge boxes and large scale factors keep exact corner
+/// ratios.
+pub(crate) fn border_radii_f64(
+    border_box_f64: [f64; 4],
+    corners: Corners,
+    scale: f64,
+) -> [[f64; 2]; 4] {
+    let w = border_box_f64[2] - border_box_f64[0];
+    let h = border_box_f64[3] - border_box_f64[1];
+    let raw = corners.radii().map(|r| r.map(|v| f64::from(v) * scale));
+    geometry::normalise_radii_f64(w, h, raw)
+}
+
+/// Computes both the unclamped `f64` border-box edges relative to `reference`
+/// (for [`spread_term_shape`]) and the clamped `f32` [`RoundedRect`] used for
+/// border-box clipping/knockout.
+pub(crate) fn relative_border_box(
+    border_f64: [f64; 4],
+    radii_f64: [[f64; 2]; 4],
+    reference: [f64; 2],
+) -> ([f64; 4], RoundedRect) {
+    let rel_f64 = [
+        border_f64[0] - reference[0],
+        border_f64[1] - reference[1],
+        border_f64[2] - reference[0],
+        border_f64[3] - reference[1],
+    ];
+    let rect = rel_f64.map(clamp_f32);
+    let w = f64::from(rect[2]) - f64::from(rect[0]);
+    let h = f64::from(rect[3]) - f64::from(rect[1]);
+    let radii = geometry::normalise_radii_f64(w, h, radii_f64).map(|r| r.map(clamp_f32));
+    (rel_f64, RoundedRect { rect, radii })
+}
+
+/// Evaluates the spread-adjusted and offset shadow shape in unclamped `f64`
+/// relative device pixels before clamping the combined result into
+/// `[-SAFE_F32_LIMIT, SAFE_F32_LIMIT]`.
+pub(crate) fn spread_term_shape(
+    border_rel_f64: [f64; 4],
+    radii_f64: [[f64; 2]; 4],
+    shadow: &BoxShadow,
+    scale: f64,
+    is_inset: bool,
+) -> Option<RoundedRect> {
+    let offset_dev = [
+        f64::from(shadow.offset().x) * scale,
+        f64::from(shadow.offset().y) * scale,
+    ];
+    let spread_dev = f64::from(shadow.spread()) * scale;
+    spread_shape_f64(border_rel_f64, radii_f64, offset_dev, spread_dev, is_inset)
+}
+
+/// Maps a logical [`Rectangle`] into device pixels in `f64`.
+pub(crate) fn map_rect_f64(rect: Rectangle, scale: f64, offset: [f64; 2]) -> [f64; 4] {
+    [
+        f64::from(rect.x) * scale + offset[0],
+        f64::from(rect.y) * scale + offset[1],
+        (f64::from(rect.x) + f64::from(rect.width)) * scale + offset[0],
+        (f64::from(rect.y) + f64::from(rect.height)) * scale + offset[1],
+    ]
+}
+
+/// Converts a device-pixel `f64` rectangle into outward whole-pixel bounds.
+pub(crate) fn f64_rect_to_pixels(r: [f64; 4]) -> [i32; 4] {
+    let clamp_i32 = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    [
+        clamp_i32(r[0].floor()),
+        clamp_i32(r[1].floor()),
+        clamp_i32(r[2].ceil()),
+        clamp_i32(r[3].ceil()),
+    ]
+}
+
+/// Sums three `f64` values, combining the two largest-magnitude terms first so
+/// opposing huge coordinates, offsets, or spreads cancel cleanly before adding
+/// the smaller residual.
+#[inline]
+fn sum3_f64(a: f64, b: f64, c: f64) -> f64 {
+    let (aa, ab, ac) = (a.abs(), b.abs(), c.abs());
+    if aa <= ab && aa <= ac {
+        (b + c) + a
+    } else if ab <= ac {
+        (a + c) + b
+    } else {
+        (a + b) + c
+    }
+}
+
+/// Computes the tight device-pixel `f64` bounding box for all matching visible
+/// shadows in `shadows` around or inside `border_box`. Returns `None` when
+/// every matching shadow is invisible or collapsed.
+pub(crate) fn paint_bounds_f64(
+    shadows: &BoxShadowList,
+    border_box: [f64; 4],
+    scale: f64,
+    mode: ShadowMode,
+) -> Option<[f64; 4]> {
+    match mode {
+        ShadowMode::Inset => shadows
+            .shadows()
+            .iter()
+            .any(|s| s.is_inset() && !s.is_invisible())
+            .then_some(border_box),
+        ShadowMode::Outer => {
+            let mut acc: Option<[f64; 4]> = None;
+            for shadow in shadows.shadows() {
+                if shadow.is_inset() || shadow.is_invisible() {
+                    continue;
+                }
+                let ox = f64::from(shadow.offset().x) * scale;
+                let oy = f64::from(shadow.offset().y) * scale;
+                let d = f64::from(shadow.spread()) * scale;
+                let nl = sum3_f64(border_box[0], ox, -d);
+                let nt = sum3_f64(border_box[1], oy, -d);
+                let nr = sum3_f64(border_box[2], ox, d);
+                let nb = sum3_f64(border_box[3], oy, d);
+                if !(nr > nl
+                    && nb > nt
+                    && nl.is_finite()
+                    && nt.is_finite()
+                    && nr.is_finite()
+                    && nb.is_finite())
+                {
+                    continue;
+                }
+                let sigma = f64::from(shadow.sigma()) * scale;
+                let reach = if sigma > 1e-4 {
+                    0.5 + f64::from(BLUR_OUTSET_SIGMAS) * sigma
+                } else {
+                    0.0
+                };
+                let rect = [nl - reach, nt - reach, nr + reach, nb + reach];
+                acc = Some(match acc {
+                    Some(prev) => [
+                        prev[0].min(rect[0]),
+                        prev[1].min(rect[1]),
+                        prev[2].max(rect[2]),
+                        prev[3].max(rect[3]),
+                    ],
+                    None => rect,
+                });
+            }
+            acc
+        }
+    }
+}
+
+/// A shadow paint placed in device pixels (`f64` until measured relative to a
+/// reference pixel so far-translated boxes keep full `f32` precision).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Device {
+    /// Border box in device pixels: `[left, top, right, bottom]`.
+    pub(crate) border_box: [f64; 4],
+    /// Normalised border-box corner radii in device pixels (`f64`, prior to any
+    /// `f32` clamping so spread shapes evaluate in full `f64` precision).
+    pub(crate) radii: [[f64; 2]; 4],
+    /// Device pixels per logical pixel.
+    pub(crate) scale: f64,
+    /// Whole device pixels touched: `[left, top, right, bottom)`.
+    pub(crate) pixels: [i32; 4],
+    /// Dither pattern anchor phase (`0..64`) from the border box's rounded origin.
+    pub(crate) anchor: [i32; 2],
+    /// Outer or inset mode.
+    pub(crate) mode: ShadowMode,
+    /// Whether dithering is enabled.
+    pub(crate) dither: bool,
+}
+
+#[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+struct CellTerm {
+    shape: Option<RoundedRect>,
+    sigma: f32,
+    /// Unpremultiplied `[r, g, b, a]` in the cell's blend encoding.
+    color: [f32; 4],
+}
+
+#[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+struct CellDraw {
+    reference: [f64; 2],
+    border_box: RoundedRect,
+    terms: Vec<CellTerm>,
+}
+
+#[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+fn build_cell_draw(
+    device: &Device,
+    shadows: &BoxShadowList,
+    reference: [f64; 2],
+    encoding: Encoding,
+) -> CellDraw {
+    let is_inset = device.mode == ShadowMode::Inset;
+    let encode_channel = |v: f32| match encoding {
+        Encoding::Linear => crate::effect::srgb_to_linear(v),
+        _ => v,
+    };
+    let (border_rel_f64, border_box) =
+        relative_border_box(device.border_box, device.radii, reference);
+    // Back-to-front order (reverse of CSS front-to-back list).
+    let mut terms = Vec::new();
+    for s in shadows.shadows().iter().rev() {
+        if s.is_inset() != is_inset || s.is_invisible() {
+            continue;
+        }
+        let shape = spread_term_shape(border_rel_f64, device.radii, s, device.scale, is_inset);
+        if !is_inset && shape.is_none() {
+            continue;
+        }
+        let c = s.color();
+        terms.push(CellTerm {
+            shape,
+            sigma: clamp_f32(f64::from(s.sigma()) * device.scale),
+            color: [
+                encode_channel(c.r),
+                encode_channel(c.g),
+                encode_channel(c.b),
+                c.a,
+            ],
+        });
+    }
+    CellDraw {
+        reference,
+        border_box,
+        terms,
+    }
+}
+
+#[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+fn shade_pixel(draw: &CellDraw, p_rel: [f32; 2], is_inset: bool) -> Option<([f32; 4], bool)> {
+    if draw.terms.is_empty() {
+        return None;
+    }
+    let (c, flat) = if let [only] = draw.terms.as_slice() {
+        let a_final = box_shadow_alpha(
+            &draw.border_box,
+            only.shape.as_ref(),
+            p_rel,
+            only.sigma,
+            is_inset,
+        );
+        if a_final <= 0.0 {
+            return None;
+        }
+        let src_a = (only.color[3] * a_final).clamp(0.0, 1.0);
+        (
+            [
+                only.color[0] * src_a,
+                only.color[1] * src_a,
+                only.color[2] * src_a,
+                src_a,
+            ],
+            a_final == 1.0,
+        )
+    } else {
+        let box_cov = geometry::coverage(&draw.border_box, p_rel, 1.0);
+        let mask = if is_inset { box_cov } else { 1.0 - box_cov };
+        if mask <= 0.0 {
+            return None;
+        }
+        let mut acc = [0.0_f32; 4];
+        let mut flat = mask == 1.0;
+        for term in &draw.terms {
+            let a_shadow = if is_inset {
+                match &term.shape {
+                    Some(cutout) => {
+                        (1.0 - rounded_rect_shadow(cutout, p_rel, term.sigma)).clamp(0.0, 1.0)
+                    }
+                    None => 1.0,
+                }
+            } else {
+                match &term.shape {
+                    Some(shape) => rounded_rect_shadow(shape, p_rel, term.sigma),
+                    None => 0.0,
+                }
+            };
+            if a_shadow > 0.0 && a_shadow < 1.0 {
+                flat = false;
+            }
+            let src_a = (term.color[3] * a_shadow).clamp(0.0, 1.0);
+            if src_a > 0.0 {
+                let inv = 1.0 - src_a;
+                acc[0] = term.color[0] * src_a + acc[0] * inv;
+                acc[1] = term.color[1] * src_a + acc[1] * inv;
+                acc[2] = term.color[2] * src_a + acc[2] * inv;
+                acc[3] = src_a + acc[3] * inv;
+            }
+        }
+        (
+            [acc[0] * mask, acc[1] * mask, acc[2] * mask, acc[3] * mask],
+            flat,
+        )
+    };
+    (c[3] > 0.0).then_some((c, flat))
+}
+
+impl Device {
+    /// Bitwise equality suitable for software raster cache keys.
+    #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+    pub(crate) fn exact_eq(&self, other: &Self) -> bool {
+        self.border_box.map(f64::to_bits) == other.border_box.map(f64::to_bits)
+            && self.radii.map(|r| r.map(f64::to_bits)) == other.radii.map(|r| r.map(f64::to_bits))
+            && self.scale.to_bits() == other.scale.to_bits()
+            && self.pixels == other.pixels
+            && self.anchor == other.anchor
+            && self.mode == other.mode
+            && self.dither == other.dither
+    }
+
+    #[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+    fn noise(&self, x: i32, y: i32) -> [f32; 4] {
+        let u = pixel_phase(x, self.anchor[0]);
+        let v = pixel_phase(y, self.anchor[1]);
+        [0, 1, 2, 3].map(|c| dither::noise(u, v, c))
+    }
+
+    /// Evaluates the stored premultiplied RGBA8 bytes of `shadows` over device
+    /// pixels `rect` (`[left, top, right, bottom)`), row by row.
+    ///
+    /// Each pixel is measured from the centre of its [`CELL`]-pixel device cell
+    /// so split strips produce bit-identical bytes.
+    #[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "pixel and cell indices are far below i64::MAX"
+    )]
+    pub(crate) fn shade_rect(
+        &self,
+        shadows: &BoxShadowList,
+        rect: [i32; 4],
+        encoding: Encoding,
+        storage: dither::Storage,
+    ) -> Vec<[u8; 4]> {
+        use rayon::prelude::*;
+
+        let width = usize::try_from(i64::from(rect[2]) - i64::from(rect[0])).unwrap_or(0);
+        let height = usize::try_from(i64::from(rect[3]) - i64::from(rect[1])).unwrap_or(0);
+        let mut out = vec![[0_u8; 4]; width * height];
+        if out.is_empty() {
+            return out;
+        }
+        let is_inset = self.mode == ShadowMode::Inset;
+        let cell = |v: i64| v.div_euclid(CELL);
+        let (cx0, cy0) = (cell(i64::from(rect[0])), cell(i64::from(rect[1])));
+        let columns = (cell(i64::from(rect[2]) - 1) - cx0 + 1) as usize;
+        let rows = (cell(i64::from(rect[3]) - 1) - cy0 + 1) as usize;
+        let centre = |c: i64| (c * CELL + CELL / 2) as f64;
+
+        let draws: Vec<CellDraw> = (0..columns * rows)
+            .map(|k| {
+                let reference = [
+                    centre(cx0 + (k % columns) as i64),
+                    centre(cy0 + (k / columns) as i64),
+                ];
+                build_cell_draw(self, shadows, reference, encoding)
+            })
+            .collect();
+
+        let shade_row = |row: usize, pixels: &mut [[u8; 4]]| {
+            let y = i64::from(rect[1]) + row as i64;
+            let cy = (cell(y) - cy0) as usize;
+            for (i, pixel) in pixels.iter_mut().enumerate() {
+                let x = i64::from(rect[0]) + i as i64;
+                let draw = &draws[cy * columns + (cell(x) - cx0) as usize];
+                let p_rel = [
+                    (x as f64 + 0.5 - draw.reference[0]) as f32,
+                    (y as f64 + 0.5 - draw.reference[1]) as f32,
+                ];
+                *pixel = match shade_pixel(draw, p_rel, is_inset) {
+                    None => [0; 4],
+                    Some((c, flat)) => {
+                        let noise = (self.dither && !flat).then(|| self.noise(x as i32, y as i32));
+                        dither::quantise(c, noise, storage)
+                    }
+                };
+            }
+        };
+
+        if out.len() < 4096 {
+            for (row, pixels) in out.chunks_mut(width).enumerate() {
+                shade_row(row, pixels);
+            }
+        } else {
+            out.par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(row, pixels)| shade_row(row, pixels));
+        }
+        out
+    }
+}
+
+/// Per-layer retained raster storage for box shadows: the software backend
+/// keeps its last rasterised strip images here so idle frames do zero work.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShadowCache {
+    #[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+    pub(crate) raster: Rc<RefCell<Option<RasterSlot>>>,
+}
+
+impl ShadowCache {
+    /// Drops any retained software raster strips held by this cache.
+    pub(crate) fn clear(&self) {
+        *self.raster.borrow_mut() = None;
+    }
+
+    /// Whether this cache currently retains no software raster strips.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.raster.borrow().is_none()
+    }
+}
+
+/// A retained software box-shadow raster.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "tiny-skia"), allow(dead_code))]
+pub(crate) struct RasterSlot {
+    #[cfg(feature = "tiny-skia")]
+    pub(crate) raster: software::Raster,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FrameTarget;
+    use crate::record::{InternalRenderer, TextureRenderer};
+    use iced_animate::shadow::BoxShadow;
+    use iced_core::renderer::Headless;
+    use iced_core::{Color, Font, Pixels, Point, Size, Vector};
+
+    /// Computes the exact expected RGBA8 pixel (straight or premultiplied as
+    /// `screenshot_frame` returns — note `screenshot_frame` composites over
+    /// `bg` and returns RGBA8!) at `(x, y)` using `iced_animate::__internal::shadow`
+    /// directly in the given blend space (`linear == true` for `GAMMA_CORRECTION`
+    /// wgpu, `linear == false` for `tiny-skia` and `web-colors`).
+    fn reference_pixel(
+        paint: &ShadowPaint,
+        scale: f32,
+        x: i32,
+        y: i32,
+        bg: Color,
+        linear: bool,
+    ) -> [u8; 4] {
+        let to_work = |v: f32| {
+            if linear {
+                crate::effect::srgb_to_linear(v)
+            } else {
+                v
+            }
+        };
+        let from_work = |v: f32| {
+            if linear {
+                crate::effect::linear_to_srgb(v)
+            } else {
+                v
+            }
+        };
+
+        let bb = paint.border_box();
+        let border = RoundedRect {
+            rect: [
+                bb.x * scale,
+                bb.y * scale,
+                (bb.x + bb.width) * scale,
+                (bb.y + bb.height) * scale,
+            ],
+            radii: geometry::normalise_radii(bb.width, bb.height, paint.corners().radii())
+                .map(|r| r.map(|v| v * scale)),
+        };
+        let p = [x as f32 + 0.5, y as f32 + 0.5];
+        let is_inset = paint.mode() == ShadowMode::Inset;
+        let box_cov = geometry::coverage(&border, p, 1.0);
+        let mask = if is_inset { box_cov } else { 1.0 - box_cov };
+
+        let mut acc = [0.0_f32; 4];
+        if mask > 0.0 {
+            for s in paint.shadows().shadows().iter().rev() {
+                if s.is_inset() != is_inset || s.is_invisible() {
+                    continue;
+                }
+                let shape = spread_shape(
+                    &border,
+                    [s.offset().x * scale, s.offset().y * scale],
+                    s.spread() * scale,
+                    is_inset,
+                );
+                let a_shadow = if is_inset {
+                    match &shape {
+                        Some(cutout) => (1.0 - rounded_rect_shadow(cutout, p, s.sigma() * scale))
+                            .clamp(0.0, 1.0),
+                        None => 1.0,
+                    }
+                } else {
+                    match &shape {
+                        Some(sh) => rounded_rect_shadow(sh, p, s.sigma() * scale),
+                        None => 0.0,
+                    }
+                };
+                let c = s.color();
+                let src_a = (c.a * a_shadow).clamp(0.0, 1.0);
+                if src_a > 0.0 {
+                    let inv = 1.0 - src_a;
+                    acc[0] = to_work(c.r) * src_a + acc[0] * inv;
+                    acc[1] = to_work(c.g) * src_a + acc[1] * inv;
+                    acc[2] = to_work(c.b) * src_a + acc[2] * inv;
+                    acc[3] = src_a + acc[3] * inv;
+                }
+            }
+            for ch in &mut acc {
+                *ch *= mask;
+            }
+        }
+
+        // Composite premultiplied shadow over `bg`.
+        let bg_a = bg.a;
+        let bg_pre = [
+            to_work(bg.r) * bg_a,
+            to_work(bg.g) * bg_a,
+            to_work(bg.b) * bg_a,
+            bg_a,
+        ];
+        let inv_s = 1.0 - acc[3];
+        let out_pre = [
+            (acc[0] + bg_pre[0] * inv_s).clamp(0.0, 1.0),
+            (acc[1] + bg_pre[1] * inv_s).clamp(0.0, 1.0),
+            (acc[2] + bg_pre[2] * inv_s).clamp(0.0, 1.0),
+            (acc[3] + bg_pre[3] * inv_s).clamp(0.0, 1.0),
+        ];
+
+        // `screenshot_frame` returns premultiplied sRGB-encoded bytes on wgpu
+        // and straight-or-premultiplied? Let's verify against opaque bg (`bg.a == 1.0`)
+        // or transparent bg (`bg.a == 0.0`):
+        // On opaque bg (`out_pre[3] == 1.0`), straight == premultiplied!
+        // On transparent bg (`bg.a == 0.0`), `iced_tiny_skia` `screenshot` returns
+        // straight RGBA (unpremultiplied from pixmap) while `iced_wgpu` `screenshot`
+        // returns raw surface bytes (premultiplied).
+        // Therefore `reference_pixel` returns premultiplied surface bytes when
+        // `bg.a == 1.0` (which equals straight!) or for `bg.a < 1.0` premultiplied.
+        [
+            (from_work(out_pre[0]) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (from_work(out_pre[1]) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (from_work(out_pre[2]) * 255.0).round().clamp(0.0, 255.0) as u8,
+            (out_pre[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+        ]
+    }
+
+    fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| x.abs_diff(y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn shadow_test_cases() -> Vec<(&'static str, ShadowPaint, Color)> {
+        let box_rect = Rectangle::new(Point::new(24.0, 24.0), Size::new(48.0, 48.0));
+        let round = Corners::from(12.0);
+        let white = Color::WHITE;
+        let warm_bg = Color::from_rgb8(240, 232, 220);
+
+        vec![
+            (
+                "outer blurred rounded",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::new(4.0, 6.0), Color::from_rgba(0.0, 0.0, 0.0, 0.5))
+                            .with_blur_radius(10.0),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+            (
+                "inset blurred rounded",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::new(3.0, 4.0), Color::from_rgba(0.0, 0.0, 0.0, 0.6))
+                            .with_blur_radius(8.0)
+                            .inset(),
+                    ),
+                    box_rect,
+                    ShadowMode::Inset,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+            (
+                "outer positive spread",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::from_rgba(0.1, 0.2, 0.7, 0.75))
+                            .with_blur_radius(6.0)
+                            .with_spread(6.0),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                warm_bg,
+            ),
+            (
+                "outer negative spread offset",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(
+                            Vector::new(10.0, 8.0),
+                            Color::from_rgba(0.0, 0.0, 0.0, 0.8),
+                        )
+                        .with_blur_radius(4.0)
+                        .with_spread(-6.0),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+            (
+                "outer collapsed negative spread",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::new(6.0, 6.0), Color::BLACK)
+                            .with_blur_radius(6.0)
+                            .with_spread(-30.0),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+            (
+                "inset collapsed solid fill",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::from_rgba(0.2, 0.5, 0.8, 0.5))
+                            .with_blur_radius(8.0)
+                            .with_spread(30.0)
+                            .inset(),
+                    ),
+                    box_rect,
+                    ShadowMode::Inset,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+            (
+                "multiple sharp square outer CSS front-to-back order",
+                ShadowPaint::new(
+                    BoxShadowList::new([
+                        BoxShadow::new(Vector::new(8.0, 0.0), Color::from_rgb8(220, 30, 30))
+                            .with_spread(4.0),
+                        BoxShadow::new(Vector::new(8.0, 0.0), Color::from_rgb8(30, 60, 220))
+                            .with_spread(10.0),
+                    ]),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_dither(false),
+                white,
+            ),
+            (
+                "multiple outer CSS front-to-back order",
+                ShadowPaint::new(
+                    BoxShadowList::new([
+                        // First in list: red, paints ON TOP of blue.
+                        BoxShadow::new(Vector::new(8.0, 0.0), Color::from_rgb8(220, 30, 30))
+                            .with_spread(4.0),
+                        // Second in list: blue, wider spread underneath red.
+                        BoxShadow::new(Vector::new(8.0, 0.0), Color::from_rgb8(30, 60, 220))
+                            .with_spread(10.0),
+                    ]),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+            (
+                "multiple inset CSS front-to-back order",
+                ShadowPaint::new(
+                    BoxShadowList::new([
+                        BoxShadow::new(Vector::new(10.0, 10.0), Color::from_rgb8(220, 30, 30))
+                            .inset(),
+                        BoxShadow::new(Vector::new(18.0, 18.0), Color::from_rgb8(30, 60, 220))
+                            .inset(),
+                    ]),
+                    box_rect,
+                    ShadowMode::Inset,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+            (
+                "outer knockout preserves interior background",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::from_rgba(0.0, 0.0, 0.0, 0.9))
+                            .with_blur_radius(12.0)
+                            .with_spread(8.0),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                Color::from_rgb8(100, 180, 220),
+            ),
+            (
+                "twelve outer shadows (no 8-shadow cap)",
+                ShadowPaint::new(
+                    BoxShadowList::new((0..12).map(|i| {
+                        BoxShadow::new(
+                            Vector::new((i as f32 - 5.0) * 1.5, (i as f32) * 1.0),
+                            Color::from_rgba(0.0, 0.0, 0.0, 0.12),
+                        )
+                        .with_blur_radius(4.0)
+                    })),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_corners(round)
+                .with_dither(false),
+                white,
+            ),
+        ]
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    fn render_shadow_cpu(paint: &ShadowPaint, size: Size<u32>, scale: f32, bg: Color) -> Vec<u8> {
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            <crate::TinySkiaRenderer as Headless>::new(
+                Font::DEFAULT,
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("tiny-skia renderer");
+        let target = FrameTarget::new(size, scale).expect("valid target");
+        renderer.begin_frame(target).expect("begin_frame");
+        let cache = ShadowCache::default();
+        renderer.draw_box_shadow(paint, &cache);
+        renderer.screenshot_frame(target, bg).expect("screenshot")
+    }
+
+    #[cfg(feature = "wgpu")]
+    fn render_shadow_gpu(
+        renderer: &mut crate::WgpuRenderer,
+        paint: &ShadowPaint,
+        size: Size<u32>,
+        scale: f32,
+        bg: Color,
+    ) -> Vec<u8> {
+        let target = FrameTarget::new(size, scale).expect("valid target");
+        renderer.begin_frame(target).expect("begin_frame");
+        let cache = ShadowCache::default();
+        renderer.draw_box_shadow(paint, &cache);
+        renderer.screenshot_frame(target, bg).expect("screenshot")
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn cpu_shadow_matches_exact_formula_and_css_order() {
+        let size = Size::new(96, 96);
+        for (label, paint, bg) in shadow_test_cases() {
+            let pixels = render_shadow_cpu(&paint, size, 1.0, bg);
+            let mut expected = Vec::with_capacity(pixels.len());
+            for y in 0..size.height.cast_signed() {
+                for x in 0..size.width.cast_signed() {
+                    expected.extend_from_slice(&reference_pixel(&paint, 1.0, x, y, bg, false));
+                }
+            }
+            let diff = max_channel_diff(&pixels, &expected);
+            assert!(
+                diff <= 2,
+                "{label}: CPU vs exact reference max diff {diff} > 2"
+            );
+        }
+
+        // Verify outer knockout: interior centre pixel (48, 48) is completely untouched.
+        let box_rect = Rectangle::new(Point::new(24.0, 24.0), Size::new(48.0, 48.0));
+        let bg = Color::from_rgb8(100, 180, 220);
+        let paint = ShadowPaint::new(
+            BoxShadowList::from(
+                BoxShadow::new(Vector::ZERO, Color::BLACK)
+                    .with_blur_radius(12.0)
+                    .with_spread(8.0),
+            ),
+            box_rect,
+            ShadowMode::Outer,
+        )
+        .with_dither(false);
+        let pixels = render_shadow_cpu(&paint, size, 1.0, bg);
+        let centre = &pixels[(48 * 96 + 48) * 4..(48 * 96 + 48) * 4 + 4];
+        assert_eq!(centre, &[100, 180, 220, 255], "outer knockout failed");
+
+        // Verify CSS front-to-back order: red (first) covers blue (second) at (78, 48).
+        let multi = ShadowPaint::new(
+            BoxShadowList::new([
+                BoxShadow::new(Vector::new(8.0, 0.0), Color::from_rgb8(220, 30, 30))
+                    .with_spread(4.0),
+                BoxShadow::new(Vector::new(8.0, 0.0), Color::from_rgb8(30, 60, 220))
+                    .with_spread(10.0),
+            ]),
+            box_rect,
+            ShadowMode::Outer,
+        )
+        .with_dither(false);
+        let pixels = render_shadow_cpu(&multi, size, 1.0, Color::WHITE);
+        // Box right edge is 72; red extends to 72 + 8 + 4 = 84; blue extends to 72 + 8 + 10 = 90.
+        let on_red = &pixels[(48 * 96 + 78) * 4..(48 * 96 + 78) * 4 + 4];
+        let on_blue = &pixels[(48 * 96 + 87) * 4..(48 * 96 + 87) * 4 + 4];
+        assert_eq!(on_red, &[220, 30, 30, 255], "first shadow must be on top");
+        assert_eq!(
+            on_blue,
+            &[30, 60, 220, 255],
+            "second shadow shows beyond first"
+        );
+
+        // Verify `with_clip` restricts the shadow to the clip rectangle.
+        let clipped = multi.with_clip(Rectangle::new(Point::new(0.0, 0.0), Size::new(82.0, 96.0)));
+        let clipped_pixels = render_shadow_cpu(&clipped, size, 1.0, Color::WHITE);
+        let inside_clip = &clipped_pixels[(48 * 96 + 78) * 4..(48 * 96 + 78) * 4 + 4];
+        let outside_clip = &clipped_pixels[(48 * 96 + 87) * 4..(48 * 96 + 87) * 4 + 4];
+        assert_eq!(inside_clip, &[220, 30, 30, 255], "inside clip draws shadow");
+        assert_eq!(
+            outside_clip,
+            &[255, 255, 255, 255],
+            "outside clip stays background"
+        );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn cpu_shadow_cache_reuses_strips_and_display_list_replays() {
+        let size = Size::new(64, 64);
+        let box_rect = Rectangle::new(Point::new(16.0, 16.0), Size::new(32.0, 32.0));
+        let paint = ShadowPaint::new(
+            BoxShadowList::from(
+                BoxShadow::new(Vector::new(2.0, 4.0), Color::from_rgba(0.0, 0.0, 0.0, 0.5))
+                    .with_blur_radius(6.0),
+            ),
+            box_rect,
+            ShadowMode::Outer,
+        )
+        .with_corners(Corners::from(8.0))
+        .with_dither(false);
+
+        // Cache hit on identical key returns the same handle(s).
+        let cache = ShadowCache::default();
+        let device = paint.device(1.0, [0.0, 0.0]).expect("drawable");
+        let first = cache.strips(&paint, device, device.pixels);
+        let second = cache.strips(&paint, device, device.pixels);
+        assert_eq!(first.len(), second.len());
+        assert_eq!(
+            first[0].0.id(),
+            second[0].0.id(),
+            "idle frame must hit cache"
+        );
+
+        // Display list capture & replay produces identical pixels.
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            <crate::TinySkiaRenderer as Headless>::new(
+                Font::DEFAULT,
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("tiny-skia renderer");
+        let target = FrameTarget::new(size, 1.0).expect("valid target");
+        let direct = render_shadow_cpu(&paint, size, 1.0, Color::WHITE);
+        renderer.begin_frame(target).expect("begin_frame");
+        let list = renderer.capture(|r| {
+            r.draw_box_shadow(&paint, &cache);
+        });
+        assert!(list.is_replayable());
+        assert!(renderer.replay(&list));
+        let replayed = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("shot");
+        assert_eq!(replayed, direct);
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn unbounded_shadow_draw_is_counted_and_skipped() {
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            <crate::TinySkiaRenderer as Headless>::new(
+                Font::DEFAULT,
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("tiny-skia renderer");
+        let paint = ShadowPaint::new(
+            BoxShadowList::from(BoxShadow::new(Vector::new(2.0, 2.0), Color::BLACK)),
+            Rectangle::new(Point::new(10.0, 10.0), Size::new(20.0, 20.0)),
+            ShadowMode::Outer,
+        );
+        let cache = ShadowCache::default();
+        let before = crate::testing::unbounded_rasters();
+        renderer.draw_box_shadow(&paint, &cache);
+        assert_eq!(crate::testing::unbounded_rasters(), before + 1);
+    }
+
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn gpu_shadow_matches_exact_formula_and_cpu() {
+        let mut gpu = iced_test::futures::futures::executor::block_on(
+            <crate::WgpuRenderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("GPU adapter");
+        let size = Size::new(96, 96);
+        let linear = iced_graphics::color::GAMMA_CORRECTION;
+
+        for (label, paint, bg) in shadow_test_cases() {
+            let gpu_pixels = render_shadow_gpu(&mut gpu, &paint, size, 1.0, bg);
+            let mut expected_gpu = Vec::with_capacity(gpu_pixels.len());
+            for y in 0..size.height.cast_signed() {
+                for x in 0..size.width.cast_signed() {
+                    expected_gpu.extend_from_slice(&reference_pixel(&paint, 1.0, x, y, bg, linear));
+                }
+            }
+            let ref_diff = max_channel_diff(&gpu_pixels, &expected_gpu);
+            assert!(
+                ref_diff <= 2,
+                "{label} (linear={linear}): GPU vs exact reference max diff {ref_diff} > 2"
+            );
+
+            // Under `web-colors` (`!GAMMA_CORRECTION`), both backends blend in
+            // encoded sRGB, so GPU and CPU must match on EVERY pixel of EVERY
+            // case within <= 2 levels! Under default gamma correction, integer
+            // sharp square shadows and collapsed shadows have no fractional
+            // blending and match CPU identically on every pixel, while blurred
+            // and anti-aliased rounded shadows intentionally blend in linear
+            // light on wgpu vs encoded sRGB on tiny-skia (already verified
+            // against `expected_gpu` above).
+            if !linear || label.contains("sharp square") || label.contains("collapsed negative") {
+                let cpu_pixels = render_shadow_cpu(&paint, size, 1.0, bg);
+                let cross_diff = max_channel_diff(&gpu_pixels, &cpu_pixels);
+                assert!(
+                    cross_diff <= 2,
+                    "{label} (linear={linear}): GPU vs CPU max diff {cross_diff} > 2"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    fn render_element_cpu(element: crate::Element<'_, ()>, size: Size<u32>, bg: Color) -> Vec<u8> {
+        use iced_core::{Event, Theme, clipboard, mouse, renderer, window};
+        use iced_runtime::user_interface::{self, UserInterface};
+
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let logical = Size::new(size.width as f32, size.height as f32);
+        let mut ui = UserInterface::build(
+            element,
+            logical,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                iced_core::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        let target = FrameTarget::new(size, 1.0).expect("valid target");
+        renderer.begin_frame(target).expect("begin_frame");
+        ui.draw(
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        renderer.screenshot_frame(target, bg).expect("screenshot")
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn layer_box_shadow_and_text_shadow_smoke_cpu() {
+        use crate::shadow::{BoxShadow, BoxShadowList, TextShadow, TextShadowList};
+        use crate::{TextureCache, layer, stack};
+        use iced::widget::{container, space};
+        use iced_animate::filter::{Filter, FilterList};
+        use iced_animate::transform::TransformList;
+        use iced_core::{Degrees, Length, Theme};
+
+        let size = Size::new(128, 128);
+        let bg = Color::WHITE;
+        let card = || {
+            container(
+                space()
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0)),
+            )
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Color::from_rgb8(240, 240, 240).into()),
+                ..Default::default()
+            })
+        };
+
+        // 1. Direct fast path: outer + inset box shadow.
+        let direct_cache = TextureCache::new();
+        let direct_shadow = BoxShadowList::new([
+            BoxShadow::new(Vector::new(8.0, 0.0), Color::from_rgb8(220, 30, 30)).with_spread(4.0),
+            BoxShadow::new(Vector::new(6.0, 6.0), Color::from_rgb8(30, 60, 220)).inset(),
+        ]);
+        let direct_el: crate::Element<'_, ()> =
+            container(layer(card()).cache(direct_cache).box_shadow(direct_shadow))
+                .padding(32)
+                .into();
+        let pixels = render_element_cpu(direct_el, size, bg);
+        // Box sits at (32..72, 32..72). Outer red shadow reaches x=84; pixel (78, 52) is red.
+        let outer_px = &pixels[(52 * 128 + 78) * 4..(52 * 128 + 78) * 4 + 4];
+        assert_eq!(
+            outer_px,
+            &[220, 30, 30, 255],
+            "outer box shadow on direct path"
+        );
+        // Inset blue shadow covers top-left interior (34, 34).
+        let inset_px = &pixels[(34 * 128 + 34) * 4..(34 * 128 + 34) * 4 + 4];
+        assert_eq!(
+            inset_px,
+            &[30, 60, 220, 255],
+            "inset box shadow on direct path"
+        );
+
+        // 2. Surface path: rotated + opacity + rounded corners with members.
+        let surface_el: crate::Element<'_, ()> = container(
+            layer(stack![card(), layer(space().width(20).height(20))])
+                .border_radius(10.0)
+                .opacity(0.8)
+                .transform(TransformList::new().rotate(Degrees(15.0)))
+                .box_shadow(
+                    BoxShadow::new(Vector::new(6.0, 6.0), Color::from_rgba(0.0, 0.0, 0.0, 0.6))
+                        .with_blur_radius(8.0),
+                ),
+        )
+        .padding(32)
+        .into();
+        let surface_pixels = render_element_cpu(surface_el, size, bg);
+        assert!(
+            surface_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] < 200 && px[3] == 255),
+            "surface-path box shadow must paint visible darkened pixels"
+        );
+
+        // 3. Text shadow matches equivalent Filter::DropShadow pixel-for-pixel.
+        let ts = TextShadow::new(Vector::new(5.0, 4.0), Color::from_rgb8(20, 40, 180))
+            .with_blur_radius(6.0);
+        let text_shadow_el: crate::Element<'_, ()> =
+            container(layer(card()).text_shadow(TextShadowList::from(ts)))
+                .padding(32)
+                .into();
+        let drop_shadow_el: crate::Element<'_, ()> = container(
+            layer(card()).filter(FilterList::from(Filter::DropShadow(ts.to_drop_shadow()))),
+        )
+        .padding(32)
+        .into();
+        let ts_pixels = render_element_cpu(text_shadow_el, size, bg);
+        let ds_pixels = render_element_cpu(drop_shadow_el, size, bg);
+        assert_eq!(
+            ts_pixels, ds_pixels,
+            "single text_shadow must match Filter::DropShadow exactly"
+        );
+
+        // 4. Combined box_shadow + text_shadow + filter renders cleanly.
+        let combined_el: crate::Element<'_, ()> = container(
+            layer(card())
+                .border_radius(8.0)
+                .box_shadow(
+                    BoxShadow::new(Vector::new(4.0, 4.0), Color::from_rgba(0.0, 0.0, 0.0, 0.5))
+                        .with_blur_radius(6.0),
+                )
+                .text_shadow(ts)
+                .filter(FilterList::from(Filter::Opacity(0.9))),
+        )
+        .padding(32)
+        .into();
+        let combined_pixels = render_element_cpu(combined_el, size, bg);
+        assert!(
+            combined_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| *px != [255, 255, 255, 255]),
+            "combined box_shadow + text_shadow + filter must render"
+        );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn layer_ink_overflow_and_shadow_hit_test_smoke_cpu() {
+        use crate::shadow::BoxShadow;
+        use crate::{Layer, TextureCache};
+        use iced::widget::{button, container, space};
+        use iced_core::{Length, Padding, Theme};
+
+        let card = || {
+            container(
+                space()
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0)),
+            )
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Color::from_rgb8(240, 240, 240).into()),
+                ..Default::default()
+            })
+        };
+
+        // Shadows never capture clicks outside layout bounds.
+        let cache = TextureCache::new();
+        let make_button = |shadow: BoxShadow| {
+            container(
+                Layer::new(button("hit").on_press(()).width(40).height(40))
+                    .cache(cache.clone())
+                    .ink_overflow(Padding::new(10.0))
+                    .box_shadow(shadow),
+            )
+            .padding(30)
+        };
+        let t0 = iced_core::time::Instant::now();
+        let mut harness = crate::test_support::Harness::new(
+            Size::new(160.0, 160.0),
+            make_button(BoxShadow::new(Vector::new(20.0, 0.0), Color::BLACK).with_spread(10.0)),
+        );
+        harness.frame(t0);
+        assert_eq!(cache.record_count(), 1);
+        harness.click_at(Point::new(80.0, 50.0));
+        assert!(
+            harness.into_messages().is_empty(),
+            "outer box shadow must never capture pointer clicks"
+        );
+
+        // Click inside the button (at x=50, y=50): MUST fire.
+        let mut harness = crate::test_support::Harness::new(
+            Size::new(160.0, 160.0),
+            make_button(BoxShadow::new(Vector::new(20.0, 0.0), Color::BLACK).with_spread(10.0)),
+        );
+        harness.frame(t0);
+        harness.click_at(Point::new(50.0, 50.0));
+        assert_eq!(harness.into_messages().len(), 1);
+
+        // Changing box_shadow on rebuild must NOT re-record `own_cache`.
+        let anim_cache = TextureCache::new();
+        let make_box = |shadow: BoxShadow| -> crate::Element<'_, ()> {
+            container(
+                Layer::new(card())
+                    .cache(anim_cache.clone())
+                    .ink_overflow(Padding::new(10.0))
+                    .box_shadow(shadow),
+            )
+            .padding(30)
+            .into()
+        };
+        let mut harness = crate::test_support::Harness::new(
+            Size::new(160.0, 160.0),
+            make_box(BoxShadow::new(Vector::new(10.0, 4.0), Color::BLACK).with_blur_radius(6.0)),
+        );
+        harness.frame(t0);
+        assert_eq!(anim_cache.record_count(), 1);
+        let mut harness = harness.rebuild(make_box(
+            BoxShadow::new(Vector::new(18.0, 12.0), Color::from_rgb8(0, 120, 240))
+                .with_blur_radius(12.0),
+        ));
+        harness.frame(t0);
+        assert_eq!(
+            anim_cache.record_count(),
+            1,
+            "changing box_shadow must not re-record own_cache"
+        );
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn layer_box_shadow_and_text_shadow_smoke_gpu() {
+        use crate::layer;
+        use crate::shadow::{BoxShadow, BoxShadowList, TextShadow, TextShadowList};
+        use iced::widget::{container, space};
+        use iced_animate::transform::TransformList;
+        use iced_core::{Degrees, Event, Length, Theme, clipboard, mouse, renderer, window};
+        use iced_runtime::user_interface::{self, UserInterface};
+
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("GPU adapter");
+        let size = Size::new(128, 128);
+        let logical = Size::new(128.0, 128.0);
+        let card = container(
+            space()
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(40.0)),
+        )
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Color::from_rgb8(230, 230, 230).into()),
+            ..Default::default()
+        });
+        let el: crate::Element<'_, ()> = container(
+            layer(card)
+                .border_radius(8.0)
+                .transform(TransformList::new().rotate(Degrees(10.0)))
+                .box_shadow(BoxShadowList::new([
+                    BoxShadow::new(Vector::new(6.0, 6.0), Color::from_rgb8(200, 20, 20))
+                        .with_blur_radius(8.0),
+                    BoxShadow::new(Vector::new(2.0, 2.0), Color::from_rgb8(20, 40, 200))
+                        .with_blur_radius(4.0)
+                        .inset(),
+                ]))
+                .text_shadow(TextShadowList::from(
+                    TextShadow::new(Vector::new(2.0, 3.0), Color::from_rgba(0.0, 0.0, 0.0, 0.5))
+                        .with_blur_radius(4.0),
+                )),
+        )
+        .padding(32)
+        .into();
+        let mut ui =
+            UserInterface::build(el, logical, user_interface::Cache::default(), &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(
+                iced_core::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        let target = FrameTarget::new(size, 1.0).expect("valid target");
+        renderer.begin_frame(target).expect("begin_frame");
+        ui.draw(
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        let pixels = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("shot");
+        assert!(
+            pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 180 && px[1] < 180),
+            "GPU layer box_shadow + text_shadow must render visible shadow pixels"
+        );
+    }
+
+    #[test]
+    fn s1_s3_extreme_spread_and_blur_cpu_stays_consistent() {
+        let box_rect = Rectangle::new(Point::new(16.0, 16.0), Size::new(16.0, 16.0));
+        let scale = 3.0_f32;
+        let sample_rect = [0, 0, 144, 144];
+
+        // 1. Huge expanding outer spread at scale = 3.0 must NOT overflow
+        //    `spread_dev` to `+inf` and collapse to 0.0 alpha outside the box.
+        for spread in [2e38_f32, f32::MAX] {
+            let paint = ShadowPaint::new(
+                BoxShadowList::from(BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(spread)),
+                box_rect,
+                ShadowMode::Outer,
+            )
+            .with_dither(false);
+            let dev = paint.device(scale, [0.0, 0.0]).expect("drawable");
+            let px = dev.shade_rect(
+                paint.shadows(),
+                sample_rect,
+                Encoding::Srgb,
+                dither::Storage::AsComputed,
+            );
+            // (10, 10) is well outside [48..96, 48..96].
+            assert_eq!(
+                px[10 * 144 + 10],
+                [0, 0, 0, 255],
+                "outer huge spread={spread:e} at scale={scale} must paint solid outside border box"
+            );
+            // (72, 72) is inside border box -> knocked out.
+            assert_eq!(
+                px[72 * 144 + 72],
+                [0, 0, 0, 0],
+                "outer huge spread={spread:e} must still knock out border box"
+            );
+        }
+
+        // 2. Huge shrinking outer spread at scale = 3.0 must collapse to 0 alpha
+        //    (not fall back to spread = 0 and draw a blurred shadow!).
+        let shrink_outer = ShadowPaint::new(
+            BoxShadowList::from(
+                BoxShadow::new(Vector::ZERO, Color::BLACK)
+                    .with_blur_radius(10.0)
+                    .with_spread(-2e38),
+            ),
+            box_rect,
+            ShadowMode::Outer,
+        )
+        .with_dither(false);
+        assert!(
+            shrink_outer.device(scale, [0.0, 0.0]).is_none()
+                || shrink_outer
+                    .device(scale, [0.0, 0.0])
+                    .unwrap()
+                    .shade_rect(
+                        shrink_outer.shadows(),
+                        sample_rect,
+                        Encoding::Srgb,
+                        dither::Storage::AsComputed,
+                    )
+                    .iter()
+                    .all(|&p| p[3] == 0),
+            "outer shrinking spread=-2e38 must collapse to transparent"
+        );
+
+        // 3. Huge expanding inset cutout (spread = -2e38) at scale = 3.0 must
+        //    yield 0 alpha everywhere inside the border box (not spread = 0).
+        let expand_inset = ShadowPaint::new(
+            BoxShadowList::from(
+                BoxShadow::new(Vector::ZERO, Color::BLACK)
+                    .with_blur_radius(10.0)
+                    .with_spread(-2e38)
+                    .inset(),
+            ),
+            box_rect,
+            ShadowMode::Inset,
+        )
+        .with_dither(false);
+        let dev = expand_inset.device(scale, [0.0, 0.0]).expect("drawable");
+        let px = dev.shade_rect(
+            expand_inset.shadows(),
+            sample_rect,
+            Encoding::Srgb,
+            dither::Storage::AsComputed,
+        );
+        assert!(
+            px.iter().all(|&p| p[3] == 0),
+            "inset spread=-2e38 must produce 0 alpha everywhere, got max alpha {}",
+            px.iter().map(|p| p[3]).max().unwrap_or(0)
+        );
+
+        // 4. Huge blur (`f32::MAX`) + huge spread (`f32::MAX`) at scale = 3.0
+        //    must match `scale = 1.0` (both clamped to the same finite limit,
+        //    not collapsing to 0 when `sigma` overflows `f32`).
+        let both_max = ShadowPaint::new(
+            BoxShadowList::from(
+                BoxShadow::new(Vector::ZERO, Color::BLACK)
+                    .with_blur_radius(f32::MAX)
+                    .with_spread(f32::MAX),
+            ),
+            box_rect,
+            ShadowMode::Outer,
+        )
+        .with_dither(false);
+        let dev3 = both_max.device(scale, [0.0, 0.0]).expect("drawable");
+        let px3 = dev3.shade_rect(
+            both_max.shadows(),
+            [0, 0, 16, 16],
+            Encoding::Srgb,
+            dither::Storage::AsComputed,
+        );
+        assert!(
+            px3[0][3] > 100,
+            "outer spread=MAX, blur=MAX at scale=3.0 must match clamped finite evaluation (alpha ~119), got {}",
+            px3[0][3]
+        );
+    }
+
+    #[cfg(all(feature = "tiny-skia", feature = "wgpu"))]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    #[allow(clippy::too_many_lines)]
+    fn s1_s3_extreme_spread_and_blur_cpu_gpu_parity() {
+        let mut gpu = iced_test::futures::futures::executor::block_on(
+            <crate::WgpuRenderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("GPU adapter");
+        let box_rect = Rectangle::new(Point::new(10.0, 10.0), Size::new(12.0, 12.0));
+        let size = Size::new(96, 96);
+        let scale = 3.0_f32;
+        let cases = [
+            (
+                "outer spread=2e38 sharp",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(2e38),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_dither(false),
+            ),
+            (
+                "outer spread=MAX blur=MAX",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::BLACK)
+                            .with_spread(f32::MAX)
+                            .with_blur_radius(f32::MAX),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_dither(false),
+            ),
+            (
+                "outer spread=0 blur=MAX",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::BLACK).with_blur_radius(f32::MAX),
+                    ),
+                    box_rect,
+                    ShadowMode::Outer,
+                )
+                .with_dither(false),
+            ),
+            (
+                "inset spread=-2e38 blur=10",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::BLACK)
+                            .with_spread(-2e38)
+                            .with_blur_radius(10.0)
+                            .inset(),
+                    ),
+                    box_rect,
+                    ShadowMode::Inset,
+                )
+                .with_dither(false),
+            ),
+            (
+                "inset spread=0 blur=MAX",
+                ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::BLACK)
+                            .with_blur_radius(f32::MAX)
+                            .inset(),
+                    ),
+                    box_rect,
+                    ShadowMode::Inset,
+                )
+                .with_dither(false),
+            ),
+        ];
+        for (label, paint) in cases {
+            let gpu_px = render_shadow_gpu(&mut gpu, &paint, size, scale, Color::WHITE);
+            let cpu_px = if iced_graphics::color::GAMMA_CORRECTION {
+                // Under linear blending, compare GPU output directly against CPU
+                // `Device::shade_rect` evaluated in `Encoding::Linear` and
+                // composited over opaque white.
+                let dev = paint.device(scale, [0.0, 0.0]);
+                let raw = match dev {
+                    Some(d) => d.shade_rect(
+                        paint.shadows(),
+                        [0, 0, size.width.cast_signed(), size.height.cast_signed()],
+                        Encoding::Linear,
+                        dither::Storage::AsComputed,
+                    ),
+                    None => vec![[0; 4]; (size.width * size.height) as usize],
+                };
+                let mut out = Vec::with_capacity(raw.len() * 4);
+                for [r, g, b, a] in raw {
+                    let al = f32::from(a) / 255.0;
+                    let inv = 1.0 - al;
+                    let comp = |c: u8| {
+                        let lin = (f32::from(c) / 255.0 + inv).clamp(0.0, 1.0);
+                        (crate::effect::linear_to_srgb(lin) * 255.0)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    };
+                    out.extend_from_slice(&[comp(r), comp(g), comp(b), 255]);
+                }
+                out
+            } else {
+                render_shadow_cpu(&paint, size, scale, Color::WHITE)
+            };
+            let diff = max_channel_diff(&cpu_px, &gpu_px);
+            assert!(diff <= 2, "{label}: CPU vs GPU max channel diff {diff} > 2");
+        }
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn s9_huge_ink_overflow_does_not_blank_live_or_cached_layers() {
+        use crate::Layer;
+        use iced::widget::{container, space};
+        use iced_core::{Length, Padding, Theme};
+
+        let red_card = || {
+            container(
+                space()
+                    .width(Length::Fixed(40.0))
+                    .height(Length::Fixed(40.0)),
+            )
+            .style(|_theme: &Theme| container::Style {
+                background: Some(Color::from_rgb8(220, 20, 20).into()),
+                ..Default::default()
+            })
+        };
+
+        let t0 = iced_core::time::Instant::now();
+        for (label, padding) in [
+            ("f32::MAX", Padding::new(f32::MAX)),
+            ("2e38", Padding::new(2e38)),
+        ] {
+            for live in [true, false] {
+                let mut l = Layer::new(red_card()).ink_overflow(padding);
+                if live {
+                    l = l.live_at_rest(true);
+                }
+                let el: crate::Element<'_, ()> = container(l).padding(40).into();
+                let mut harness = crate::test_support::Harness::new(Size::new(120.0, 120.0), el);
+                harness.frame(t0);
+                let shot = harness.screenshot(1.0);
+                let px = shot.pixel(60, 60);
+                assert!(
+                    px[0] > 180 && px[1] < 60 && px[2] < 60,
+                    "ink_overflow({label}) live_at_rest={live} blanked layer content: centre pixel = {px:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn s10_ink_overflow_with_box_and_text_shadows_renders_unclipped() {
+        use crate::Layer;
+        use crate::shadow::{BoxShadow, TextShadow};
+        use iced::widget::{container, space};
+        use iced_core::{Length, Padding, Theme};
+
+        let box_el: crate::Element<'_, ()> = container(
+            Layer::new(
+                container(
+                    space()
+                        .width(Length::Fixed(40.0))
+                        .height(Length::Fixed(40.0)),
+                )
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Color::from_rgb8(200, 200, 200).into()),
+                    ..Default::default()
+                }),
+            )
+            .ink_overflow(Padding::new(20.0))
+            .box_shadow(BoxShadow::new(
+                Vector::new(30.0, 0.0),
+                Color::from_rgb8(220, 0, 0),
+            )),
+        )
+        .padding(40)
+        .into();
+        let t0 = iced_core::time::Instant::now();
+        let mut harness = crate::test_support::Harness::new(Size::new(160.0, 120.0), box_el);
+        harness.frame(t0);
+        let shot = harness.screenshot(1.0);
+        // Content is at [40..80, 40..80]; box shadow extends to [70..110, 40..80].
+        // Sample at (105, 60) which is beyond ink_overflow (80 + 20 = 100).
+        let px = shot.pixel(105, 60);
+        assert!(
+            px[0] > 180 && px[1] < 40 && px[2] < 40,
+            "outer box shadow beyond ink_overflow must render unclipped at (105, 60), got {px:?}"
+        );
+
+        let text_el: crate::Element<'_, ()> = container(
+            Layer::new(
+                container(
+                    space()
+                        .width(Length::Fixed(40.0))
+                        .height(Length::Fixed(40.0)),
+                )
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Color::from_rgb8(200, 200, 200).into()),
+                    ..Default::default()
+                }),
+            )
+            .ink_overflow(Padding::new(20.0))
+            .text_shadow(TextShadow::new(
+                Vector::new(15.0, 0.0),
+                Color::from_rgb8(0, 0, 220),
+            )),
+        )
+        .padding(40)
+        .into();
+        let mut harness = crate::test_support::Harness::new(Size::new(160.0, 120.0), text_el);
+        harness.frame(t0);
+        let shot = harness.screenshot(1.0);
+        // Content is at [40..80, 40..80]; text shadow extends to [55..95, 40..80].
+        let px = shot.pixel(90, 60);
+        assert!(
+            px[2] > 180 && px[0] < 40 && px[1] < 40,
+            "text shadow with ink_overflow must render unclipped at (90, 60), got {px:?}"
+        );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn s11_named_snapshot_source_includes_outer_inset_and_text_shadows() {
+        use crate::effect::{Backdrop, Mapping};
+        use crate::shadow::{BoxShadow, BoxShadowList, TextShadow};
+        use crate::{Layer, TextureCache};
+        use iced::widget::{container, row, space};
+        use iced_animate::filter::{Filter, FilterList};
+        use iced_core::{Length, Theme};
+
+        let source = TextureCache::new();
+        // Source box is at local [0..40, 0..40] (placed at [20..60, 20..60] in row's left half).
+        // Content is a 20x20 white square at top-left [0..20, 0..20] inside the 40x40 layer
+        // so:
+        // - outer box_shadow (offset +16, 0, red) paints at local [40..56, 0..40]
+        // - inset box_shadow (offset +12, 0, green) paints at local [0..12, 0..40]
+        // - text_shadow (offset 0, +24, blue) paints at local [0..20, 24..44] (bottom-left)
+        let make_scene = || -> crate::Element<'_, ()> {
+            let src_content = container(
+                container(
+                    space()
+                        .width(Length::Fixed(20.0))
+                        .height(Length::Fixed(20.0)),
+                )
+                .style(|_theme: &Theme| container::Style {
+                    background: Some(Color::from_rgb8(240, 240, 240).into()),
+                    ..Default::default()
+                }),
+            )
+            .width(Length::Fixed(40.0))
+            .height(Length::Fixed(40.0));
+
+            let src_layer = container(
+                Layer::new(src_content)
+                    .cache(source.clone())
+                    .box_shadow(BoxShadowList::new([
+                        BoxShadow::new(Vector::new(16.0, 0.0), Color::from_rgb8(220, 0, 0)),
+                        BoxShadow::new(Vector::new(12.0, 0.0), Color::from_rgb8(0, 200, 0)).inset(),
+                    ]))
+                    .text_shadow(TextShadow::new(
+                        Vector::new(0.0, 24.0),
+                        Color::from_rgb8(0, 0, 220),
+                    )),
+            )
+            .padding(20)
+            .width(Length::Fixed(100.0))
+            .height(Length::Fixed(100.0));
+
+            // Reader pane of size 100x100 on the right, placing source `(0, 0)` at
+            // pane-local `(20, 20)` so source-local `(x, y)` appears at window `(120 + x, 20 + y)`.
+            let mapping = Mapping::with_translation(Vector::new(20.0, 20.0));
+            let reader_layer = Layer::new(
+                space()
+                    .width(Length::Fixed(100.0))
+                    .height(Length::Fixed(100.0)),
+            )
+            .backdrop(Backdrop::of(source.clone()).mapping(mapping))
+            .backdrop_filter(FilterList::new([Filter::Invert(0.0)]));
+
+            row![src_layer, reader_layer].into()
+        };
+
+        let t0 = iced_core::time::Instant::now();
+        let mut harness = crate::test_support::Harness::new(Size::new(200.0, 100.0), make_scene());
+        // Frame 1 draws and hits the frame boundary (`screenshot`) to publish
+        // the named snapshot; frame 2 reads the published snapshot.
+        harness.redraw(t0);
+        let _ = harness.screenshot(1.0);
+        let mut harness = harness.rebuild(make_scene());
+        harness.redraw(t0);
+        let shot = harness.screenshot(1.0);
+
+        // Sanity check: the source's own 20x20 square at local (15, 10) -> window (135, 30)
+        // is present in the snapshot (not pure background white [255, 255, 255]).
+        let own_px = shot.pixel(135, 30);
+        assert!(
+            own_px[0] >= 230 && own_px[0] <= 248 && own_px[1] >= 230 && own_px[1] <= 248,
+            "named snapshot must contain source own plane at (135, 30), got {own_px:?}"
+        );
+
+        // Outer box shadow at source-local (48, 20) -> window (168, 40): red!
+        let outer_px = shot.pixel(168, 40);
+        assert!(
+            outer_px[0] > 180 && outer_px[1] < 40 && outer_px[2] < 40,
+            "named snapshot must include source outer box_shadow at (168, 40), got {outer_px:?}"
+        );
+
+        // Inset box shadow at source-local (6, 10) -> window (126, 30): green!
+        let inset_px = shot.pixel(126, 30);
+        assert!(
+            inset_px[1] > 160 && inset_px[0] < 40 && inset_px[2] < 40,
+            "named snapshot must include source inset box_shadow at (126, 30), got {inset_px:?}"
+        );
+
+        // Text shadow at source-local (15, 32) -> window (135, 52): blue!
+        // (x=15 avoids inset shadow [0..12], y=32 is inside [24..44] and outside content [0..20]).
+        let text_px = shot.pixel(135, 52);
+        assert!(
+            text_px[2] > 180 && text_px[0] < 40 && text_px[1] < 40,
+            "named snapshot must include source text_shadow at (135, 52), got {text_px:?}"
+        );
+    }
+
+    struct R2Case {
+        label: &'static str,
+        paint: ShadowPaint,
+        px: (i32, i32),
+        want: [u8; 4],
+    }
+
+    fn r2_trigger_cases() -> [R2Case; 3] {
+        [
+            R2Case {
+                label: "outer offset=1e35 spread=2e35",
+                paint: ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::new(1e35, 0.0), Color::BLACK).with_spread(2e35),
+                    ),
+                    Rectangle::new(Point::new(16.0, 16.0), Size::new(16.0, 16.0)),
+                    ShadowMode::Outer,
+                )
+                .with_dither(false),
+                px: (8, 24),
+                want: [0, 0, 0, 255],
+            },
+            R2Case {
+                label: "inset offset=2e35 spread=-1.5e35",
+                paint: ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::new(2e35, 0.0), Color::BLACK)
+                            .with_spread(-1.5e35)
+                            .inset(),
+                    ),
+                    Rectangle::new(Point::new(16.0, 16.0), Size::new(16.0, 16.0)),
+                    ShadowMode::Inset,
+                )
+                .with_dither(false),
+                px: (24, 24),
+                want: [0, 0, 0, 255],
+            },
+            R2Case {
+                label: "inset huge box -2e35..2e35 spread=1.5e35",
+                paint: ShadowPaint::new(
+                    BoxShadowList::from(
+                        BoxShadow::new(Vector::ZERO, Color::BLACK)
+                            .with_spread(1.5e35)
+                            .inset(),
+                    ),
+                    Rectangle::new(Point::new(-2e35, -2e35), Size::new(4e35, 4e35)),
+                    ShadowMode::Inset,
+                )
+                .with_dither(false),
+                px: (0, 0),
+                want: [0, 0, 0, 0],
+            },
+        ]
+    }
+
+    #[test]
+    fn r2_extreme_offset_spread_border_box_cpu() {
+        for R2Case {
+            label,
+            paint,
+            px: (px, py),
+            want,
+        } in r2_trigger_cases()
+        {
+            let dev = paint
+                .device(1.0, [0.0, 0.0])
+                .unwrap_or_else(|| panic!("{label}: paint must produce a Device"));
+            let out = dev.shade_rect(
+                paint.shadows(),
+                [px, py, px + 1, py + 1],
+                Encoding::Srgb,
+                dither::Storage::AsComputed,
+            );
+            assert_eq!(
+                out[0], want,
+                "{label}: CPU pixel ({px}, {py}) expected {want:?}, got {:?}",
+                out[0]
+            );
+        }
+    }
+
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn r2_extreme_offset_spread_border_box_gpu() {
+        let mut gpu = iced_test::futures::futures::executor::block_on(
+            <crate::WgpuRenderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("GPU adapter");
+        let size = Size::new(48, 48);
+        for R2Case {
+            label,
+            paint,
+            px: (px, py),
+            want: want_alpha_px,
+        } in r2_trigger_cases()
+        {
+            let gpu_px = render_shadow_gpu(&mut gpu, &paint, size, 1.0, Color::WHITE);
+            let idx = (py as usize * size.width as usize + px as usize) * 4;
+            let got = [
+                gpu_px[idx],
+                gpu_px[idx + 1],
+                gpu_px[idx + 2],
+                gpu_px[idx + 3],
+            ];
+            let expected = if want_alpha_px[3] == 255 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            assert_eq!(
+                got, expected,
+                "{label}: GPU pixel ({px}, {py}) over white expected {expected:?}, got {got:?}"
+            );
+        }
+    }
+}

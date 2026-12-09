@@ -1418,21 +1418,43 @@ fn domains_fit(
                         return false;
                     }
                 }
+                Pass::TextShadows(shadows) => {
+                    for shadow in shadows {
+                        let ex = reduced_axis_extra(shadow.x().halvings() > 0);
+                        let ey = reduced_axis_extra(shadow.y().halvings() > 0);
+                        if i64::from(width(src)).saturating_add(ex) > limit
+                            || i64::from(height(src)).saturating_add(ey) > limit
+                            || i64::from(width(out)).saturating_add(ex) > limit
+                            || i64::from(height(out)).saturating_add(ey) > limit
+                        {
+                            return false;
+                        }
+                    }
+                }
             }
         }
         return true;
     }
-    let (extra_x, extra_y) = plan.passes().iter().fold((0_i64, 0_i64), |(x, y), pass| {
-        let (axis_x, axis_y) = match pass {
-            Pass::Blur(blur) => (blur.x(), blur.y()),
-            Pass::Shadow(shadow) => (shadow.x(), shadow.y()),
-            Pass::Matrix(_) => return (x, y),
-        };
-        (
-            x.max(reduced_axis_extra(axis_x.halvings() > 0)),
-            y.max(reduced_axis_extra(axis_y.halvings() > 0)),
-        )
-    });
+    let (extra_x, extra_y) = plan
+        .passes()
+        .iter()
+        .fold((0_i64, 0_i64), |(x, y), pass| match pass {
+            Pass::Blur(blur) => (
+                x.max(reduced_axis_extra(blur.x().halvings() > 0)),
+                y.max(reduced_axis_extra(blur.y().halvings() > 0)),
+            ),
+            Pass::Shadow(shadow) => (
+                x.max(reduced_axis_extra(shadow.x().halvings() > 0)),
+                y.max(reduced_axis_extra(shadow.y().halvings() > 0)),
+            ),
+            Pass::TextShadows(shadows) => shadows.iter().fold((x, y), |(ax, ay), shadow| {
+                (
+                    ax.max(reduced_axis_extra(shadow.x().halvings() > 0)),
+                    ay.max(reduced_axis_extra(shadow.y().halvings() > 0)),
+                )
+            }),
+            Pass::Matrix(_) => (x, y),
+        });
     needed.into_iter().all(|rect| {
         rect.is_empty()
             || i64::from(width(rect)).saturating_add(extra_x) <= limit
@@ -1575,41 +1597,58 @@ impl Run<'_> {
                     Some(bounds) => self.mirrored(current, blur.x(), blur.y(), rect, bounds),
                     None => self.separable(current, blur.x(), blur.y(), rect),
                 },
-                Pass::Shadow(shadow) => {
-                    // The content's alpha blurred in one channel: a quarter of
-                    // the four-channel blur's memory and bandwidth.
-                    let blurred =
-                        self.separable_r16(current.clone(), true, shadow.x(), shadow.y(), rect);
-                    let out = self.tex(rect, self.formats.rgba);
-                    if let Some(r2) = rel(rect, blurred.rect) {
-                        let r1 = if current.rect.is_empty() {
-                            [i32::MAX / 2; 2]
-                        } else {
-                            rel(rect, current.rect).unwrap_or([i32::MAX / 2; 2])
-                        };
-                        self.draw(
-                            PASS_SHADOW,
-                            &out,
-                            &current.view,
-                            Some(&blurred.view),
-                            &[],
-                            Params {
-                                rel: r1,
-                                rel2: r2,
-                                src_size: current.logical_size(),
-                                src2_size: blurred.logical_size(),
-                                color: shadow.color(),
-                                ..Params::default()
-                            },
-                        );
-                    } else {
-                        self.clear(&out);
+                Pass::Shadow(shadow) => self.apply_shadow(&current, &current, shadow, rect),
+                Pass::TextShadows(shadows) => {
+                    let orig = current;
+                    let mut acc = orig.clone();
+                    for shadow in shadows {
+                        acc = self.apply_shadow(&acc, &orig, shadow, rect);
                     }
-                    out
+                    acc
                 }
             };
         }
         current
+    }
+
+    /// Blurs `alpha_source`'s alpha channel in one channel (`R16Float`/`R32Float`)
+    /// and under-composites the coloured shadow beneath `content` over `rect`.
+    fn apply_shadow(
+        &mut self,
+        content: &Tex,
+        alpha_source: &Tex,
+        shadow: &super::ShadowPass,
+        rect: TexelRect,
+    ) -> Tex {
+        // The content's alpha blurred in one channel: a quarter of
+        // the four-channel blur's memory and bandwidth.
+        let blurred = self.separable_r16(alpha_source.clone(), true, shadow.x(), shadow.y(), rect);
+        let out = self.tex(rect, self.formats.rgba);
+        if let Some(r2) = rel(rect, blurred.rect) {
+            let r1 = if content.rect.is_empty() {
+                [i32::MAX / 2; 2]
+            } else {
+                rel(rect, content.rect).unwrap_or([i32::MAX / 2; 2])
+            };
+            self.draw(
+                PASS_SHADOW,
+                &out,
+                &content.view,
+                Some(&blurred.view),
+                &[],
+                Params {
+                    rel: r1,
+                    rel2: r2,
+                    src_size: content.logical_size(),
+                    src2_size: blurred.logical_size(),
+                    color: shadow.color(),
+                    ..Params::default()
+                },
+            );
+        } else {
+            self.clear(&out);
+        }
+        out
     }
 
     /// Submits the commands, then returns the intermediates and the ring to

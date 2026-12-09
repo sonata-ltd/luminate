@@ -737,14 +737,18 @@ pub(crate) struct CompositeGeometry {
     /// before the user transform. Its origin is also the point the record
     /// translates by, so texture and viewport always agree.
     pub cache_bounds: Rectangle,
-    /// Where the content itself lands inside that: `bleed` in from the
-    /// texture's origin, at the layout's own size. A warp is defined on
+    /// Where the content itself lands inside that: `inset_x`/`inset_y` in from
+    /// the texture's origin, at the layout's own size. A warp is defined on
     /// this rectangle, not on the padded one.
     pub content_bounds: Rectangle,
-    /// How far, in layout units, the content lands inside the texture: the
-    /// bleed made a whole number of texels, so a texture at rest at
-    /// a fractional device scale still lies on the device grid.
-    pub inset: f32,
+    /// How far, in layout units, the content's left edge lands inside the
+    /// texture: `bleed + overflow.left` made a whole number of texels, so a
+    /// texture at rest at a fractional device scale still lies on the device
+    /// grid.
+    pub inset_x: f32,
+    /// How far, in layout units, the content's top edge lands inside the
+    /// texture: `bleed + overflow.top` made a whole number of texels.
+    pub inset_y: f32,
 }
 
 impl CompositeGeometry {
@@ -754,7 +758,8 @@ impl CompositeGeometry {
         crate::node::hash_f32(self.texture_scale, hasher);
         crate::node::hash_rect(self.cache_bounds, hasher);
         crate::node::hash_rect(self.content_bounds, hasher);
-        crate::node::hash_f32(self.inset, hasher);
+        crate::node::hash_f32(self.inset_x, hasher);
+        crate::node::hash_f32(self.inset_y, hasher);
     }
 }
 
@@ -770,8 +775,30 @@ impl CompositeGeometry {
 /// tier: standing still is crisp, and being carried by an animating ancestor
 /// is smooth, without a frame in which the two disagree. `None` leaves the
 /// origin exactly where the layout put it.
+#[cfg(test)]
 pub(crate) fn composite_geometry(
     bleed: u32,
+    bounds: Rectangle,
+    scale: f32,
+    supersample: f32,
+    layout_anchor: Option<Point>,
+) -> CompositeGeometry {
+    composite_geometry_with_overflow(
+        bleed,
+        iced_core::Padding::ZERO,
+        bounds,
+        scale,
+        supersample,
+        layout_anchor,
+    )
+}
+
+/// Sizes the texture for `bounds` padded by `bleed` plus host-declared
+/// `overflow` logical pixels on each side while keeping `content_bounds` equal
+/// to the layout box (at its snapped origin).
+pub(crate) fn composite_geometry_with_overflow(
+    bleed: u32,
+    overflow: iced_core::Padding,
     bounds: Rectangle,
     scale: f32,
     supersample: f32,
@@ -798,12 +825,33 @@ pub(crate) fn composite_geometry(
     // (`node::addressed`), so content far away never lowers the resolution
     // of what is near.
     let texture_scale = scale * supersample;
-    let inset = bleed_inset(bleed, texture_scale);
+    let pad_inset = |extra: f32| {
+        let extra = if extra.is_finite() && extra > 0.0 {
+            extra.min(crate::node::MAX_INK_OVERFLOW)
+        } else {
+            0.0
+        };
+        if extra == 0.0 {
+            return bleed_inset(bleed, texture_scale);
+        }
+        let total = bleed as f32 + extra;
+        let texels = (total * texture_scale).ceil();
+        let inset = texels / texture_scale;
+        if inset.is_finite() && texels > 0.0 {
+            inset
+        } else {
+            total
+        }
+    };
+    let inset_x = pad_inset(overflow.left);
+    let inset_y = pad_inset(overflow.top);
+    let inset_right = pad_inset(overflow.right);
+    let inset_bottom = pad_inset(overflow.bottom);
     // Finite, whatever the layout says (an infinite extent records as the
     // largest finite one).
     let padded = Size::new(
-        (bounds.width.ceil().max(1.0) + 2.0 * inset).min(f32::MAX),
-        (bounds.height.ceil().max(1.0) + 2.0 * inset).min(f32::MAX),
+        (bounds.width.ceil().max(1.0) + inset_x + inset_right).min(f32::MAX),
+        (bounds.height.ceil().max(1.0) + inset_y + inset_bottom).min(f32::MAX),
     );
     // Whole texels, rounded as ever; in `f64` past `f32`'s range. A count
     // past `u32` saturates `physical` only: such a layer is tiled, and its
@@ -819,8 +867,8 @@ pub(crate) fn composite_geometry(
     let length = |texels: f64| (texels / f64::from(texture_scale)).min(f64::from(f32::MAX)) as f32;
     let physical = Size::new(texels(padded.width) as u32, texels(padded.height) as u32);
     let cache_bounds = Rectangle {
-        x: origin_x - inset,
-        y: origin_y - inset,
+        x: origin_x - inset_x,
+        y: origin_y - inset_y,
         width: length(texels(padded.width)),
         height: length(texels(padded.height)),
     };
@@ -837,7 +885,8 @@ pub(crate) fn composite_geometry(
         texture_scale,
         cache_bounds,
         content_bounds,
-        inset,
+        inset_x,
+        inset_y,
     }
 }
 
@@ -2189,7 +2238,7 @@ mod tests {
         ] {
             let placed = pager_page_bounds(FilterQuality::CatmullRom, mode, page, pager, scale);
             let composite = composite_geometry(BLEED, placed, scale, 1.0, None);
-            let on_screen = composite.cache_bounds.x + composite.inset;
+            let on_screen = composite.cache_bounds.x + composite.inset_x;
 
             assert!(
                 (on_screen - expected).abs() < 1e-6,
@@ -2233,17 +2282,17 @@ mod tests {
                 let bounds = Rectangle::new(anchor, Size::new(240.0, 40.0));
                 let g = composite_geometry(2, bounds, scale, 1.0, Some(anchor));
                 let device = f64::from(g.cache_bounds.x) * f64::from(scale);
-                let inset = f64::from(g.inset) * f64::from(scale);
+                let inset = f64::from(g.inset_x) * f64::from(scale);
                 let whole = |v: f64| (v - v.round()).abs() < 1e-3;
                 if !whole(device) || !whole(inset) {
                     off.push((scale, device, inset));
                 }
                 assert!(
-                    g.inset >= 2.0 && g.inset * scale < 2.0 * scale + 1.0,
+                    g.inset_x >= 2.0 && g.inset_x * scale < 2.0 * scale + 1.0,
                     "{scale}"
                 );
                 assert!(
-                    (g.content_bounds.x - g.cache_bounds.x - g.inset).abs() < 1e-4,
+                    (g.content_bounds.x - g.cache_bounds.x - g.inset_x).abs() < 1e-4,
                     "{scale}"
                 );
             }

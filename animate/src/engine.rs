@@ -154,6 +154,8 @@ struct Segment<T> {
     /// The value outside a one-shot's run where its fill does not reach
     /// (the key's value before it).
     base: T,
+    /// Interpolation context (such as colour space) used for this blend.
+    cx: InterpolateContext,
 }
 
 /// A key's keyframe animation: its list and what plays it.
@@ -647,9 +649,10 @@ impl Motion {
     /// Every [`Target`] animates through this method under any curve, but
     /// in one of two ways (see [`Target`]): plain values and structured
     /// values leaf by leaf, each leaf keeping its velocity across a
-    /// retarget; a [`TransformList`](crate::transform::TransformList)
-    /// through one progress that blends its two ends, which starts over on
-    /// a retarget.
+    /// retarget; [`TransformList`](crate::transform::TransformList),
+    /// [`BoxShadowList`](crate::shadow::BoxShadowList) and
+    /// [`TextShadowList`](crate::shadow::TextShadowList) through one progress
+    /// that blends their two ends, which starts over on a retarget.
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
     pub fn to<T: Target>(
         &self,
@@ -663,9 +666,12 @@ impl Motion {
     /// Animates one property toward `target` with explicit per-target
     /// `options` (such as a reference [`Size`] for [`TransformList`],
     /// [`GradientAnimation`](crate::gradient::GradientAnimation) for
-    /// [`Gradient`](crate::gradient::Gradient), or
+    /// [`Gradient`](crate::gradient::Gradient),
     /// [`FilterAnimation`](crate::filter::FilterAnimation) for
-    /// [`FilterList`](crate::filter::FilterList)).
+    /// [`FilterList`](crate::filter::FilterList), or
+    /// [`ColorAnimation`](crate::ColorAnimation) for
+    /// [`BoxShadowList`](crate::shadow::BoxShadowList) and
+    /// [`TextShadowList`](crate::shadow::TextShadowList)).
     ///
     /// See [`to`](Self::to) for the idempotency and lifetime contracts.
     #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
@@ -883,7 +889,25 @@ impl Motion {
         curve: impl Borrow<Curve>,
         target: T,
     ) -> Anim<T> {
-        self.transition_inner(key, curve.borrow(), target, false)
+        self.transition_inner(
+            key,
+            curve.borrow(),
+            target,
+            InterpolateContext::DEFAULT,
+            false,
+        )
+    }
+
+    /// [`transition`](Self::transition) with an explicit
+    /// [`InterpolateContext`] (such as colour space for shadow lists).
+    pub(crate) fn transition_with<T: Interpolate + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        target: T,
+        cx: InterpolateContext,
+    ) -> Anim<T> {
+        self.transition_inner(key, curve, target, cx, false)
     }
 
     fn transition_inner<T: Interpolate + PartialEq>(
@@ -891,9 +915,9 @@ impl Motion {
         key: MotionKey,
         curve: &Curve,
         target: T,
+        cx: InterpolateContext,
         preserve_entering: bool,
     ) -> Anim<T> {
-        let cx = InterpolateContext::DEFAULT;
         let fresh = target.clone();
         let (track, segment) = self.ended_track(
             key,
@@ -906,6 +930,7 @@ impl Motion {
                 base: fresh.clone(),
                 to: fresh,
                 run,
+                cx,
             },
             |ends: &Segment<T>, target: &T| ends.to == *target,
             |ends: &Segment<T>| ends.to.clone(),
@@ -922,12 +947,13 @@ impl Motion {
                 run: ends.run,
                 rest: ends.from.interpolate(&ends.to, rest, &cx),
                 base: ends.base.clone(),
+                cx,
             },
             |ends, progress, was_outside, run, end| {
                 let from = if was_outside {
                     ends.base.clone()
                 } else {
-                    ends.from.interpolate(&ends.to, progress, &cx)
+                    ends.from.interpolate(&ends.to, progress, &ends.cx)
                 };
                 let rest = from.interpolate(&target, end, &cx);
                 Segment {
@@ -936,6 +962,7 @@ impl Motion {
                     to: target,
                     run,
                     rest,
+                    cx,
                 }
             },
         );
@@ -947,7 +974,6 @@ impl Motion {
         track: Arc<Track>,
         segment: Arc<ArcSwap<Segment<T>>>,
     ) -> Anim<T> {
-        let cx = InterpolateContext::DEFAULT;
         Anim::derived(track, move |track, reading| match reading {
             // Stored with the ends, so it is always the rest of the run
             // they belong to.
@@ -967,7 +993,7 @@ impl Motion {
                 } else if outside {
                     ends.base.clone()
                 } else {
-                    ends.from.interpolate(&ends.to, progress, &cx)
+                    ends.from.interpolate(&ends.to, progress, &ends.cx)
                 }
             }
         })
@@ -1012,6 +1038,7 @@ impl Motion {
                 run,
                 rest,
                 base,
+                cx,
             }));
         };
         if transition {
@@ -1075,6 +1102,7 @@ impl Motion {
                 rest: initial.clone(),
                 base: initial.clone(),
                 run: track.run(),
+                cx: InterpolateContext::DEFAULT,
             }));
             let _ = segments.insert(
                 key,
@@ -1477,7 +1505,7 @@ impl Motion {
         let curve = curve.clone().once();
         let known = locked(&self.0.tracks).contains_key(&TrackKey::Public(key));
         if known {
-            self.transition_inner(key, &curve, to, true)
+            self.transition_inner(key, &curve, to, InterpolateContext::DEFAULT, true)
         } else {
             self.play_blend_inner(key, &curve, from, to, true)
         }
@@ -1971,10 +1999,12 @@ impl Motion {
 ///   [`Gradient`](crate::gradient::Gradient) and
 ///   [`FilterList`](crate::filter::FilterList) (one track per number). A
 ///   spring keeps each leaf's velocity across a retarget.
-/// * **by one progress**: [`TransformList`], whose blend is not per number.
-///   A retarget starts the progress over from the pose shown, without the
-///   previous velocity (as [`Motion::transition`] does for any
-///   [`Interpolate`] value).
+/// * **by one progress**: [`TransformList`],
+///   [`BoxShadowList`](crate::shadow::BoxShadowList) and
+///   [`TextShadowList`](crate::shadow::TextShadowList), whose blend is driven
+///   by a single progress. A retarget starts the progress over from the pose
+///   shown, without the previous velocity (as [`Motion::transition`] does for
+///   any [`Interpolate`] value).
 pub trait Target: Clone + 'static {
     /// What the handle reads.
     type Output: Clone + 'static;
@@ -2007,8 +2037,10 @@ impl<T: Animatable> Target for T {
 ///
 /// Every [`Animatable`] value runs on a track of its own components. The
 /// CSS values that are not ([`LengthPercentage`](crate::values::LengthPercentage),
-/// [`FilterList`](crate::filter::FilterList), ...) blend their two ends by
-/// a progress ([`Interpolate`]); their handles read through the same key's
+/// [`FilterList`](crate::filter::FilterList),
+/// [`BoxShadowList`](crate::shadow::BoxShadowList),
+/// [`TextShadowList`](crate::shadow::TextShadowList), ...) blend their two ends
+/// by a progress ([`Interpolate`]); their handles read through the same key's
 /// [`Motion::transition`].
 pub trait Playable: Interpolate + PartialEq {
     /// What the handle reads.
@@ -2087,6 +2119,8 @@ playable_by_blend!(
     crate::transform::TransformOrigin,
     crate::filter::FilterList,
     crate::gradient::Gradient,
+    crate::shadow::BoxShadowList,
+    crate::shadow::TextShadowList,
 );
 
 #[cfg(test)]

@@ -198,8 +198,16 @@ enum Kernel<'a> {
 enum Op<'a> {
     Source(&'a dyn Fn(i64, i64) -> Texel),
     Matrix(&'a MatrixPass),
-    Axis(Direction, Edge, Kernel<'a>),
-    Shadow { content: usize, color: Texel },
+    Axis {
+        input: usize,
+        dir: Direction,
+        edge: Edge,
+        kernel: Kernel<'a>,
+    },
+    Shadow {
+        content: usize,
+        color: Texel,
+    },
 }
 
 struct Stage<'a> {
@@ -235,7 +243,12 @@ fn size_stage_caches(stages: &mut [Stage<'_>]) {
                 needed[idx - 1] = needed[idx - 1].saturating_add(4);
                 needed[*content] = needed[*content].saturating_add(4);
             }
-            Op::Axis(_, edge, kernel) => {
+            Op::Axis {
+                input,
+                edge,
+                kernel,
+                ..
+            } => {
                 let raw_span = match kernel {
                     Kernel::Mean(lo, hi) => usize::try_from(hi.abs_diff(*lo)).unwrap_or(usize::MAX),
                     Kernel::Halve => 2 * SIDE + 3,
@@ -248,7 +261,7 @@ fn size_stage_caches(stages: &mut [Stage<'_>]) {
                 // Cover the tap span along the axis, doubled for a
                 // misaligned perpendicular tile boundary.
                 let window_tiles = span.div_ceil(SIDE).saturating_add(1).saturating_mul(2);
-                needed[idx - 1] = needed[idx - 1].saturating_add(window_tiles);
+                needed[*input] = needed[*input].saturating_add(window_tiles);
             }
         }
     }
@@ -268,7 +281,11 @@ fn sample(stages: &mut [Stage<'_>], x: i64, y: i64) -> Texel {
     }
     // Every position on a mirrored-mean line shares the same result.
     let (x, y) = match stage.op {
-        Op::Axis(dir, _, Kernel::Mean(lo, _)) => dir.replace(x, y, lo),
+        Op::Axis {
+            dir,
+            kernel: Kernel::Mean(lo, _),
+            ..
+        } => dir.replace(x, y, lo),
         _ => (x, y),
     };
     stage.cache.get_or_compute(x, y, || {
@@ -282,13 +299,18 @@ fn sample(stages: &mut [Stage<'_>], x: i64, y: i64) -> Texel {
                     (source[c] + color[c] * alpha * (1.0 - source[3])).clamp(0.0, 1.0)
                 })
             }
-            Op::Axis(dir, edge, kernel) => {
+            Op::Axis {
+                input,
+                dir,
+                edge,
+                kernel,
+            } => {
                 let i = dir.along(x, y);
                 let mut sum: Texel = [0.0; 4];
                 let mut add = |index, weight| {
                     let value = edge.index(index).map_or([0.0; 4], |j| {
                         let (x, y) = dir.replace(x, y, j);
-                        sample(before, x, y)
+                        sample(&mut before[..=*input], x, y)
                     });
                     sum = sum.add(product(weight, value));
                 };
@@ -330,8 +352,9 @@ fn sample(stages: &mut [Stage<'_>], x: i64, y: i64) -> Texel {
     })
 }
 
-fn append_axis<'a>(
+fn append_axis_from<'a>(
     stages: &mut Vec<Stage<'a>>,
+    first_input: usize,
     dir: Direction,
     axis: &'a Axis,
     support: TexelRect,
@@ -339,7 +362,16 @@ fn append_axis<'a>(
 ) {
     let lo = dir.along(support.x0, support.y0);
     let hi = dir.along(support.x1, support.y1);
-    let mut push = |edge, kernel| stages.push(Stage::new(Op::Axis(dir, edge, kernel)));
+    let mut input = first_input;
+    let mut push = |edge, kernel| {
+        stages.push(Stage::new(Op::Axis {
+            input,
+            dir,
+            edge,
+            kernel,
+        }));
+        input = stages.len() - 1;
+    };
     if mirror && axis.mirrored_mean(hi.abs_diff(lo)) {
         push(Edge::Unbounded, Kernel::Mean(lo, hi));
         return;
@@ -359,6 +391,20 @@ fn append_axis<'a>(
     }
 }
 
+fn append_blur_from<'a>(
+    stages: &mut Vec<Stage<'a>>,
+    input: usize,
+    x: &'a Axis,
+    y: &'a Axis,
+    support: TexelRect,
+    mirror: bool,
+) {
+    append_axis_from(stages, input, Direction::X, x, support, mirror);
+    let x_out = stages.len() - 1;
+    append_axis_from(stages, x_out, Direction::Y, y, support, mirror);
+    stages.last_mut().expect("vertical axis").clamp = true;
+}
+
 fn append_blur<'a>(
     stages: &mut Vec<Stage<'a>>,
     x: &'a Axis,
@@ -366,9 +412,8 @@ fn append_blur<'a>(
     support: TexelRect,
     mirror: bool,
 ) {
-    append_axis(stages, Direction::X, x, support, mirror);
-    append_axis(stages, Direction::Y, y, support, mirror);
-    stages.last_mut().expect("vertical axis").clamp = true;
+    let input = stages.len() - 1;
+    append_blur_from(stages, input, x, y, support, mirror);
 }
 
 pub(super) fn run(
@@ -391,8 +436,9 @@ pub(super) fn run(
             Pass::Blur(b) => append_blur(&mut stages, b.x(), b.y(), supports[k], mirror),
             Pass::Shadow(shadow) => {
                 let content = stages.len() - 1;
-                append_blur(
+                append_blur_from(
                     &mut stages,
+                    content,
                     shadow.x(),
                     shadow.y(),
                     supports[k],
@@ -402,6 +448,25 @@ pub(super) fn run(
                     content,
                     color: shadow.color(),
                 }));
+            }
+            Pass::TextShadows(shadows) => {
+                let orig = stages.len() - 1;
+                let mut content = orig;
+                for shadow in shadows {
+                    append_blur_from(
+                        &mut stages,
+                        orig,
+                        shadow.x(),
+                        shadow.y(),
+                        supports[k],
+                        mirror && MIRROR_SHADOWS,
+                    );
+                    stages.push(Stage::new(Op::Shadow {
+                        content,
+                        color: shadow.color(),
+                    }));
+                    content = stages.len() - 1;
+                }
             }
         }
         stages.last_mut().expect("pass output").support = Some(supports[k + 1]);

@@ -86,8 +86,6 @@ pub(crate) struct PlaneParams {
     pub(crate) owned: [f32; 4],
     pub(crate) warp: crate::warp::SampleUniform,
     pub(crate) reader: crate::warp::ReaderUniform,
-    pub(crate) colour_read: [[f32; 4]; 4],
-    pub(crate) colour_grid: [f32; 4],
 }
 
 impl PlaneParams {
@@ -116,28 +114,6 @@ pub(crate) fn lattice_read_sample(
     region: crate::glass_graph::Tile,
 ) -> Option<(Arc<wgpu::TextureView>, PlaneParams)> {
     lattice_sample(read.render().clone(), region)
-}
-
-fn role_device_from_grid(
-    role: &ContextPlane,
-    to_device: Affine,
-    params: &PlaneParams,
-) -> crate::read::Map64 {
-    use crate::read::Map64;
-    let map = Map64::from_affine(to_device).then_after(Map64::from_plane(role.transform));
-    if let Some(source) = role.sample_grid {
-        let origin = source.frame.map_or(source.origin, |frame| frame.origin);
-        let scale = f64::from(source.scale);
-        map.then_after(Map64::translate(f64::from(origin.x), f64::from(origin.y)))
-            .then_after(Map64::scale(1.0 / scale, 1.0 / scale))
-    } else {
-        let layer = role.layer();
-        map.then_after(Map64::translate(f64::from(layer.x), f64::from(layer.y)))
-            .then_after(Map64::scale(
-                f64::from(layer.width) / f64::from(params.per_unit[0]),
-                f64::from(layer.height) / f64::from(params.per_unit[1]),
-            ))
-    }
 }
 
 /// Multipart F lattice samples sharing one sample family and disjoint half-open
@@ -170,16 +146,21 @@ pub(crate) fn multipart_lattice_read_samples(
     }
     let common = if role.warp.is_some() {
         let mut params = *canonical?;
-        let grid_from_f = role_device_from_grid(role, to_device, &params)
+        let local_from_f = Map64::from_affine(to_device)
+            .then_after(Map64::from_plane(role.transform))
             .inverse()?
             .then_after(full_map);
-        params.colour_read = ReadMap::new(
-            grid_from_f,
+        let [u, v, w, bounds] = ReadMap::new(
+            local_from_f,
             Rectangle::with_size(size),
             (size.width, size.height),
         )?
         .uniform();
-        params.colour_grid = [size.width, size.height, 0.0, 0.0];
+        params.u = u;
+        params.v = v;
+        params.w = w;
+        params.bounds = bounds;
+        params.per_unit = [size.width, size.height, 0.0, 0.0];
         params.family[3] = 2;
         params.extra[1] = 0.0;
         params.extra[3] = crate::FilterQuality::Bilinear.shader_mode();
@@ -198,8 +179,6 @@ pub(crate) fn multipart_lattice_read_samples(
             owned: [0.0; 4],
             warp: bytemuck::Zeroable::zeroed(),
             reader: bytemuck::Zeroable::zeroed(),
-            colour_read: [[0.0; 4]; 4],
-            colour_grid: [0.0; 4],
         }
     };
     let family = crate::sampling::fresh_family();
@@ -323,8 +302,6 @@ pub(crate) fn canonical_role_params(
         reader: warp.map_or_else(bytemuck::Zeroable::zeroed, |(warp, ramp)| {
             crate::composite::Frame::reader_uniform(plane.layer(), warp, ramp)
         }),
-        colour_read: [[0.0; 4]; 4],
-        colour_grid: [0.0; 4],
     };
     let finite = [
         params.u,
@@ -391,8 +368,6 @@ pub(crate) fn mapped_lattice_sample(
             owned: [0.0, 0.0, layer.width, layer.height],
             warp: bytemuck::Zeroable::zeroed(),
             reader: bytemuck::Zeroable::zeroed(),
-            colour_read: [[0.0; 4]; 4],
-            colour_grid: [0.0; 4],
         },
     ))
 }
@@ -787,7 +762,7 @@ fn build_fragment_uniform(
         op_info: [
             op_mode,
             group_opacity,
-            0.0,
+            if params.family[3] == 2 { 1.0 } else { 0.0 },
             if has_warp { 1.0 } else { 0.0 },
         ],
         warp_phases: params.warp.phases,

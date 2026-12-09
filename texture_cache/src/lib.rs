@@ -43,6 +43,8 @@ mod renderer;
 #[cfg(any(feature = "tiny-skia", test))]
 mod resample;
 mod sampling;
+#[path = "shadow/mod.rs"]
+pub(crate) mod shadow_paint;
 mod snapshot;
 #[cfg(feature = "tiny-skia")]
 mod soft_present;
@@ -103,6 +105,10 @@ pub(crate) use publication::{
 pub(crate) use snapshot::Sampling as ReaderSampling;
 
 pub use iced_animate;
+/// CSS box shadows and text shadows: `iced_animate::shadow`, re-exported so a
+/// host styling [`Layer::box_shadow`] and [`Layer::text_shadow`] names the
+/// same types.
+pub use iced_animate::shadow;
 /// 2D transforms: `iced_animate::transform`, re-exported, so a host
 /// compositing through this crate names the same types it places and
 /// hit-tests with.

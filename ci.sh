@@ -159,10 +159,10 @@ lane_gpu() {
     # Widget, router, and animate simulator tests under `ICED_TEST_BACKEND=wgpu`.
     gpu_cargo "$backend" nextest run --profile gpu --workspace --all-features \
       -E "not $nightly and ($simulators)"
-    # The GPU gradient storage under iced/web-colors.
+    # The GPU gradient and shadow pipelines under iced/web-colors.
     gpu_cargo "$backend" nextest run --profile gpu -p iced_texture_cache -p workspace_tests \
       --features iced_wgpu/web-colors --run-ignored only \
-      -E "not $nightly and (test(/^gradients::storage::/) or test(/^sampling::cache_format::/) or test(/^gradients::first_frame::/))"
+      -E "not $nightly and (test(/^gradients::storage::/) or test(/^sampling::cache_format::/) or test(/^gradients::first_frame::/) or test(/^shadows::gpu::/))"
   done
 }
 

@@ -972,6 +972,17 @@ impl crate::record::InternalRenderer for Renderer {
         }
     }
 
+    fn draw_box_shadow(
+        &mut self,
+        paint: &crate::shadow_paint::ShadowPaint,
+        cache: &crate::shadow_paint::ShadowCache,
+    ) {
+        match self {
+            Self::Primary(renderer) => renderer.draw_box_shadow(paint, cache),
+            Self::Secondary(renderer) => renderer.draw_box_shadow(paint, cache),
+        }
+    }
+
     fn complete_source_transfer(
         &self,
         transfer: crate::TransferSnapshot,

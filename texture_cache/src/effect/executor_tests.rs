@@ -653,6 +653,7 @@ fn plans_group_functions_into_passes() {
             },
             Pass::Blur(_) => "blur",
             Pass::Shadow(_) => "shadow",
+            Pass::TextShadows(_) => "text-shadows",
         })
         .collect();
     assert_eq!(

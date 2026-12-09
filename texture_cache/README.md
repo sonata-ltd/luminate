@@ -471,6 +471,37 @@ no tile side ≥ 64 fits (such as when blur reach itself exceeds the limit or a
 mirrored-mean blur spans a box wider than the limit). See
 `docs/design/filter.md`.
 
+### Shadows and ink overflow
+
+`Layer::box_shadow` paints CSS `box-shadow` lists (`iced_animate::shadow::BoxShadow`
+/ `BoxShadowList`) around and inside the layer's border box, sharing its
+`border_radius` (including elliptical corners). Outer shadows are knocked out
+under the border box so they never bleed through a translucent layer; inset
+shadows are clipped to the border box; lists paint front-to-back in CSS order
+(the first entry on top); and blur takes CSS's blur radius `r = 2σ`
+(`with_blur_radius`). Both backends evaluate the same closed-form Gaussian
+rounded-rectangle integral (`shader/shadow.wgsl` directly inside iced's active
+render pass on wgpu, and retained strip rasters on tiny-skia), automatically
+adapting to `iced/web-colors`.
+
+`Layer::text_shadow` paints CSS `text-shadow` lists (`TextShadow` /
+`TextShadowList`) over the layer's recorded content alpha through the shared
+filter executor. A single text shadow matches `Filter::DropShadow` with
+`σ = r / 2` pixel for pixel; multiple text shadows each blur the original
+content alpha independently (never casting a shadow of an earlier shadow) and
+composite front-to-back beneath the content. When combined with `box_shadow`,
+`text_shadow` shadows only the content, never the box shadow.
+
+Neither `box_shadow` nor `text_shadow` establishes a backdrop root, flattens
+`TransformStyle::Preserve3d`, or captures pointer hits. Animating either list
+runs at `Tier::Composite` without re-recording the layer's content texture.
+
+`Layer::ink_overflow(Padding)` declares host-known paint overflow extending
+outside a layer's layout box (for example, custom widget outlines or strokes),
+expanding the recorded texture padding, `live_at_rest` clip, culling footprint,
+and damage region without shifting layout or hit-test bounds. See
+`docs/design/shadows.md`.
+
 ### Z-order
 
 A member layer is drawn over its parent's whole plane. Anything else drawn

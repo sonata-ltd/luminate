@@ -6,10 +6,13 @@
 //! local ink/filter bounds outset, and local hit-test clipping) shared by
 //! [`Layer`](crate::Layer) and the retained scene graph.
 
+use std::hash::Hasher;
+
 use iced_animate::filter::FilterList;
+use iced_animate::shadow::{BLUR_OUTSET_SIGMAS, BoxShadowList, TextShadowList};
 use iced_animate::transform::Matrix3d;
 use iced_animate::transform::scene::BackfaceVisibility;
-use iced_core::{Point, Rectangle, Size, Transformation};
+use iced_core::{Padding, Point, Rectangle, Size, Transformation};
 
 use crate::effect::Backdrop;
 use crate::geometry::CompositeGeometry;
@@ -33,6 +36,15 @@ pub(crate) enum IsolationScope {
     /// effects).
     EffectGroup,
 }
+
+/// Upper logical-pixel ceiling for host-declared [`Layer::ink_overflow`](crate::Layer::ink_overflow)
+/// padding per side so extreme inputs (e.g. `f32::MAX`) never overflow rectangle
+/// expansion or collapse the renderer's addressable texel grid.
+pub(crate) const MAX_INK_OVERFLOW: f32 = 1_000_000.0;
+
+/// Safe finite logical-pixel coordinate ceiling used when expanding rectangles
+/// by arbitrary outsets in `f64` before narrowing back to `f32`.
+const MAX_EXPANDED_COORD: f64 = 1e35;
 
 /// Local-space logical-pixel outset painted outside a layer's layout box
 /// (e.g., CSS filter ink overflow and future box/text shadows).
@@ -64,8 +76,48 @@ impl InkOutset {
         !reaches(self.left) && !reaches(self.top) && !reaches(self.right) && !reaches(self.bottom)
     }
 
+    /// Converts a [`Padding`] into a sanitised non-negative finite outset,
+    /// clamped to [`MAX_INK_OVERFLOW`] per side.
+    pub(crate) fn from_padding(padding: Padding) -> Self {
+        let sanitise = |v: f32| {
+            if v.is_finite() && v > 0.0 {
+                v.min(MAX_INK_OVERFLOW)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            left: sanitise(padding.left),
+            top: sanitise(padding.top),
+            right: sanitise(padding.right),
+            bottom: sanitise(padding.bottom),
+        }
+    }
+
+    /// Bitwise equality suitable for cache keys.
+    pub(crate) fn exact_eq(self, other: Self) -> bool {
+        let norm = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        norm(self.left) == norm(other.left)
+            && norm(self.top) == norm(other.top)
+            && norm(self.right) == norm(other.right)
+            && norm(self.bottom) == norm(other.bottom)
+    }
+
+    /// Feeds every side's canonical bits to `hasher`.
+    pub(crate) fn hash_exact(self, hasher: &mut impl Hasher) {
+        crate::node::hash_f32(self.left, hasher);
+        crate::node::hash_f32(self.top, hasher);
+        crate::node::hash_f32(self.right, hasher);
+        crate::node::hash_f32(self.bottom, hasher);
+    }
+
     /// Component-wise maximum of two outsets.
-    #[allow(dead_code)] // forward hook for Item 5 multi-shadow ink-bounds union
     pub(crate) fn union(self, other: Self) -> Self {
         Self {
             left: self.left.max(other.left),
@@ -75,20 +127,58 @@ impl InkOutset {
         }
     }
 
-    /// Expands `rect` outward by this outset in logical pixels.
+    /// Component-wise saturating sum of two non-negative outsets in `f64`.
+    pub(crate) fn add(self, other: Self) -> Self {
+        let sum = |a: f32, b: f32| {
+            let a = if a.is_finite() && a > 0.0 {
+                f64::from(a)
+            } else {
+                0.0
+            };
+            let b = if b.is_finite() && b > 0.0 {
+                f64::from(b)
+            } else {
+                0.0
+            };
+            (a + b).min(f64::from(f32::MAX)) as f32
+        };
+        Self {
+            left: sum(self.left, other.left),
+            top: sum(self.top, other.top),
+            right: sum(self.right, other.right),
+            bottom: sum(self.bottom, other.bottom),
+        }
+    }
+
+    /// Expands `rect` outward by this outset in logical pixels, computing in
+    /// `f64` and clamping coordinates to finite bounds so extreme outsets never
+    /// produce `±∞` or `NaN`.
     pub(crate) fn expand_rect(self, rect: Rectangle) -> Rectangle {
         if self.is_zero() {
             return rect;
         }
-        let left = self.left.max(0.0);
-        let top = self.top.max(0.0);
-        let right = self.right.max(0.0);
-        let bottom = self.bottom.max(0.0);
+        let side = |v: f32| {
+            if v.is_finite() && v > 0.0 {
+                f64::from(v)
+            } else {
+                0.0
+            }
+        };
+        let left = side(self.left);
+        let top = side(self.top);
+        let right = side(self.right);
+        let bottom = side(self.bottom);
+        let x0 = (f64::from(rect.x) - left).clamp(-MAX_EXPANDED_COORD, MAX_EXPANDED_COORD);
+        let y0 = (f64::from(rect.y) - top).clamp(-MAX_EXPANDED_COORD, MAX_EXPANDED_COORD);
+        let x1 = (f64::from(rect.x) + f64::from(rect.width) + right)
+            .clamp(-MAX_EXPANDED_COORD, MAX_EXPANDED_COORD);
+        let y1 = (f64::from(rect.y) + f64::from(rect.height) + bottom)
+            .clamp(-MAX_EXPANDED_COORD, MAX_EXPANDED_COORD);
         Rectangle {
-            x: rect.x - left,
-            y: rect.y - top,
-            width: rect.width + left + right,
-            height: rect.height + top + bottom,
+            x: x0 as f32,
+            y: y0 as f32,
+            width: (x1 - x0).max(0.0) as f32,
+            height: (y1 - y0).max(0.0) as f32,
         }
     }
 }
@@ -106,6 +196,12 @@ pub(crate) struct VisualEffects {
     pub(crate) filter: FilterList,
     /// Its CSS backdrop filter, if any: the list and how it reads.
     pub(crate) backdrop: Option<(FilterList, Backdrop)>,
+    /// CSS box shadows painted around (outer) and inside (inset) the border box.
+    pub(crate) box_shadow: BoxShadowList,
+    /// CSS text shadows painted beneath the layer's recorded content alpha.
+    pub(crate) text_shadow: TextShadowList,
+    /// Host-declared ink overflow outside the layer's layout box.
+    pub(crate) ink_overflow: InkOutset,
     /// Rounded corners applied to the composited layer.
     pub(crate) corners: iced_animate::Corners,
     /// Non-affine warp applied when compositing.
@@ -121,6 +217,9 @@ impl Default for VisualEffects {
         Self {
             filter: FilterList::none(),
             backdrop: None,
+            box_shadow: BoxShadowList::none(),
+            text_shadow: TextShadowList::none(),
+            ink_overflow: InkOutset::ZERO,
             corners: iced_animate::Corners::ZERO,
             warp: Warp::None,
             morph: false,
@@ -133,6 +232,32 @@ impl VisualEffects {
     /// Whether `corners` round any corner at all.
     pub(crate) fn has_corners(&self) -> bool {
         crate::geometry::rounds(self.corners.radii())
+    }
+
+    /// Whether any outer box shadow is visible.
+    pub(crate) fn has_outer_box_shadow(&self) -> bool {
+        self.box_shadow
+            .shadows()
+            .iter()
+            .any(|s| !s.is_inset() && !s.is_invisible())
+    }
+
+    /// Whether any inset box shadow is visible.
+    pub(crate) fn has_inset_box_shadow(&self) -> bool {
+        self.box_shadow
+            .shadows()
+            .iter()
+            .any(|s| s.is_inset() && !s.is_invisible())
+    }
+
+    /// Whether any box shadow (outer or inset) is visible.
+    pub(crate) fn has_box_shadow(&self) -> bool {
+        !self.box_shadow.is_invisible()
+    }
+
+    /// Whether any text shadow is visible.
+    pub(crate) fn has_text_shadow(&self) -> bool {
+        !self.text_shadow.is_invisible()
     }
 
     /// The isolation scope established by these effects (CSS Filter Effects 2 §3).
@@ -187,22 +312,112 @@ impl VisualEffects {
             && !self.warp.is_live()
             && !self.morph
             && !self.has_corners()
+            && !self.has_box_shadow()
+            && !self.has_text_shadow()
     }
 
-    /// Local logical-pixel outset painted outside the layer's own layout box
-    /// by own-plane decorative effects before filtering.
-    ///
-    /// Hook for future own-plane ink-overflow effects (`box-shadow`,
-    /// `text-shadow`): returning a non-zero outset here expands own-plane
-    /// extent, culling, damage, and group surface bounds from one place.
-    #[allow(clippy::unused_self)] // extension hook for own-plane shadows
+    /// Local logical-pixel outset painted outside the layer's border box
+    /// (`content_bounds`) by visible outer `box_shadow`s.
+    pub(crate) fn box_shadow_outset(&self) -> InkOutset {
+        let max_sigma = crate::effect::kernel::MAX_SIGMA;
+        let clamp = |v: f64| v.clamp(0.0, f64::from(f32::MAX)) as f32;
+        let mut out = InkOutset::ZERO;
+        for s in self.box_shadow.shadows() {
+            if s.is_inset() || s.is_invisible() {
+                continue;
+            }
+            let sigma = f64::from(s.sigma()).min(max_sigma);
+            let pad = f64::from(BLUR_OUTSET_SIGMAS) * sigma + 1.0 + f64::from(s.spread());
+            let ox = f64::from(s.offset().x);
+            let oy = f64::from(s.offset().y);
+            out = out.union(InkOutset {
+                left: clamp(pad - ox),
+                top: clamp(pad - oy),
+                right: clamp(pad + ox),
+                bottom: clamp(pad + oy),
+            });
+        }
+        out
+    }
+
+    /// Local logical-pixel outset painted outside the layer's recorded plane
+    /// (`cache_bounds`, which already includes `ink_overflow`) by visible
+    /// `text_shadow`s.
+    pub(crate) fn text_shadow_outset(&self) -> InkOutset {
+        let max_sigma = crate::effect::kernel::MAX_SIGMA;
+        let clamp = |v: f64| v.clamp(0.0, f64::from(f32::MAX)) as f32;
+        let mut out = InkOutset::ZERO;
+        for s in self.text_shadow.shadows() {
+            if s.is_invisible() {
+                continue;
+            }
+            let sigma = f64::from(s.sigma()).min(max_sigma);
+            let pad = f64::from(BLUR_OUTSET_SIGMAS) * sigma + 1.0;
+            let ox = f64::from(s.offset().x);
+            let oy = f64::from(s.offset().y);
+            out = out.union(InkOutset {
+                left: clamp(pad - ox),
+                top: clamp(pad - oy),
+                right: clamp(pad + ox),
+                bottom: clamp(pad + oy),
+            });
+        }
+        out
+    }
+
+    /// Whether outer `box_shadow`s or `text_shadow`s can extend painted pixels
+    /// beyond `cache_bounds` itself.
+    pub(crate) fn has_shadow_outset(&self) -> bool {
+        !self.box_shadow_outset().is_zero() || !self.text_shadow_outset().is_zero()
+    }
+
+    /// Local logical-pixel rectangle painted by the layer's own plane
+    /// (`cache_bounds`, which already includes `ink_overflow`) together with
+    /// its outer `box_shadow`s (anchored to `content_bounds`), before
+    /// `text_shadow` and CSS `filter`.
+    pub(crate) fn pre_filter_painted_bounds(
+        &self,
+        content_bounds: Rectangle,
+        cache_bounds: Rectangle,
+    ) -> Rectangle {
+        let box_outset = self.box_shadow_outset();
+        if box_outset.is_zero() {
+            cache_bounds
+        } else {
+            cache_bounds.union(&box_outset.expand_rect(content_bounds))
+        }
+    }
+
+    /// Total local logical-pixel rectangle painted by the layer's own plane
+    /// (`cache_bounds`, which already includes `ink_overflow`) together with
+    /// its outer `box_shadow`s (anchored to `content_bounds`) and
+    /// `text_shadow`s (anchored to `cache_bounds`), before CSS `filter`.
+    pub(crate) fn painted_bounds(
+        &self,
+        content_bounds: Rectangle,
+        cache_bounds: Rectangle,
+    ) -> Rectangle {
+        let mut rect = self.text_shadow_outset().expand_rect(cache_bounds);
+        let box_outset = self.box_shadow_outset();
+        if !box_outset.is_zero() {
+            rect = rect.union(&box_outset.expand_rect(content_bounds));
+        }
+        rect
+    }
+
+    /// Local logical-pixel outset painted outside the layer's border box
+    /// (`content_bounds`) by own-plane decorative effects before CSS `filter`:
+    /// host-declared `ink_overflow` plus any `text_shadow` outset (which reads
+    /// the recorded plane covering `ink_overflow`), unioned with outer
+    /// `box_shadow` outset (anchored to `content_bounds`).
     pub(crate) fn ink_outset(&self) -> InkOutset {
-        InkOutset::ZERO
+        self.ink_overflow
+            .add(self.text_shadow_outset())
+            .union(self.box_shadow_outset())
     }
 
     /// Total logical-pixel outset around the layer's layout box at `scale`,
     /// combining [`Self::ink_outset`] with any CSS `filter` outset.
-    #[allow(dead_code)] // forward hook for Item 5 shadow + filter bounds queries
     pub(crate) fn bounds_outset(&self, scale: f32) -> InkOutset {
         let own = self.ink_outset();
         if self.filter.is_identity() {
@@ -237,22 +452,35 @@ impl VisualEffects {
         crate::geometry::point_in_corners(point, bounds, self.corners.radii())
     }
 
+    /// Whether rounded corners are cut in source space (before any composite
+    /// warp) rather than in destination space by the GPU genie shader.
+    ///
+    /// This holds whenever a non-identity CSS `filter`, an outer `box_shadow`,
+    /// or a `text_shadow` runs:
+    /// - CSS `filter` and fused `text_shadow` cut corners via `CornerMask`
+    ///   before filtering and clear corners on the warped output.
+    /// - Outer `box_shadow` and surface `text_shadow` cut corners inside the
+    ///   pre-composite surface (`corners_in_surface`) so shadows outside the
+    ///   rounded box stay unclipped, and clear corners on the warped output.
+    pub(crate) fn rounds_corners_before_warp(&self) -> bool {
+        !self.filter.is_identity() || self.has_outer_box_shadow() || self.has_text_shadow()
+    }
+
     /// Whether rounded corners are clipped in destination space by the GPU
     /// genie shader (`warp.wgsl`) rather than in source space.
     ///
-    /// On `Backend::Wgpu`, an unfiltered live genie skips the source-space
-    /// `coverage()` mask and rounds in destination space inside
-    /// `sample_warp_geometry`. When a non-identity CSS filter runs, corners
-    /// are cut in source space before filtering and zeroed before warping; on
-    /// `Backend::TinySkia`, genie falls back to an affine scale with
-    /// source-space `rounded_coverage`.
+    /// On `Backend::Wgpu`, a live genie skips the source-space `coverage()`
+    /// mask and rounds in destination space inside `sample_warp_geometry` only
+    /// when [`rounds_corners_before_warp`](Self::rounds_corners_before_warp) is
+    /// `false`. On `Backend::TinySkia`, genie falls back to an affine scale
+    /// with source-space `rounded_coverage`.
     pub(crate) fn clips_corners_in_warp_destination(
         &self,
         backend: crate::renderer::Backend,
     ) -> bool {
         backend == crate::renderer::Backend::Wgpu
             && self.warp.is_live()
-            && self.filter.is_identity()
+            && !self.rounds_corners_before_warp()
     }
 }
 
@@ -288,20 +516,26 @@ impl VisualEffects {
         let Self {
             filter,
             backdrop,
-            // Applied at the composite.
+            box_shadow,
+            text_shadow,
+            // Applied at the composite or own_cache.
             corners: _,
             warp: _,
             morph: _,
             opacity: _,
+            ink_overflow: _,
         } = self;
+        let has_filter = !filter.is_identity();
+        let has_box = !box_shadow.is_invisible();
+        let has_text = !text_shadow.is_invisible();
         // In order; no allocation, as every node asks every frame.
         let ops = if backdrop.is_some() {
             // The run draws the group and its filter itself.
             [Some(GroupOp::Backdrop), None]
         } else {
             [
-                (!filter.is_identity()).then_some(GroupOp::Filter),
-                (grouped && members).then_some(GroupOp::Group),
+                (has_filter || (has_text && !has_box)).then_some(GroupOp::Filter),
+                ((grouped && members) || has_box).then_some(GroupOp::Group),
             ]
         };
         ops.into_iter().flatten()
@@ -450,20 +684,30 @@ pub(super) fn same_content(a: &Picture, b: &Picture) -> bool {
 }
 
 /// Whether two layers' effects draw their picture the same, before it is
-/// composited: what a layer's filter and backdrop filter draw is its
-/// picture too, so a change reaches every surface built from its version.
+/// composited: what a layer's filter, backdrop filter, shadows, and declared
+/// ink overflow draw is its picture too, so a change reaches every surface
+/// built from its version.
 fn same_drawn_effects(a: &VisualEffects, b: &VisualEffects) -> bool {
     let VisualEffects {
         filter,
         backdrop,
-        // Applied at the composite (`Picture::composite`), which carries
-        // them; the morph by the picture's crop.
-        corners: _,
+        box_shadow,
+        text_shadow,
+        ink_overflow,
+        // Applied at the composite (`Picture::composite`), except when
+        // box shadows bake corners into the layer's surface; the morph by the
+        // picture's crop.
+        corners,
         warp: _,
         morph: _,
         opacity: _,
     } = a;
-    *filter == b.filter && *backdrop == b.backdrop
+    filter.exact_eq(&b.filter)
+        && *backdrop == b.backdrop
+        && box_shadow.exact_eq(&b.box_shadow)
+        && text_shadow.exact_eq(&b.text_shadow)
+        && ink_overflow.exact_eq(b.ink_overflow)
+        && (!(a.has_box_shadow() || b.has_box_shadow()) || *corners == b.corners)
 }
 
 #[cfg(test)]
@@ -685,6 +929,55 @@ mod tests {
             ..VisualEffects::default()
         };
         assert!(!open.clips_corners_in_warp_destination(Backend::Wgpu));
+
+        // Outer box_shadow rounds corners inside the pre-composite surface
+        // (source space) before warping on Wgpu.
+        let outer_shadow_live = VisualEffects {
+            box_shadow: iced_animate::shadow::BoxShadowList::from(
+                iced_animate::shadow::BoxShadow::new(
+                    iced_core::Vector::new(0.0, 12.0),
+                    iced_core::Color::BLACK,
+                ),
+            ),
+            corners: iced_animate::Corners::from(40.0),
+            warp: live_genie,
+            ..VisualEffects::default()
+        };
+        assert!(!outer_shadow_live.clips_corners_in_warp_destination(Backend::Wgpu));
+        assert!(!outer_shadow_live.clips_corners_in_warp_destination(Backend::TinySkia));
+
+        // Inset-only box_shadow stays inside the border box so unfiltered live
+        // genie still clips corners in destination space on Wgpu.
+        let inset_shadow_live = VisualEffects {
+            box_shadow: iced_animate::shadow::BoxShadowList::from(
+                iced_animate::shadow::BoxShadow::new(
+                    iced_core::Vector::new(0.0, 6.0),
+                    iced_core::Color::BLACK,
+                )
+                .inset(),
+            ),
+            corners: iced_animate::Corners::from(40.0),
+            warp: live_genie,
+            ..VisualEffects::default()
+        };
+        assert!(inset_shadow_live.clips_corners_in_warp_destination(Backend::Wgpu));
+        assert!(!inset_shadow_live.clips_corners_in_warp_destination(Backend::TinySkia));
+
+        // text_shadow rounds corners in source space (via CornerMask or surface)
+        // before warping on Wgpu.
+        let text_shadow_live = VisualEffects {
+            text_shadow: iced_animate::shadow::TextShadowList::from(
+                iced_animate::shadow::TextShadow::new(
+                    iced_core::Vector::new(8.0, 0.0),
+                    iced_core::Color::BLACK,
+                ),
+            ),
+            corners: iced_animate::Corners::from(40.0),
+            warp: live_genie,
+            ..VisualEffects::default()
+        };
+        assert!(!text_shadow_live.clips_corners_in_warp_destination(Backend::Wgpu));
+        assert!(!text_shadow_live.clips_corners_in_warp_destination(Backend::TinySkia));
     }
 
     #[test]
@@ -703,6 +996,115 @@ mod tests {
             blurred
                 .group_ops(true, true)
                 .eq([GroupOp::Filter, GroupOp::Group])
+        );
+
+        let boxed = VisualEffects {
+            box_shadow: BoxShadowList::from(iced_animate::shadow::BoxShadow::new(
+                iced_core::Vector::new(2.0, 4.0),
+                iced_core::Color::BLACK,
+            )),
+            ..VisualEffects::default()
+        };
+        assert!(boxed.group_ops(false, false).eq([GroupOp::Group]));
+
+        let texted = VisualEffects {
+            text_shadow: TextShadowList::from(iced_animate::shadow::TextShadow::new(
+                iced_core::Vector::new(1.0, 2.0),
+                iced_core::Color::BLACK,
+            )),
+            ..VisualEffects::default()
+        };
+        assert!(texted.group_ops(false, false).eq([GroupOp::Filter]));
+
+        let both = VisualEffects {
+            box_shadow: boxed.box_shadow.clone(),
+            text_shadow: texted.text_shadow.clone(),
+            ..VisualEffects::default()
+        };
+        assert!(both.group_ops(false, false).eq([GroupOp::Group]));
+    }
+
+    #[test]
+    fn shadows_and_ink_overflow_match_css_isolation_and_outset_rules() {
+        use iced_animate::shadow::{BoxShadow, TextShadow};
+        use iced_core::{Color, Padding, Vector};
+
+        let outer = BoxShadow::new(Vector::new(4.0, -2.0), Color::BLACK)
+            .with_blur_radius(10.0)
+            .with_spread(3.0);
+        let inset = BoxShadow::new(Vector::new(10.0, 10.0), Color::BLACK)
+            .with_blur_radius(20.0)
+            .with_spread(10.0)
+            .inset();
+        let text = TextShadow::new(Vector::new(-6.0, 8.0), Color::BLACK).with_blur_radius(4.0);
+        let fx = VisualEffects {
+            box_shadow: BoxShadowList::new([outer, inset]),
+            text_shadow: TextShadowList::from(text),
+            ink_overflow: InkOutset::from_padding(Padding {
+                top: 2.0,
+                right: 30.0,
+                bottom: 0.0,
+                left: 1.0,
+            }),
+            ..VisualEffects::default()
+        };
+        // Shadows do not establish a backdrop root, do not force grouping, and
+        // do not flatten preserve-3d, but disallow live draw.
+        assert_eq!(fx.isolation_scope(), IsolationScope::None);
+        assert!(!fx.requires_isolation());
+        assert!(!fx.forces_grouped());
+        assert!(!fx.flattens_3d());
+        assert!(!fx.supports_live_draw());
+        assert!(fx.has_outer_box_shadow());
+        assert!(fx.has_inset_box_shadow());
+        assert!(fx.has_box_shadow());
+        assert!(fx.has_text_shadow());
+
+        // Outer shadow: sigma = 5, pad = 3.5*5 + 1 = 18.5, + spread 3 = 21.5.
+        //   left = 21.5 - 4 = 17.5, top = 21.5 + 2 = 23.5, right = 25.5, bottom = 19.5.
+        // Inset shadow contributes 0.
+        // Text shadow: sigma = 2, pad = 3.5*2 + 1 = 8.0.
+        //   left = 8 + 6 = 14, top = 8 - 8 = 0, right = 8 - 6 = 2, bottom = 8 + 8 = 16.
+        // Ink overflow + text shadow (anchored to recorded plane):
+        //   left = 1 + 14 = 15, top = 2 + 0 = 2, right = 30 + 2 = 32, bottom = 0 + 16 = 16.
+        // Union with outer box shadow (anchored to border box):
+        //   left = 17.5, top = 23.5, right = 32.0, bottom = 19.5.
+        let outset = fx.ink_outset();
+        assert_eq!(outset.left, 17.5);
+        assert_eq!(outset.top, 23.5);
+        assert_eq!(outset.right, 32.0);
+        assert_eq!(outset.bottom, 19.5);
+
+        // painted_bounds must NOT double-count ink_overflow already present in cache_bounds.
+        let content = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let cache = fx.ink_overflow.expand_rect(content);
+        let painted = fx.painted_bounds(content, cache);
+        assert_eq!(painted.x, -17.5);
+        assert_eq!(painted.y, -23.5);
+        assert_eq!(painted.x + painted.width, 132.0);
+        assert_eq!(painted.y + painted.height, 119.5);
+
+        // Huge padding clamps to MAX_INK_OVERFLOW and expand_rect stays finite.
+        let huge = InkOutset::from_padding(Padding::new(f32::MAX));
+        assert_eq!(huge.left, MAX_INK_OVERFLOW);
+        let expanded = InkOutset {
+            left: f32::MAX,
+            top: f32::MAX,
+            right: f32::MAX,
+            bottom: f32::MAX,
+        }
+        .expand_rect(content);
+        assert!(
+            [
+                expanded.x,
+                expanded.y,
+                expanded.width,
+                expanded.height,
+                expanded.x + expanded.width,
+                expanded.y + expanded.height,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
         );
     }
 }

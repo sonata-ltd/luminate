@@ -1655,7 +1655,8 @@ mod tests {
                     texture_scale: 1.0,
                     cache_bounds: layer_rect,
                     content_bounds: layer_rect,
-                    inset: 0.0,
+                    inset_x: 0.0,
+                    inset_y: 0.0,
                 },
                 content: layer_rect,
                 crop: None,
@@ -1749,7 +1750,8 @@ mod tests {
                 texture_scale: 1.0,
                 cache_bounds: rect,
                 content_bounds: rect,
-                inset: 0.0,
+                inset_x: 0.0,
+                inset_y: 0.0,
             },
             content: rect,
             crop: None,
@@ -2238,6 +2240,86 @@ mod tests {
             kids_40[1].x >= 0.0 && kids_40[1].y >= 0.0,
             "center control inside genie must remain visible, got {:?}",
             kids_40[1]
+        );
+    }
+
+    #[test]
+    fn wgpu_rounded_genie_with_outer_box_shadow_or_text_shadow_clips_in_source_space() {
+        use crate::texture_cache::TextureCache;
+        use crate::warp::GenieShape;
+        use iced_animate::filter::{Filter, FilterList};
+        use iced_animate::shadow::{BoxShadow, BoxShadowList, TextShadow, TextShadowList};
+        use iced_animate::values::Length;
+        use iced_core::Color;
+
+        let layer_rect = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let genie = Genie::new(0.5, GenieShape::default());
+        let warp = Warp::Genie(genie);
+        let r = iced_core::border::Radius::from(40.0);
+        // Probe a control near the top-left corner of source space (outside
+        // the r=40 source circle) and a control inside the source circle.
+        let root = layout::Node::with_children(
+            layer_rect.size(),
+            vec![
+                layout::Node::new(Size::new(6.0, 6.0)).move_to((2.0, 2.0)),
+                layout::Node::new(Size::new(8.0, 8.0)).move_to((46.0, 46.0)),
+            ],
+        );
+
+        let project = |mut pic: Picture| {
+            pic.composite = pic.composite.corners(r);
+            pic.effects.corners = r.into();
+            place(
+                &pic,
+                &Node::new(TextureCache::new()),
+                viewport,
+                Vector::ZERO,
+                1.0,
+                Backend::Wgpu,
+                |projection, _| {
+                    let projected = projection.layout(Layout::new(&root), |_, _| {});
+                    let kids: Vec<Rectangle> = Layout::new(&projected)
+                        .children()
+                        .map(|c| c.bounds())
+                        .collect();
+                    Some((kids, projection.cache_key()))
+                },
+            )
+            .expect("rounded genie layer is visible")
+        };
+
+        // Reference: non-identity CSS filter clips in source space (warp_corners = [0; 4]).
+        let mut filtered = test_picture(layer_rect, warp, Matrix3d::IDENTITY, true);
+        filtered.effects.filter = FilterList::new([Filter::Blur(Length::px(4.0))]);
+        let (filtered_kids, filtered_key) = project(filtered);
+
+        // Outer box_shadow must match source-space clipping identically.
+        let mut outer_shadow = test_picture(layer_rect, warp, Matrix3d::IDENTITY, true);
+        outer_shadow.effects.box_shadow =
+            BoxShadowList::from(BoxShadow::new(Vector::new(0.0, 12.0), Color::BLACK));
+        let (outer_kids, outer_key) = project(outer_shadow);
+        assert_eq!(
+            outer_kids, filtered_kids,
+            "outer box_shadow rounded GPU genie must clip native overlays in source space"
+        );
+        assert_eq!(
+            outer_key, filtered_key,
+            "outer box_shadow rounded GPU genie overlay key must use source-space mask, not warp destination corners"
+        );
+
+        // text_shadow must match source-space clipping identically.
+        let mut text_shadow = test_picture(layer_rect, warp, Matrix3d::IDENTITY, true);
+        text_shadow.effects.text_shadow =
+            TextShadowList::from(TextShadow::new(Vector::new(8.0, 0.0), Color::BLACK));
+        let (text_kids, text_key) = project(text_shadow);
+        assert_eq!(
+            text_kids, filtered_kids,
+            "text_shadow rounded GPU genie must clip native overlays in source space"
+        );
+        assert_eq!(
+            text_key, filtered_key,
+            "text_shadow rounded GPU genie overlay key must use source-space mask, not warp destination corners"
         );
     }
 

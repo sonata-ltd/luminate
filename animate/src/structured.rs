@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use iced_core::Color;
 
 use crate::color::{self, ColorSpace, Component, HueMethod, Interpolation, StopColor};
 use crate::key::{MotionKey, TrackKey};
@@ -26,8 +27,8 @@ use crate::track::{self, Curve, CurveKind, Nanos, Tier, Track};
 
 /// The space an animated colour moves through from one value to the next.
 ///
-/// Shared by gradient colour stops, drop-shadow colours, and future
-/// colour-bearing CSS properties.
+/// Shared by gradient colour stops, drop-shadow colours, box- and text-shadow
+/// colours, and future colour-bearing CSS properties.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum ColorAnimation {
@@ -624,6 +625,51 @@ pub(crate) fn apply_color(
     for (leaf, value) in stop_color.iter().zip(plan.goal) {
         leaves.retarget(*leaf, value);
     }
+}
+
+/// A colour's leaves as the colour they show: in sRGB, clamped there for
+/// sRGB leaves (a spring's overshoot), gamut-mapped (CSS Color 4 §13) from
+/// any other space.
+pub(crate) fn read_color(space: LeafSpace, values: [f32; 4]) -> Color {
+    let (c, alpha) = unpremultiply(space.space, values);
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let rgb = if space.space == ColorSpace::Srgb {
+        c.map(|v| v as f32)
+    } else {
+        let linear = color::from_xyz(ColorSpace::SrgbLinear, color::to_xyz(space.space, c));
+        color::gamut_map(linear.map(|v| v as f32)).map(color::encode_srgb)
+    };
+    let [r, g, b] = rgb.map(|v| {
+        if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    });
+    Color { r, g, b, a: alpha }
+}
+
+/// Blends two sRGB colours `t` of the way in the space `colors` selects
+/// (premultiplied, gamut-mapped back to sRGB when leaving sRGB).
+pub(crate) fn interpolate_color(a: Color, b: Color, t: f32, colors: ColorAnimation) -> Color {
+    let space = leaf_space(colors, true, true);
+    let method = match colors {
+        ColorAnimation::In(Interpolation::Polar(_, method)) => method,
+        _ => HueMethod::Shorter,
+    };
+    let (pa, pb) = color::pair(
+        &color::convert(&StopColor::from(a), space.space),
+        &color::convert(&StopColor::from(b), space.space),
+        space.space,
+        method,
+    );
+    let t64 = f64::from(t);
+    let p: [f32; 4] = std::array::from_fn(|i| (pa[i] + (pb[i] - pa[i]) * t64) as f32);
+    read_color(space, p)
 }
 
 /// The timeline of a discrete switch (CSS's 50% rule), the progress it

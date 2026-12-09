@@ -20,7 +20,8 @@ use crate::texture_cache::TextureCache;
 
 use super::core::{
     RecordingTarget, RendererCore, ReplayTarget, device_clip, device_map, frame_mismatch,
-    note_primitive, past_simulated_limit, replay_display_list, tiles_forced, visible_pixels,
+    note_primitive, past_simulated_limit, replay_display_list, tiles_forced, visible_device_pixels,
+    visible_pixels,
 };
 use super::placement::{
     Placed, append_grouped_reader_backdrops, frosted_live_element, frosted_snapshot_elements,
@@ -1766,6 +1767,95 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             crate::diagnostics::add(|local| &local.transport_imports, 1);
         }
         imported
+    }
+
+    fn draw_box_shadow(
+        &mut self,
+        paint: &crate::shadow_paint::ShadowPaint,
+        cache: &crate::shadow_paint::ShadowCache,
+    ) {
+        use iced_wgpu::primitive::Renderer as _;
+
+        if self.core.keep(&mut self.capture, || {
+            crate::display_list::Command::BoxShadow(paint.clone(), cache.clone())
+        }) {
+            return;
+        }
+        if !self.core.draws() || !self.core.bounded() {
+            return;
+        }
+        self.flush_run();
+        let (scale, offset) =
+            device_map(self.core.transformations.current(), self.core.scale_factor);
+        let Some(device) = paint.device(scale, offset) else {
+            return;
+        };
+        let Some(pixels) = visible_device_pixels(
+            device.pixels,
+            paint.clip(),
+            &[],
+            None,
+            self.core.viewport,
+            self.core.grid,
+            scale,
+            offset,
+            self.core.scale_factor,
+        ) else {
+            return;
+        };
+        let transformation = self.core.transformations.current();
+        let t = transformation.translation();
+        let k = transformation.scale_factor();
+        let root = crate::gradient::logical(pixels, self.core.scale_factor, [0.0, 0.0]);
+        let root = {
+            let device_rect = Rectangle::new(
+                Point::new(0.0, 0.0),
+                Size::new(
+                    pixels[2].saturating_sub(pixels[0]) as f32,
+                    pixels[3].saturating_sub(pixels[1]) as f32,
+                ),
+            );
+            let safe = viewport_safe(device_rect, self.store.gpu().max_texture_dimension);
+            let (x, y) = (
+                safe.x / self.core.scale_factor,
+                safe.y / self.core.scale_factor,
+            );
+            if x == 0.0 && y == 0.0 {
+                root
+            } else {
+                Rectangle {
+                    x: root.x + x,
+                    y: root.y + y,
+                    width: root.width - 2.0 * x,
+                    height: root.height - 2.0 * y,
+                }
+            }
+        };
+        let bounds = Rectangle {
+            x: (root.x - t.x) / k,
+            y: (root.y - t.y) / k,
+            width: root.width / k,
+            height: root.height / k,
+        };
+        let primitive = crate::shadow_paint::gpu::ShadowPrimitive::new(paint, bounds);
+        let layer = if self.core.clips.is_empty() {
+            bounds
+        } else {
+            let Some(cut) = self
+                .core
+                .clips
+                .iter()
+                .try_fold(bounds * transformation, |acc, (clip, _)| {
+                    acc.intersection(clip)
+                })
+            else {
+                return;
+            };
+            cut * transformation.inverse()
+        };
+        self.with_layer(layer, |renderer| {
+            renderer.drawing().draw_primitive(bounds, primitive);
+        });
     }
 
     fn complete_source_transfer(

@@ -60,6 +60,10 @@ pub(crate) enum Command<P, F> {
     ),
     Context(Vec<ContextPlane>, Rectangle),
     Gradient(crate::GradientPaint, crate::GradientCache),
+    BoxShadow(
+        crate::shadow_paint::ShadowPaint,
+        crate::shadow_paint::ShadowCache,
+    ),
 }
 
 /// Completed payload stored inside a [`DisplayList`] captured by one of this

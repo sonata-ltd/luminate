@@ -284,6 +284,9 @@ pub(super) fn hash_effects(effects: &VisualEffects, hasher: &mut impl Hasher) {
     let VisualEffects {
         filter,
         backdrop,
+        box_shadow,
+        text_shadow,
+        ink_overflow,
         // Carried by the picture's composite (hashed with it); the morph
         // by its crop.
         corners: _,
@@ -300,6 +303,9 @@ pub(super) fn hash_effects(effects: &VisualEffects, hasher: &mut impl Hasher) {
         }
         None => hasher.write_u8(0),
     }
+    box_shadow.hash_exact(hasher);
+    text_shadow.hash_exact(hasher);
+    ink_overflow.hash_exact(hasher);
 }
 
 pub(super) fn hash_opt_picture(picture: Option<&Picture>, hasher: &mut impl Hasher) {

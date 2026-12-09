@@ -24,6 +24,7 @@
 //! areas, and reads two.
 
 use iced_animate::filter::{Filter, FilterList};
+use iced_animate::shadow::TextShadowList;
 
 use super::kernel::{Accuracy, Axis, MAX_SHIFT, MAX_SIGMA};
 use super::matrix::ColorMatrix;
@@ -86,8 +87,12 @@ pub enum Pass {
     Matrix(MatrixPass),
     /// A Gaussian blur.
     Blur(GaussianPass),
-    /// A drop shadow.
+    /// A drop shadow (or a single CSS text shadow).
     Shadow(ShadowPass),
+    /// Two or more independent CSS text shadows, each blurring the pass's
+    /// original input alpha and compositing beneath the preceding ones in CSS
+    /// front-to-back order (`T over (S0 over (S1 over ...))`).
+    TextShadows(Vec<ShadowPass>),
 }
 
 /// A separable Gaussian on all four premultiplied channels, with
@@ -160,33 +165,40 @@ pub struct Plan {
     precise: bool,
 }
 
+/// Parameters of one shadow before its axes are planned.
+struct ShadowSpec {
+    sigma: f64,
+    dx: f64,
+    dy: f64,
+    color: [f32; 4],
+}
+
 /// A pass before its blurs are planned.
 enum Spec {
     /// The fused stages.
     Matrix(Vec<ColorMatrix>),
     Blur(f64),
-    Shadow {
-        sigma: f64,
-        dx: f64,
-        dy: f64,
-        color: [f32; 4],
-    },
+    Shadow(ShadowSpec),
+    TextShadows(Vec<ShadowSpec>),
 }
 
 /// A pass's inclusive horizontal and vertical read window relative to an
 /// output texel.
 pub(crate) type AxisWindow = ((i64, i64), (i64, i64));
 
-/// Stack-allocated per-pass read windows (one for a matrix or blur, two for
-/// a drop shadow).
-pub(crate) struct PassWindows {
-    items: [AxisWindow; 2],
-    len: usize,
+/// Per-pass read windows: inline for 1–2 windows (matrices, blurs, single
+/// shadows) and heap-allocated for multi-shadow [`Pass::TextShadows`].
+pub(crate) enum PassWindows {
+    Inline([AxisWindow; 2], usize),
+    Heap(Vec<AxisWindow>),
 }
 
 impl PassWindows {
     pub(crate) fn as_slice(&self) -> &[AxisWindow] {
-        &self.items[..self.len]
+        match self {
+            Self::Inline(items, len) => &items[..*len],
+            Self::Heap(items) => items.as_slice(),
+        }
     }
 }
 
@@ -277,12 +289,12 @@ fn collect_specs(list: &FilterList, scale: f64) -> Vec<Spec> {
                 flush(&mut run, &mut specs);
                 let offset = shadow.offset();
                 let c = shadow.color();
-                specs.push(Spec::Shadow {
+                specs.push(Spec::Shadow(ShadowSpec {
                     sigma: clamp_sigma(f64::from(shadow.blur().to_px()) * scale),
                     dx: clamp_shift(f64::from(offset.x) * scale),
                     dy: clamp_shift(f64::from(offset.y) * scale),
                     color: [c.r * c.a, c.g * c.a, c.b * c.a, c.a],
-                });
+                }));
             }
             pointwise => run.push(ColorMatrix::of(pointwise).expect("a pointwise function")),
         }
@@ -291,26 +303,80 @@ fn collect_specs(list: &FilterList, scale: f64) -> Vec<Spec> {
     specs
 }
 
+fn sanitise_scale(scale: f32) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        f64::from(scale)
+    } else {
+        debug_assert!(false, "a filter plan for a non-positive scale: {scale}");
+        log::error!("a filter plan for a non-positive scale ({scale}) runs at scale 1");
+        1.0
+    }
+}
+
 impl Plan {
     /// The plan for `list` on a grid `scale` texels to the logical pixel:
     /// its passes, each blur's accuracy, and whether it is [`precise`](Self::precise).
     #[must_use]
     pub fn new(list: &FilterList, scale: f32) -> Self {
-        let scale = if scale.is_finite() && scale > 0.0 {
-            f64::from(scale)
-        } else {
-            debug_assert!(false, "a filter plan for a non-positive scale: {scale}");
-            log::error!("a filter plan for a non-positive scale ({scale}) runs at scale 1");
-            1.0
-        };
-        let specs = collect_specs(list, scale);
+        let scale = sanitise_scale(scale);
+        Self::from_specs(collect_specs(list, scale))
+    }
+
+    /// The plan for `text_shadows` (run first, independently from the original
+    /// input alpha) followed by `filter` on a grid `scale` texels to the
+    /// logical pixel.
+    ///
+    /// Invisible text shadows (`color.a == 0.0`) are skipped. A single visible
+    /// text shadow emits a plain [`Pass::Shadow`] (bit-for-bit identical to
+    /// `Filter::DropShadow` with `σ = blur_radius / 2`); two or more emit
+    /// [`Pass::TextShadows`]. Downstream matrix gains from `filter` propagate
+    /// back into the text shadows' accuracy and [`precise`](Self::precise)
+    /// flag. Returns `None` when the combined plan is an identity.
+    #[must_use]
+    pub fn new_with_text_shadows(
+        text_shadows: &TextShadowList,
+        filter: &FilterList,
+        scale: f32,
+    ) -> Option<Self> {
+        let scale = sanitise_scale(scale);
+        let mut visible: Vec<ShadowSpec> = text_shadows
+            .shadows()
+            .iter()
+            .filter(|s| !s.is_invisible())
+            .map(|s| {
+                let offset = s.offset();
+                let c = s.color();
+                ShadowSpec {
+                    sigma: (f64::from(s.sigma()) * scale).min(MAX_SIGMA),
+                    dx: (f64::from(offset.x) * scale).clamp(-MAX_SHIFT, MAX_SHIFT),
+                    dy: (f64::from(offset.y) * scale).clamp(-MAX_SHIFT, MAX_SHIFT),
+                    color: [c.r * c.a, c.g * c.a, c.b * c.a, c.a],
+                }
+            })
+            .collect();
+        let mut specs = Vec::new();
+        match visible.len() {
+            0 => {}
+            1 => {
+                specs.push(Spec::Shadow(visible.pop().expect("single shadow")));
+            }
+            _ => {
+                specs.push(Spec::TextShadows(visible));
+            }
+        }
+        specs.extend(collect_specs(filter, scale));
+        let plan = Self::from_specs(specs);
+        (!plan.is_identity()).then_some(plan)
+    }
+
+    fn from_specs(specs: Vec<Spec>) -> Self {
         // The amplification of everything after each pass: the product of
         // the later matrices' gains.
         let mut after = vec![1.0_f64; specs.len()];
         for i in (0..specs.len().saturating_sub(1)).rev() {
             let gain = match &specs[i + 1] {
                 Spec::Matrix(stages) => stages.iter().map(ColorMatrix::gain).product(),
-                Spec::Blur(_) | Spec::Shadow { .. } => 1.0,
+                Spec::Blur(_) | Spec::Shadow(_) | Spec::TextShadows(_) => 1.0,
             };
             after[i] = after[i + 1] * gain;
         }
@@ -325,6 +391,11 @@ impl Plan {
         };
         let mut precise = total > STORED_GAIN;
         let mut passes = Vec::with_capacity(specs.len());
+        let build_shadow = |s: ShadowSpec, level: Accuracy| ShadowPass {
+            x: Axis::new(s.sigma, s.dx, level),
+            y: Axis::new(s.sigma, s.dy, level),
+            color: s.color,
+        };
         for (spec, gain_after) in specs.into_iter().zip(after) {
             let level = if gain_after > PRECISE_GAIN {
                 Accuracy::Fine
@@ -346,22 +417,28 @@ impl Plan {
                     precise |= level == Accuracy::Fine;
                     passes.push(Pass::Blur(GaussianPass { x, y }));
                 }
-                Spec::Shadow {
-                    sigma,
-                    dx,
-                    dy,
-                    color,
-                } => {
+                Spec::Shadow(shadow) => {
                     precise |= level == Accuracy::Fine;
-                    passes.push(Pass::Shadow(ShadowPass {
-                        x: Axis::new(sigma, dx, level),
-                        y: Axis::new(sigma, dy, level),
-                        color,
-                    }));
+                    passes.push(Pass::Shadow(build_shadow(shadow, level)));
+                }
+                Spec::TextShadows(shadows) => {
+                    precise |= level == Accuracy::Fine;
+                    let built = shadows
+                        .into_iter()
+                        .map(|s| build_shadow(s, level))
+                        .collect();
+                    passes.push(Pass::TextShadows(built));
                 }
             }
         }
-        precise |= passes.len() > STORED_PASSES;
+        let stored_passes: usize = passes
+            .iter()
+            .map(|pass| match pass {
+                Pass::TextShadows(shadows) => shadows.len(),
+                _ => 1,
+            })
+            .sum();
+        precise |= stored_passes > STORED_PASSES;
         Self { passes, precise }
     }
 
@@ -412,18 +489,22 @@ impl Plan {
     /// output texel reads, relative to it, per axis (inclusive).
     pub(crate) fn windows(pass: &Pass) -> PassWindows {
         match pass {
-            Pass::Matrix(_) => PassWindows {
-                items: [((0, 0), (0, 0)), ((0, 0), (0, 0))],
-                len: 1,
-            },
-            Pass::Blur(blur) => PassWindows {
-                items: [(blur.x.window(), blur.y.window()), ((0, 0), (0, 0))],
-                len: 1,
-            },
-            Pass::Shadow(shadow) => PassWindows {
-                items: [((0, 0), (0, 0)), (shadow.x.window(), shadow.y.window())],
-                len: 2,
-            },
+            Pass::Matrix(_) => PassWindows::Inline([((0, 0), (0, 0)), ((0, 0), (0, 0))], 1),
+            Pass::Blur(blur) => {
+                PassWindows::Inline([(blur.x.window(), blur.y.window()), ((0, 0), (0, 0))], 1)
+            }
+            Pass::Shadow(shadow) => PassWindows::Inline(
+                [((0, 0), (0, 0)), (shadow.x.window(), shadow.y.window())],
+                2,
+            ),
+            Pass::TextShadows(shadows) => {
+                let mut windows = Vec::with_capacity(shadows.len() + 1);
+                windows.push(((0, 0), (0, 0)));
+                for shadow in shadows {
+                    windows.push((shadow.x.window(), shadow.y.window()));
+                }
+                PassWindows::Heap(windows)
+            }
         }
     }
 

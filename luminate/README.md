@@ -162,8 +162,10 @@ files.
 context. `iced_luminate::texture` is `iced_texture_cache`, and the
 compositing vocabulary (`Layer`, `Frosted`, `Pager`, `Stack`, `Publishing`,
 `GradientLayer`, `TextureCache`, `Backdrop`, `RootBackdrop`, `NamedBackdrop`,
-`Corners`, CSS filters, 2D/3D transforms, CSS gradients, and cross-window
-publication) lives under `iced_luminate::widget::compositing`, with widget
+`Corners`, CSS filters, CSS `box-shadow` and `text-shadow` (`BoxShadow`,
+`BoxShadowList`, `TextShadow`, `TextShadowList`), 2D/3D transforms, CSS
+gradients, and cross-window publication) lives under
+`iced_luminate::widget::compositing`, with widget
 type aliases defaulting to `iced_luminate::Theme` and
 `iced_luminate::Renderer`. A pager whose pages keep their layout while the
 slide happens in the composite is `pager(pages).fixed_layout(true)`.

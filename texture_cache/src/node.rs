@@ -37,11 +37,13 @@ use id::{
 use picture::{PictureCell, same_content, same_picture};
 use render::{
     BoundedGroupFilter, Chunks, FilterDemand, Filtered, aim, backdrop_path, backdrop_stamp,
-    bounded_group_filter, contains, cut_for, draw_own_plane, empty_group_reader,
-    filter_demand_decision, filtered_chunks, grid_offset, grouped_backdrops, grouped_frost,
-    is_sparse_disconnected, member_frame, overflowing, own_depth, pane_from_root, plan_filtered,
+    bounded_group_filter, contains, corners_in_surface, cut_for, draw_own_plane,
+    draw_surface_layers, empty_group_reader, filter_demand_decision, filtered_chunks, grid_offset,
+    grouped_backdrops, grouped_frost, is_sparse_disconnected, member_frame, overflowing,
+    overflowing_without_ink, own_depth, own_with_ink, pane_from_root, plan_filtered,
     prepare_grouped_glass_read, record_at, record_list, recorded_grid, refuse, render_prefix,
-    run_planned, surface_minified, surface_tiles, then, tile_generations, total_records,
+    run_planned, shadow_expands_surface, surface_minified, surface_runs_text_shadow, surface_tiles,
+    then, tile_generations, total_records,
 };
 use runtime::{
     ContextSource, RUNTIMES, Reader, ReaderSelection, Shared, context_entry, context_pieces,
@@ -118,7 +120,9 @@ pub(crate) use id::{
     NodeId, fresh_generation, hash_corners, hash_f32, hash_f64, hash_homography, hash_opt_rect,
     hash_point, hash_rect,
 };
-pub(crate) use picture::{Attachment, GroupOp, Picture, Strategy, VisualEffects};
+pub(crate) use picture::{
+    Attachment, GroupOp, InkOutset, MAX_INK_OVERFLOW, Picture, Strategy, VisualEffects,
+};
 pub(crate) use render::{
     addressed, flattening, isolates_backdrop_reads, matrix_of, render, render_members,
 };

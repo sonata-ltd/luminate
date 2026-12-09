@@ -34,12 +34,12 @@
 use iced_core::{Color, Vector};
 
 use super::{DropShadow, Filter, FilterKind, FilterList, number, used, with_number};
-use crate::color::{self, ColorSpace, StopColor};
+use crate::color::StopColor;
 use crate::engine::Target;
 use crate::key::MotionKey;
 use crate::structured::{
     ColorAnimation, Leaf, LeafSpace, Leaves, Reader, Structure, apply_color, components, instant,
-    leaf_space, plan_color, plan_settled_color, premultiply, timeline, unpremultiply,
+    leaf_space, plan_color, plan_settled_color, premultiply, read_color, timeline,
 };
 use crate::track::Curve;
 use crate::values::Length;
@@ -320,28 +320,6 @@ fn rest_color(
         alpha.unwrap_or(0.0),
     );
     (values.map(|v| leaves.rest(v)), space)
-}
-
-/// A colour's leaves as the colour they show: in sRGB, clamped there for
-/// sRGB leaves (a spring's overshoot), gamut-mapped (CSS Color 4 §13) from
-/// any other space.
-pub(super) fn read_color(space: LeafSpace, values: [f32; 4]) -> Color {
-    let (c, alpha) = unpremultiply(space.space, values);
-    let alpha = alpha.clamp(0.0, 1.0) as f32;
-    let rgb = if space.space == ColorSpace::Srgb {
-        c.map(|v| v as f32)
-    } else {
-        let linear = color::from_xyz(ColorSpace::SrgbLinear, color::to_xyz(space.space, c));
-        color::gamut_map(linear.map(|v| v as f32)).map(color::encode_srgb)
-    };
-    let [r, g, b] = rgb.map(|v| {
-        if v.is_finite() {
-            v.clamp(0.0, 1.0)
-        } else {
-            0.0
-        }
-    });
-    Color { r, g, b, a: alpha }
 }
 
 impl Live {

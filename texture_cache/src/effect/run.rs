@@ -478,6 +478,19 @@ fn eval_mirrored(
                 };
                 merge_shadow(&current, &blurred, shadow.color(), rect)?
             }
+            Pass::TextShadows(shadows) => {
+                let orig_alpha = AlphaImage::from_alpha(&current);
+                let mut acc = current;
+                for shadow in shadows {
+                    let blurred = if MIRROR_SHADOWS {
+                        try_mirrored_alpha_over(&orig_alpha, shadow.x(), shadow.y(), rect, bounds)?
+                    } else {
+                        try_blur_alpha(&orig_alpha, shadow.x(), shadow.y(), rect)?
+                    };
+                    acc = merge_shadow(&acc, &blurred, shadow.color(), rect)?;
+                }
+                acc
+            }
         };
     }
     Some(current)
@@ -628,6 +641,19 @@ pub(crate) fn mirrored_domains(
                     )
                 }
             }
+            Pass::TextShadows(shadows) => shadows.iter().fold(out, |acc, shadow| {
+                let grown = intersect(grow(out, shadow.x().window(), shadow.y().window()), mirror);
+                if grown.is_empty() {
+                    acc
+                } else {
+                    TexelRect::new(
+                        acc.x0.min(grown.x0),
+                        acc.y0.min(grown.y0),
+                        acc.x1.max(grown.x1),
+                        acc.y1.max(grown.y1),
+                    )
+                }
+            }),
         };
     }
     needed
@@ -1079,6 +1105,8 @@ thread_local! {
     /// Texels of pass output the executor has computed on this thread
     /// (each pass's output area, summed): the work `Plan::run` does.
     pub(crate) static EVALUATED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Largest single `gather_alpha` allocation (in texels) observed on this thread.
+    pub(crate) static MAX_GATHER_ALPHA_TEXELS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Where each pass's input can be non-zero, and (last) the plan's output:
@@ -1192,6 +1220,41 @@ fn eval(
                         let blurred = try_blur_alpha(&source, shadow.x(), shadow.y(), rect)?;
                         merge_shadow(&content, &blurred, shadow.color(), rect)
                     }
+                    Pass::TextShadows(shadows) => {
+                        let mut acc = gather(&before, bounds(&cut_regions(&[rect], &supports[k])))?;
+                        let reads: Vec<TexelRect> = shadows
+                            .iter()
+                            .map(|shadow| {
+                                let read = grow(rect, shadow.x().window(), shadow.y().window());
+                                bounds(&cut_regions(&[read], &supports[k]))
+                            })
+                            .collect();
+                        let union = bounds(&reads);
+                        if !union.is_empty() {
+                            if should_share_text_shadow_alpha(&reads, union) {
+                                let orig_alpha = gather_alpha(&before, union)?;
+                                for (shadow, read) in shadows.iter().zip(reads) {
+                                    if read.is_empty() {
+                                        continue;
+                                    }
+                                    let blurred =
+                                        try_blur_alpha(&orig_alpha, shadow.x(), shadow.y(), rect)?;
+                                    acc = merge_shadow(&acc, &blurred, shadow.color(), rect)?;
+                                }
+                            } else {
+                                for (shadow, read) in shadows.iter().zip(reads) {
+                                    if read.is_empty() {
+                                        continue;
+                                    }
+                                    let orig_alpha = gather_alpha(&before, read)?;
+                                    let blurred =
+                                        try_blur_alpha(&orig_alpha, shadow.x(), shadow.y(), rect)?;
+                                    acc = merge_shadow(&acc, &blurred, shadow.color(), rect)?;
+                                }
+                            }
+                        }
+                        Some(acc)
+                    }
                 }
             })
             .collect::<Option<Vec<_>>>()?;
@@ -1222,9 +1285,39 @@ fn gather(parts: &[&Image], rect: TexelRect) -> Option<Image> {
     Some(out)
 }
 
+/// Exact area of `r` in texels using `u128` to avoid overflow on wide coordinates.
+fn rect_area_u128(r: TexelRect) -> u128 {
+    if r.is_empty() {
+        0
+    } else {
+        let w = (i128::from(r.x1) - i128::from(r.x0)).max(0) as u128;
+        let h = (i128::from(r.y1) - i128::from(r.y0)).max(0) as u128;
+        w * h
+    }
+}
+
+/// Shares one `gather_alpha` buffer over `union` only when its area is at most
+/// twice the sum of the individual read areas; distant disjoint shadows gather
+/// their tight read rectangles independently instead of allocating empty gap.
+fn should_share_text_shadow_alpha(reads: &[TexelRect], union: TexelRect) -> bool {
+    if union.is_empty() {
+        return false;
+    }
+    let union_area = rect_area_u128(union);
+    let sum_area = reads
+        .iter()
+        .fold(0_u128, |acc, &r| acc.saturating_add(rect_area_u128(r)));
+    union_area <= sum_area.saturating_mul(2)
+}
+
 /// Extracts only the alpha channel of `parts` (disjoint) over `rect`, `0.0`
 /// where none covers it.
 fn gather_alpha(parts: &[&Image], rect: TexelRect) -> Option<AlphaImage> {
+    #[cfg(test)]
+    if !rect.is_empty() {
+        let area = (width(rect) as u64).saturating_mul(height(rect) as u64);
+        MAX_GATHER_ALPHA_TEXELS.with(|m| m.set(m.get().max(area)));
+    }
     let mut out = AlphaImage::try_new(rect)?;
     if rect.is_empty() {
         return Some(out);
@@ -1353,6 +1446,33 @@ fn eval_recursive(
                 }
             }
             out
+        }
+        Pass::TextShadows(shadows) => {
+            let mut acc = eval(before, supports, input, rect);
+            for shadow in shadows {
+                let source = eval(
+                    before,
+                    supports,
+                    input,
+                    grow(rect, shadow.x().window(), shadow.y().window()),
+                );
+                let blurred = try_separable(&source, shadow.x(), shadow.y(), rect)
+                    .expect("an addressable blur");
+                let color = shadow.color();
+                let mut next = Image::new(rect);
+                for y in rect.y0..rect.y1 {
+                    for x in rect.x0..rect.x1 {
+                        let cur = acc.at(x, y);
+                        let s = blurred.at(x, y)[3];
+                        let texel = std::array::from_fn(|c| {
+                            (cur[c] + color[c] * s * (1.0 - cur[3])).clamp(0.0, 1.0)
+                        });
+                        next.set(x, y, texel);
+                    }
+                }
+                acc = next;
+            }
+            acc
         }
     }
 }
@@ -1576,6 +1696,272 @@ mod mirrored_over_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn single_text_shadow_matches_drop_shadow_bit_for_bit() {
+        use iced_animate::shadow::{TextShadow, TextShadowList};
+
+        let ts = TextShadow::new(Vector::new(6.0, -4.0), Color::from_rgba(0.8, 0.2, 0.1, 0.7))
+            .with_blur_radius(7.0);
+        assert_eq!(ts.sigma(), 3.5);
+
+        let ts_list = TextShadowList::new([
+            TextShadow::new(Vector::new(99.0, 99.0), Color::TRANSPARENT).with_blur_radius(20.0),
+            ts,
+        ]);
+        let plan_ts = Plan::new_with_text_shadows(&ts_list, &FilterList::none(), 1.5)
+            .expect("one visible text shadow");
+        assert!(
+            matches!(plan_ts.passes(), [Pass::Shadow(_)]),
+            "single visible text shadow emits plain Pass::Shadow"
+        );
+
+        let drop_list = FilterList::new([Filter::DropShadow(ts.to_drop_shadow())]);
+        let plan_ds = Plan::new(&drop_list, 1.5);
+        assert_eq!(plan_ts, plan_ds);
+
+        let mut input = Image::new(TexelRect::new(0, 0, 12, 12));
+        for y in 3..9 {
+            for x in 3..9 {
+                input.set(x, y, [0.9, 0.9, 0.9, 1.0]);
+            }
+        }
+        let out_rect = TexelRect::new(-12, -16, 28, 24);
+        let got_ts = plan_ts.run(&input, out_rect);
+        let got_ds = plan_ds.run(&input, out_rect);
+        let got_stream = plan_ts.run_streamed(input.rect(), out_rect, |x, y| input.at(x, y));
+        let bits = |img: &Image| -> Vec<u32> {
+            img.texels().iter().flatten().map(|v| v.to_bits()).collect()
+        };
+        assert_eq!(bits(&got_ts), bits(&got_ds));
+        assert_eq!(bits(&got_stream), bits(&got_ts));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn text_shadows_are_independent_and_respect_css_order_on_cpu_and_streamed() {
+        use iced_animate::shadow::{TextShadow, TextShadowList};
+
+        // Empty / invisible returns None when filter is identity.
+        assert!(
+            Plan::new_with_text_shadows(&TextShadowList::none(), &FilterList::none(), 1.0)
+                .is_none()
+        );
+        assert!(
+            Plan::new_with_text_shadows(
+                &TextShadowList::from(TextShadow::new(Vector::new(4.0, 4.0), Color::TRANSPARENT)),
+                &FilterList::none(),
+                1.0,
+            )
+            .is_none()
+        );
+
+        // Two sharp shadows A (+10, 0, red) and B (0, +10, blue):
+        // With a 4x4 white glyph at [0..4, 0..4]:
+        //   - Text occupies [0..4, 0..4]
+        //   - A occupies [10..14, 0..4] (red)
+        //   - B occupies [0..4, 10..14] (blue)
+        //   - (10..14, 10..14) MUST be transparent (0,0,0,0)! If B shadowed A
+        //     (as chained DropShadow does), (11, 11) would be blue!
+        let a = TextShadow::new(Vector::new(10.0, 0.0), Color::from_rgba(1.0, 0.0, 0.0, 1.0));
+        let b = TextShadow::new(Vector::new(0.0, 10.0), Color::from_rgba(0.0, 0.0, 1.0, 1.0));
+        let plan =
+            Plan::new_with_text_shadows(&TextShadowList::new([a, b]), &FilterList::none(), 1.0)
+                .expect("two text shadows");
+        assert!(matches!(plan.passes(), [Pass::TextShadows(v)] if v.len() == 2));
+
+        let mut small = Image::new(TexelRect::new(0, 0, 4, 4));
+        for y in 0..4 {
+            for x in 0..4 {
+                small.set(x, y, [1.0, 1.0, 1.0, 1.0]);
+            }
+        }
+        let out_rect = TexelRect::new(-2, -2, 18, 18);
+        let cpu = plan.run(&small, out_rect);
+        let streamed = plan.run_streamed(small.rect(), out_rect, |x, y| small.at(x, y));
+        let recursive = run_recursive(&plan, &small, out_rect);
+        assert_eq!(cpu, streamed, "streamed must match CPU bit-for-bit");
+        assert_eq!(cpu, recursive, "recursive reference must match CPU");
+
+        // Verify glyph, shadow A, shadow B, and ZERO shadow-of-shadow at (+10, +10).
+        assert_eq!(cpu.at(1, 1), [1.0, 1.0, 1.0, 1.0], "original text on top");
+        assert_eq!(cpu.at(11, 1), [1.0, 0.0, 0.0, 1.0], "shadow A at (+10, 0)");
+        assert_eq!(cpu.at(1, 11), [0.0, 0.0, 1.0, 1.0], "shadow B at (0, +10)");
+        assert_eq!(
+            cpu.at(11, 11),
+            [0.0, 0.0, 0.0, 0.0],
+            "shadow B must NOT cast a shadow of shadow A at (+10, +10)"
+        );
+
+        // Contrast with chained DropShadow, which DOES cast a shadow at (+10, +10):
+        let chained = Plan::new(
+            &FilterList::new([
+                Filter::DropShadow(a.to_drop_shadow()),
+                Filter::DropShadow(b.to_drop_shadow()),
+            ]),
+            1.0,
+        );
+        assert_eq!(
+            chained.run(&small, out_rect).at(11, 11),
+            [0.0, 0.0, 1.0, 1.0],
+            "sanity check: chained drop-shadow casts shadow of shadow"
+        );
+
+        // Overlap order: with a 14x14 glyph at [0..14, 0..14] and shadows
+        // A (+10, 0, red) & B (0, +10, blue), they overlap at [10..14, 10..14]
+        // (and outside the glyph at e.g. overlapping offsets (+6, 4) & (+6, 4)):
+        // use offsets (+6, 0) & (+8, 0) on a 4x4 glyph at [0..4, 0..4]:
+        //   - A covers [6..10, 0..4] (red, first in list)
+        //   - B covers [8..12, 0..4] (blue, second in list)
+        //   - Overlap [8..10, 0..4] MUST be red (A on top of B)!
+        let ov_a = TextShadow::new(Vector::new(6.0, 0.0), Color::from_rgba(1.0, 0.0, 0.0, 1.0));
+        let ov_b = TextShadow::new(Vector::new(8.0, 0.0), Color::from_rgba(0.0, 0.0, 1.0, 1.0));
+        let ov_plan = Plan::new_with_text_shadows(
+            &TextShadowList::new([ov_a, ov_b]),
+            &FilterList::none(),
+            1.0,
+        )
+        .expect("overlapping shadows");
+        let ov_cpu = ov_plan.run(&small, out_rect);
+        let ov_stream = ov_plan.run_streamed(small.rect(), out_rect, |x, y| small.at(x, y));
+        assert_eq!(ov_cpu, ov_stream);
+        assert_eq!(ov_cpu.at(7, 1), [1.0, 0.0, 0.0, 1.0], "A only");
+        assert_eq!(ov_cpu.at(9, 1), [1.0, 0.0, 0.0, 1.0], "A on top of B");
+        assert_eq!(ov_cpu.at(11, 1), [0.0, 0.0, 1.0, 1.0], "B only");
+
+        // Translucent overlap order: A (alpha 0.5 red) over B (alpha 1.0 blue) -> (0.5, 0, 0.5, 1.0).
+        let semi_a = TextShadow::new(Vector::new(6.0, 0.0), Color::from_rgba(1.0, 0.0, 0.0, 0.5));
+        let semi_plan = Plan::new_with_text_shadows(
+            &TextShadowList::new([semi_a, ov_b]),
+            &FilterList::none(),
+            1.0,
+        )
+        .expect("semi overlapping shadows");
+        let semi_cpu = semi_plan.run(&small, out_rect);
+        let semi_stream = semi_plan.run_streamed(small.rect(), out_rect, |x, y| small.at(x, y));
+        assert_eq!(semi_cpu, semi_stream);
+        let overlap = semi_cpu.at(9, 1);
+        assert!(
+            (overlap[0] - 0.5).abs() < 1e-6
+                && (overlap[2] - 0.5).abs() < 1e-6
+                && (overlap[3] - 1.0).abs() < 1e-6
+        );
+
+        // Downstream matrix gain triggers Accuracy::Fine and precise = true.
+        let with_gain = Plan::new_with_text_shadows(
+            &TextShadowList::new([a.with_blur_radius(6.0), b.with_blur_radius(10.0)]),
+            &FilterList::new([Filter::Contrast(8.0)]),
+            1.0,
+        )
+        .expect("text shadows with contrast");
+        assert!(with_gain.precise());
+        match &with_gain.passes()[0] {
+            Pass::TextShadows(shadows) => {
+                assert!(
+                    shadows
+                        .iter()
+                        .all(|s| s.accuracy() == crate::effect::Accuracy::Fine)
+                );
+            }
+            other => panic!("expected Pass::TextShadows, got {other:?}"),
+        }
+
+        // Disjoint distant offsets keep PassWindows & extent/input_for separate.
+        let far_a = TextShadow::new(Vector::new(200.0, 0.0), Color::BLACK);
+        let far_b = TextShadow::new(Vector::new(-200.0, 0.0), Color::BLACK);
+        let far_plan = Plan::new_with_text_shadows(
+            &TextShadowList::new([far_a, far_b]),
+            &FilterList::none(),
+            1.0,
+        )
+        .expect("far shadows");
+        let extents = far_plan.extent(&[TexelRect::new(0, 0, 10, 10)]);
+        assert_eq!(
+            extents.len(),
+            3,
+            "content + 2 distant shadows stay disjoint: {extents:?}"
+        );
+    }
+
+    #[test]
+    fn s5_distant_disjoint_text_shadows_do_not_allocate_bounding_union_alpha() {
+        use iced_animate::shadow::{TextShadow, TextShadowList};
+
+        // Pass 0 scatters a 32x32 input to (-2000, -2000) and (+2000, +2000).
+        // Pass 1 pulls both distant copies back into [0..32, 0..32] via
+        // Pass::TextShadows with two disjoint read rectangles 4000 px apart.
+        let scatter = Plan::new_with_text_shadows(
+            &TextShadowList::new([
+                TextShadow::new(
+                    Vector::new(-2000.0, -2000.0),
+                    Color::from_rgba(1.0, 0.0, 0.0, 0.5),
+                ),
+                TextShadow::new(
+                    Vector::new(2000.0, 2000.0),
+                    Color::from_rgba(0.0, 1.0, 0.0, 0.5),
+                ),
+            ]),
+            &FilterList::none(),
+            1.0,
+        )
+        .expect("scatter plan");
+        let gather_plan = Plan::new_with_text_shadows(
+            &TextShadowList::new([
+                TextShadow::new(
+                    Vector::new(2000.0, 2000.0),
+                    Color::from_rgba(1.0, 0.0, 0.0, 0.5),
+                ),
+                TextShadow::new(
+                    Vector::new(-2000.0, -2000.0),
+                    Color::from_rgba(0.0, 0.0, 1.0, 1.0),
+                ),
+            ]),
+            &FilterList::none(),
+            1.0,
+        )
+        .expect("gather plan");
+        let mut passes = Vec::new();
+        passes.extend_from_slice(scatter.passes());
+        passes.extend_from_slice(gather_plan.passes());
+
+        let mut input = Image::new(TexelRect::new(0, 0, 32, 32));
+        for y in 4..28 {
+            for x in 4..28 {
+                input.set(x, y, [0.5, 0.5, 0.5, 0.5]);
+            }
+        }
+        let out_rect = TexelRect::new(0, 0, 32, 32);
+        let supports = stage_supports(&passes, input.rect());
+
+        MAX_GATHER_ALPHA_TEXELS.with(|m| m.set(0));
+        let got = eval(&passes, &supports, &input, out_rect).expect("eval must succeed");
+        let max_alpha = MAX_GATHER_ALPHA_TEXELS.with(std::cell::Cell::get);
+
+        assert!(
+            max_alpha <= 4096,
+            "Pass::TextShadows must gather disjoint reads independently instead of allocating their bounding union ({max_alpha} texels > 4096)"
+        );
+
+        // Verify exact reference values at (10, 10):
+        // Stage 1: input alpha is 0.5; scatter shadows have color alpha 0.5 -> alpha 0.25 at (-1990,-1990) and (2010,2010).
+        let stage1_a = scatter.run(&input, TexelRect::new(-2000, -2000, -1968, -1968));
+        let stage1_b = scatter.run(&input, TexelRect::new(2000, 2000, 2032, 2032));
+        let stage1_c = scatter.run(&input, out_rect);
+        assert_eq!(stage1_a.at(-1990, -1990)[3], 0.25);
+        assert_eq!(stage1_b.at(2010, 2010)[3], 0.25);
+        assert_eq!(stage1_c.at(10, 10)[3], 0.5);
+        let px = got.at(10, 10);
+        // Content [0.5, 0.5, 0.5, 0.5] over shadow1 (red, color=[0.5,0,0,0.5], s=0.25 -> src=[0.125,0,0,0.125]):
+        //   acc1 = [0.5 + 0.125*0.5, 0.5, 0.5, 0.5 + 0.125*0.5] = [0.5625, 0.5, 0.5, 0.5625]
+        // Over shadow2 (blue, color=[0,0,1,1], s=0.25 -> src=[0,0,0.25,0.25]):
+        //   acc2 = [0.5625, 0.5, 0.5 + 0.25*0.4375, 0.5625 + 0.25*0.4375] = [0.5625, 0.5, 0.609375, 0.671875]
+        for (got_c, want_c) in px.iter().zip([0.5625_f32, 0.5, 0.609_375, 0.671_875]) {
+            assert!(
+                (got_c - want_c).abs() < 1e-6,
+                "pixel mismatch: got {px:?}, want [0.5625, 0.5, 0.609375, 0.671875]"
+            );
         }
     }
 }

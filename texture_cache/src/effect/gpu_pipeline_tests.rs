@@ -1102,3 +1102,127 @@ fn oversized_mirrored_blur_tiles_on_gpu_without_cpu_fallback() {
         );
     }
 }
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn gpu_text_shadows_are_independent_respect_order_and_match_cpu() {
+    use crate::effect::Image;
+    use iced_animate::filter::Filter;
+    use iced_animate::shadow::{TextShadow, TextShadowList};
+    use iced_core::{Color, Vector};
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+
+    // 1. Single text shadow matches Filter::DropShadow(sigma = blur_radius / 2.0) bit-for-bit.
+    let single_ts = TextShadow::new(Vector::new(5.0, 3.0), Color::from_rgba(0.9, 0.2, 0.1, 0.8))
+        .with_blur_radius(6.0);
+    let plan_ts =
+        Plan::new_with_text_shadows(&TextShadowList::from(single_ts), &FilterList::none(), 1.0)
+            .expect("single text shadow");
+    let plan_ds = Plan::new(
+        &FilterList::new([Filter::DropShadow(single_ts.to_drop_shadow())]),
+        1.0,
+    );
+
+    let mut small = Image::new(TexelRect::new(0, 0, 4, 4));
+    for y in 0..4 {
+        for x in 0..4 {
+            small.set(x, y, [1.0, 1.0, 1.0, 1.0]);
+        }
+    }
+    let out_rect = TexelRect::new(-4, -4, 24, 24);
+    let gpu_ts = pipelines.run_f32(&gpu.device, &gpu.queue, &plan_ts, &small, out_rect, None);
+    let gpu_ds = pipelines.run_f32(&gpu.device, &gpu.queue, &plan_ds, &small, out_rect, None);
+    assert_eq!(
+        gpu_ts, gpu_ds,
+        "single text shadow must match DropShadow on GPU"
+    );
+
+    // 2. Independence: A (+10, 0, red) and B (0, +10, blue) on a 4x4 glyph at [0..4, 0..4].
+    //    B must NOT cast a shadow of A at (+10, +10)!
+    let a = TextShadow::new(Vector::new(10.0, 0.0), Color::from_rgba(1.0, 0.0, 0.0, 1.0));
+    let b = TextShadow::new(Vector::new(0.0, 10.0), Color::from_rgba(0.0, 0.0, 1.0, 1.0));
+    let ind_plan =
+        Plan::new_with_text_shadows(&TextShadowList::new([a, b]), &FilterList::none(), 1.0)
+            .expect("independent text shadows");
+    let gpu_ind = pipelines.run_f32(&gpu.device, &gpu.queue, &ind_plan, &small, out_rect, None);
+    let cpu_ind = ind_plan.run(&small, out_rect);
+    assert_eq!(gpu_ind.at(1, 1), [1.0, 1.0, 1.0, 1.0], "glyph intact");
+    assert_eq!(
+        gpu_ind.at(11, 1),
+        [1.0, 0.0, 0.0, 1.0],
+        "shadow A at (+10, 0)"
+    );
+    assert_eq!(
+        gpu_ind.at(1, 11),
+        [0.0, 0.0, 1.0, 1.0],
+        "shadow B at (0, +10)"
+    );
+    assert_eq!(
+        gpu_ind.at(11, 11),
+        [0.0, 0.0, 0.0, 0.0],
+        "GPU: shadow B must NOT cast a shadow of shadow A at (+10, +10)"
+    );
+    for y in out_rect.y0..out_rect.y1 {
+        for x in out_rect.x0..out_rect.x1 {
+            for c in 0..4 {
+                assert!(
+                    (gpu_ind.at(x, y)[c] - cpu_ind.at(x, y)[c]).abs() * 255.0 <= 1.0,
+                    "ind mismatch at ({x},{y}) ch {c}"
+                );
+            }
+        }
+    }
+
+    // 3. Overlap order: A (first, red, +6) over B (second, blue, +8) on [0..4, 0..4].
+    //    At (9, 1) where A and B overlap, A MUST paint on top of B!
+    let ov_a = TextShadow::new(Vector::new(6.0, 0.0), Color::from_rgba(1.0, 0.0, 0.0, 0.5))
+        .with_blur_radius(4.0);
+    let ov_b = TextShadow::new(Vector::new(8.0, 0.0), Color::from_rgba(0.0, 0.0, 1.0, 1.0))
+        .with_blur_radius(4.0);
+    let ov_plan =
+        Plan::new_with_text_shadows(&TextShadowList::new([ov_a, ov_b]), &FilterList::none(), 1.0)
+            .expect("overlapping blurred text shadows");
+    let gpu_ov = pipelines.run_f32(&gpu.device, &gpu.queue, &ov_plan, &small, out_rect, None);
+    let cpu_ov = ov_plan.run(&small, out_rect);
+    let mut worst = 0.0_f32;
+    for y in out_rect.y0..out_rect.y1 {
+        for x in out_rect.x0..out_rect.x1 {
+            for c in 0..4 {
+                worst = worst.max((gpu_ov.at(x, y)[c] - cpu_ov.at(x, y)[c]).abs());
+            }
+        }
+    }
+    assert!(
+        worst * 255.0 <= 2.0,
+        "blurred multi text-shadow GPU vs CPU worst error {:.3} levels > 2",
+        worst * 255.0
+    );
+    // Sharp overlap check: A (opaque red) over B (opaque blue) at (9, 1).
+    let sharp_ov = Plan::new_with_text_shadows(
+        &TextShadowList::new([
+            TextShadow::new(Vector::new(6.0, 0.0), Color::from_rgba(1.0, 0.0, 0.0, 1.0)),
+            TextShadow::new(Vector::new(8.0, 0.0), Color::from_rgba(0.0, 0.0, 1.0, 1.0)),
+        ]),
+        &FilterList::none(),
+        1.0,
+    )
+    .expect("sharp overlap");
+    let gpu_sharp = pipelines.run_f32(&gpu.device, &gpu.queue, &sharp_ov, &small, out_rect, None);
+    assert_eq!(
+        gpu_sharp.at(9, 1),
+        [1.0, 0.0, 0.0, 1.0],
+        "A paints on top of B on GPU"
+    );
+    assert_eq!(
+        gpu_sharp.at(11, 1),
+        [0.0, 0.0, 1.0, 1.0],
+        "B shows beyond A on GPU"
+    );
+}

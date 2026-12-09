@@ -32,7 +32,7 @@ struct FragmentUniform {
     radii: vec4<f32>,
     // [filter_mode (0=CatmullRom, 1=Bilinear, 2=Nearest), opacity, _unused, edge_count]
     flags: vec4<f32>,
-    // [op_mode, group_opacity, _unused, has_warp]
+    // [op_mode, group_opacity, warp_lattice_read, has_warp]
     // op_mode:
     //   0 = Over (unused in fs_over)
     //   1 = Standalone Replace
@@ -448,7 +448,22 @@ fn evaluate_unmasked(centre: vec2<f32>) -> vec4<f32> {
             sample_mask = 0.0;
             return vec4<f32>(0.0);
         }
-        let at = u.read_grid.zw + warped.xy * u.read_grid.xy;
+        var at: vec2<f32>;
+        if (u.op_info.z > 0.5) {
+            let source_local = u.warp_layer.xy + warped.xy * u.warp_layer.zw;
+            let rel = source_local - u.read_base.xy;
+            let w = u.read_w.x * rel.x + u.read_w.y * rel.y + u.read_w.z;
+            if (!(w > 0.0)) {
+                sample_mask = 0.0;
+                return vec4<f32>(0.0);
+            }
+            at = vec2<f32>(
+                u.read_u.w + (u.read_u.x * rel.x + u.read_u.y * rel.y + u.read_u.z) / w,
+                u.read_v.w + (u.read_v.x * rel.x + u.read_v.y * rel.y + u.read_v.z) / w,
+            );
+        } else {
+            at = u.read_grid.zw + warped.xy * u.read_grid.xy;
+        }
         if (!in_owned(at)) {
             sample_owned_hit = false;
             return vec4<f32>(0.0);

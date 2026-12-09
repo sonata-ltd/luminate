@@ -218,6 +218,45 @@ impl Default for SurfaceState {
     }
 }
 
+/// Box-shadow and text-shadow cache state owned by a [`Node`].
+#[derive(Debug)]
+pub(crate) struct ShadowState {
+    /// Retained software raster for outer box shadows.
+    pub(crate) outer: crate::shadow_paint::ShadowCache,
+    /// Retained software raster for inset box shadows.
+    pub(crate) inset: crate::shadow_paint::ShadowCache,
+    /// Intermediate content surface used when `own + members` must be rounded
+    /// or text-shadowed before compositing between outer and inset box shadows.
+    pub(crate) content_surface: RefCell<TextureCache>,
+    /// Cached text-shadowed content texture used when `text_shadow` combines
+    /// with `box_shadow` or `backdrop_filter`.
+    pub(crate) text_shadowed: RefCell<TextureCache>,
+    /// Stamp of what `text_shadowed` was last filtered from.
+    pub(crate) text_shadow_stamp: Cell<Option<u64>>,
+}
+
+impl Default for ShadowState {
+    fn default() -> Self {
+        Self {
+            outer: crate::shadow_paint::ShadowCache::default(),
+            inset: crate::shadow_paint::ShadowCache::default(),
+            content_surface: RefCell::new(TextureCache::new()),
+            text_shadowed: RefCell::new(TextureCache::new()),
+            text_shadow_stamp: Cell::new(None),
+        }
+    }
+}
+
+impl ShadowState {
+    /// Drops any retained software box-shadow rasters and clears cached
+    /// text-shadow stamps.
+    pub(crate) fn clear(&self) {
+        self.outer.clear();
+        self.inset.clear();
+        self.text_shadow_stamp.set(None);
+    }
+}
+
 /// CSS filter output & chunk cache state owned by a [`Node`].
 #[derive(Debug)]
 pub(super) struct FilterCacheState {
@@ -475,6 +514,8 @@ pub(crate) struct Node {
     pub(crate) surface_state: SurfaceState,
     /// CSS filter output & chunk cache state.
     pub(super) filter_state: FilterCacheState,
+    /// Box-shadow and text-shadow cache state.
+    pub(crate) shadow_state: ShadowState,
     /// Quadtree tile & reduction pyramid state.
     pub(crate) tile_state: TileState,
     /// Backdrop-filter & named-source reader state.
@@ -591,6 +632,7 @@ impl Node {
             pending: Cell::new(false),
             surface_state: SurfaceState::default(),
             filter_state: FilterCacheState::default(),
+            shadow_state: ShadowState::default(),
             tile_state: TileState::default(),
             glass_state: GlassReaderState::default(),
             context_state: Context3dState::default(),
@@ -713,6 +755,22 @@ impl Node {
         }
         renderer.set_evictable(&self.surface_state.surface.borrow().clone(), true);
         renderer.set_evictable(&self.filter_state.filtered.borrow().clone(), true);
+        renderer.set_evictable(&self.shadow_state.content_surface.borrow().clone(), true);
+        renderer.set_evictable(&self.shadow_state.text_shadowed.borrow().clone(), true);
+        match self.picture.get() {
+            Some(picture) => {
+                if !picture.effects.has_outer_box_shadow() {
+                    self.shadow_state.outer.clear();
+                }
+                if !picture.effects.has_inset_box_shadow() {
+                    self.shadow_state.inset.clear();
+                }
+                if !picture.effects.has_text_shadow() {
+                    self.shadow_state.text_shadow_stamp.set(None);
+                }
+            }
+            None => self.shadow_state.clear(),
+        }
         if let Some((_, _, mip)) = self.filter_state.mip.borrow().as_ref() {
             renderer.set_evictable(mip, true);
         }
@@ -761,6 +819,9 @@ impl Node {
         renderer.set_evictable(&self.own.borrow().clone(), true);
         renderer.set_evictable(&self.surface_state.surface.borrow().clone(), true);
         renderer.set_evictable(&self.filter_state.filtered.borrow().clone(), true);
+        renderer.set_evictable(&self.shadow_state.content_surface.borrow().clone(), true);
+        renderer.set_evictable(&self.shadow_state.text_shadowed.borrow().clone(), true);
+        self.shadow_state.clear();
         if let Some((_, _, mip)) = self.filter_state.mip.borrow().as_ref() {
             renderer.set_evictable(mip, true);
         }
@@ -1587,13 +1648,13 @@ pub(super) fn covered(node: &Node, to_current: Matrix3d, grow: bool, bound: bool
     if !finite(&map.to_array()) {
         return Damage::Whole;
     }
-    if !picture.effects.filter.is_identity() {
+    if !picture.effects.filter.is_identity() || picture.effects.has_text_shadow() {
         return filtered_covered(node, &picture, map, grow, bound);
     }
-    let base = picture
-        .effects
-        .ink_outset()
-        .expand_rect(picture.geometry.cache_bounds);
+    let base = picture.effects.painted_bounds(
+        picture.geometry.content_bounds,
+        picture.geometry.cache_bounds,
+    );
     let extent = if grow {
         base.expand(node.reach())
     } else {
@@ -1633,10 +1694,10 @@ pub(super) fn filtered_covered(
     grow: bool,
     bound: bool,
 ) -> Damage {
-    let base = picture
-        .effects
-        .ink_outset()
-        .expand_rect(picture.geometry.cache_bounds);
+    let base = picture.effects.pre_filter_painted_bounds(
+        picture.geometry.content_bounds,
+        picture.geometry.cache_bounds,
+    );
     let extent = if grow {
         base.expand(node.reach())
     } else {
@@ -1658,7 +1719,12 @@ pub(super) fn filtered_covered(
     let scale = picture.geometry.texture_scale;
     let mut out = Damage::None;
     for region in regions {
-        let grown = crate::effect::extent(&picture.effects.filter, region, scale);
+        let grown = crate::effect::extent_with_text_shadows(
+            &picture.effects.text_shadow,
+            &picture.effects.filter,
+            region,
+            scale,
+        );
         if let Some(shown) = ClipPolygon::mapped_rect(map.flatten(), grown) {
             let bounds = shown.bounds();
             if ![bounds.x, bounds.y, bounds.width, bounds.height]
@@ -1749,7 +1815,8 @@ mod scene_graph_invariants_tests {
                 texture_scale: 1.0,
                 cache_bounds: Rectangle::with_size(Size::new(10.0, 10.0)),
                 content_bounds: Rectangle::with_size(Size::new(10.0, 10.0)),
-                inset: 0.0,
+                inset_x: 0.0,
+                inset_y: 0.0,
             },
             content: Rectangle::with_size(Size::new(10.0, 10.0)),
             crop: None,
@@ -1961,6 +2028,203 @@ mod scene_graph_invariants_tests {
             Rc::strong_count(&node),
             1,
             "dropping SnapshotStore must release strong closing Rc<Node> immediately"
+        );
+    }
+
+    #[test]
+    fn s10_ink_overflow_is_not_double_counted_in_overflowing_and_covered() {
+        use crate::geometry::composite_geometry_with_overflow;
+        use crate::node::picture::{InkOutset, Picture, VisualEffects};
+        use crate::record::Composite;
+        use iced_animate::transform::scene::BackfaceVisibility;
+        use iced_core::{Padding, Point, Size};
+
+        let node = Node::new(TextureCache::new());
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let overflow = Padding::new(100.0);
+        let geometry = composite_geometry_with_overflow(2, overflow, bounds, 1.0, 1.0, None);
+        let pic = Picture {
+            layout_origin: bounds.position(),
+            geometry,
+            content: geometry.content_bounds,
+            crop: None,
+            composite: Composite::new(crate::filter::FilterQuality::Bilinear),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            preserves: false,
+            grouped: false,
+            backface: BackfaceVisibility::Visible,
+            hidden: false,
+            grown_from: None,
+            effects: VisualEffects {
+                ink_overflow: InkOutset::from_padding(overflow),
+                ..VisualEffects::default()
+            },
+        };
+        node.picture.set(Some(pic.clone()));
+
+        let ov = crate::node::render::overflowing(&node, &pic);
+        assert!(
+            ov.width <= 410.0 && ov.height <= 410.0,
+            "overflowing double-counted ink_overflow: got {ov:?} (expected ~404x404)"
+        );
+
+        let Damage::Regions(regions) = covered(&node, Matrix3d::IDENTITY, false, true) else {
+            panic!("expected finite covered regions");
+        };
+        assert_eq!(regions.len(), 1);
+        assert!(
+            regions[0].width <= 410.0 && regions[0].height <= 410.0,
+            "covered double-counted ink_overflow: got {:?} (expected ~404x404)",
+            regions[0]
+        );
+
+        // S11: `elements_of` expands `plane_rect` for source shadows without
+        // double-counting `ink_overflow`.
+        let shadow_pic = Picture {
+            effects: VisualEffects {
+                ink_overflow: InkOutset::from_padding(overflow),
+                box_shadow: iced_animate::shadow::BoxShadowList::from(
+                    iced_animate::shadow::BoxShadow::new(
+                        iced_core::Vector::new(150.0, 0.0),
+                        iced_core::Color::BLACK,
+                    ),
+                ),
+                text_shadow: iced_animate::shadow::TextShadowList::from(
+                    iced_animate::shadow::TextShadow::new(
+                        iced_core::Vector::new(0.0, 40.0),
+                        iced_core::Color::BLACK,
+                    ),
+                ),
+                ..VisualEffects::default()
+            },
+            ..pic
+        };
+        node.picture.set(Some(shadow_pic.clone()));
+        let elems = crate::node::snapshot::elements_of(&node, &shadow_pic, Matrix3d::IDENTITY);
+        // Box shadow at +150 reaches x = 200 + 150 + 1 = 351 (beyond cache_bounds right ~302).
+        assert!(
+            elems.plane_rect.x + elems.plane_rect.width >= 350.0,
+            "elements_of plane_rect must cover outer box_shadow: {:?}",
+            elems.plane_rect
+        );
+        // Text shadow at +40 extends cache_bounds bottom (~302) to ~343.
+        assert!(
+            elems.plane_rect.y + elems.plane_rect.height >= 340.0,
+            "elements_of plane_rect must cover text_shadow: {:?}",
+            elems.plane_rect
+        );
+        // Left edge has no shadow reaching past ink_overflow (~-102 - reach), so not double-counted (~-202).
+        assert!(
+            elems.plane_rect.x > -120.0,
+            "elements_of plane_rect must not double-count ink_overflow on left: {:?}",
+            elems.plane_rect
+        );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn s12_shadow_cache_releases_software_rasters_on_eviction_and_removal() {
+        use crate::geometry::composite_geometry;
+        use crate::node::picture::{Picture, VisualEffects};
+        use crate::record::{Composite, TextureRenderer as _};
+        use crate::shadow_paint::{ShadowMode, ShadowPaint};
+        use iced_animate::shadow::{BoxShadow, BoxShadowList};
+        use iced_animate::transform::scene::BackfaceVisibility;
+        use iced_core::{Color, Point, Size, Vector};
+
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let target = crate::FrameTarget::new(Size::new(64, 64), 1.0).expect("target");
+        let node = Node::new(TextureCache::new());
+        let rect = Rectangle::new(Point::new(10.0, 10.0), Size::new(40.0, 40.0));
+        let outer_shadow =
+            BoxShadow::new(Vector::new(4.0, 4.0), Color::BLACK).with_blur_radius(4.0);
+        let inset_shadow = BoxShadow::new(Vector::new(2.0, 2.0), Color::BLACK)
+            .with_blur_radius(4.0)
+            .inset();
+        let outer_paint =
+            ShadowPaint::new(BoxShadowList::from(outer_shadow), rect, ShadowMode::Outer);
+        let inset_paint =
+            ShadowPaint::new(BoxShadowList::from(inset_shadow), rect, ShadowMode::Inset);
+
+        let populate = || {
+            let od = outer_paint.device(1.0, [0.0, 0.0]).expect("outer device");
+            let id = inset_paint.device(1.0, [0.0, 0.0]).expect("inset device");
+            let _ = node
+                .shadow_state
+                .outer
+                .strips(&outer_paint, od, [0, 0, 64, 64]);
+            let _ = node
+                .shadow_state
+                .inset
+                .strips(&inset_paint, id, [0, 0, 64, 64]);
+            assert!(node.shadow_state.outer.raster.borrow().is_some());
+            assert!(node.shadow_state.inset.raster.borrow().is_some());
+        };
+
+        // 1. Node eviction / drop (`release_single`) clears both outer and inset rasters.
+        populate();
+        node.release_single(&mut renderer);
+        assert!(
+            node.shadow_state.outer.is_empty(),
+            "release_single must clear outer ShadowCache software raster"
+        );
+        assert!(
+            node.shadow_state.inset.is_empty(),
+            "release_single must clear inset ShadowCache software raster"
+        );
+
+        // 2. Dropping shadows on a live node (`release_unused`) clears only unused slots.
+        let make_pic = |shadows: BoxShadowList| {
+            let geometry = composite_geometry(2, rect, 1.0, 1.0, None);
+            Picture {
+                layout_origin: rect.position(),
+                geometry,
+                content: geometry.content_bounds,
+                crop: None,
+                composite: Composite::new(crate::filter::FilterQuality::Bilinear),
+                children: Matrix3d::IDENTITY,
+                perspective: None,
+                preserves: false,
+                grouped: false,
+                backface: BackfaceVisibility::Visible,
+                hidden: false,
+                grown_from: None,
+                effects: VisualEffects {
+                    box_shadow: shadows,
+                    ..VisualEffects::default()
+                },
+            }
+        };
+
+        populate();
+        // Keep only outer shadow: release_unused should keep outer and clear inset.
+        node.picture
+            .set(Some(make_pic(BoxShadowList::from(outer_shadow))));
+        renderer.begin_frame(target).expect("begin_frame");
+        let _ = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("advance frame 1");
+        node.release_unused(&mut renderer);
+        assert!(
+            !node.shadow_state.outer.is_empty(),
+            "release_unused must retain active outer ShadowCache"
+        );
+        assert!(
+            node.shadow_state.inset.is_empty(),
+            "release_unused must clear unused inset ShadowCache"
+        );
+
+        // Now drop all shadows: release_unused must clear outer too.
+        node.picture.set(Some(make_pic(BoxShadowList::none())));
+        renderer.begin_frame(target).expect("begin_frame");
+        let _ = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("advance frame 2");
+        node.release_unused(&mut renderer);
+        assert!(
+            node.shadow_state.outer.is_empty(),
+            "release_unused must clear outer ShadowCache when shadows are removed"
         );
     }
 }

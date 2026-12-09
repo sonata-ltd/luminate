@@ -43,6 +43,9 @@ fn tolerance(list: &FilterList, plan: &Plan) -> f64 {
         .find_map(|pass| match pass {
             Pass::Blur(b) => Some(b.accuracy()),
             Pass::Shadow(s) => Some(s.accuracy()),
+            Pass::TextShadows(s) => s
+                .first()
+                .map(iced_texture_cache::effect::ShadowPass::accuracy),
             Pass::Matrix(_) => None,
         })
         .unwrap_or(Accuracy::Standard);
