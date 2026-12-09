@@ -1083,7 +1083,7 @@ impl TinySkiaCacheStore {
             placement: UNPLACED,
         });
         drop(entries);
-        target.note_record();
+        crate::node::quietly(|| target.note_record());
         true
     }
 
@@ -1477,7 +1477,7 @@ mod store_tests {
         );
     }
 
-    /// Review M3/M4, finding 9: the flattened-source mapping of a layer that
+    /// The flattened-source mapping of a layer that
     /// is gone is dropped with its texture.
     #[test]
     fn a_dead_layers_flattened_source_is_pruned() {

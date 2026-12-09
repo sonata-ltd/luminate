@@ -78,6 +78,7 @@ fn retained_publication_rebases_translation_scale_and_projective_reader() {
                 destination,
                 Affine::IDENTITY,
                 &frozen,
+                &mut iced_animate::transform::scene::Budget::default(),
             )
             .expect("retained publication rebase");
             let output = result.stored.singular().expect("small output");

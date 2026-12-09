@@ -1373,7 +1373,7 @@ fn enter_parent(
             viewport,
         )
     };
-    // ContentStack already includes the carried slide in iced's translation.
+    // A fixed-layout Pager already includes the carried slide in iced's translation.
     let to_window = to_window * shift(-node.lifecycle_state.carried.get());
     Some(EnteredParent {
         to_window,

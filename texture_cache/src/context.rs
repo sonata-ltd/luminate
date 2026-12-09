@@ -125,6 +125,37 @@ pub struct ContextPlane {
     pub(crate) op: RunOp,
     /// Backdrop-filter glass metadata resolved by `glass_graph`.
     pub(crate) glass: Option<crate::glass_graph::GlassPlane>,
+    /// Shared slot recording the [`scene::Budget`] snapshot entering this
+    /// context's block at draw time so [`LastContext`] reproduces the exact
+    /// same budget cut-off during hit-testing.
+    pub(crate) budget_slot: Option<BudgetSlot>,
+}
+
+/// Shared slot recording the [`scene::Budget`] snapshot entering a 3D context
+/// block during drawing, so hit-testing replays the exact same budget cut-off
+/// even when ordering was deferred into a composition run.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BudgetSlot(std::sync::Arc<std::sync::Mutex<Option<scene::Budget>>>);
+
+impl BudgetSlot {
+    /// Records `budget` if no snapshot has been recorded yet.
+    pub(crate) fn record_once(&self, budget: scene::Budget) {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(budget);
+        }
+    }
+
+    /// Returns the recorded draw-time budget snapshot, if any.
+    pub(crate) fn get(&self) -> Option<scene::Budget> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl ContextPlane {
@@ -219,6 +250,7 @@ impl ContextPlane {
             block: 0,
             op: RunOp::Over,
             glass: None,
+            budget_slot: None,
         }
     }
 
@@ -1091,6 +1123,7 @@ pub(crate) fn build_fragments(
     to_device: Affine,
     painting_order: Option<&[usize]>,
     marker: Option<usize>,
+    budget: &mut scene::Budget,
 ) -> Vec<DeviceFragment> {
     if planes.is_empty() {
         return Vec::new();
@@ -1098,8 +1131,6 @@ pub(crate) fn build_fragments(
     let marker_block = marker.map(|m| planes[m].block);
     let marker_paint = marker.map(|m| painting_order.map_or(m, |p| p[m]));
     let marker_eq = marker.and_then(|m| marker_plane_equation(&planes[m], to_device));
-    // One budget for all the cutting this context does in a frame.
-    let mut budget = scene::Budget::default();
 
     // Precompute device-space clip half-planes per plane.
     let mut clips: Vec<Option<Vec<[f64; 3]>>> = Vec::with_capacity(planes.len());
@@ -1148,6 +1179,14 @@ pub(crate) fn build_fragments(
             .map_or(order.len(), |offset| pos + offset);
         let group = &order[pos..end];
         pos = end;
+
+        if marker.is_none() {
+            for &i in group {
+                if let Some(slot) = &planes[i].budget_slot {
+                    slot.record_once(*budget);
+                }
+            }
+        }
 
         let in_marker_block = marker_block == Some(block);
 
@@ -1248,7 +1287,7 @@ pub(crate) fn build_fragments(
                 }
             }
             if !single_coplanar_class {
-                for item in order_nested(items, &mut budget) {
+                for item in order_nested(items, budget) {
                     if let Some(df) = DeviceFragment::from_polygon(
                         item.plane,
                         item.polygon(),
@@ -1281,7 +1320,7 @@ pub(crate) fn build_fragments(
             }
             // In `f64` throughout: a corner the eye's plane cuts can lie far
             // off screen, where `f32` would move it.
-            let ordered = scene::order_deep(&scene_planes, 1.0, &mut budget);
+            let ordered = scene::order_deep(&scene_planes, 1.0, budget);
             block_frags.reserve(ordered.len());
             for frag in ordered {
                 let plane_idx = original_idx[frag.plane];
@@ -1316,7 +1355,7 @@ pub(crate) fn build_fragments(
             .iter()
             .any(|f| !planes[f.plane].nested_order.is_empty())
         {
-            reorder_nested(&mut block_frags, planes, to_device, 0, &mut budget);
+            reorder_nested(&mut block_frags, planes, to_device, 0, budget);
         }
         fragments.extend(block_frags);
     }
@@ -1583,6 +1622,21 @@ pub(crate) struct Prepared {
     reads: std::cell::RefCell<Vec<Option<SampleRead>>>,
 }
 
+#[cfg(feature = "tiny-skia")]
+impl Prepared {
+    /// Lightweight sampling context for [`sample_at`]: initialises only the
+    /// device transform and lazy per-plane reads, without building fragments,
+    /// spending `order_budget`, or locking any plane's `BudgetSlot`.
+    pub(crate) fn for_sampling(to_device: Affine, planes: usize) -> Self {
+        Self {
+            device: Rectangle::default(),
+            to_device,
+            fragments: Vec::new(),
+            reads: std::cell::RefCell::new(vec![None; planes]),
+        }
+    }
+}
+
 /// Orders `planes` (in `painting_order` when given; `marker` names the
 /// glass marker plane, if any) and prepares the fragments that land in
 /// `clip`, in device pixels, for CPU rasterisation. `None` when nothing does.
@@ -1593,8 +1647,9 @@ pub(crate) fn prepare_with_options(
     clip: Rectangle,
     painting_order: Option<&[usize]>,
     marker: Option<usize>,
+    budget: &mut scene::Budget,
 ) -> Option<Prepared> {
-    let fragments = build_fragments(planes, to_device, painting_order, marker);
+    let fragments = build_fragments(planes, to_device, painting_order, marker, budget);
     if fragments.is_empty() {
         return None;
     }
@@ -2184,7 +2239,7 @@ pub(crate) struct HitPlane {
 
 impl HitPlane {
     #[cfg(test)]
-    fn from_context_plane(owner: crate::TextureCacheId, plane: &ContextPlane) -> Self {
+    pub(crate) fn from_context_plane(owner: crate::TextureCacheId, plane: &ContextPlane) -> Self {
         Self {
             owner,
             bounds: plane.bounds,
@@ -2250,7 +2305,10 @@ pub(crate) struct LastContext {
     /// worked out at the first hit test after an update.
     drawn: std::cell::OnceCell<Option<Vec<DrawnPiece>>>,
     /// The ordering's budget, [`scene::MAX_FRAGMENTS`] unless a test lowers it.
-    budget: Option<usize>,
+    budget: Option<scene::Budget>,
+    /// The draw-time frame budget recorded when this context's block was
+    /// ordered, so hit-testing reproduces the exact same budget cut-off.
+    budget_slot: Option<BudgetSlot>,
 }
 
 /// A piece of a hit plane as the context draws it: the plane's index and
@@ -2287,10 +2345,12 @@ impl LastContext {
         scale: f32,
         planes: Vec<HitPlane>,
         captures: std::collections::HashMap<crate::TextureCacheId, CapturePlane>,
+        budget_slot: Option<BudgetSlot>,
     ) {
         self.scale = scale;
         self.planes = planes;
         self.captures = captures;
+        self.budget_slot = budget_slot;
         self.drawn = std::cell::OnceCell::new();
     }
 
@@ -2299,13 +2359,14 @@ impl LastContext {
     /// alone (see [`scene::Budget`]), and a hit must follow that order, not
     /// the exact depth at the point. Ordered as [`build_fragments`] orders
     /// them: by block, each block's planes split by [`scene::order_deep`]
-    /// under one budget shared by the whole context.
+    /// under the exact budget that entered this context when it drew.
     fn drawn(&self, scale: f32) -> Option<&[DrawnPiece]> {
         self.drawn
             .get_or_init(|| {
                 let mut budget = self
                     .budget
-                    .map_or_else(scene::Budget::default, scene::Budget::new);
+                    .or_else(|| self.budget_slot.as_ref().and_then(BudgetSlot::get))
+                    .unwrap_or_default();
                 let mut order: Vec<usize> = (0..self.planes.len())
                     .filter(|&i| self.planes[i].as_scene_plane().is_shown())
                     .collect();
@@ -2331,7 +2392,7 @@ impl LastContext {
     /// Lowers the ordering's budget, as a context past it would be.
     #[cfg(test)]
     fn with_budget(&mut self, pieces: usize) {
-        self.budget = Some(pieces);
+        self.budget = Some(scene::Budget::new(pieces));
         self.drawn = std::cell::OnceCell::new();
     }
 
@@ -2354,7 +2415,7 @@ impl LastContext {
             });
             hit_planes.push(HitPlane::from_context_plane(owner, plane));
         }
-        self.update_hit_planes(scale, hit_planes, captures);
+        self.update_hit_planes(scale, hit_planes, captures, None);
     }
 
     /// Front-most plane hit at `point` (in the context's own local/parent
@@ -2554,7 +2615,13 @@ mod tests {
             ContextPlane::new(a.clone(), rect, rect, ta),
             ContextPlane::new(b.clone(), rect, rect, tb),
         ];
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         assert!(frags.len() >= 3, "intersecting planes must split");
         // Verify split edges have complementary top-left ownership.
         let split_edges: Vec<&EdgePlane> = frags
@@ -2587,7 +2654,13 @@ mod tests {
             ContextPlane::new(TextureCache::new(), left, left, Matrix3d::IDENTITY),
             ContextPlane::new(TextureCache::new(), right, right, to_right),
         ];
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         assert_eq!(frags.len(), 2);
         for frag in &frags {
             assert_eq!(
@@ -2672,8 +2745,20 @@ mod tests {
                 .flat_map(|f| f.edges.iter().filter(|e| e.split))
                 .count()
         };
-        let whole = build_fragments(&planes[..2], Affine::IDENTITY, None, None);
-        let behind = build_fragments(&planes, Affine::IDENTITY, None, Some(2));
+        let whole = build_fragments(
+            &planes[..2],
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
+        let behind = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            Some(2),
+            &mut scene::Budget::default(),
+        );
         assert!(splits(&whole) > 0, "crossing planes must split");
         assert_eq!(
             splits(&behind),
@@ -2733,7 +2818,13 @@ mod tests {
         ));
         assert_eq!(planes.len(), 71);
 
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         assert_eq!(frags.len(), 71);
 
         let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
@@ -2769,7 +2860,13 @@ mod tests {
         }
         assert_eq!(planes.len(), 500);
 
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         assert_eq!(frags.len(), 500);
 
         let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
@@ -2834,7 +2931,13 @@ mod tests {
             Matrix3d::with_translation(0.0, 0.0, 250.0),
         ));
 
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         // The two crossing planes must split into >= 3 fragments total.
         let cross_frags: Vec<&DeviceFragment> = frags
             .iter()
@@ -2880,7 +2983,13 @@ mod tests {
                 Matrix3d::with_translation(0.0, 0.0, z as f32),
             ));
         }
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
         assert_eq!(order.len(), 72, "{order:?}");
         assert_eq!(order[71], 70, "z = 70 is drawn last: {order:?}");
@@ -2913,7 +3022,13 @@ mod tests {
             .push((42, Matrix3d::with_translation(0.0, 0.0, 78.0)));
         planes.push(p78);
 
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         assert_eq!(frags.len(), 80);
         let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
         assert_eq!(order[78], z78_idx);
@@ -2975,12 +3090,19 @@ mod tests {
             make_supported(sup_back),  // 5: Z=0  (third in back class)
         ];
 
-        let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         let order: Vec<usize> = frags.iter().map(|f| f.plane).collect();
         assert_eq!(order, vec![1, 3, 5, 0, 2, 4]);
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn large_z_hit_matches_drawing_for_positive_negative_and_coplanar_planes() {
         let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
         let centre = Point::new(50.0, 50.0);
@@ -3019,7 +3141,13 @@ mod tests {
                 ));
                 ids.push(b.id());
 
-                let frags = build_fragments(&planes, Affine::IDENTITY, None, None);
+                let frags = build_fragments(
+                    &planes,
+                    Affine::IDENTITY,
+                    None,
+                    None,
+                    &mut scene::Budget::default(),
+                );
                 let drawn_top = frags.last().expect("non-empty fragments").plane;
                 assert_eq!(
                     drawn_top,
@@ -3062,7 +3190,13 @@ mod tests {
         let nested_planes = [pf, pr];
         let nested_ids = [nested_front.id(), nested_rear.id()];
 
-        let frags = build_fragments(&nested_planes, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &nested_planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         assert_eq!(frags.last().expect("nested fragments").plane, 0);
         let mut last = LastContext::default();
         last.update(1.0, &nested_planes, &nested_ids);
@@ -3082,7 +3216,13 @@ mod tests {
         let nested_coplanar = [pa, pb];
         let nested_coplanar_ids = [nested_a.id(), nested_b.id()];
 
-        let frags = build_fragments(&nested_coplanar, Affine::IDENTITY, None, None);
+        let frags = build_fragments(
+            &nested_coplanar,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut scene::Budget::default(),
+        );
         assert_eq!(frags.last().expect("nested coplanar fragments").plane, 1);
         last.update(1.0, &nested_coplanar, &nested_coplanar_ids);
         assert_eq!(last.hit(centre).map(|(id, _)| id), Some(nested_b.id()));
@@ -3166,6 +3306,113 @@ mod tests {
         assert_eq!(
             last.hit(Point::new(12.0, far_px - 12.0)).map(|(id, _)| id),
             Some(back.id())
+        );
+    }
+
+    #[test]
+    fn shared_frame_budget_carries_across_contexts_and_matches_last_context_hits() {
+        let rect = Rectangle::new(Point::new(0.0, 0.0), Size::new(100.0, 100.0));
+        let around = |deg: f32| {
+            Matrix3d::with_translation(50.0, 50.0, 0.0)
+                * Matrix3d::with_rotation_y(Degrees(deg))
+                * Matrix3d::with_translation(-50.0, -50.0, 0.0)
+        };
+        // Context 1 charges 2 initial planes + 1 split = 3 pieces from a shared
+        // budget of 3, leaving 0 for Context 2.
+        let mut frame_budget = scene::Budget::new(3);
+        let c1_a = TextureCache::new();
+        let c1_b = TextureCache::new();
+        let ctx1_planes = [
+            ContextPlane::new(c1_a, rect, rect, around(45.0)),
+            ContextPlane::new(c1_b, rect, rect, around(-45.0)),
+        ];
+        let frags1 = build_fragments(
+            &ctx1_planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut frame_budget,
+        );
+        assert!(
+            frags1.len() >= 3 && !frame_budget.is_exceeded(),
+            "context 1 should split within its budget of 1"
+        );
+
+        // Context 2 draws in the same frame with a BudgetSlot wired into its
+        // LastContext: with 0 budget left, it falls back to depth-tie paint order
+        // (B over all of A) and LastContext hits must match (B on both sides).
+        let c2_a = TextureCache::new();
+        let c2_b = TextureCache::new();
+        let slot2 = BudgetSlot::default();
+        let mut p2_a = ContextPlane::new(c2_a.clone(), rect, rect, around(45.0));
+        let mut p2_b = ContextPlane::new(c2_b.clone(), rect, rect, around(-45.0));
+        p2_a.budget_slot = Some(slot2.clone());
+        p2_b.budget_slot = Some(slot2.clone());
+        let ctx2_planes = [p2_a, p2_b];
+
+        let mut last2 = LastContext::default();
+        let hit_planes = vec![
+            HitPlane::from_context_plane(c2_a.id(), &ctx2_planes[0]),
+            HitPlane::from_context_plane(c2_b.id(), &ctx2_planes[1]),
+        ];
+        last2.update_hit_planes(
+            1.0,
+            hit_planes,
+            std::collections::HashMap::new(),
+            Some(slot2),
+        );
+
+        let frags2 = build_fragments(
+            &ctx2_planes,
+            Affine::IDENTITY,
+            None,
+            None,
+            &mut frame_budget,
+        );
+        assert!(
+            frame_budget.is_exceeded(),
+            "context 2 must exhaust the shared frame budget"
+        );
+        assert_eq!(
+            frags2.iter().map(|f| f.plane).collect::<Vec<_>>(),
+            vec![0, 1],
+            "exhausted context 2 must emit unsplit planes in paint order [A, B]"
+        );
+        for x in [25.0, 75.0] {
+            assert_eq!(
+                last2.hit(Point::new(x, 50.0)).map(|(id, _)| id),
+                Some(c2_b.id()),
+                "LastContext hit at x={x} must follow exhausted draw order (B)"
+            );
+        }
+
+        // Next frame: fresh default budget splits Context 2 cleanly again.
+        let mut next_frame = scene::Budget::default();
+        let slot2_next = BudgetSlot::default();
+        let mut p2_a_next = ContextPlane::new(c2_a.clone(), rect, rect, around(45.0));
+        let mut p2_b_next = ContextPlane::new(c2_b.clone(), rect, rect, around(-45.0));
+        p2_a_next.budget_slot = Some(slot2_next.clone());
+        p2_b_next.budget_slot = Some(slot2_next.clone());
+        let next_planes = [p2_a_next, p2_b_next];
+        let mut last2_next = LastContext::default();
+        let next_hits = vec![
+            HitPlane::from_context_plane(c2_a.id(), &next_planes[0]),
+            HitPlane::from_context_plane(c2_b.id(), &next_planes[1]),
+        ];
+        last2_next.update_hit_planes(
+            1.0,
+            next_hits,
+            std::collections::HashMap::new(),
+            Some(slot2_next),
+        );
+        let frags2_next =
+            build_fragments(&next_planes, Affine::IDENTITY, None, None, &mut next_frame);
+        assert!(frags2_next.len() >= 3 && !next_frame.is_exceeded());
+        let left_hit = last2_next.hit(Point::new(25.0, 50.0)).expect("hit left").0;
+        let right_hit = last2_next.hit(Point::new(75.0, 50.0)).expect("hit right").0;
+        assert_ne!(
+            left_hit, right_hit,
+            "next frame restores exact 3D hit ordering"
         );
     }
 }

@@ -594,9 +594,9 @@ fn corner_distance(point: vec2<f32>, centre: vec2<f32>, radii: vec2<f32>, j: vec
 
 
 // `√(x² + y²)` scaled by the larger magnitude, as `f32::hypot` on the CPU:
-// `length` may square its components, which overflows past 1.8e19 (review
-// round 6, findings 5 and 6's class: a mask that large measured every
-// pixel in a corner's square as infinitely far).
+// `length` may square its components, which overflows past 1.8e19 (a
+// mask that large measured every pixel in a corner's square as infinitely
+// far).
 fn scaled_length(v: vec2<f32>) -> f32 {
     let m = max(abs(v.x), abs(v.y));
     if (m == 0.0 || (bitcast<u32>(m) & 0x7f800000u) == 0x7f800000u) {
@@ -683,8 +683,8 @@ fn warp_source(uv: vec2<f32>) -> vec3<f32> {
 // `resample.rs` does on the CPU: no hardware filtering, whose weights are
 // rounded (see `tap`). The kernel is separable, so when one axis is at
 // integer phase (the vertical axis during a horizontal slide, say) that axis
-// collapses to its centre row/column and the cost drops to 4 reads; for a
-// settled or snapped position both collapse and one read is exact. `uv` is
+// keeps only its middle two rows/columns and the cost drops to 8 (2×4) reads;
+// for a settled or snapped position both collapse and one read is exact. `uv` is
 // the layer's: every texel is addressed in the layer's grid.
 //
 // Every composite reads this way, a texture that is all of its layer

@@ -28,7 +28,7 @@ fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
     Rectangle::new(Point::new(x, y), Size::new(width, height))
 }
 
-/// F1: a layer more than `u32::MAX` texels long is recorded whole: its
+/// A layer more than `u32::MAX` texels long is recorded whole: its
 /// texture's rectangle (what is tiled) covers all of its content.
 #[test]
 fn a_layer_past_u32_texels_is_covered_whole() {
@@ -47,7 +47,7 @@ fn a_layer_past_u32_texels_is_covered_whole() {
     }
 }
 
-/// F4: the part a tile owns is open-ended only along the layer's own
+/// The part a tile owns is open-ended only along the layer's own
 /// edges, wherever the layer lies: a layer past a million units keeps
 /// every tile's left edge left of its right edge, and each tile owns its
 /// own cell.
@@ -89,7 +89,7 @@ fn tiles_own_their_cells_far_from_the_origin() {
     }
 }
 
-/// F5: finding the tiles of a huge layer looks at a bounded number of
+/// Finding the tiles of a huge layer looks at a bounded number of
 /// cells, and returns at most the budget.
 #[test]
 fn finding_the_tiles_of_a_huge_layer_is_bounded() {
@@ -229,7 +229,7 @@ fn small_physical_tiles_keep_the_demanded_source_detail() {
     }
 }
 
-/// F2: a grid wider than `i32::MAX` cells (a group surface grown to a far
+/// A grid wider than `i32::MAX` cells (a group surface grown to a far
 /// member, before it was bounded) is handled without overflow.
 #[test]
 fn a_grid_past_i32_cells_does_not_overflow() {
@@ -244,7 +244,7 @@ fn a_grid_past_i32_cells_does_not_overflow() {
     );
 }
 
-/// F7: a tile's edges are the layer's grid lines, rounded once: computed
+/// A tile's edges are the layer's grid lines, rounded once: computed
 /// exactly from the cell's index, not accumulated in `f32`.
 #[test]
 fn tile_edges_are_grid_lines_rounded_once() {

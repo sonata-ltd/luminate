@@ -335,7 +335,7 @@ pub(crate) fn owner(
 }
 
 /// Near-plane `w` threshold for a plane transform over `domain`, matching
-/// `ReadMap::with_near_domain`: `1e-6 * max_corner_w`.
+/// `ReadMap::new`: `1e-6 * max_corner_w`.
 pub(crate) fn near_w(m: &[f32; 16], domain: Rectangle) -> Option<f64> {
     if !m.iter().all(|v| v.is_finite()) {
         return None;

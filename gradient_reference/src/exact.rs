@@ -1,5 +1,5 @@
 //! A pixel's box-filtered value with the painted shape's coverage taken
-//! ANALYTICALLY (D73): the pixel is integrated column by column, each
+//! ANALYTICALLY: the pixel is integrated column by column, each
 //! column only over the `y` interval the rounded rectangle covers there
 //! (its corner arcs solved in closed form), so no sliver of coverage can
 //! fall between samples. Both integrals are globally adaptive
@@ -529,7 +529,7 @@ mod tests {
         }
     }
 
-    /// The takeover-36 sliver: pixel (0, 13) under a 13.5 px circular
+    /// A known sliver: pixel (0, 13) under a 13.5 px circular
     /// corner. The arc leaves the pixel's top row at x = 13.5 − √(13.5² −
     /// 0.5²) = 0.00926; the uncovered sliver is ∫₀^0.00926 (13.5 − √(13.5² −
     /// (13.5 − x)²) − 13) dx ≈ 0.5·x* − (2/3)·√27·x*^1.5 = 0.00154 (x* =

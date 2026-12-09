@@ -1,5 +1,5 @@
-//! Cross-fades of gradents (CSS Images 4 §7.1, as animated gradients use
-//! them) and the snapshots that bound them (N3): what a paint's terms are,
+//! Cross-fades of gradients (CSS Images 4 §7.1, as animated gradients use
+//! them) and the snapshots that bound them: what a paint's terms are,
 //! and how a snapshot is rasterised once and sampled.
 
 use std::sync::atomic::{AtomicU64, Ordering};

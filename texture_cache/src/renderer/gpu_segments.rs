@@ -312,9 +312,18 @@ impl WgpuRenderer {
                         used_clear_prefix = true;
                         ClearPrefix::get(clear_prefix, &self.store, view, glass.grid(), background)
                     });
-                    if let Err(error) =
-                        glass.render(&self.store, cache, *frame, view, retained, background)
-                    {
+                    let mut budget = self.core.order_budget();
+                    let rendered = glass.render(
+                        &self.store,
+                        cache,
+                        *frame,
+                        view,
+                        retained,
+                        background,
+                        &mut budget,
+                    );
+                    self.core.set_order_budget(budget);
+                    if let Err(error) = rendered {
                         log::error!("GPU composition run failed: {error}");
                     }
                     // Only the proved clear prefix is reusable. Any previous

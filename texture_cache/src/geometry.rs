@@ -934,9 +934,9 @@ pub(crate) fn snap_decision(
 /// motion the eye follows.
 ///
 /// Snapping `y` buys a great deal: with one axis at integer phase the
-/// composite shader collapses its separable kernel from 9 taps to 3 and stops
-/// resampling the page vertically, which is the direction text can least
-/// afford to lose. `tests/sharpness_ab.rs` measures what giving that up costs
+/// composite shader collapses its separable 4×4 Catmull-Rom kernel from 16
+/// texel loads to 8 (2×4) and stops resampling the page vertically, which is
+/// the direction text can least afford to lose. `tests/sharpness_ab.rs` measures what giving that up costs
 /// — the edge spread of a line of text roughly doubles for the length of the
 /// slide. It is not free, though: the centring offset creeps by a fraction of
 /// a device pixel per frame near the end of a slide, and rounding it turns

@@ -1158,11 +1158,13 @@ where
             }
             // The cursor, not the event's position: an ancestor scrollable
             // translates the cursor into this layout's coordinates, where
-            // the gutters are, and passes the event on untouched.
+            // the gutters are, and passes the event on untouched. Landing it
+            // keeps an active drag moving when an ancestor levitates the
+            // cursor past its bounds.
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(axis) = state.dragging
                     && let Some(gutter) = lanes.of(axis)
-                    && let Some(position) = cursor.position()
+                    && let Some(position) = cursor.land().position()
                 {
                     take_to = Some(dragged_to(
                         self.bar,

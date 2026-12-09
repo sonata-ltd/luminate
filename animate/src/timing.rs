@@ -326,10 +326,19 @@ fn eval_piecewise_linear(points: &[(f32, f32)], t: f32, before: bool) -> f32 {
     let last = points[points.len() - 1];
 
     if t < first.0 {
-        return lerp_pair(points[0], points[1]);
+        return if points[0].0 == points[1].0 {
+            first.1
+        } else {
+            lerp_pair(points[0], points[1])
+        };
     }
     if t > last.0 {
-        return lerp_pair(points[points.len() - 2], last);
+        let prev = points[points.len() - 2];
+        return if prev.0 == last.0 {
+            last.1
+        } else {
+            lerp_pair(prev, last)
+        };
     }
 
     if before {
@@ -529,5 +538,20 @@ mod tests {
         // Extrapolation past ends.
         assert!((f.value(-0.5, false) - (-0.2)).abs() < 1e-6);
         assert!((f.value(1.5, false) - 1.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn piecewise_linear_holds_endpoint_output_when_boundary_stops_share_input() {
+        // Final two stops share input 0.5: t > 0.5 must return last.1 (1.0), not 0.5.
+        let end_step = linear(&[(0.0, 0.0), (0.5, 0.5), (0.5, 1.0)]);
+        assert_eq!(end_step.value(0.75, false), 1.0);
+        assert_eq!(end_step.value(1.0, false), 1.0);
+        assert_eq!(end_step.value(0.75, true), 1.0);
+
+        // First two stops share input 0.5: t < 0.5 must return first.1 (0.0).
+        let start_step = linear(&[(0.5, 0.0), (0.5, 0.5), (1.0, 1.0)]);
+        assert_eq!(start_step.value(0.0, false), 0.0);
+        assert_eq!(start_step.value(0.25, false), 0.0);
+        assert_eq!(start_step.value(0.25, true), 0.0);
     }
 }

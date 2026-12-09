@@ -408,38 +408,229 @@ impl Plan {
     /// If `bounds` holds more texels than memory can address.
     #[must_use]
     pub fn run_mirrored(&self, input: &Image, bounds: TexelRect) -> Image {
-        let mut current = Image::new(bounds);
-        if bounds.is_empty() {
-            return current;
+        self.run_mirrored_over(input, bounds, bounds)
+    }
+
+    /// Evaluates [`run_mirrored`](Self::run_mirrored) over only `output`,
+    /// keeping every pass's working domain bounded to `(needed ∩ bounds)` so
+    /// clipped strips of a large mirrored pane never allocate or filter the
+    /// whole border box unless `mirrored_mean` or a blur's reach genuinely
+    /// spans it. Falls back to [`run_mirrored_streamed`](Self::run_mirrored_streamed)
+    /// if an intermediate cannot be allocated.
+    #[must_use]
+    pub fn run_mirrored_over(&self, input: &Image, bounds: TexelRect, output: TexelRect) -> Image {
+        let needed = mirrored_domains(self, bounds, output);
+        let Some(drawn) = eval_mirrored(self.passes(), &needed, input, bounds) else {
+            return self.run_mirrored_streamed(bounds, output, |x, y| input.at(x, y));
+        };
+        let mut out = Image::new(output);
+        if drawn.rect.is_empty() || output.is_empty() {
+            return out;
         }
-        for y in bounds.y0..bounds.y1 {
-            for x in bounds.x0..bounds.x1 {
-                current.set(x, y, input.at(x, y));
+        let copy = intersect(drawn.rect, output);
+        for y in copy.y0..copy.y1 {
+            for x in copy.x0..copy.x1 {
+                out.set(x, y, drawn.at(x, y));
             }
         }
-        for pass in self.passes() {
-            current = match pass {
-                Pass::Matrix(matrix) => {
-                    for texel in &mut current.texels {
-                        *texel = matrix.apply(*texel);
-                    }
-                    current
-                }
-                Pass::Blur(blur) => mirrored(&current, blur.x(), blur.y()),
-                Pass::Shadow(shadow) => {
-                    let alpha = AlphaImage::from_alpha(&current);
-                    let blurred = if MIRROR_SHADOWS {
-                        mirrored_alpha(&alpha, shadow.x(), shadow.y())
-                    } else {
-                        blur_alpha(&alpha, shadow.x(), shadow.y(), bounds)
-                    };
-                    merge_shadow(&current, &blurred, shadow.color(), bounds)
-                        .expect("an addressable shadow output")
-                }
-            };
-        }
-        current
+        out
     }
+}
+
+/// Evaluates `passes` mirrored at `bounds`, each pass `i` reading `needed[i]`
+/// and writing `needed[i + 1]`. Returns `None` if any intermediate cannot be
+/// allocated.
+fn eval_mirrored(
+    passes: &[Pass],
+    needed: &[TexelRect],
+    input: &Image,
+    bounds: TexelRect,
+) -> Option<Image> {
+    let first = needed[0];
+    let mut current = Image::try_new(first)?;
+    if bounds.is_empty() || needed.last().is_none_or(TexelRect::is_empty) {
+        return Some(current);
+    }
+    for y in first.y0..first.y1 {
+        for x in first.x0..first.x1 {
+            current.set(x, y, input.at(x, y));
+        }
+    }
+    for (i, pass) in passes.iter().enumerate() {
+        let rect = needed[i + 1];
+        current = match pass {
+            Pass::Matrix(matrix) => {
+                let mut out = Image::try_new(rect)?;
+                for y in rect.y0..rect.y1 {
+                    for x in rect.x0..rect.x1 {
+                        out.set(x, y, matrix.apply(current.at(x, y)));
+                    }
+                }
+                out
+            }
+            Pass::Blur(blur) => try_mirrored_over(&current, blur.x(), blur.y(), rect, bounds)?,
+            Pass::Shadow(shadow) => {
+                let alpha = AlphaImage::from_alpha(&current);
+                let blurred = if MIRROR_SHADOWS {
+                    try_mirrored_alpha_over(&alpha, shadow.x(), shadow.y(), rect, bounds)?
+                } else {
+                    try_blur_alpha(&alpha, shadow.x(), shadow.y(), rect)?
+                };
+                merge_shadow(&current, &blurred, shadow.color(), rect)?
+            }
+        };
+    }
+    Some(current)
+}
+
+/// Exact half-open span `[in_lo, in_hi) ⊆ [m_lo, m_hi)` reached by reflecting
+/// every integer in the inclusive range `[raw_lo, raw_hi]` across `[m_lo, m_hi)`.
+pub(crate) fn reflect_span(raw_lo: i64, raw_hi: i64, m_lo: i64, m_hi: i64) -> (i64, i64) {
+    let n = i128::from(m_hi) - i128::from(m_lo);
+    if n <= 0 || raw_lo > raw_hi {
+        return (m_lo, m_lo);
+    }
+    let lo128 = i128::from(m_lo);
+    let u0 = i128::from(raw_lo) - lo128;
+    let u1 = i128::from(raw_hi) - lo128;
+    let b0 = u0.div_euclid(n);
+    let b1 = u1.div_euclid(n);
+    if b1 - b0 >= 2 {
+        return (m_lo, m_hi);
+    }
+    let t0 = i128::from(reflect(raw_lo, m_lo, m_hi)) - lo128;
+    let t1 = i128::from(reflect(raw_hi, m_lo, m_hi)) - lo128;
+    let (min_t, max_t) = if b0 == b1 {
+        (t0.min(t1), t0.max(t1))
+    } else if b0.rem_euclid(2) == 0 {
+        (t0.min(t1), n - 1)
+    } else {
+        (0, t0.max(t1))
+    };
+    let in_lo = i64::try_from(lo128 + min_t).expect("reflected bound fits");
+    let in_hi = i64::try_from(lo128 + max_t + 1).expect("reflected bound fits");
+    (in_lo, in_hi)
+}
+
+/// Exact half-open level ranges `[(l_lo, l_hi); halvings]` (level 1 at index 0
+/// up to level `halvings` at index `halvings - 1`) and blurred range
+/// `(b_lo, b_hi_excl)` required to reconstruct `out_lo..out_hi` for a reduced
+/// axis (`axis.halvings() > 0`).
+pub(crate) fn reduced_level_ranges(
+    axis: &Axis,
+    out_lo: i64,
+    out_hi: i64,
+) -> (Vec<(i64, i64)>, (i64, i64)) {
+    let h = axis.halvings() as usize;
+    debug_assert!(h > 0 && out_hi > out_lo);
+    let taps = axis.taps();
+    let count = i64::try_from(taps.weights().len()).unwrap_or(0);
+    let (b_lo, _) = axis.reconstruction(out_lo).expect("reduced");
+    let (b_hi, _) = axis.reconstruction(out_hi - 1).expect("reduced");
+    let b_hi_excl = b_hi.saturating_add(4);
+    let mut ranges = vec![(0_i64, 0_i64); h];
+    ranges[h - 1] = (
+        b_lo.saturating_add(taps.first()),
+        b_hi_excl
+            .saturating_sub(1)
+            .saturating_add(taps.first())
+            .saturating_add(count),
+    );
+    for s in (0..h - 1).rev() {
+        let (c_lo, c_hi) = ranges[s + 1];
+        ranges[s] = (
+            c_lo.saturating_mul(2).saturating_sub(1),
+            c_hi.saturating_sub(1).saturating_mul(2).saturating_add(3),
+        );
+    }
+    (ranges, (b_lo, b_hi_excl))
+}
+
+/// Exact inclusive level-0 raw coordinate span read by `axis` over `out_lo..out_hi`.
+pub(crate) fn axis_raw_span(axis: &Axis, out_lo: i64, out_hi: i64) -> (i64, i64) {
+    if out_hi <= out_lo {
+        return (1, 0);
+    }
+    let taps = axis.taps();
+    let count = i64::try_from(taps.weights().len()).unwrap_or(0);
+    if count == 0 {
+        return (1, 0);
+    }
+    if axis.halvings() == 0 {
+        let raw_lo = out_lo.saturating_add(taps.first());
+        let raw_hi = (out_hi - 1)
+            .saturating_add(taps.first())
+            .saturating_add(count - 1);
+        return (raw_lo, raw_hi);
+    }
+    let (ranges, _) = reduced_level_ranges(axis, out_lo, out_hi);
+    let (l1_lo, l1_hi) = ranges[0];
+    (
+        l1_lo.saturating_mul(2).saturating_sub(1),
+        l1_hi.saturating_sub(1).saturating_mul(2).saturating_add(2),
+    )
+}
+
+/// Exact half-open input span inside `[m_lo, m_hi)` needed by mirrored `axis`
+/// to produce `out_lo..out_hi`.
+pub(crate) fn mirrored_axis_input(
+    axis: &Axis,
+    out_lo: i64,
+    out_hi: i64,
+    m_lo: i64,
+    m_hi: i64,
+) -> (i64, i64) {
+    if out_hi <= out_lo || m_hi <= m_lo {
+        return (m_lo, m_lo);
+    }
+    let n = m_hi.abs_diff(m_lo);
+    if axis.mirrored_mean(n) {
+        return (m_lo, m_hi);
+    }
+    let (raw_lo, raw_hi) = axis_raw_span(axis, out_lo, out_hi);
+    reflect_span(raw_lo, raw_hi, m_lo, m_hi)
+}
+
+/// Per-stage bounded working domains (`len == plan.passes().len() + 1`) for a
+/// mirrored `plan` inside `mirror` producing `target`. Every domain is
+/// contained in `mirror`, spanning the full `mirror` along an axis only when
+/// `mirrored_mean` or a blur's reach genuinely requires it.
+pub(crate) fn mirrored_domains(
+    plan: &Plan,
+    mirror: TexelRect,
+    target: TexelRect,
+) -> Vec<TexelRect> {
+    let n = plan.passes().len();
+    let mut needed = vec![TexelRect::new(0, 0, 0, 0); n + 1];
+    needed[n] = intersect(target, mirror);
+    for i in (0..n).rev() {
+        let out = needed[i + 1];
+        if out.is_empty() {
+            continue;
+        }
+        needed[i] = match &plan.passes()[i] {
+            Pass::Matrix(_) => out,
+            Pass::Blur(blur) => {
+                let (x0, x1) = mirrored_axis_input(blur.x(), out.x0, out.x1, mirror.x0, mirror.x1);
+                let (y0, y1) = mirrored_axis_input(blur.y(), out.y0, out.y1, mirror.y0, mirror.y1);
+                TexelRect::new(x0, y0, x1, y1)
+            }
+            Pass::Shadow(shadow) => {
+                let grown = intersect(grow(out, shadow.x().window(), shadow.y().window()), mirror);
+                if grown.is_empty() {
+                    out
+                } else {
+                    TexelRect::new(
+                        out.x0.min(grown.x0),
+                        out.y0.min(grown.y0),
+                        out.x1.max(grown.x1),
+                        out.y1.max(grown.y1),
+                    )
+                }
+            }
+        };
+    }
+    needed
 }
 
 /// Whether a drop shadow in a backdrop filter reads its input mirrored too
@@ -508,55 +699,258 @@ impl<T> Scratch<T> {
     }
 }
 
-/// A separable blur of `source` (over `area`) with mirrored edges, over the
-/// same box, clamped. The horizontal result is kept transposed, so the
-/// vertical axis reads each column contiguously.
-fn try_mirrored_samples<T: Sample>(
-    area: TexelRect,
+/// A separable blur of `source` (over `src_area ⊆ mirror`) with edges mirrored
+/// across `mirror`, evaluated over only `out_area ⊆ mirror`, clamped.
+fn try_mirrored_samples_over<T: Sample>(
+    src_area: TexelRect,
     source: &[T],
     along_x: &Axis,
     along_y: &Axis,
+    out_area: TexelRect,
+    mirror: TexelRect,
 ) -> Option<Vec<T>> {
-    let (columns, rows) = dimensions(area)?;
-    let len = columns.checked_mul(rows)?;
-    if len == 0 {
+    let (out_w, out_h) = dimensions(out_area)?;
+    let out_len = out_w.checked_mul(out_h)?;
+    if out_len == 0 {
         return Some(Vec::new());
     }
+    let (src_w, src_h) = dimensions(src_area)?;
+    if src_w == 0 || src_h == 0 {
+        return try_zeroed::<T>(out_len);
+    }
     let mut scratch = Scratch::new();
-    let mut transposed = try_zeroed::<T>(len)?;
-    for row in 0..rows {
-        let line = &source[row * columns..(row + 1) * columns];
-        mirrored_line_into(along_x, line, area.x0, area.x1, &mut scratch);
+    let mut transposed = try_zeroed::<T>(out_w.checked_mul(src_h)?)?;
+    for row in 0..src_h {
+        let line = &source[row * src_w..(row + 1) * src_w];
+        mirrored_line_over_into(
+            along_x,
+            line,
+            src_area.x0,
+            out_area.x0,
+            out_area.x1,
+            mirror.x0,
+            mirror.x1,
+            &mut scratch,
+        );
         for (col, &value) in scratch.out.iter().enumerate() {
-            transposed[col * rows + row] = value;
+            transposed[col * src_h + row] = value;
         }
     }
-    let mut out = try_zeroed::<T>(len)?;
-    for col in 0..columns {
-        let line = &transposed[col * rows..(col + 1) * rows];
-        mirrored_line_into(along_y, line, area.y0, area.y1, &mut scratch);
+    let mut out = try_zeroed::<T>(out_len)?;
+    for col in 0..out_w {
+        let line = &transposed[col * src_h..(col + 1) * src_h];
+        mirrored_line_over_into(
+            along_y,
+            line,
+            src_area.y0,
+            out_area.y0,
+            out_area.y1,
+            mirror.y0,
+            mirror.y1,
+            &mut scratch,
+        );
         for (row, &value) in scratch.out.iter().enumerate() {
-            out[row * columns + col] = value.clamp_unit();
+            out[row * out_w + col] = value.clamp_unit();
         }
     }
     Some(out)
 }
 
-/// A separable blur of `source` (over its box) with mirrored edges, over
-/// the same box, clamped.
-fn mirrored(source: &Image, along_x: &Axis, along_y: &Axis) -> Image {
-    let area = source.rect();
-    let texels = try_mirrored_samples(area, &source.texels, along_x, along_y)
-        .expect("an addressable mirrored image");
-    Image { rect: area, texels }
+/// A separable blur of `source` (over a sub-rect of `mirror`) with edges
+/// mirrored across `mirror`, evaluated over only `out_area`, clamped.
+fn try_mirrored_over(
+    source: &Image,
+    along_x: &Axis,
+    along_y: &Axis,
+    out_area: TexelRect,
+    mirror: TexelRect,
+) -> Option<Image> {
+    let texels = try_mirrored_samples_over(
+        source.rect(),
+        &source.texels,
+        along_x,
+        along_y,
+        out_area,
+        mirror,
+    )?;
+    let rect = if out_area.is_empty() {
+        TexelRect::new(out_area.x0, out_area.y0, out_area.x0, out_area.y0)
+    } else {
+        out_area
+    };
+    Some(Image { rect, texels })
 }
 
-/// Single-channel mirrored blur of `source` over its box, clamped.
-fn mirrored_alpha(source: &AlphaImage, along_x: &Axis, along_y: &Axis) -> AlphaImage {
-    let area = source.rect();
-    let values = try_mirrored_samples(area, &source.values, along_x, along_y)
-        .expect("an addressable mirrored alpha image");
-    AlphaImage { rect: area, values }
+/// Single-channel mirrored blur of `source` over `out_area` within `mirror`, clamped.
+fn try_mirrored_alpha_over(
+    source: &AlphaImage,
+    along_x: &Axis,
+    along_y: &Axis,
+    out_area: TexelRect,
+    mirror: TexelRect,
+) -> Option<AlphaImage> {
+    let values = try_mirrored_samples_over(
+        source.rect(),
+        &source.values,
+        along_x,
+        along_y,
+        out_area,
+        mirror,
+    )?;
+    let rect = if out_area.is_empty() {
+        TexelRect::new(out_area.x0, out_area.y0, out_area.x0, out_area.y0)
+    } else {
+        out_area
+    };
+    Some(AlphaImage { rect, values })
+}
+
+/// One axis over `out_lo..out_hi` inside mirror box `m_lo..m_hi`, reading from
+/// `line` (covering `src_lo..src_lo + line.len()`), into `scratch.out`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn mirrored_line_over_into<T: Sample>(
+    axis: &Axis,
+    line: &[T],
+    src_lo: i64,
+    out_lo: i64,
+    out_hi: i64,
+    m_lo: i64,
+    m_hi: i64,
+    scratch: &mut Scratch<T>,
+) {
+    scratch.out.clear();
+    if out_hi <= out_lo || m_hi <= m_lo || line.is_empty() {
+        return;
+    }
+    let full_box = src_lo == m_lo && i128::from(m_hi) - i128::from(m_lo) == line.len() as i128;
+    if full_box && out_lo == m_lo && out_hi == m_hi {
+        mirrored_line_into(axis, line, m_lo, m_hi, scratch);
+        return;
+    }
+    let n = m_hi.abs_diff(m_lo);
+    let out_len = usize::try_from(out_hi - out_lo).expect("addressable output span");
+    if axis.mirrored_mean(n) {
+        debug_assert!(full_box);
+        let weight = (1.0 / n as f64) as f32;
+        let mean = weighted(line.iter().map(|&v| (weight, v)));
+        scratch.out.resize(out_len, mean);
+        return;
+    }
+    let taps = axis.taps();
+    if axis.halvings() == 0 {
+        scratch.out.extend((out_lo..out_hi).map(|x| {
+            weighted((taps.first()..).zip(taps.weights()).map(|(offset, &w)| {
+                let r = reflect(x.saturating_add(offset), m_lo, m_hi);
+                let at = usize::try_from(r - src_lo).expect("reflected tap inside source slice");
+                (w, line[at])
+            }))
+        }));
+        return;
+    }
+    let (ranges, (b_lo, b_hi_excl)) = reduced_level_ranges(axis, out_lo, out_hi);
+    let (l1_lo, l1_hi) = ranges[0];
+    // When we hold the whole box and the windowed level-1 span exceeds `n`,
+    // evaluate the periodic halvings in `O(n)` and reconstruct only `out_lo..out_hi`.
+    if full_box && l1_hi.abs_diff(l1_lo) >= n {
+        let mut period = line.len();
+        scratch.level.clear();
+        scratch.level.extend((0..period).map(|t| {
+            let base = 2 * t as i128;
+            weighted(
+                [-1_i128, 0, 1, 2]
+                    .into_iter()
+                    .zip(HALVING)
+                    .map(|(offset, h)| (h, line[reflect_offset(base + offset, m_lo, m_hi)])),
+            )
+        }));
+        for _ in 1..axis.halvings() {
+            let next_period = if period.is_multiple_of(2) {
+                period / 2
+            } else {
+                period
+            };
+            let level = &scratch.level;
+            scratch.next.clear();
+            scratch.next.extend((0..next_period).map(|t| {
+                weighted(
+                    [-1_isize, 0, 1, 2]
+                        .into_iter()
+                        .zip(HALVING)
+                        .map(|(offset, h)| {
+                            let at =
+                                (2 * t.cast_signed() + offset).rem_euclid(period.cast_signed());
+                            (h, level[at as usize])
+                        }),
+                )
+            }));
+            std::mem::swap(&mut scratch.level, &mut scratch.next);
+            period = next_period;
+        }
+        let level = &scratch.level;
+        let periodic = |m: i64| level[m.rem_euclid(signed(period)) as usize];
+        scratch.blurred.clear();
+        scratch.blurred.extend((b_lo..b_hi_excl).map(|m| {
+            weighted(
+                (taps.first()..)
+                    .zip(taps.weights())
+                    .map(|(offset, &w)| (w, periodic(m + offset))),
+            )
+        }));
+    } else {
+        scratch.level.clear();
+        scratch.level.extend((l1_lo..l1_hi).map(|j| {
+            weighted(
+                [-1_i64, 0, 1, 2]
+                    .into_iter()
+                    .zip(HALVING)
+                    .map(|(offset, h)| {
+                        let r = reflect(j.saturating_mul(2).saturating_add(offset), m_lo, m_hi);
+                        let at =
+                            usize::try_from(r - src_lo).expect("reflected halve tap inside slice");
+                        (h, line[at])
+                    }),
+            )
+        }));
+        for s in 1..ranges.len() {
+            let prev_lo = ranges[s - 1].0;
+            let (cur_lo, cur_hi) = ranges[s];
+            let level = &scratch.level;
+            scratch.next.clear();
+            scratch.next.extend((cur_lo..cur_hi).map(|j| {
+                weighted(
+                    [-1_i64, 0, 1, 2]
+                        .into_iter()
+                        .zip(HALVING)
+                        .map(|(offset, h)| {
+                            let at = usize::try_from(
+                                j.saturating_mul(2).saturating_add(offset) - prev_lo,
+                            )
+                            .expect("halve tap inside previous level");
+                            (h, level[at])
+                        }),
+                )
+            }));
+            std::mem::swap(&mut scratch.level, &mut scratch.next);
+        }
+        let lh_lo = ranges[ranges.len() - 1].0;
+        let level = &scratch.level;
+        scratch.blurred.clear();
+        scratch.blurred.extend((b_lo..b_hi_excl).map(|m| {
+            weighted((taps.first()..).zip(taps.weights()).map(|(offset, &w)| {
+                let at = usize::try_from(m.saturating_add(offset) - lh_lo)
+                    .expect("tap inside reduced level");
+                (w, level[at])
+            }))
+        }));
+    }
+    let blurred = &scratch.blurred;
+    scratch.out.extend((out_lo..out_hi).map(|x| {
+        let (m, weights) = axis.reconstruction(x).expect("reduced");
+        weighted((m..).zip(weights).map(|(sample, w)| {
+            let at = usize::try_from(sample - b_lo).expect("reconstruct inside blurred");
+            (w, blurred[at])
+        }))
+    }));
 }
 
 /// One axis over a line of `lo..hi`, mirrored at its ends, into
@@ -730,7 +1124,7 @@ fn cut_regions(region: &[TexelRect], support: &[TexelRect]) -> Vec<TexelRect> {
 /// Returns `None` if an intermediate image cannot be allocated, allowing
 /// `Plan::run` to fall back cleanly to the streamed executor.
 ///
-/// Each pass runs once (review r1 #10): first, back from `output`, the
+/// Each pass runs once: first, back from `output`, the
 /// region of each stage the rest of the chain reads (its windows; for a
 /// shadow both its content and its blurred alpha), merged where parts meet
 /// and cut to where the stage can be non-zero (keeping disconnected regions
@@ -877,7 +1271,7 @@ fn merge_shadow(
     Some(out)
 }
 
-/// The executor as it was before review r1 #10: each pass evaluated afresh
+/// The streamed executor's first form: each pass evaluated afresh
 /// for every reader (a shadow evaluates the passes before it twice). The
 /// reference the forward evaluation is compared with, bit for bit.
 #[cfg(test)]
@@ -1101,4 +1495,87 @@ fn axis_into<T: Sample>(
                 .map(|(sample, w)| (w, at(blurred, m_lo, sample))),
         )
     }));
+}
+
+#[cfg(test)]
+mod mirrored_over_tests {
+    use super::*;
+    use iced_animate::filter::{DropShadow, Filter, FilterList};
+    use iced_animate::values::Length;
+    use iced_core::{Color, Vector};
+
+    #[test]
+    fn mirrored_over_matches_full_mirrored_across_kernels_and_chains() {
+        let bounds = TexelRect::new(-17, 11, 143, 91);
+        let mut input = Image::new(bounds);
+        for y in bounds.y0..bounds.y1 {
+            for x in bounds.x0..bounds.x1 {
+                let r = ((x.rem_euclid(29)) as f32) / 28.0;
+                let g = ((y.rem_euclid(23)) as f32) / 22.0;
+                let b = (((x + y).rem_euclid(19)) as f32) / 18.0;
+                let a = 0.5 + 0.5 * (((x * 3 + y * 5).rem_euclid(7)) as f32) / 6.0;
+                input.set(x, y, [r * a, g * a, b * a, a]);
+            }
+        }
+        let chains = [
+            (
+                "unreduced blur",
+                FilterList::new([Filter::Blur(Length::px(3.5))]),
+            ),
+            (
+                "reduced blur",
+                FilterList::new([Filter::Blur(Length::px(18.0))]),
+            ),
+            (
+                "mirrored mean",
+                FilterList::new([Filter::Blur(Length::px(500.0))]),
+            ),
+            (
+                "double blur",
+                FilterList::new([
+                    Filter::Blur(Length::px(3.0)),
+                    Filter::Blur(Length::px(14.0)),
+                ]),
+            ),
+            (
+                "blur then matrix",
+                FilterList::new([Filter::Blur(Length::px(4.0)), Filter::Brightness(0.8)]),
+            ),
+            (
+                "blur then shadow",
+                FilterList::new([
+                    Filter::Blur(Length::px(4.0)),
+                    Filter::DropShadow(
+                        DropShadow::new(
+                            Vector::new(5.0, -4.0),
+                            Color::from_rgba(0.1, 0.2, 0.8, 0.7),
+                        )
+                        .with_blur(Length::px(3.0)),
+                    ),
+                ]),
+            ),
+        ];
+        let outputs = [
+            TexelRect::new(-17, 11, 25, 45),
+            TexelRect::new(40, 30, 95, 70),
+            TexelRect::new(110, 60, 143, 91),
+            TexelRect::new(-25, 5, 10, 30),
+        ];
+        for (label, list) in chains {
+            let plan = Plan::new(&list, 1.0);
+            let full = plan.run_mirrored(&input, bounds);
+            for output in outputs {
+                let partial = plan.run_mirrored_over(&input, bounds, output);
+                for y in output.y0..output.y1 {
+                    for x in output.x0..output.x1 {
+                        assert_eq!(
+                            partial.at(x, y),
+                            full.at(x, y),
+                            "{label} output={output:?} mismatch at ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

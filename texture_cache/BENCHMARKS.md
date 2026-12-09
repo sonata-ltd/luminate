@@ -32,7 +32,7 @@ NVIDIA RTX 3050 laptop, Wayland, on a 3440×1440 display running at 100 Hz
 The display limits the frame interval, so both modes stay near 10 ms until
 the scene is heavy enough to miss frames.
 The benchmark also rebuilds and lays out the whole scene every frame (a
-per-frame `Tick` message); `Cached` removes only the *draw* of the subtree,
+per-frame `Tick` message); `Layer` removes only the *draw* of the subtree,
 not the rebuild or layout. The difference above only measures drawing. The
 record counters give a clearer result: cached content is rasterized once
 (twice on the first frames, when the window's scale factor arrives), then

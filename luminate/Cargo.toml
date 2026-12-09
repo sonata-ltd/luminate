@@ -1,13 +1,14 @@
 [package]
 name = "iced_luminate"
-description = "Luminate UI kit for iced 0.14: data descriptors, a first-class theme and the Inter font, built on iced_animate, iced_texture_cache and iced_page_router"
+description = "Luminate UI kit for iced 0.14: pre-styled widget builders, a first-class theme and the Inter font, built on iced_animate, iced_texture_cache and iced_page_router"
 readme = "README.md"
 keywords = ["iced", "gui", "widgets", "animation", "ui-kit"]
 categories = ["gui"]
 # LGPL-2.1-or-later for the code. The bundled Inter font
 # (src/theme/typography/assets/) is SIL OFL-1.1; its licence text is OFL.txt
-# next to the font files.
-license = "LGPL-2.1-or-later AND OFL-1.1"
+# next to the font files. The crate ships LICENSE-iced (MIT) for the widget
+# code adapted from iced, as iced_texture_cache does.
+license = "LGPL-2.1-or-later AND OFL-1.1 AND MIT"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,8 +16,9 @@ authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
 # The examples depend on the workspace-only `luminate_examples_support` crate, which
-# cargo strips from the package; they live in the repository only.
-exclude = ["examples/**", "*.orig", "*.rej", "*~"]
+# cargo strips from the package; they live in the repository only. So do the
+# integration tests, which need the workspace-only `luminate_testkit`.
+exclude = ["examples/**", "tests/**", "*.orig", "*.rej", "*~"]
 
 [lints]
 workspace = true
@@ -41,9 +43,11 @@ iced_texture_cache = { workspace = true, features = ["canvas", "internal-testing
 # The overview's motion and SVG toolset pages draw with `animate::widget::path`.
 iced_animate = { workspace = true, features = ["geometry", "svg-path", "testing"] }
 iced_test.workspace = true
+# The shared test helpers (frame digests).
+luminate_testkit.workspace = true
 luminate_examples_support = { workspace = true, features = ["texture"] }
 # The version iced 0.14's text stack resolves (Cargo.lock: 0.23.0);
-# `tests/fonts.rs` checks the bundled faces with the matcher the renderer uses.
+# `tests/it/text/fonts.rs` checks the bundled faces with the matcher the renderer uses.
 fontdb = "0.23"
 # The example installs a logger so `RUST_LOG=info` shows the adapter and
 # surface-format choice.

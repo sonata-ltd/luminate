@@ -104,6 +104,7 @@ pub(crate) fn backdrop(
     sample: &dyn Fn(usize, i32, i32) -> [f64; 4],
     nested: &dyn Fn(usize, i32, i32) -> Option<[u8; 4]>,
     destination: &dyn Fn(i32, i32) -> [u8; 4],
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<Picture, Error> {
     if region.x1 <= region.x0 || region.y1 <= region.y0 {
         return Err(Error::InvalidPicture { region, bytes: 0 });
@@ -155,9 +156,14 @@ pub(crate) fn backdrop(
         Point::new(region.x0 as f32, region.y0 as f32),
         Size::new(width as f32, height as f32),
     );
-    if let Some(prepared) =
-        crate::context::prepare_with_options(&active_planes, to_device, clip, None, active_marker)
-    {
+    if let Some(prepared) = crate::context::prepare_with_options(
+        &active_planes,
+        to_device,
+        clip,
+        None,
+        active_marker,
+        budget,
+    ) {
         let missing = std::cell::Cell::new(None);
         let no_groups = vec![None; active_planes.len()];
         crate::context::composite_over(
@@ -405,6 +411,7 @@ mod tests {
             &|_, _, _| panic!("excluded plane must not be sampled"),
             &|_, _, _| panic!("excluded plane must not read nested"),
             &|_, _| [7, 11, 13, 17],
+            &mut iced_animate::transform::scene::Budget::default(),
         )
         .unwrap();
         assert_eq!(pic.sample(0, 0), Some([7, 11, 13, 17]));

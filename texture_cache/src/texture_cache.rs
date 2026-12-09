@@ -6,12 +6,16 @@ use std::sync::{Arc, Weak};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-fn advance(counter: &AtomicU64, kind: &str) -> u64 {
-    let previous = counter
+fn advance_raw(counter: &AtomicU64, kind: &str) -> u64 {
+    counter
         .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
             value.checked_add(1)
         })
-        .unwrap_or_else(|_| panic!("texture cache {kind} space exhausted"));
+        .unwrap_or_else(|_| panic!("texture cache {kind} space exhausted"))
+}
+
+fn advance(counter: &AtomicU64, kind: &str) -> u64 {
+    let previous = advance_raw(counter, kind);
     crate::node::scene_changed();
     previous
 }
@@ -182,7 +186,7 @@ impl TextureCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            id: TextureCacheId(advance(&NEXT_ID, "identity")),
+            id: TextureCacheId(advance_raw(&NEXT_ID, "identity")),
             inner: Arc::new(Inner {
                 observed: AtomicU64::new(0),
                 generation: AtomicU64::new(1),

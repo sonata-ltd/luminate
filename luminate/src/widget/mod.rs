@@ -278,7 +278,7 @@ pub mod compositing {
     //! frame (transforms, 3D, opacity, filters, gradients, glass, and
     //! cross-window publication).
     //!
-    //! Widget types ([`Layer`], [`Frosted`], [`Pager`], [`ContentStack`],
+    //! Widget types ([`Layer`], [`Frosted`], [`Pager`],
     //! [`Stack`], [`Publishing`]) default to Luminate's [`Theme`](crate::Theme)
     //! and [`Renderer`](crate::Renderer) so they convert directly into
     //! [`crate::Element`].
@@ -299,8 +299,8 @@ pub mod compositing {
     };
     pub use iced_texture_cache::{
         Corner, Corners, FilterQuality, GenieShape, GradientLayer, Morph, MorphFrame, MorphPath,
-        PixelSnap, PublicationScope, TextureCache, TextureCacheId, Warp, content_stack, frosted,
-        gradient, layer, pager, publishing, stack,
+        PixelSnap, PublicationScope, TextureCache, TextureCacheId, Warp, frosted, gradient, layer,
+        pager, publishing, stack,
     };
 
     /// A compositing layer defaulting to Luminate's [`Theme`](crate::Theme)
@@ -317,11 +317,6 @@ pub mod compositing {
     /// [`Theme`](crate::Theme) and [`Renderer`](crate::Renderer).
     pub type Pager<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
         iced_texture_cache::Pager<'a, Message, Theme, Renderer>;
-
-    /// A cross-fading content stack defaulting to Luminate's
-    /// [`Theme`](crate::Theme) and [`Renderer`](crate::Renderer).
-    pub type ContentStack<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer> =
-        iced_texture_cache::ContentStack<'a, Message, Theme, Renderer>;
 
     /// An overflow-preserving stack defaulting to Luminate's
     /// [`Theme`](crate::Theme) and [`Renderer`](crate::Renderer).

@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "iced_animate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "iced",
@@ -1751,7 +1751,7 @@ dependencies = [
 
 [[package]]
 name = "iced_luminate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "fontdb",
@@ -1763,11 +1763,12 @@ dependencies = [
  "iced_texture_cache",
  "log",
  "luminate_examples_support",
+ "luminate_testkit",
 ]
 
 [[package]]
 name = "iced_page_router"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iced",
  "iced_core",
@@ -1841,7 +1842,7 @@ dependencies = [
 
 [[package]]
 name = "iced_texture_cache"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "env_logger",
@@ -1857,6 +1858,7 @@ dependencies = [
  "iced_wgpu",
  "log",
  "luminate_examples_support",
+ "luminate_testkit",
  "naga",
  "rayon",
  "softbuffer",
@@ -2322,6 +2324,16 @@ dependencies = [
  "iced",
  "iced_animate",
  "iced_luminate",
+ "iced_texture_cache",
+]
+
+[[package]]
+name = "luminate_testkit"
+version = "0.2.0"
+dependencies = [
+ "iced",
+ "iced_core",
+ "iced_test",
  "iced_texture_cache",
 ]
 
@@ -5260,7 +5272,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workspace_tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "filter_reference",
  "gradient_reference",
@@ -5270,6 +5282,7 @@ dependencies = [
  "iced_runtime",
  "iced_test",
  "iced_texture_cache",
+ "luminate_testkit",
 ]
 
 [[package]]

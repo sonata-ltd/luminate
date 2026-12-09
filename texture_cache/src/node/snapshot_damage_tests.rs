@@ -1,4 +1,4 @@
-//! D23: what `damage_between` finds between the elements two snapshot
+//! What `damage_between` finds between the elements two snapshot
 //! versions were taken from, case by case, against footprints given by hand.
 
 use super::{
@@ -165,7 +165,7 @@ fn spatial_culling_keeps_filter_support_and_context_sampling_witnesses() {
     context.picture.set(Some(picture));
     assert!(
         !independently_spatial(&context),
-        "a preserving context may carry a D83 sample-only centre owner outside coverage"
+        "a preserving context may carry a sample-only centre owner outside coverage"
     );
 
     let ordinary = Node::new(TextureCache::new());

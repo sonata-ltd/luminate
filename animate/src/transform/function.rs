@@ -20,7 +20,7 @@ use crate::{Interpolate, InterpolateContext};
 /// type says so.
 ///
 /// [`Motion::to`](crate::Motion::to) animates it leaf by leaf (structured
-/// springs, R4 in the design note): every number — each offset's pixels
+/// springs): every number — each offset's pixels
 /// and fraction, each expression's coefficients and operands, the depth —
 /// is its own spring and keeps its velocity across a retarget.
 #[derive(Debug, Clone, PartialEq)]
@@ -574,7 +574,7 @@ mod tests {
         );
     }
 
-    /// N5 / R4: an origin is `<length-percentage>`s and a `<length>`
+    /// An origin is `<length-percentage>`s and a `<length>`
     /// depth; an expression springs leaf by leaf, keeping each leaf's
     /// velocity across a retarget, and resolves against the current box.
     #[test]

@@ -990,7 +990,7 @@ impl SnapshotProbe {
 /// transparent. Diagnostics only.
 #[must_use]
 pub fn foreign_source_reads() -> u64 {
-    crate::node::foreign_source_reads()
+    crate::diagnostics::get(|local| &local.foreign_source_reads)
 }
 
 /// Where `renderer`'s texture store lives in memory: what a renderer at
@@ -1346,6 +1346,13 @@ pub fn surface_evidence_walks() -> u64 {
     crate::diagnostics::get(|local| &local.surface_evidence_walks)
 }
 
+/// Current process-wide scene change epoch, bumped whenever a tracked scene
+/// node field or texture cache generation/record changes. Diagnostics only.
+#[must_use]
+pub fn scene_epoch() -> u64 {
+    crate::node::scene_epoch()
+}
+
 /// Clips allocated to be carried on this thread so far: a layer keeps
 /// the clip it is drawn under while it is unchanged, so an unchanged
 /// clip allocates nothing frame after frame. Diagnostics only.
@@ -1698,6 +1705,10 @@ impl GpuFilters {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        // The copy leaves each row's padding unwritten; cleared on the GPU
+        // first, no byte is left for wgpu to zero-fill on the CPU without a
+        // flush (non-coherent memory, Intel ANV).
+        encoder.clear_buffer(&readback, 0, None);
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
             wgpu::TexelCopyBufferInfo {

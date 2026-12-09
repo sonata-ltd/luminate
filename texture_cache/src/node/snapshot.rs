@@ -2,7 +2,6 @@
 //! snapshot partitioning, frame-boundary publication, and feedback fixed-point
 //! comparison.
 
-use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use iced_animate::transform::{Homography, Matrix3d, Transform};
@@ -14,6 +13,7 @@ use crate::filter::FilterQuality;
 use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
+use super::frame::{capturing, frame, pushed, scoped};
 use super::{
     Damage, Node, Picture, RUNTIMES, ReadInstance, Reader, Registry, Shared, SnapshotVersion,
     SourceHeld, SourceRead, Strategy, TileKey, TiledSource, as_last_drawn, backdrop_stamp, clipped,
@@ -24,42 +24,17 @@ use super::{
     resolve, shared_id, then, tile_generations, to_root, total_records,
 };
 
-thread_local! {
-    /// How many backdrop captures are being drawn (`Behind::draw`): a pane
-    /// over a named source drawn inside one keeps its backdrop as it was
-    /// last drawn.
-    pub(super) static CAPTURING: Cell<u32> = const { Cell::new(0) };
-}
-
-/// Runs `f` with [`CAPTURING`] incremented, decrementing on return or unwind.
+/// Runs `f` as one more backdrop capture being drawn (`Behind::draw`): a
+/// pane over a named source drawn inside keeps its backdrop as it was last
+/// drawn.
 pub(super) fn with_capturing<R>(f: impl FnOnce() -> R) -> R {
-    struct Restore;
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let _ = CAPTURING.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
-        }
-    }
-    CAPTURING.with(|depth| depth.set(depth.get() + 1));
-    let _restore = Restore;
-    f()
-}
-thread_local! {
-    /// The placement of every recording being drawn this frame by an owner
-    /// that knows where it will composite it: the texture recorded, and the
-    /// map from its logical
-    /// target's grid (the drawing's coordinates inside `record_window`, in
-    /// logical pixels) to the window's logical pixels, through this frame's
-    /// owner composite. Innermost last. The same for every window of one
-    /// target, so a reader inside is placed alike whatever tile it is in,
-    /// and this frame, not where the tile was last composited.
-    pub(super) static PLACEMENTS: RefCell<Vec<(TextureCacheId, Homography)>> =
-        const { RefCell::new(Vec::new()) };
+    scoped(|frame| &frame.capturing, capturing() + 1, f)
 }
 
 /// From `map`'s domain (a space whose map into the renderer's current one
 /// is `map`) to the window's logical pixels, this frame: through the
 /// current transformation, then, inside a recording, through its owner's
-/// placement ([`PLACEMENTS`]); a recording no owner placed (or placed by
+/// placement (`Frame::placements`); a recording no owner placed (or placed by
 /// earlier code) through where its texture was last composited
 /// ([`resolve`]). `None` when a map collapses or nothing placed it.
 pub(crate) fn to_window<R: SnapshotRenderer>(renderer: &R, map: Homography) -> Option<Homography> {
@@ -68,8 +43,9 @@ pub(crate) fn to_window<R: SnapshotRenderer>(renderer: &R, map: Homography) -> O
     let Some(space) = renderer.recording() else {
         return Some(here);
     };
-    let placed = PLACEMENTS.with(|placements| {
-        placements
+    let placed = frame(|frame| {
+        frame
+            .placements
             .borrow()
             .iter()
             .rev()
@@ -88,26 +64,16 @@ pub(crate) fn to_window<R: SnapshotRenderer>(renderer: &R, map: Homography) -> O
 }
 
 /// Runs `f` with `cache`'s recording placed at `placed` (see
-/// [`PLACEMENTS`]); `None` places nothing.
+/// `Frame::placements`); `None` places nothing.
 pub(super) fn placing<T>(
     cache: &TextureCache,
     placed: Option<Homography>,
     f: impl FnOnce() -> T,
 ) -> T {
-    struct Pop;
-    impl Drop for Pop {
-        fn drop(&mut self) {
-            PLACEMENTS.with(|placements| {
-                let _ = placements.borrow_mut().pop();
-            });
-        }
+    match placed {
+        Some(placed) => pushed(|frame| &frame.placements, (cache.id(), placed), f),
+        None => f(),
     }
-    let Some(placed) = placed else {
-        return f();
-    };
-    PLACEMENTS.with(|placements| placements.borrow_mut().push((cache.id(), placed)));
-    let _pop = Pop;
-    f()
 }
 
 /// Where a recording an owner composites under `drawn` (from the owner's
@@ -301,11 +267,11 @@ pub(super) fn damage_reaches(damage: &Damage, viewport: Rectangle) -> bool {
 pub(super) fn is_feedback(pane: &Node, source: TextureCacheId) -> bool {
     let mut holders = std::collections::HashSet::new();
     let _ = holders.insert(pane.own.borrow().id());
-    let mut ancestor = pane.parent.borrow().upgrade();
+    let mut ancestor = pane.parent();
     let mut outermost = None;
     while let Some(layer) = ancestor {
         let _ = holders.insert(layer.own.borrow().id());
-        ancestor = layer.parent.borrow().upgrade();
+        ancestor = layer.parent();
         outermost = Some(layer);
     }
     // A layer of the pane's own scene is found in it, drawn yet or not;
@@ -743,8 +709,8 @@ impl DemandRegion {
                 .get()
                 .map(|parent| parent * picture.composite.transform.flatten())
                 .or_else(|| {
-                    let top_level = node.parent.borrow().upgrade().is_none()
-                        && crate::ancestors::enclosing_layer().is_none();
+                    let top_level =
+                        node.parent().is_none() && crate::ancestors::enclosing_layer().is_none();
                     let at_origin = viewport.is_some_and(|v| v.x == 0.0 && v.y == 0.0);
                     (top_level && at_origin).then(|| picture.composite.transform.flatten())
                 })
@@ -2023,10 +1989,7 @@ pub(crate) fn read_late_changed<R: SnapshotRenderer>(node: &Node, renderer: &R) 
     if !read {
         return false;
     }
-    let changed = node.before.borrow().as_ref().is_some_and(|before| {
-        before.frame == frame
-            && (before.picture.is_none() || before.version != node.damage_state.version.get())
-    });
+    let changed = node.changed_in(frame);
     changed || incomplete || node.own.borrow().is_invalidated()
 }
 
@@ -2414,23 +2377,12 @@ pub(super) struct PlaneContent {
     pub(super) tiles: Vec<(TileKey, u64, bool)>,
 }
 
-thread_local! {
-    /// Stamps that never repeat: an element whose drawing cannot be told
-    /// from what it draws from (`element_stamp`) counts as changed at every
-    /// boundary.
-    static NEVER_SAME: Cell<u64> = const { Cell::new(0) };
-}
-
+/// A stamp that never repeats: an element whose drawing cannot be told from
+/// what it draws from (`element_stamp`) counts as changed at every boundary.
+/// Process-global, as every identity is (see `frame`).
 pub(super) fn never_same() -> u64 {
-    NEVER_SAME.with(|next| {
-        let stamp = next.get();
-        next.set(
-            stamp
-                .checked_add(1)
-                .unwrap_or_else(|| panic!("snapshot change identity space exhausted")),
-        );
-        stamp
-    })
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(super) fn unstable_snapshot_subtree(node: &Rc<Node>) -> bool {
@@ -2801,7 +2753,7 @@ pub(super) fn dormant_source_matches(node: &Rc<Node>, previous: &Previous) -> bo
 }
 
 /// Whether two snapshots hold the same projected content. Placement is a
-/// separate Q5 record: moving unchanged pixels must not record, compare or
+/// separate record: moving unchanged pixels must not record, compare or
 /// copy them again.
 pub(super) fn content_alike(a: &Held, b: &Held) -> bool {
     a.extent == b.extent
@@ -3604,12 +3556,6 @@ pub(super) fn place_for_glass<R: SnapshotRenderer>(
     renderer.placement_of(texture.id()).is_some()
 }
 
-thread_local! {
-    /// The next comparison tag: unique on the thread, so a store's
-    /// results (`TextureRenderer::take_changes`) name its own comparisons.
-    static NEXT_COMPARISON: Cell<u64> = const { Cell::new(0) };
-}
-
 /// The frame boundary: before anything of a frame is drawn,
 /// once per frame of a renderer, every snapshot some reader asked for in the
 /// frame before or in this frame's update is taken from its source as the
@@ -4064,11 +4010,7 @@ pub(super) fn prior_completed_layer(
         {
             return false;
         }
-        let members = node
-            .members_drawn
-            .borrow()
-            .clone()
-            .unwrap_or_else(|| node.members.borrow().clone());
+        let members = node.members_as_drawn();
         members.iter().all(|member| prior(member, store, frame))
     }
     let entry = layer_entry(store, source)?;
@@ -4415,11 +4357,12 @@ pub(super) fn compare_parts<R: SnapshotRenderer>(
         if target.id() == published.id() {
             continue;
         }
-        let tag = NEXT_COMPARISON.with(|next| {
-            let tag = next.get();
-            next.set(tag.wrapping_add(1));
-            tag
-        });
+        // Unique, so a store's results (`TextureRenderer::take_changes`)
+        // name its own comparisons.
+        let tag = {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
         if let Some(differs) = renderer.compare_textures(target, published, tag) {
             changed |= differs;
         } else {

@@ -11,10 +11,8 @@ authors.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["wgpu", "tiny-skia"]
-wgpu = []
-tiny-skia = []
+# No features: both backends are always built (the tests of each backend
+# run whenever its renderer is available; the wgpu ones are `#[ignore]`d).
 
 [dev-dependencies]
 iced = { workspace = true, features = [
@@ -34,3 +32,4 @@ iced_animate = { workspace = true, features = ["geometry", "wgpu", "tiny-skia", 
 iced_texture_cache = { workspace = true, features = ["default", "canvas", "image", "svg", "internal-testing"] }
 filter_reference.workspace = true
 gradient_reference.workspace = true
+luminate_testkit.workspace = true

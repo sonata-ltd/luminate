@@ -113,6 +113,21 @@ impl TransformEnds {
             rest,
         }
     }
+
+    /// The concrete list this run rests on when settled at `progress`, if
+    /// known without a reference box.
+    pub(crate) fn settled_value(&self, progress: f32) -> Option<TransformList> {
+        if progress == 1.0 {
+            Some(self.to.clone())
+        } else if progress == 0.0 {
+            match &self.from {
+                Start::Resolved(from) => Some(from.clone()),
+                Start::Pending(pending) => pending.snapshot.get().cloned(),
+            }
+        } else {
+            None
+        }
+    }
 }
 
 /// A transform at one instant, waiting for the box it is drawn in.

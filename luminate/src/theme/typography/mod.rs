@@ -73,7 +73,7 @@ pub const FAMILY: &str = "Inter Variable";
 /// safe to animate through and the hundreds are the ones that must be
 /// declared.
 ///
-/// [`animated_text`](crate::widget::animated_text) is what asks for a weight
+/// [`animated_text`](mod@crate::widget::animated_text) is what asks for a weight
 /// between them: [`TextStyle`] carries [`Weight`], which names nine weights
 /// and nothing in between, so animating along the axis needs a widget that
 /// shapes its own buffer.

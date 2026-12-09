@@ -1,32 +1,65 @@
 name: ci
+# Tiers (ci.sh mirrors them locally):
+# - fast: fmt, clippy (every target, and the library alone per backend), the
+#   CPU tests; on every push and pull request, with `per-crate`, `check`,
+#   `deny` and `package`;
+# - gpu: the GPU tests (`#[ignore]`d: they need an adapter) on lavapipe
+#   (Vulkan) and on Mesa's GL, the nightly ones excluded;
+# - nightly: the long sweeps and measurements (tests in a `nightly` module)
+#   in release, and the benchmarks; on a schedule or by hand.
+# Tests run under cargo-nextest (.config/nextest.toml): one process per test
+# and a time limit per test; every job has a time limit of its own.
 on:
   push:
     branches: [master]
     tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
   # iced_test picks its headless backend from this variable; the software
-  # backend is deterministic on every runner. The `gpu` job overrides it.
+  # backend is deterministic on every runner. The `gpu` jobs override it.
   ICED_TEST_BACKEND: tiny-skia
   LINUX_DEPS: >-
     libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev
     libxrandr-dev libvulkan-dev pkg-config
+  # A test is nightly when a module on its path is named `nightly`.
+  NIGHTLY: test(/(^|::)nightly::/)
+  # Simulator tests in `iced_luminate`, `iced_page_router`, and `iced_animate`.
+  SIMULATORS: >-
+    (package(iced_luminate) and (binary(it) or test(/^widget::/)))
+    or (package(iced_page_router) and test(/^simulator::/))
+    or (package(iced_animate) and ((binary(it) and (test(/^host::/) or test(/^sized::/))) or test(/::simulator_tests::/)))
 
 jobs:
-  stable:
+  fast:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
       - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --workspace --all-features
+      - name: Lint the libraries as users build them (no test features)
+        run: |
+          cargo clippy -p iced_texture_cache --lib --no-default-features --features tiny-skia,x11 -- -D warnings
+          cargo clippy -p iced_texture_cache --lib --no-default-features --features wgpu,x11 -- -D warnings
+          cargo clippy -p iced_texture_cache --lib -- -D warnings
+          cargo clippy -p iced_animate --lib --all-features -- -D warnings
+          cargo clippy -p iced_page_router --lib --no-default-features -- -D warnings
+          cargo clippy -p iced_luminate --lib --no-default-features --features thread-pool,tiny-skia,x11 -- -D warnings
+          cargo clippy -p iced_luminate --lib -- -D warnings
+      - run: cargo nextest run --workspace --all-features
+      - run: cargo test --doc --workspace --all-features
       - run: cargo doc --workspace --no-deps --all-features
         env:
           RUSTDOCFLAGS: -D warnings
@@ -37,47 +70,52 @@ jobs:
       - name: Check iced/web-colors (non-sRGB wgpu colour path)
         run: |
           cargo clippy -p iced_texture_cache --all-targets --features iced_wgpu/web-colors -- -D warnings
-          cargo test -p iced_texture_cache --lib --features iced_wgpu/web-colors
-          cargo test -p iced_texture_cache -p workspace_tests --test gradient_storage --features iced_wgpu/web-colors
+          cargo nextest run -p iced_texture_cache --lib --features iced_wgpu/web-colors
+          cargo nextest run -p iced_texture_cache -p workspace_tests --features iced_wgpu/web-colors -E 'package(workspace_tests) and test(/^gradients::storage::/)'
 
   per-crate:
     # Each crate alone, so feature unification cannot hide a missing feature.
     # Every crate must build on Linux, macOS and Windows.
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
-      - run: cargo test -p iced_animate
+      - run: cargo nextest run -p iced_animate
       # The release-only fallbacks (a reused key degrades instead of asserting).
-      - run: cargo test --release -p iced_animate
+      - run: cargo nextest run --release -p iced_animate
       # Release library builds exclude the renderer features from tests/examples.
       - run: cargo check --release --locked -p iced_animate --lib --no-default-features
       - if: runner.os == 'Linux'
+        shell: bash
         run: |
           for features in geometry wgpu tiny-skia,x11; do
             cargo check --release --locked -p iced_animate --lib --no-default-features --features "$features"
           done
-      - run: cargo test -p iced_texture_cache
-      # One backend alone, under clippy so the cfg split stays warning-free.
-      # On Linux, softbuffer (behind iced_tiny_skia) needs a platform feature,
-      # so the tiny-skia-only step carries `x11` there.
+      - run: cargo nextest run -p iced_texture_cache
+      # One backend alone, under clippy so the cfg split stays warning-free:
+      # the library only (the tests' kit enables both backends). On Linux,
+      # softbuffer (behind iced_tiny_skia) needs a platform feature, so the
+      # tiny-skia-only step carries `x11` there.
       - if: runner.os == 'Linux'
-        run: cargo clippy -p iced_texture_cache --all-targets --no-default-features --features tiny-skia,x11 -- -D warnings
+        run: cargo clippy -p iced_texture_cache --lib --no-default-features --features tiny-skia,x11 -- -D warnings
       - if: runner.os != 'Linux'
-        run: cargo clippy -p iced_texture_cache --all-targets --no-default-features --features tiny-skia -- -D warnings
-      - run: cargo clippy -p iced_texture_cache --all-targets --no-default-features --features wgpu -- -D warnings
-      - run: cargo test -p iced_page_router
+        run: cargo clippy -p iced_texture_cache --lib --no-default-features --features tiny-skia -- -D warnings
+      - run: cargo clippy -p iced_texture_cache --lib --no-default-features --features wgpu -- -D warnings
+      - run: cargo nextest run -p iced_page_router
       - run: cargo clippy --all-targets -p iced_page_router --no-default-features -- -D warnings
-      - run: cargo test -p iced_luminate
+      - run: cargo nextest run -p iced_luminate
       # iced_luminate keeps the `iced` facade by design: it needs an executor
       # (`thread-pool`) and, on Linux, a winit platform feature. The doc step
       # catches links to feature-gated items.
@@ -95,12 +133,14 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - if: runner.os == 'Linux'
         run: |
-          cargo test -p luminate_consumer_check
+          cargo nextest run -p luminate_consumer_check
           cargo clippy -p luminate_consumer_check --all-targets -- -D warnings
           cargo build -p luminate_consumer_check --no-default-features --features wgpu
 
   check:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -110,13 +150,17 @@ jobs:
       - run: tools/check-cache-quickstart.sh
 
   deny:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   package:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -143,30 +187,75 @@ jobs:
     # No published baseline exists before 0.1.0; runs on version tags only.
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
           package: iced_animate, iced_texture_cache, iced_page_router, iced_luminate
 
-  gpu:
-    # Mesa's software Vulkan driver (lavapipe) provides the adapter for
-    # texture-cache rendering and application-level settling tests.
+  msrv:
+    # The workspace's `rust-version`, checked on that toolchain.
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y $LINUX_DEPS
+      - run: cargo check --workspace --all-features --locked
+
+  gpu:
+    # The GPU tests: lavapipe (Mesa's software Vulkan) and Mesa's GL
+    # (llvmpipe through EGL, no display) as the adapters.
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [vulkan, gl]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
     env:
       LUMINATE_GPU_PERMITS: "on"
       ICED_TEST_BACKEND: wgpu
-      WGPU_BACKEND: vulkan
+      WGPU_BACKEND: ${{ matrix.backend }}
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 $LINUX_DEPS
-      - name: Run GPU settling tests through the application entry points
-        run: |
-          cargo test -p iced_luminate --all-features --test settling_entry -- gpu:: --ignored --test-threads=1
-      - run: cargo test -p iced_texture_cache -p workspace_tests --all-features -- --include-ignored --test-threads=1
+      - uses: taiki-e/install-action@nextest
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 libegl1 libgl1-mesa-dri $LINUX_DEPS
+      - run: cargo nextest run --profile gpu --workspace --all-features --run-ignored only -E "not $NIGHTLY"
+      - name: Run widget, router, and animate simulator tests on wgpu
+        run: >-
+          cargo nextest run --profile gpu --workspace --all-features
+          -E "not $NIGHTLY and ($SIMULATORS)"
       - name: Run GPU gradient tests under iced/web-colors
-        run: |
-          cargo test -p iced_texture_cache -p workspace_tests --test gradient_storage --features iced_wgpu/web-colors -- --include-ignored --test-threads=1
-          cargo test -p iced_texture_cache --test cache_format --test gradient_background --features iced_wgpu/web-colors -- --include-ignored --test-threads=1
+        run: >-
+          cargo nextest run --profile gpu -p iced_texture_cache -p workspace_tests
+          --features iced_wgpu/web-colors --run-ignored only
+          -E "not $NIGHTLY and (test(/^gradients::storage::/) or test(/^sampling::cache_format::/) or test(/^gradients::first_frame::/))"
+
+  nightly:
+    # The long sweeps and measurements in release (CPU, then lavapipe), and
+    # the benchmarks.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      LUMINATE_GPU_PERMITS: "on"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@nextest
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1 $LINUX_DEPS
+      - run: cargo nextest run --release --profile nightly --workspace --all-features --run-ignored all --no-capture -E "$NIGHTLY and not test(/(^|::)gpu::/)"
+      - run: cargo nextest run --release --profile nightly --workspace --all-features --run-ignored all --no-capture -E "$NIGHTLY and test(/(^|::)gpu::/)"
+        env:
+          ICED_TEST_BACKEND: wgpu
+          WGPU_BACKEND: vulkan
+      - run: cargo bench -p iced_luminate --bench widget_cost

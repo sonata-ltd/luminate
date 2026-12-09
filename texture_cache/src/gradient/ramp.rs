@@ -1125,7 +1125,7 @@ mod tests {
         }
     }
 
-    /// GRAD-6: decimation keeps hard stops: a stripe of a jump inside a
+    /// Decimation keeps hard stops: a stripe of a jump inside a
     /// chunk is not smoothed into a ramp.
     #[test]
     fn decimation_keeps_hard_stops() {
@@ -1232,7 +1232,7 @@ mod tests {
     /// filter of the exact colour: hard stops, hints, oblique lines,
     /// repeats, rings and wedges, every pixel of a 64×64 box (away from a
     /// radial or conic centre, where the 4×4 supersampling is the
-    /// approximation). Tolerance: 2 levels of 255 (the D-F2 bound for an
+    /// approximation). Tolerance: 2 levels of 255 (the bound for an
     /// output against an `f64` reference; the reference's own 128-sample
     /// grid is within half a level).
     #[test]
@@ -1310,7 +1310,7 @@ mod tests {
                     }
                 }
             }
-            // D-F2: within 2 levels of the f64 reference.
+            // Within 2 levels of the f64 reference (GPU-class arithmetic).
             assert!(
                 worst.0 <= 2.0,
                 "{name}: {} levels at {:?}",

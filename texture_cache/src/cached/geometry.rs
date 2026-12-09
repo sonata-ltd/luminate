@@ -19,7 +19,7 @@ use super::{Layer, PixelSnap, State};
 
 /// Inverse-projects `viewport` (in the enclosing space) into a layer's local
 /// content space so child widgets (`Scrollable`, `TextInput`, `Pager`,
-/// `ContentStack`, clipping `Stack`) clip clicks and queries against the right
+/// clipping `Stack`) clip clicks and queries against the right
 /// rectangle.
 pub(super) fn inverse_viewport(
     viewport: Rectangle,

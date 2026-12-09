@@ -8,7 +8,6 @@ mod clip;
 #[cfg(feature = "wgpu")]
 mod composite;
 mod compositor;
-mod content_stack;
 mod context;
 #[cfg(feature = "wgpu")]
 mod context_gpu;
@@ -111,7 +110,6 @@ pub use iced_animate::transform;
 
 pub use cached::{Layer, PixelSnap, layer};
 pub use compositor::Compositor;
-pub use content_stack::{ContentStack, content_stack};
 pub use context::ContextPlane;
 pub use display_list::DisplayList;
 pub use filter::{FilterQuality, filter_quality, set_filter_quality};

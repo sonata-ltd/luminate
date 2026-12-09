@@ -1,4 +1,4 @@
-// The exactly rounded division the shaders share (item 4, D1; D17): put
+// The exactly rounded division the shaders share: put
 // before `effect.wgsl` (`effect/gpu.rs`), `gradient.wgsl`
 // (`gradient/gpu.rs`) and `composite.wgsl` (`composite.rs`), whose period
 // and turn decisions `⌊x/L⌋` and read quotients take it, as RADV's `/` lands

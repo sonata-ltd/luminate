@@ -1011,7 +1011,7 @@ impl WgpuCacheStore {
             }),
         );
         drop(entries);
-        target.note_record();
+        crate::node::quietly(|| target.note_record());
         true
     }
 

@@ -1,7 +1,6 @@
 //! 3D `preserve-3d` rendering context plane collection, BSP rendering,
 //! grouped 3D backdrop planning, and `LastContext` hit-plane construction.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use iced_animate::transform::{Affine, Homography, Matrix3d, Transform};
@@ -13,9 +12,10 @@ use crate::filter::FilterQuality;
 use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::TextureCacheId;
 
+use super::frame::planning;
 use super::{
     BoundedGroupFilter, Chunks, ContextPart, ContextSource, DemandRegion, FilterDemand, Filtered,
-    Node, OutputDemand, PLANNING, Picture, Strategy, addressed, backdrop_path, backdrop_rect,
+    Node, OutputDemand, Picture, Strategy, addressed, backdrop_path, backdrop_rect,
     bounded_group_filter, contains, empty_group_reader, filter_demand_decision, filtered_chunks,
     forget_context, forget_for_glass, grouped_backdrops, grouped_frost, in_own_pixels,
     is_sparse_disconnected, isolates_backdrop_reads, matrix_of, note_for_glass, note_reader,
@@ -51,7 +51,7 @@ pub(super) fn render_context<R: SnapshotRenderer>(
     );
     // A planning pass collects planes without their tiles' pieces: what is
     // noted for hit testing and glass is the drawing pass's.
-    if PLANNING.with(Cell::get) {
+    if planning() {
         plan_backdrops_3d(node, renderer, &planes, &ids);
         renderer.draw_context(&planes, viewport);
         return;
@@ -95,7 +95,11 @@ pub(super) fn render_context<R: SnapshotRenderer>(
             });
             if first || space.is_none() {
                 let scale = renderer.scale_factor() * renderer.transformation().scale_factor();
-                update_last_context(node, renderer.backend(), scale);
+                let budget_slot = crate::context::BudgetSlot::default();
+                for plane in &mut planes {
+                    plane.budget_slot = Some(budget_slot.clone());
+                }
+                update_last_context(node, renderer.backend(), scale, Some(budget_slot));
             }
         }
         let own = node.own.borrow().clone();
@@ -602,7 +606,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
     if picture.hidden {
         return;
     }
-    if !root && PLANNING.with(Cell::get) {
+    if !root && planning() {
         node.refresh_reader_selections(renderer);
     }
     let own = node.own.borrow().clone();
@@ -674,7 +678,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
         && !root
         && !picture.effects.filter.is_identity()
         && picture.effects.backdrop.is_none()
-        && !PLANNING.with(Cell::get);
+        && !planning();
     let flat = if flattens && !in_tiles {
         if deferred_flat {
             // As in the flat renderer, a current G does not need P to be
@@ -757,7 +761,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
             &mut chunked,
         );
         (shown, bounds, content)
-    } else if !filtered || PLANNING.with(Cell::get) {
+    } else if !filtered || planning() {
         (shown, bounds, content)
     } else if node.lifecycle_state.strategy.get() == Strategy::Live {
         // (A filter forces a texture: not reached.)
@@ -853,7 +857,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
     // A context's planes are composited by `draw_context`, which notes no
     // placement: what glass over this layer reads, and where it lies, are
     // noted here (else a placement from an earlier, 2D frame would stand).
-    if !tiled && chunked.is_none() && !PLANNING.with(Cell::get) {
+    if !tiled && chunked.is_none() && !planning() {
         let _ = renderer.note_flattened(&own, (!shows_own).then_some(&shown));
         renderer.note_placed(&shown, bounds, Transform::from(to_plane));
     }
@@ -1098,7 +1102,10 @@ fn place_member(
     attachment: super::Attachment,
     member: &Node,
 ) -> Option<MemberPlace> {
-    let keeps = keeps && attachment.clip.is_none_or(|clip| holds(clip, member));
+    let keeps = keeps
+        && attachment
+            .clip
+            .is_none_or(|clip| holds(clip, picture.perspective, attachment.relative, member));
     let carried = then(to_current, picture.children)
         * if keeps {
             Matrix3d::IDENTITY
@@ -1160,15 +1167,22 @@ fn place_member(
 }
 
 /// Whether `clip`, in the parent's layout space, holds all of `member` as
-/// drawn flat there (its content through its own map, `z` dropped), to
-/// within a thousandth of a unit: then it cuts nothing of it. A member
-/// with nothing to draw, or no finite extent, is held.
-fn holds(clip: Rectangle, member: &Node) -> bool {
+/// drawn flat there (its content through its own map, its relative offset
+/// and the parent's perspective, `z` dropped), to within a thousandth of a
+/// unit: then it cuts nothing of it. A member with nothing to draw, or no
+/// finite extent, is held.
+fn holds(
+    clip: Rectangle,
+    perspective: Option<Matrix3d>,
+    relative: Transformation,
+    member: &Node,
+) -> bool {
     const SLACK: f32 = 1e-3;
     let Some(picture) = member.picture.get() else {
         return true;
     };
-    let Some(drawn) = picture.composite.transform.map_bounds(picture.content) else {
+    let map = then(perspective, matrix_of(relative)) * picture.composite.transform.to_matrix();
+    let Some(drawn) = map.flatten().map_bounds(picture.content) else {
         return true;
     };
     clip.x <= drawn.x + SLACK
@@ -1253,7 +1267,7 @@ pub(super) fn build_flat_surface<R: SnapshotRenderer>(
             render_members(node, r, None, picture.perspective, None, region);
         }
     };
-    if PLANNING.with(Cell::get) {
+    if planning() {
         draw(renderer);
         return renderer.fits(physical).then_some(region);
     }
@@ -1312,11 +1326,14 @@ pub(super) fn build_flat_surface<R: SnapshotRenderer>(
 /// Populates `node.context` with logical hit-testing planes and per-layer
 /// capture metadata in `node`'s own local/parent space (un-offset by outer
 /// flat transforms and un-sliced by per-tile surface bounds).
-pub(super) fn update_last_context(node: &Rc<Node>, backend: crate::Backend, scale: f32) {
+pub(super) fn update_last_context(
+    node: &Rc<Node>,
+    backend: crate::Backend,
+    scale: f32,
+    budget_slot: Option<crate::context::BudgetSlot>,
+) {
     let parent_perspective = node
-        .parent
-        .borrow()
-        .upgrade()
+        .parent()
         .and_then(|parent| parent.picture.get())
         .and_then(|parent_pic| {
             (!parent_pic.preserves)
@@ -1354,7 +1371,7 @@ pub(super) fn update_last_context(node: &Rc<Node>, backend: crate::Backend, scal
         .context
         .borrow_mut()
         .get_or_insert_with(Default::default)
-        .update_hit_planes(scale, planes, captures);
+        .update_hit_planes(scale, planes, captures, budget_slot);
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

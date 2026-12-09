@@ -1,6 +1,6 @@
 // Clean static 3D-context & glass-group WGSL shader.
 // Concatenated with `warp.wgsl` at compile time. Zero storage buffers, zero
-// fragment read-write buffers (WebGL2/GLES safe), zero blocking readbacks.
+// fragment read-write buffers, zero blocking readbacks.
 
 struct FragmentUniform {
     // [x0, y0, x1, y1] in global device pixels (expanded by 1 px for AA).

@@ -170,11 +170,15 @@ mod tests {
     #[test]
     fn a_store_is_the_nearest_valid_byte() {
         for a in 0..=255_u8 {
+            // The valid bytes at this alpha, found once rather than for
+            // every quarter step (the sweep then runs in well under a second).
+            let valid: Vec<u8> = (0..=255_u8).filter(|&k| exactly_valid(k, a)).collect();
             for quarter in 0..=1020_u32 {
                 let steps = f64::from(quarter) / 4.0 + 0.1;
                 let nearest = steps.round().min(255.0) as u8;
-                let want = (0..=255_u8)
-                    .filter(|&k| exactly_valid(k, a))
+                let want = valid
+                    .iter()
+                    .copied()
                     .min_by(|&x, &y| {
                         (f64::from(x) - steps)
                             .abs()

@@ -556,6 +556,7 @@ fn lattice_run_scene(scene: &Scene, ids: &[crate::TextureCacheId], cached: bool)
                     identity: ids[x],
                     pieces: Vec::new(),
                     inputs: Vec::new(),
+                    mirror_box: None,
                     behind: Vec::new(),
                     version,
                     exact_version: cached.then(|| ExactVersion::fixture(version)),
@@ -942,6 +943,7 @@ fn glass_entry(identity: crate::TextureCacheId, exact: Option<u64>) -> RunGlass 
         identity,
         pieces: Vec::new(),
         inputs: Vec::new(),
+        mirror_box: None,
         behind: Vec::new(),
         version: exact.unwrap_or(0),
         exact_version: exact.map(ExactVersion::fixture),
@@ -1438,7 +1440,13 @@ fn a_changed_outer_affine_inside_the_same_inputs_changes_the_exact_version() {
         .reader
         .as_ref();
     let areas = maps.map(|map| {
-        let frags = crate::context::build_fragments(std::slice::from_ref(reader), map, None, None);
+        let frags = crate::context::build_fragments(
+            std::slice::from_ref(reader),
+            map,
+            None,
+            None,
+            &mut iced_animate::transform::scene::Budget::default(),
+        );
         frags[0].edge_coverage(16.5, 8.5)
     });
     // The rightmost pixel is 1/8 versus 5/8 covered, though every integer
@@ -1712,6 +1720,7 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
         run.clip,
         Some(&paintings),
         None,
+        &mut iced_animate::transform::scene::Budget::default(),
     )
     .expect("prepared group planes");
     let mut rgba = [0_u8, 0, 255, 255].repeat(4);

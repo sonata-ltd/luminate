@@ -704,7 +704,7 @@ pub fn resolve(spec: &Spec, w: f64, h: f64, encode: bool) -> Line {
                 (false, Size::FarthestSide) => (sxf, syf),
                 // The ellipse through the corner with the side aspect:
                 // hypot(dx/sx, dy/sy) with dx = sx, dy = sy is √2. A zero
-                // side stays zero (the design note's reading, D9's table).
+                // side stays zero (a Luminate extension, `docs/design/gradient.md`).
                 (false, Size::ClosestCorner) => (sxc * 2.0_f64.sqrt(), syc * 2.0_f64.sqrt()),
                 (false, Size::FarthestCorner) => (sxf * 2.0_f64.sqrt(), syf * 2.0_f64.sqrt()),
                 (_, Size::Explicit(rx, ry)) => (rx, ry),

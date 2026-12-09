@@ -20,7 +20,7 @@
 //! - a drop shadow is §13.1.10's chain literally: the alpha blurred, then
 //!   offset as its own resampling, flooded, `in`, merged.
 //!
-//! The pixel model (the plan's F6 reading): a texel is a constant square;
+//! The pixel model: a texel is a constant square;
 //! a blur convolves that picture with the Gaussian and gives each output
 //! texel the average over its own square. A fractional offset is the same
 //! model with no blur: linear interpolation.

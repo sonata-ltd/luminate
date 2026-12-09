@@ -2,7 +2,7 @@
 //! scene runtimes, named-source reader declarations & bindings, and
 //! cross-window / local snapshot transport glue.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use iced_animate::transform::{Affine, Homography, Matrix3d};
@@ -209,24 +209,12 @@ pub(super) fn registry_of<R: SnapshotRenderer>(renderer: &R) -> Shared {
     std::sync::Arc::clone(&renderer.snapshots().registry)
 }
 
-thread_local! {
-    /// Reads of a source another renderer drew, reported
-    /// (`testing::foreign_source_reads`).
-    static FOREIGN: Cell<u64> = const { Cell::new(0) };
-}
-
-/// See `testing::foreign_source_reads`.
-#[cfg(any(test, feature = "internal-testing"))]
-pub(crate) fn foreign_source_reads() -> u64 {
-    FOREIGN.with(Cell::get)
-}
-
 /// Reports, once per reading renderer's store and source, a named source
 /// that only another renderer drew: read transparent, as nothing carries
 /// it across windows yet and its pixels are not this window's.
 pub(super) fn note_foreign(store: &SnapshotStore, source: TextureCacheId) {
     if store.note_foreign_seen(source) {
-        FOREIGN.with(|count| count.set(count.get() + 1));
+        crate::diagnostics::add(|local| &local.foreign_source_reads, 1);
         log::warn!(
             "{source}: a backdrop filter names a source that only another window's renderer \
              draws; nothing carries it across windows yet, so it reads nothing"

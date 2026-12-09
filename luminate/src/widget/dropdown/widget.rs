@@ -646,13 +646,13 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, Renderer> for DropdownWidge
                 } else {
                     None
                 };
-                self.shared.hovered.set(state.hovered);
                 self.shared.chosen.set(None);
                 state.reveal = true;
             }
             self.menu = Some(self.build_menu(indices.clone(), item_height));
             self.indices = indices;
         }
+        self.shared.hovered.set(state.hovered);
 
         let element = self.menu.as_mut()?;
         state.menu.diff(element.as_widget());

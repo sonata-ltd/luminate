@@ -19,10 +19,13 @@ still place and hit-test transformed boxes with the maps the compositor uses.
   `shader/composite.wgsl`, `shader/warp.wgsl`):** a single static composite
   pipeline draws directly inside `iced_wgpu`'s active render pass using
   hardware `wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING`. Reconstruction
-  uses hardware bilinear sampling (`textureSampleLevel`): 1 tap for
-  `Bilinear`, up to 9 hardware-bilinear taps (3 on one aligned axis, 1 at
-  integer phase) for `CatmullRom`, nearest texel for explicit `Snap`, and a
-  single-texel copy fast path for exact integer translations at unit scale.
+  reads texels one by one (`textureLoad`) and weighs them in `f32`, as the
+  CPU does: 4 loads for `Bilinear`, a 4×4 Catmull-Rom (collapsing to 8 (2×4)
+  loads with one axis at integer phase, 1 at integer phase on both), the nearest
+  texel for explicit `Snap`, and a single-texel copy for exact whole-texel
+  placements. Not the hardware sampler, whose weights are rounded to a few
+  bits of the normalised coordinate, so a layer drawn from tiles would not
+  match itself drawn from one texture.
   Analytic 1-pixel edge anti-aliasing, rounded-corner masks, polygon clips,
   and inverse genie warps (`shader/warp.wgsl`) are evaluated per fragment.
 - **CPU compositing (`texture_cache/src/resample.rs`):** mirrors the same
@@ -34,16 +37,17 @@ still place and hit-test transformed boxes with the maps the compositor uses.
 - `affine.rs`: `Affine`, CSS `matrix(a, b, c, d, e, f)`, y down, so a
   positive rotation is clockwise. `outer * inner` applies `inner` first;
   `then` reads in application order; `around(origin)` is `T(o)·M·T(−o)`.
-  `inverse` is `None` below a determinant of `1e-8` (the square of the
-  `Layer::scale` collapse threshold); the determinant and the inverse are
-  computed in `f64`, and an inverse that does not survive narrowing to `f32`
-  (its determinant no longer the reciprocal) is `None` too. `to_local`/`hits`
+  `inverse` is `None` only when there is no inverse `f32` can hold: a
+  determinant of exactly zero, a non-finite coefficient, or an inverse past
+  `f32` (solved in `f64`, so `scale(1e20)` still inverts). However small, a
+  map that can be undone is not singular (`is_singular`): `scale(1e-5)`
+  still hit-tests and blends smoothly. `to_local`/`hits`
   are the hit test. `is_translation`, `is_axis_aligned` and
   `to_transformation` are exact; `deviation_from(other, rect)` (the farthest
   corner) is how a caller asks whether a simpler map is close enough over
-  given content. Neither it nor `bounds_of` lets a NaN through a
+  given content. Neither it nor `map_bounds` lets a NaN through a
   `f32::max`/`min` fold: a corner that overflows makes the deviation
-  infinite and the bounds NaN, and callers check. `decompose` reads the
+  infinite, and `map_bounds` returns `None` where there are no bounds. `decompose` reads the
   mirror from the `f64` determinant.
 - `function.rs`: `TransformFunction`, `Offset` (`px + fraction × side`, kept
   unresolved) and `TransformOrigin` (centre by default, `Animatable` with 5
@@ -73,8 +77,11 @@ allocation and spill larger values onto the heap. `TransformList` implements
 track per key (checked against key-reuse mismatches) and shares the two ends
 behind a lock-free `Arc<ArcSwap<TransformEnds>>`, yielding an
 `Anim<TransformPose>` that the widget resolves against its layout box.
-Custom `Interpolate` types animate the same way through `Motion::transition`
-with `Arc<ArcSwap<Segment<T>>>`.
+Every animatable value implements the pure `iced_animate::Interpolate`
+(`interpolate(&self, to, t, &InterpolateContext)`, the context carrying the
+reference box and the colour interpolation); custom `Interpolate` types
+animate the same way through `Motion::transition` and, as keyframes,
+`Motion::animate`.
 
 The track and its ends are created under both engine locks at once, so
 concurrent first declarations share one pair. A new target publishes its new
@@ -114,7 +121,7 @@ progress.
   coordinates to the screen (`Source::placement`), composed through nested
   recordings, so `Frosted` reads a rotated, skewed or mirrored source as
   drawn. `draw_frosted` takes the pane's `Transform`.
-- `renderer.rs`: `Placed` computes, from the inherited transformations, the
+- `renderer/placement.rs`: `Placed` computes, from the inherited transformations, the
   composite's map to device pixels, its inverse, and the device rectangle the
   quad covers, always grown by a pixel for the outer half of the edge ramp
   (a fractional axis-aligned edge needs it as much as a slanted one). `Glass`
@@ -144,11 +151,11 @@ progress.
   `J⁻¹`; an arc's along its own normal. `geometry::rounded_coverage` mirrors
   this on the CPU. The inverse genie warp (`shader/warp.wgsl`) runs in
   content `uv` and rounds corners in device pixels. Reconstruction
-  (`reconstruct_at`) uses hardware bilinear fetches (`textureSampleLevel`):
-  1 tap for `Bilinear`, up to 9 taps (3 on one aligned axis, 1 at integer
+  (`reconstruct_at`) reads texels with `textureLoad` and weighs them in
+  `f32`: 4 for `Bilinear`, 16 (8 (2×4) on one aligned axis, 1 at integer
   phase) for `CatmullRom` with premultiplied clamping to prevent ringing from
-  brightening the destination, nearest texel (`textureLoad`) for explicit
-  `Snap`, and a single-texel fast path for exact whole-texel copies.
+  brightening the destination, nearest texel for explicit `Snap`, and a
+  single-texel fast path for exact whole-texel copies.
 - tiny-skia (`resample.rs`): the same arithmetic on the CPU — bilinear,
   nearest, and Catmull-Rom with integer-phase shortcuts and clamping — into a
   raster of the covered device pixels, drawn by `iced_tiny_skia` one texel
@@ -165,9 +172,9 @@ short-way rotation, mirrors, whole-list discrete fallback, inverse and hit
 test including overflowing determinants, projection corners, kernels, edge
 ramps and pane cuts, glass geometry, naga shader layout, and stress tests of
 concurrent transition declarations and reads).
-`texture_cache/tests/transform.rs` renders on tiny-skia and wgpu (ignored
-without an adapter): quarter turn, skew, mirror, anti-aliased edges under
-every filter, nested turns, origin, collapsed map, hit-testing a turned
-button, and resample reuse. `tests/backend.rs` covers fractional axis-aligned
-edges and frosted glass over a turned source and under a turned pane on both
-backends.
+`iced_texture_cache`'s transform suite renders on tiny-skia and wgpu
+(ignored without an adapter): quarter turn, skew, mirror, anti-aliased edges
+under every filter, nested turns, origin, collapsed map, hit-testing a turned
+button, and resample reuse. The `backend` tests in `workspace_tests` cover
+fractional axis-aligned edges and frosted glass over a turned source and
+under a turned pane on both backends.

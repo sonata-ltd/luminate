@@ -141,8 +141,7 @@ pub enum PixelSnap {
 /// The surface is re-composited when a member changes, never re-rasterised.
 /// A pane of glass over the layer reads that flattened picture.
 ///
-/// A [`Pager`](crate::Pager)'s and a [`ContentStack`](crate::ContentStack)'s
-/// pages are layers too, so a layer inside a page is a member of it.
+/// A [`Pager`](crate::Pager)'s pages are layers too, so a layer inside a page is a member of it.
 ///
 /// A member drawn live ([`live_at_rest`](Self::live_at_rest)) keeps its
 /// content as a [`DisplayList`](crate::DisplayList) and draws it at its
@@ -174,10 +173,10 @@ pub enum PixelSnap {
 /// as pick-list menus follow their owning widget's projected layout position.
 /// iced lays out each popup at its native size within the window. A fully hidden
 /// layer offers no overlay. Custom overlays anchored to private state, such as a
-/// saved pointer position, control their own placement. A map that
-/// collapses the content (a scale within `1e-4` of zero, a skew of 90°)
-/// draws nothing and disables hit-testing (the cursor becomes
-/// `Unavailable`).
+/// saved pointer position, control their own placement. A singular map
+/// (determinant zero, or no inverse representable in `f32`, such as `scale(0)`
+/// or a 90° skew) collapses the content, draws nothing, and disables
+/// hit-testing (the cursor becomes `Unavailable`).
 ///
 /// # Z-order
 ///
@@ -722,8 +721,9 @@ where
     /// both. A backdrop root is a layer with an opacity below one, a filter
     /// or backdrop filter other than `none` (including an identity such
     /// as `blur(0)`), a warp or a morph (corners are not one, as in
-    /// CSS), or else the outermost layer: content outside every layer is
-    /// not part of any backdrop.
+    /// CSS). With no backdrop root above the layer, its backdrop is
+    /// everything painted in the window before it, the window's clear
+    /// colour and stock iced content included.
     ///
     /// The backdrop is filtered in the layer's own grid — lengths are its
     /// local pixels — with mirrored edges by default ([`Backdrop`]).
@@ -849,7 +849,7 @@ where
     /// Works directly with stock `iced::widget::*` containers (`Column`,
     /// `Row`, `Container`, `Scrollable`, `Button`, `Grid`, `KeyedColumn`,
     /// `MouseArea`, `Themer`, `Stack`, …), luminate's [`Stack`](crate::Stack),
-    /// [`Pager`](crate::Pager) and [`ContentStack`](crate::ContentStack), and
+    /// [`Pager`](crate::Pager), and
     /// third-party widgets.
     ///
     /// Turning it on is a promise about the content, which the layer cannot
@@ -1226,8 +1226,8 @@ where
                 == scene_node::Strategy::Tiled;
             self.record_tiles(tree, renderer, theme, style, layout, cursor, !was_tiled);
             state.recorded.set(Some(key));
-            if node.pending.get() {
-                node.pending.set(false);
+            if node.is_pending() {
+                node.set_pending(false);
                 self.reach(tree, renderer, theme, style, layout, cursor);
             }
             return Record::Reused;
@@ -1257,10 +1257,10 @@ where
                         .set(node.damage_state.untold.get().wrapping_add(1));
                 }
                 node.changed();
-                node.pending.set(false);
+                node.set_pending(false);
             }
-            Record::Reused if node.pending.get() => {
-                node.pending.set(false);
+            Record::Reused if node.is_pending() => {
+                node.set_pending(false);
                 self.reach(tree, renderer, theme, style, layout, cursor);
             }
             _ => {}
@@ -1333,12 +1333,12 @@ where
                 .list_version
                 .set(node.lifecycle_state.list_version.get().wrapping_add(1));
             node.changed();
-            node.pending.set(false);
+            node.set_pending(false);
             state.listed.set(Some(key));
             true
         } else {
-            if node.pending.get() {
-                node.pending.set(false);
+            if node.is_pending() {
+                node.set_pending(false);
                 self.reach(tree, renderer, theme, style, layout, cursor);
             }
             let replayable = node
@@ -1799,10 +1799,10 @@ pub(crate) fn record_count(tree: &Tree) -> Option<u64> {
 impl Drop for State {
     fn drop(&mut self) {
         scene_node::left_tree(&self.node);
-        if let Some(parent) = self.node.parent.borrow().upgrade() {
+        if let Some(parent) = self.node.parent() {
             // Before the next boundary, which takes the parent as last drawn.
             parent.remove_member(&self.node);
-            parent.pending.set(true);
+            parent.set_pending(true);
             parent.mark_pending();
             parent.changed();
         }
@@ -1824,6 +1824,7 @@ pub(super) struct State {
     overlay_epoch: u64,
     overlay_cache: Option<OverlayCacheKey>,
     pub(super) flat_captures: std::cell::RefCell<crate::pointer::Captures<Point>>,
+    pub(super) event_to_content: Cell<iced_core::Transformation>,
     cache_id: TextureCacheId,
     /// Whether the layer was given its cache; see [`Layer::cache`].
     explicit: bool,
@@ -1928,6 +1929,7 @@ impl State {
             overlay_epoch: 0,
             overlay_cache: None,
             flat_captures: std::cell::RefCell::default(),
+            event_to_content: Cell::new(iced_core::Transformation::IDENTITY),
             cache_id: own.id(),
             explicit,
             node: Node::new(own.clone()),
@@ -2200,7 +2202,7 @@ where
         // Where it shows now, for the walk of the layer around to select it
         // by: its picture as drawn now, when its transform stands still (a
         // moving one is sampled when drawn, not here).
-        node.walked.set((!self.is_moving()).then(|| {
+        node.set_walked((!self.is_moving()).then(|| {
             self.picture(
                 state,
                 layout.bounds(),
@@ -2328,7 +2330,7 @@ where
                 .is_some_and(|joined| joined != bounds)
                 && !state.node.members.borrow().is_empty()
             {
-                state.node.pending.set(true);
+                state.node.set_pending(true);
                 state.node.mark_pending();
             }
             // A snapshot read asks for its source's snapshot before the
@@ -2369,12 +2371,12 @@ where
         // reach does not find (culled where its parent's content is drawn)
         // waits for a change that could bring it in — a layout change, an
         // invalidation, a refresh — rather than asking every frame.
-        if state.node.parent.borrow().upgrade().is_none()
+        if state.node.parent().is_none()
             && let Some(enclosing) = ancestors::enclosing_layer()
         {
             let at = Some(enclosing.id);
             if state.node.discovery_state.asked.replace(at) != at {
-                enclosing.pending.set(true);
+                enclosing.set_pending(true);
                 enclosing.mark_pending();
                 enclosing.changed();
             }
@@ -2448,7 +2450,7 @@ where
                 // with nothing else changed) leaves a full one stale too.
                 if node.discovery_state.joined.get() {
                     node.discovery_state.uncovered.set(true);
-                    node.pending.set(true);
+                    node.set_pending(true);
                     node.mark_pending();
                 }
             }
@@ -2578,7 +2580,7 @@ where
         {
             // A standalone live draw uses iced's unsnapped transform. Members
             // are still placed by their retained pictures. The holder
-            // (`ContentStack`) already translates pointer events and IME output
+            // (a fixed-layout `Pager`) already translates pointer events and IME output
             // by its carried offset, so remove `carried` here so `ime::forward`
             // runs in the same uncarried space as `*viewport`.
             if state.live
@@ -2739,6 +2741,11 @@ where
             return;
         }
         let state = tree.state.downcast_ref::<State>();
+        if !matches!(role, Role::Skip) {
+            state
+                .event_to_content
+                .set(layer_context::event_to_content(renderer));
+        }
         let node = Rc::clone(&state.node);
         // Drawn by a pass again: what it let go of while dropped is
         // recorded again before it is read.
@@ -2753,7 +2760,7 @@ where
         let tiers = (renderer.filter_quality(), renderer.read_quality());
         let picture = self.picture(state, bounds, scale, tiers);
         node.set_picture(Some(&picture), renderer.frame());
-        node.walked.set(None);
+        node.set_walked(None);
 
         settle::with_quads_snap(renderer.backend() == Backend::Wgpu, || match role {
             Role::Skip => {}
@@ -2814,7 +2821,7 @@ where
                     scene_node::plan(&node, renderer, *viewport);
                     let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
                     scene_node::plan(&node, renderer, *viewport);
-                    if node.pending.get() || node.tile_state.needs_tiles.get() {
+                    if node.is_pending() || node.tile_state.needs_tiles.get() {
                         let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
                     }
                 });

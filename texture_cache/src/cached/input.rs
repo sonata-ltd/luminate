@@ -38,7 +38,7 @@ where
     /// over this layer's plane, nowhere otherwise.
     fn hit_cursor(
         &self,
-        cursor: mouse::Cursor,
+        levitating: bool,
         hit: Hit,
         captured: bool,
         bounds: Rectangle,
@@ -53,9 +53,10 @@ where
                         || effects.clips_corners_in_warp_destination(backend)
                         || effects.hit_test_local(bounds, local)) =>
             {
-                match cursor {
-                    mouse::Cursor::Levitating(_) => mouse::Cursor::Levitating(local),
-                    _ => mouse::Cursor::Available(local),
+                if levitating {
+                    mouse::Cursor::Levitating(local)
+                } else {
+                    mouse::Cursor::Available(local)
                 }
             }
             _ => mouse::Cursor::Unavailable,
@@ -81,8 +82,11 @@ where
             perspective
         });
         let preserves = self.preserves();
-        let hits = inherited_hits
-            .or_else(|| preserves.then(|| PointerHits::new(&state.node, cursor, event, viewport)));
+        let event_to_content = state.event_to_content.get();
+        let hits = inherited_hits.or_else(|| {
+            preserves
+                .then(|| PointerHits::new(&state.node, cursor, event, viewport, event_to_content))
+        });
         // An ungrouped flat layer still paints its members as separate
         // planes. A group or an isolated backdrop root is itself the hit
         // plane, so its members receive the local cursor and event.
@@ -127,7 +131,13 @@ where
                 .press
                 .filter(|press| press.target == self.own_cache().id());
             UpdateFrame {
-                cursor: self.hit_cursor(cursor, hits.cursor, captured, bounds, renderer.backend()),
+                cursor: self.hit_cursor(
+                    hits.levitating,
+                    hits.cursor,
+                    captured,
+                    bounds,
+                    renderer.backend(),
+                ),
                 event,
                 viewport: local_viewport,
                 frame,
@@ -174,8 +184,9 @@ where
             };
             let mut flat_claim = None;
             let mapped_event = event.and_then(Pointer::read).map(|(pointer, point)| {
+                let content_point = point * event_to_content;
                 if let Some(fallback) = captured_last {
-                    let p = map_captured(point, fallback);
+                    let p = map_captured(content_point, fallback);
                     match pointer {
                         Pointer::Mouse => state.flat_captures.borrow_mut().update_mouse(p),
                         Pointer::Move(id) => state.flat_captures.borrow_mut().update_touch(id, p),
@@ -183,10 +194,10 @@ where
                     }
                     pointer.at(p)
                 } else {
-                    let position = if cursor.land().position() == Some(point) {
+                    let position = if cursor.land().position() == Some(content_point) {
                         local.land().position()
                     } else {
-                        map(mouse::Cursor::Available(point)).position()
+                        map(mouse::Cursor::Available(content_point)).position()
                     };
                     if let (Some(contact), Some(p)) = (press, position) {
                         flat_claim = Some(FlatClaim { contact, point: p });

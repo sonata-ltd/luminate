@@ -193,10 +193,18 @@ where
             .iter()
             .filter_map(|tile| scene_node::tile_of(&picture, tile.key))
             .collect();
-        node.tile_state
+        let has_unwanted = node
+            .tile_state
             .tiles
-            .borrow_mut()
-            .retain(|key, _| wanted.iter().any(|tile| tile.key == *key));
+            .borrow()
+            .keys()
+            .any(|key| !wanted.iter().any(|tile| tile.key == *key));
+        if has_unwanted {
+            node.tile_state
+                .tiles
+                .borrow_mut()
+                .retain(|key, _| wanted.iter().any(|tile| tile.key == *key));
+        }
         // Content drawn at full resolution into `cache`, `physical` texels
         // over `area` (in the picture's frame), at `scale` texels per unit.
         let draw = |renderer: &mut Renderer,
@@ -235,15 +243,16 @@ where
             });
         };
         let frame = scene_node::next_frame(node);
-        // A transient full-resolution texture an area is drawn into.
-        let chunk = TextureCache::new();
+        // A transient full-resolution texture an area is drawn into, allocated
+        // only when a tile actually draws.
+        let mut chunk: Option<TextureCache> = None;
         let full = Size::new(TILE_TEXELS as u32, TILE_TEXELS as u32);
         // Area `at`'s reduction `level` levels below the one it is drawn at,
         // drawn, verified and reduced as little as it needs: kept reductions
         // are reused; an area not verified since the content changed is
         // drawn again and, if its bytes are the same, keeps them; a level
         // missing is reduced from the finest one kept, or from a new draw.
-        let reduction =
+        let mut reduction =
             |renderer: &mut Renderer, at: AreaKey, level: u32| -> Option<TextureCache> {
                 let (base, x, y) = at;
                 let units = side(base);
@@ -273,10 +282,11 @@ where
                 let mut gated = false;
                 let mut drawn = false;
                 if needs_check {
-                    draw(renderer, &chunk, rect, full, finest);
+                    let chunk_tex = chunk.get_or_insert_with(TextureCache::new).clone();
+                    draw(renderer, &chunk_tex, rect, full, finest);
                     crate::diagnostics::add(|local| &local.area_draws, 1);
                     drawn = true;
-                    let hashed = renderer.hash_area(&chunk, &slot);
+                    let hashed = renderer.hash_area(&chunk_tex, &slot);
                     let mut areas = node.tile_state.areas.borrow_mut();
                     let area = areas.entry(at).or_insert_with(|| Area {
                         slot: slot.clone(),
@@ -307,7 +317,7 @@ where
                         .get(&at)
                         .map(|area| area.levels.iter().map(|(l, t)| (*l, t.clone())).collect())
                         .unwrap_or_default();
-                    let mut from = chunk.clone();
+                    let mut from = chunk.get_or_insert_with(TextureCache::new).clone();
                     let mut from_level = 0;
                     for (kept_level, texture) in kept {
                         if kept_level != from_level + 1 {
@@ -351,11 +361,12 @@ where
                 let (mut from_level, mut from) = if let Some(found) = below {
                     found
                 } else {
+                    let chunk_tex = chunk.get_or_insert_with(TextureCache::new).clone();
                     if !drawn {
-                        draw(renderer, &chunk, rect, full, finest);
+                        draw(renderer, &chunk_tex, rect, full, finest);
                         crate::diagnostics::add(|local| &local.area_draws, 1);
                     }
-                    (0, chunk.clone())
+                    (0, chunk_tex)
                 };
                 let mut added = Vec::new();
                 while from_level < level {
@@ -397,6 +408,15 @@ where
                 (tile.texture.width * scale).round().max(1.0) as u32,
                 (tile.texture.height * scale).round().max(1.0) as u32,
             );
+            if node
+                .tile_state
+                .tiles
+                .borrow()
+                .get(&tile.key)
+                .is_some_and(|entry| entry.version == version)
+            {
+                continue;
+            }
             let entry = {
                 let mut tiles = node.tile_state.tiles.borrow_mut();
                 let entry = tiles.entry(tile.key).or_insert_with(TileEntry::new);

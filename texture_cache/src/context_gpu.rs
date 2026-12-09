@@ -1098,6 +1098,7 @@ pub(crate) fn render_retained_planes(
     gpu: &crate::record::GpuContext,
     opts: &RetainedOptions<'_>,
     target: &wgpu::TextureView,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) {
     let target_w = target.texture().width();
     let target_h = target.texture().height();
@@ -1117,6 +1118,7 @@ pub(crate) fn render_retained_planes(
         opts.to_device,
         opts.painting_order,
         opts.marker,
+        budget,
     );
     let fragments: Vec<DeviceFragment> = raw_fragments
         .into_iter()

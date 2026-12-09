@@ -46,12 +46,13 @@ fn precise_plans_draw_into_full_float_intermediates() {
     // floats, where the gain is not compensated.
     let tolerance = if pipelines.full {
         assert_eq!(pipelines.formats(&plan), FULL);
-        // GPU against the CPU executor: at most 2 levels (D-F2).
+        // GPU against the CPU executor: at most 2 levels (GPU against a
+        // reference).
         2.0
     } else {
         assert_eq!(pipelines.formats(&plan), HALF);
         // Half-float fallback: 2^-11 at 0.5 times the gain of 8 is about
-        // 1 level on top of the 2: within D-F2's cross-backend 8 levels.
+        // 1 level on top of the 2: within the cross-backend 8 levels.
         8.0
     };
     let rect = TexelRect::new(0, 0, 40, 24);
@@ -107,13 +108,23 @@ fn mirrored_matrix_plans_one_full_bounded_input_per_output_window() {
         .expect("window crossing the mirror's left edge");
     assert_eq!(
         FilterPipelines::required_input(mirror, &outside),
-        matrix.in_lattice(mirror),
+        matrix.in_lattice(TexelRect::new(0, 0, 62, 24)),
+        "a mirrored matrix clips its input domain to output ∩ mirror"
     );
     let blur = job(Filter::Blur(iced_animate::values::Length::px(2.5)));
     let bounded_blur = blur.output_window(target).expect("bounded blur output");
+    let blur_needed = FilterPipelines::required_input(mirror, &bounded_blur);
+    assert!(
+        width(blur_needed) < width(blur.in_lattice(mirror)),
+        "a mirrored blur over a sub-window keeps its input bounded to (target grown by reach) ∩ mirror, got {blur_needed:?}"
+    );
     assert_eq!(
-        FilterPipelines::required_input(mirror, &bounded_blur),
-        blur.in_lattice(mirror),
+        blur_needed,
+        crate::effect::run::mirrored_domains(
+            blur.plan(),
+            blur.in_lattice(mirror),
+            blur.in_lattice(target),
+        )[0],
     );
 }
 
@@ -173,7 +184,7 @@ fn mirrored_mean_bounds_the_actual_1080p_draw_work() {
     let mut run = Run::new(&pipelines, &gpu.device, &gpu.queue, "1080p mean", HALF);
     let bounds = TexelRect::new(-19, 23, 1901, 1103);
     let source = run.blank(bounds, HALF.rgba);
-    let out = run.mirrored(source, blur.x(), blur.y());
+    let out = run.mirrored(source, blur.x(), blur.y(), bounds, bounds);
     assert_eq!(out.rect, bounds);
     let targets: Vec<_> = run
         .recorded_draws
@@ -290,7 +301,7 @@ fn single_channel_r16_shadow_blur_matches_executor() {
                 depth_or_array_layers: 1,
             },
         );
-        let last = run.passes(&plan, &needed, false, first);
+        let last = run.passes(&plan, &needed, None, first);
         let r16_draws = run
             .recorded_draws
             .iter()
@@ -869,7 +880,7 @@ fn filter_chain_reuses_resident_intermediates() {
                 },
                 first.texture.size(),
             );
-            let last = run.passes(&plan, &needed, true, first);
+            let last = run.passes(&plan, &needed, Some(rect), first);
             let bytes = run.peak_texture_bytes;
             // A blur chain keeps two RGBA slots resident; a shadow adds two
             // one-channel slots.
@@ -891,10 +902,10 @@ fn filter_chain_reuses_resident_intermediates() {
                     }
                 }
             }
-            // GPU against the executor: 2 levels (D-F2). On an adapter without
+            // GPU against the executor: 2 levels. On an adapter without
             // 32-bit float render targets (GL/GLES) a precise plan runs on half
             // floats: forty passes add up to 3.1 levels on Mesa GL, within
-            // D-F2's cross-backend 8.
+            // the cross-backend 8.
             let half = plan.precise() && formats == HALF;
             let max_steps = if half { 8.0 } else { 2.0 };
             assert!(
@@ -982,4 +993,112 @@ fn domains_keep_disconnected_distant_shadow_stages_tight() {
     assert_eq!(bts_shadow[0], source);
     assert_eq!(bts_shadow[1], source);
     assert_eq!(bts_shadow[2], shadow_tile);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn oversized_mirrored_blur_tiles_on_gpu_without_cpu_fallback() {
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::values::Length;
+
+    struct ResetLimit;
+    impl Drop for ResetLimit {
+        fn drop(&mut self) {
+            crate::diagnostics::configure(|s| s.max_texture_size = None);
+        }
+    }
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+
+    let width = 384_u32;
+    let height = 96_u32;
+    let size = Size::new(width, height);
+    let mirror = TexelRect::new(0, 0, i64::from(width), i64::from(height));
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let red = if x < width / 2 { 220_u8 } else { 30_u8 };
+            let green = ((y * 255) / (height - 1)) as u8;
+            let blue = if x >= width / 2 { 230_u8 } else { 40_u8 };
+            pixels.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+
+    let src_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("oversized mirror test source"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::CACHE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        src_tex.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    for (label, radius) in [
+        ("unreduced sigma=4", 4.0_f32),
+        ("reduced sigma=16", 16.0_f32),
+    ] {
+        let plan = Arc::new(FilterList::new([Filter::Blur(Length::px(radius))]).plan(1.0));
+        let job = FilterJob::new(plan, (0, 0), size, 1.0, None)
+            .with_anchor((13, -7))
+            .with_mirror(mirror);
+
+        // Untiled reference on GPU.
+        crate::diagnostics::configure(|s| s.max_texture_size = None);
+        let untiled_view = pipelines
+            .run(&gpu.device, &gpu.queue, &src_view, size, &job, None)
+            .expect("untiled GPU run");
+        let untiled = crate::renderer::read_back(gpu, &untiled_view, size);
+
+        // Tiled GPU run with simulated side_limit = 256 (< 384!).
+        let _reset = ResetLimit;
+        crate::diagnostics::configure(|s| s.max_texture_size = Some(256));
+        let fallbacks_before =
+            crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        let tiled_view = pipelines
+            .run(&gpu.device, &gpu.queue, &src_view, size, &job, None)
+            .expect("tiled GPU run");
+        let fallbacks_after = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        assert_eq!(
+            fallbacks_after - fallbacks_before,
+            0,
+            "{label}: tiled mirrored blur must stay on GPU without CPU fallback"
+        );
+        let tiled = crate::renderer::read_back(gpu, &tiled_view, size);
+        let worst = tiled
+            .iter()
+            .zip(&untiled)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 1,
+            "{label}: tiled mirrored GPU blur differed from untiled GPU by {worst} levels"
+        );
+    }
 }

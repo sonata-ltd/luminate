@@ -22,9 +22,6 @@ use iced_wgpu::primitive::{Pipeline, Primitive};
 use super::ramp::{self, SEG_LEN, TERM_HEADER_LEN};
 use super::{GradientPaint, PaintTerm, SnapshotRaster, dither_phase, intersect};
 
-/// Maximum cross-fade terms one draw evaluates (`iced_animate`'s bound).
-const MAX_TERMS: usize = iced_animate::gradient::motion::MAX_TERMS;
-
 /// Initial segment store capacity in `vec4<f32>` vectors.
 const INITIAL_STORE_CAPACITY: u32 = 1024;
 
@@ -896,21 +893,34 @@ impl Primitive for GradientPrimitive {
             (ref_px[1] - box_origin_dev[1]) * inv_scale,
         ];
         let terms = self.paint.terms();
-        let term_count = terms.len().min(MAX_TERMS);
+        let term_count = terms.len();
         if term_count == 0 {
             return;
         }
+        let Ok(term_count_u32) = u32::try_from(term_count) else {
+            log::warn!(
+                "Gradient term count ({term_count}) exceeds shader u32 limit; skipping draw"
+            );
+            return;
+        };
 
         // Check store capacity before building headers/segments.
         let remaining = shaded.store.remaining(device);
-        let header_vecs = term_count * TERM_HEADER_LEN;
+        let Some(header_vecs) = term_count.checked_mul(TERM_HEADER_LEN) else {
+            log::warn!(
+                "Gradient term count ({term_count}) overflows header storage; skipping draw"
+            );
+            return;
+        };
         if remaining < header_vecs {
             log::warn!(
                 "Gradient store limit ({remaining} vectors) too small for {term_count} term headers; skipping draw"
             );
             return;
         }
-        let seg_budget_per_term = (remaining - header_vecs) / (term_count * SEG_LEN);
+        let seg_budget_per_term = term_count
+            .checked_mul(SEG_LEN)
+            .map_or(0, |stride| (remaining - header_vecs) / stride);
 
         let mut bound_snapshot_key: Option<SnapshotKey> = None;
         let max_snap_side = device
@@ -922,7 +932,7 @@ impl Primitive for GradientPrimitive {
         let window = ramp::Window { reference: ref_box };
         let mut store = ramp::Store::with_terms(term_count);
         let base = shaded.store.shadow.len();
-        for (weight, term) in terms.iter().take(term_count) {
+        for (weight, term) in terms.iter() {
             match term {
                 PaintTerm::Gradient(resolved) => store.push_ramp(
                     resolved.baked_ramp(encoding),
@@ -1020,7 +1030,7 @@ impl Primitive for GradientPrimitive {
             ],
             radii01: [radii[0][0], radii[0][1], radii[1][0], radii[1][1]],
             radii23: [radii[2][0], radii[2][1], radii[3][0], radii[3][1]],
-            info: [term_count as u32, term_headers_offset, flags, 0],
+            info: [term_count_u32, term_headers_offset, flags, 0],
         };
 
         let dynamic_offset = pipeline.uniforms.push(

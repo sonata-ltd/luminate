@@ -18,6 +18,9 @@ exclude = [
     "*.rej",
     "*~",
     "examples/**",
+    # `tests/it` needs the `testing` feature, which only the path-only self
+    # dev-dependency enables; packaged builds would not compile it.
+    "tests/**",
 ]
 
 [lints]
@@ -72,13 +75,3 @@ testing = []
 
 [package.metadata.docs.rs]
 all-features = true
-
-[[test]]
-name = "path_widget"
-required-features = ["geometry", "wgpu", "tiny-skia"]
-
-# The simulator uses iced's fallback renderer, whose DeviceGrid implementation
-# needs both stock backends enabled on this crate.
-[[test]]
-name = "sized"
-required-features = ["wgpu", "tiny-skia"]

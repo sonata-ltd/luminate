@@ -1,38 +1,53 @@
-# cargo-nextest configuration.
+# cargo-nextest configuration: the runner of every tier (ci.sh, ci.yml).
 #
-# nextest runs every test of every binary of one `cargo nextest run` in a
-# single pool, one process per test, so a slow binary no longer holds the
-# others back. It does not run doctests: ci.sh keeps a `cargo test --doc`
-# step next to each `cargo nextest run`.
+# nextest runs each test in a process of its own, so tests that read or
+# write process-wide state (the scene epoch, the filter quality preference,
+# iced_animate's scale factor) never see each other; under `cargo test` the
+# few that count such state re-run themselves alone
+# (`luminate_testkit::isolated`). It does not run doctests: each tier keeps a
+# `cargo test --doc` step next to its `cargo nextest run`.
+#
+# Tiers, by filter (see `texture_cache/tests/it/main.rs`):
+# - fast: the tests that are not `#[ignore]`d (default profile);
+# - gpu: the `#[ignore]`d tests that need an adapter, nightly ones excluded:
+#   `--profile gpu --run-ignored only -E 'not test(/(^|::)nightly::/)'`;
+# - nightly: the tests in a `nightly` module (long sweeps, measurements), in
+#   release: `--profile nightly --run-ignored all -E 'test(/(^|::)nightly::/)'`.
 
 [profile.default]
 # Report every failure of a run, not just the first one.
 fail-fast = false
-# Flag a test as slow after 60 s, and keep flagging it every 60 s. No
-# `terminate-after`: nextest never kills a test for its run time, as
-# `cargo test` never does. (The simulator tests in iced_luminate arm their
-# own watchdog, `luminate/tests/watchdog`, 120 s by default.)
-slow-timeout = { period = "60s" }
+# Flag a test as slow after 60 s; kill it after 5 periods (5 min). No test of
+# the fast tier comes near it (the slowest take about 30 s under load): a
+# test past it hangs.
+slow-timeout = { period = "60s", terminate-after = 5 }
 # Print the slowest tests' times and the failures again at the end.
 final-status-level = "slow"
 
-# The `#[ignore]`d tests are the GPU tests ("needs a GPU adapter", the
-# driver probes and the wgpu known issues). For now they stay on libtest
-# (`LUMINATE_GPU_PERMITS=on cargo test --workspace --all-features -- --ignored`). This profile is the
-# nextest candidate, to be measured against that at max-threads 1, 2 and 4
-# before it is adopted:
-#   LUMINATE_GPU_PERMITS=on cargo nextest run --profile gpu --workspace --all-features --run-ignored only
-# The `gpu` profile puts every test it runs in the `gpu` group, which runs
-# `max-threads` test processes at a time. The cross-process permits
-# (`texture_cache/README.md`, "Headless GPU renderers in tests") still apply
-# on top: they also hold back GPU processes of *other* runs (a second
-# nextest, a `cargo test` sweep), which a test group cannot see.
 [test-groups]
-gpu = { max-threads = 1 }
+# GPU tests share one adapter (lavapipe in CI: every test spreads over the
+# CPU cores itself). The cross-process permits (`LUMINATE_GPU_PERMITS`)
+# still apply on top, for other runs sharing the GPU.
+gpu = { max-threads = 4 }
 
 [profile.gpu]
 fail-fast = false
+# A GPU test on lavapipe is many times slower than on hardware: kill one
+# after 10 min.
+slow-timeout = { period = "120s", terminate-after = 5 }
+final-status-level = "slow"
 
 [[profile.gpu.overrides]]
 filter = "all()"
+test-group = "gpu"
+
+[profile.nightly]
+fail-fast = false
+# The full sweeps take minutes each even in release; kill one after an hour.
+slow-timeout = { period = "300s", terminate-after = 12 }
+final-status-level = "slow"
+
+[[profile.nightly.overrides]]
+# The nightly GPU tests share the adapter like the GPU tier's.
+filter = "test(/(^|::)gpu::/)"
 test-group = "gpu"

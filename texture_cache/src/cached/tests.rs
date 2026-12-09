@@ -302,7 +302,7 @@ fn collapsed_content_is_not_clickable_where_it_used_to_be() {
     assert_eq!(harness.into_messages(), vec![Message::Go]);
 }
 
-/// Review 5, finding 2: under perspective the pointer reaches the
+/// Under perspective the pointer reaches the
 /// content only where it is drawn, in front of the cut at the eye's
 /// plane — not wherever the inverse map lands inside it. The review's
 /// map, whose cut runs diagonally across what the composite covers.
@@ -527,7 +527,7 @@ fn a_member_turns_with_its_parent() {
 /// is a translation retained on each page's node, so no layer draws its
 /// content again once the pages are recorded.
 #[test]
-fn a_content_stack_slides_inside_a_layer_without_traversing_anything() {
+fn a_fixed_layout_pager_slides_inside_a_layer_without_traversing_anything() {
     use iced::widget::text;
     use iced_animate::Motion;
     use std::time::Duration;
@@ -535,7 +535,8 @@ fn a_content_stack_slides_inside_a_layer_without_traversing_anything() {
     let motion = Motion::new();
     let outer = TextureCache::new();
     let build = |current: usize| -> crate::Element<'_, ()> {
-        let pages = crate::content_stack([text("first"), text("second")])
+        let pages = crate::pager([text("first"), text("second")])
+            .fixed_layout(true)
             .current(current)
             .motion(motion.clone())
             .width(200.0);

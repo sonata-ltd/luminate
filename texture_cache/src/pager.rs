@@ -11,7 +11,7 @@ use iced_core::{
 
 use crate::cached::PixelSnap;
 use crate::filter::FilterQuality;
-use crate::geometry::lerp;
+use crate::geometry::{lerp, snap_to_grid};
 use crate::record::SnapshotRenderer;
 
 /// A horizontal row of pages that slides between them.
@@ -30,6 +30,20 @@ use crate::record::SnapshotRenderer;
 /// past the ends. A view rebuild during a slide re-records the visible pages,
 /// so content that changes without an event (a subscription tick) is not
 /// shown stale.
+///
+/// # Where the slide happens
+///
+/// By default the slide is in the layout: every page is laid out where it
+/// is seen, so hit-testing, operations and overlays need no correction.
+/// [`fixed_layout`](Self::fixed_layout) puts it in the *composite* instead:
+/// pages sit in a fixed row, `x = i * width`, and the offset is applied when
+/// their textures are drawn. A page's layout box then does not move for the
+/// length of a slide, so the snapped origin is constant, a page re-recorded
+/// mid-slide is byte-for-byte the frame before it, and the resting frame is
+/// computed by the same expression as the sliding one: the handoff from
+/// compositing to drawing directly moves no pixel. The price: cursor and
+/// event positions are translated on the way in, overlays open against a
+/// shifted translation, and an operation sees pages in their unshifted row.
 ///
 /// This is the crate's one *composed* widget: it binds an `iced_animate`
 /// [`Motion`] and a [`Curve`] itself, where [`Layer`](crate::Layer) only
@@ -99,6 +113,8 @@ pub struct Pager<'a, Message, Theme = iced_core::Theme, Renderer = crate::Render
     /// `None` inherits the renderer's tier; see [`Pager::filter_quality`].
     filter: Option<FilterQuality>,
     pixel_snap: PixelSnap,
+    /// The slide is applied in the composite; see [`Pager::fixed_layout`].
+    fixed_layout: bool,
 }
 
 impl<Message, Theme, Renderer> std::fmt::Debug for Pager<'_, Message, Theme, Renderer> {
@@ -114,6 +130,7 @@ impl<Message, Theme, Renderer> std::fmt::Debug for Pager<'_, Message, Theme, Ren
             .field("curve", &self.curve)
             .field("filter", &self.filter)
             .field("pixel_snap", &self.pixel_snap)
+            .field("fixed_layout", &self.fixed_layout)
             .finish_non_exhaustive()
     }
 }
@@ -226,6 +243,22 @@ fn visible_pages(
     visible.into_iter().flatten().zip(layout.children())
 }
 
+/// Where a [`Pager::fixed_layout`] page's content is drawn, in the enclosing
+/// layout space, whether it goes through a texture or not.
+///
+/// The single source of truth for both branches of its `draw`, and the
+/// reason the handoff between them is invisible: the sliding frame and the
+/// resting frame ask this same question and get the same answer. The layout
+/// origin is put on the device grid (it does not move for the length of a
+/// slide, so there is nothing there to quantise) and the offset is
+/// subtracted afterwards, at whatever sub-pixel phase the frame asks for.
+fn page_origin(page: Rectangle, offset_x: f32, scale: f32) -> Point {
+    Point::new(
+        snap_to_grid(page.x, scale) - offset_x,
+        snap_to_grid(page.y, scale),
+    )
+}
+
 impl State {
     fn new(motion: Option<&Motion>, curve: &Curve, page_count: usize, current: usize) -> Self {
         let mut state = Self {
@@ -299,6 +332,7 @@ where
             curve: STRUCTURAL,
             filter: None,
             pixel_snap: PixelSnap::default(),
+            fixed_layout: false,
         }
     }
 
@@ -347,9 +381,7 @@ where
     #[must_use]
     pub fn pixel_snap(mut self, mode: PixelSnap) -> Self {
         self.pixel_snap = mode;
-        for page in &mut self.children {
-            page.configure_page(self.filter, mode);
-        }
+        self.configure_pages();
         self
     }
 
@@ -371,11 +403,9 @@ where
     ///     .into();
     /// ```
     #[must_use]
-    pub fn filter_quality(mut self, quality: FilterQuality) -> Self {
-        self.filter = Some(quality);
-        for page in &mut self.children {
-            page.configure_page(self.filter, self.pixel_snap);
-        }
+    pub fn filter_quality(mut self, quality: impl Into<Option<FilterQuality>>) -> Self {
+        self.filter = quality.into();
+        self.configure_pages();
         self
     }
 
@@ -411,7 +441,7 @@ where
         self.children.push(crate::cached::page_layer(
             child.into(),
             self.filter,
-            self.pixel_snap,
+            self.page_snap(),
         ));
         self
     }
@@ -483,6 +513,50 @@ where
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = width.into();
         self
+    }
+
+    /// Keeps the pages still in the layout and applies the slide when they
+    /// are composited (default `false`). See "Where the slide happens" on
+    /// [`Pager`].
+    ///
+    /// The pages then snap their layout origin only
+    /// ([`PixelSnap::LayoutOnly`]), whatever [`pixel_snap`](Self::pixel_snap)
+    /// says, and [`FilterQuality::Snap`]'s geometry rule is not honoured: it
+    /// would put the slide itself on the device grid, the staircase this mode
+    /// exists to avoid.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use iced::widget::text;
+    /// use iced_texture_cache::pager;
+    ///
+    /// let _: iced_texture_cache::Element<'_, ()> = pager([text("one"), text("two")])
+    ///     .fixed_layout(true)
+    ///     .into();
+    /// ```
+    #[must_use]
+    pub fn fixed_layout(mut self, fixed: bool) -> Self {
+        self.fixed_layout = fixed;
+        self.configure_pages();
+        self
+    }
+
+    /// Applies the filter and the snap to every page pushed so far.
+    fn configure_pages(&mut self) {
+        let snap = self.page_snap();
+        for page in &mut self.children {
+            page.configure_page(self.filter, snap);
+        }
+    }
+
+    /// The snap the pages are configured with.
+    fn page_snap(&self) -> PixelSnap {
+        if self.fixed_layout {
+            PixelSnap::LayoutOnly
+        } else {
+            self.pixel_snap
+        }
     }
 }
 
@@ -560,6 +634,9 @@ where
                 state.locked,
             )
         };
+        // A fixed layout lays out only the pages under the camera: a pending
+        // page sits in the row out of view.
+        let pending = pending.filter(|_| !self.fixed_layout);
         let visible = visible_indices(camera, pending, page_count);
 
         // The width is either known up front or the widest visible page,
@@ -652,17 +729,28 @@ where
             );
             kept.height.min(max_height)
         } else {
-            lerp(
+            let height = lerp(
                 slide_height_of(camera.first),
                 slide_height_of(camera.second),
                 camera.position.fract(),
-            )
+            );
+            if self.fixed_layout {
+                height.min(self.max_height)
+            } else {
+                height
+            }
         };
         let top_aligned = held.is_some();
 
         // Pages are positioned by the slide itself, so every walk (operate,
-        // events, overlays, draw) sees them where they really are.
-        let offset_x = camera.position * width;
+        // events, overlays, draw) sees them where they really are; in a
+        // fixed layout they sit in their row, `i * width`, for the whole
+        // slide, and only the composite moves.
+        let offset_x = if self.fixed_layout {
+            0.0
+        } else {
+            camera.position * width
+        };
         let children = nodes
             .into_iter()
             .flatten()
@@ -699,9 +787,20 @@ where
         operation: &mut dyn Operation,
     ) {
         let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<State>();
+        let visible = state.visible;
         operation.container(self.id.as_ref(), bounds);
+        if self.fixed_layout {
+            // The composite offset is invisible to the layout: discovery
+            // learns it here.
+            let offset_x = state.position() * bounds.width;
+            crate::discovery::announce(
+                operation,
+                bounds,
+                crate::discovery::Announcement::Token(u64::from(offset_x.to_bits())),
+            );
+        }
         crate::discovery::announce(operation, bounds, crate::discovery::Announcement::Clip);
-        let visible = tree.state.downcast_ref::<State>().visible;
         operation.traverse(&mut |operation| {
             for (page, child_layout) in visible_pages(visible, layout) {
                 self.children[page].operate(
@@ -759,18 +858,62 @@ where
         let was_captured = shell.is_event_captured();
         let (event, cursor, pending_press) = contacts.route(event, cursor, clip);
 
-        // Each page is a layer and keeps its own texture fresh.
-        for (i, child_layout) in visible_pages(*visible, layout) {
-            self.children[i].update(
-                &mut trees[i],
-                event,
-                child_layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                &clip,
-            );
+        if self.fixed_layout {
+            // The pages sit in their row: pointer positions are moved by the
+            // composite offset on the way in, and an input method's caret
+            // back on the way out.
+            let sliding = slide.is_animating();
+            let offset_x = slide.get() * layout.bounds().width;
+            let offset = Vector::new(offset_x, 0.0);
+            let clip = clip + offset;
+            let cursor = cursor + offset;
+            let local_event = crate::pointer::translate_pointer_event(event, offset);
+            let had_input_method = shell.input_method().is_enabled();
+            for (i, child_layout) in visible_pages(*visible, layout) {
+                // The page's carried translation, retained before it updates
+                // so that its picture follows the slide: see `draw`.
+                if redraw_now.is_some() {
+                    let _ = crate::cached::carry(
+                        &trees[i],
+                        carried_shift(
+                            child_layout.bounds(),
+                            offset_x,
+                            sliding,
+                            renderer.scale_factor(),
+                        ),
+                        sliding,
+                    );
+                }
+                self.children[i].update(
+                    &mut trees[i],
+                    local_event.as_ref().unwrap_or(event),
+                    child_layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    &clip,
+                );
+            }
+            if !had_input_method
+                && let iced_core::InputMethod::Enabled { cursor, .. } = shell.input_method_mut()
+            {
+                *cursor = *cursor - offset;
+            }
+        } else {
+            // Each page is a layer and keeps its own texture fresh.
+            for (i, child_layout) in visible_pages(*visible, layout) {
+                self.children[i].update(
+                    &mut trees[i],
+                    event,
+                    child_layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    &clip,
+                );
+            }
         }
         if let Some(press) = pending_press
             && !was_captured
@@ -792,9 +935,12 @@ where
         if !cursor.is_over(clip) {
             return mouse::Interaction::None;
         }
-        let visible = tree.state.downcast_ref::<State>().visible;
+        let state = tree.state.downcast_ref::<State>();
+        let offset = Vector::new(self.composite_offset(state, layout.bounds()), 0.0);
+        let cursor = cursor + offset;
+        let clip = clip + offset;
 
-        visible_pages(visible, layout)
+        visible_pages(state.visible, layout)
             .map(|(i, child_layout)| {
                 self.children[i].mouse_interaction(
                     &tree.children[i],
@@ -823,26 +969,37 @@ where
         }
 
         let state = tree.state.downcast_ref::<State>();
+        state
+            .contacts
+            .set_event_to_content(crate::layer_context::event_to_content(renderer));
         let bounds = layout.bounds();
-        let scale = renderer.scale_factor();
+        let offset_x = self.composite_offset(state, bounds);
+        let sliding = state.is_sliding();
 
-        // Every page is a layer: it records, snaps and composites itself,
-        // and while it slides it moves only by its layout. The pager clips.
-        let _ = (state, scale);
-        // Outside the viewport it shows nothing: an empty clip is no
-        // drawing, not the pager's whole box.
+        // Every page is a layer: it records, snaps and composites itself.
+        // The pager clips. Outside the viewport it shows nothing: an empty
+        // clip is no drawing, not the pager's whole box.
         let Some(visible_viewport) = bounds.intersection(viewport) else {
             return;
         };
-        let cursor = crate::pointer::clipped_cursor(cursor, visible_viewport);
+        let cursor =
+            crate::pointer::clipped_cursor(cursor, visible_viewport) + Vector::new(offset_x, 0.0);
         renderer.with_layer(visible_viewport, |renderer| {
             for (i, child_layout) in visible_pages(state.visible, layout) {
-                if child_layout
-                    .bounds()
+                let page = child_layout.bounds();
+                if (page - Vector::new(offset_x, 0.0))
                     .intersection(&visible_viewport)
                     .is_none()
                 {
                     continue;
+                }
+                if self.fixed_layout {
+                    // Carried by the slide as a translation retained on the
+                    // page's node: at rest on the device grid, mid-slide
+                    // exactly where the slide has got to. The slide moves its
+                    // picture and nothing has to be drawn again.
+                    let shift = carried_shift(page, offset_x, sliding, renderer.scale_factor());
+                    let _ = crate::cached::carry(&tree.children[i], shift, sliding);
                 }
                 self.children[i].draw(
                     &tree.children[i],
@@ -865,8 +1022,12 @@ where
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        let visible = tree.state.downcast_ref::<State>().visible;
+        let state = tree.state.downcast_ref::<State>();
+        let visible = state.visible;
         let bounds = layout.bounds();
+        // In a fixed layout an overlay opened by a page is pushed by the
+        // same offset the composite subtracts.
+        let slide = Vector::new(-self.composite_offset(state, bounds), 0.0);
 
         let mut overlays = Vec::new();
         // `visible` is ascending and layout children are emitted in that
@@ -886,13 +1047,17 @@ where
 
             // The page a switch is heading for may be laid out entirely
             // off-pager: it is not drawn, so it opens no overlay either.
-            if !child_layout.bounds().intersects(&bounds) {
+            if !self.fixed_layout && !child_layout.bounds().intersects(&bounds) {
                 continue;
             }
 
-            if let Some(overlay) =
-                child.overlay(child_tree, child_layout, renderer, viewport, translation)
-            {
+            if let Some(overlay) = child.overlay(
+                child_tree,
+                child_layout,
+                renderer,
+                viewport,
+                translation + slide,
+            ) {
                 overlays.push(overlay);
             }
         }
@@ -902,6 +1067,29 @@ where
         } else {
             Some(overlay::Group::with_children(overlays).overlay())
         }
+    }
+}
+
+impl<Message, Theme, Renderer> Pager<'_, Message, Theme, Renderer> {
+    /// How far the composite moves the pages left of their layout: the
+    /// slide in a fixed layout, nothing otherwise.
+    fn composite_offset(&self, state: &State, bounds: Rectangle) -> f32 {
+        if self.fixed_layout {
+            state.position() * bounds.width
+        } else {
+            0.0
+        }
+    }
+}
+
+/// The translation a fixed-layout page carries from its layout box: the
+/// slide while it runs, and onto the device grid ([`page_origin`]) at rest.
+fn carried_shift(page: Rectangle, offset_x: f32, sliding: bool, scale: f32) -> Vector {
+    if sliding {
+        Vector::new(-offset_x, 0.0)
+    } else {
+        let origin = page_origin(page, offset_x, scale);
+        Vector::new(origin.x - page.x, origin.y - page.y)
     }
 }
 
@@ -1678,5 +1866,477 @@ mod tests {
             Pager::<'_, ()>::new(Vec::<crate::Element<'_, ()>>::new()),
         );
         harness.frame(Instant::now());
+    }
+}
+// The harness is software-only (see `test_support`).
+#[cfg(all(test, feature = "tiny-skia"))]
+mod fixed_layout_tests {
+    use super::*;
+    use crate::test_support::Harness;
+    use iced::widget::text;
+    use iced::widget::{button, column};
+    use iced_core::clipboard;
+    use iced_core::time::Instant;
+    use iced_core::{Color, Theme};
+    use std::time::Duration;
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Message {
+        A,
+        B,
+    }
+
+    fn two_pages<'a>(motion: Option<&Motion>, current: usize) -> crate::Element<'a, Message> {
+        let mut stack = content_stack([
+            column![button("a").on_press(Message::A)],
+            column![button("b").on_press(Message::B)],
+        ])
+        .current(current);
+        if let Some(motion) = motion {
+            stack = stack.motion(motion.clone());
+        }
+        match motion {
+            Some(motion) => motion.host(stack).into(),
+            None => stack.into(),
+        }
+    }
+
+    /// Builds page 0, rebuilds with page 1 requested (which runs `diff`),
+    /// drives `frames` redraws, then clicks where page 1's button is *drawn*
+    /// and returns the messages produced.
+    fn switch_then_click(motion: Option<&Motion>, frames: u64) -> Vec<Message> {
+        let size = Size::new(300.0, 200.0);
+        // The switch is declared at `start`, so the frames below are the
+        // first 16 ms steps of the slide whatever the build costs.
+        let start = Instant::now();
+        if let Some(motion) = motion {
+            iced_animate::testing::declare_at(motion, Some(start));
+        }
+        let mut harness = Harness::new(size, two_pages(motion, 0)).rebuild(two_pages(motion, 1));
+        for frame in 1..=frames {
+            harness.redraw(start + Duration::from_millis(16 * frame));
+        }
+        harness.click_at(Point::new(12.0, 12.0));
+        harness.into_messages()
+    }
+
+    #[test]
+    fn without_an_engine_the_switch_is_immediate() {
+        assert_eq!(switch_then_click(None, 1), vec![Message::B]);
+    }
+
+    #[test]
+    fn the_cursor_is_corrected_so_clicks_land_where_pages_are_drawn() {
+        let motion = Motion::new();
+        // Settled on page 1: its button is drawn at the stack's top-left,
+        // even though the page is laid out one width to the right.
+        assert_eq!(switch_then_click(Some(&motion), 120), vec![Message::B]);
+    }
+
+    #[test]
+    fn mid_slide_the_outgoing_page_still_takes_the_click_it_covers() {
+        let motion = Motion::new();
+        // One frame (16 ms) in, page 0 has barely moved: it is still under the
+        // cursor, and the correction has to find it there.
+        assert_eq!(switch_then_click(Some(&motion), 1), vec![Message::A]);
+    }
+
+    /// A pager whose slide is in the composite.
+    fn content_stack<'a, M>(
+        pages: impl IntoIterator<Item = impl Into<crate::Element<'a, M>>>,
+    ) -> Pager<'a, M, Theme, crate::Renderer> {
+        Pager::new(pages).fixed_layout(true)
+    }
+
+    type TestStack<'a> = Pager<'a, (), Theme, crate::Renderer>;
+
+    fn pages<'a>(n: usize) -> Vec<crate::Element<'a, ()>> {
+        (0..n).map(|i| text(i).into()).collect()
+    }
+
+    fn state(tree: &Tree) -> &State {
+        tree.state.downcast_ref::<State>()
+    }
+
+    fn tree_of(stack: &TestStack<'_>) -> Tree {
+        Tree::new(stack as &dyn Widget<(), Theme, crate::Renderer>)
+    }
+
+    fn limits(width: f32, height: f32) -> Limits {
+        Limits::new(Size::ZERO, Size::new(width, height))
+    }
+
+    fn viewport() -> Rectangle {
+        Rectangle::with_size(Size::new(300.0, 200.0))
+    }
+
+    #[test]
+    fn the_snap_falls_on_the_layout_box_and_the_offset_rides_on_top() {
+        // The rule the whole widget rests on. The layout origin — which does
+        // not move for the length of a slide — is what gets rounded; the
+        // offset is subtracted afterwards and keeps every fraction it has.
+        let page = Rectangle::new(Point::new(10.3, 4.1), Size::new(100.0, 50.0));
+        let scale = 2.0;
+
+        let still = page_origin(page, 0.0, scale);
+        assert_eq!(still.x, snap_to_grid(10.3, scale));
+        assert_eq!(still.y, snap_to_grid(4.1, scale));
+
+        // A sub-pixel offset moves the page by exactly that much: no step.
+        let nudged = page_origin(page, 0.07, scale);
+        assert!((still.x - nudged.x - 0.07).abs() < 1e-6);
+        assert_eq!(nudged.y, still.y, "the offset is horizontal");
+
+        // And it stays smooth however small the increment gets, which is
+        // where a staircase would show first.
+        for step in 1..40 {
+            let offset = step as f32 * 0.013;
+            let moved = page_origin(page, offset, scale);
+            assert!(
+                (still.x - moved.x - offset).abs() < 1e-5,
+                "offset {offset} was quantised to {}",
+                still.x - moved.x
+            );
+        }
+    }
+
+    #[test]
+    fn pages_hold_still_in_the_layout_while_the_slide_runs() {
+        let motion = Motion::new();
+        let build = |current: usize| -> TestStack<'_> {
+            content_stack(pages(2))
+                .current(current)
+                .motion(motion.clone())
+        };
+        let renderer = crate::testing::headless_tiny_skia();
+        let mut tree = tree_of(&build(0));
+        let mut stack = build(1);
+        stack.diff(&mut tree);
+
+        let start = Instant::now();
+        let _ = motion.tick(start);
+        let mut moved = false;
+        for frame in 1..=60 {
+            let _ = motion.tick(start + Duration::from_millis(16 * frame));
+            let node = stack.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+            let width = node.size().width;
+            let layout = Layout::new(&node);
+            for (i, child) in visible_pages(state(&tree).visible, layout) {
+                assert!(
+                    (child.bounds().x - i as f32 * width).abs() < 1e-4,
+                    "page {i} left its row at frame {frame}: {}",
+                    child.bounds().x
+                );
+            }
+            if state(&tree).position() > 0.05 {
+                moved = true;
+            }
+        }
+        assert!(moved, "the slide never ran, so nothing was proven");
+    }
+
+    #[test]
+    fn a_non_redraw_event_does_not_commit_the_switch() {
+        let renderer = crate::testing::headless_tiny_skia();
+        let mut tree = tree_of(&content_stack(pages(2)));
+        let mut stack: TestStack<'_> = content_stack(pages(2)).current(1);
+        stack.diff(&mut tree);
+        assert_eq!(state(&tree).switch.pending, Some(1));
+
+        let node = stack.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        let mut messages: Vec<()> = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        stack.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::ORIGIN,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport(),
+        );
+        assert_eq!(
+            state(&tree).switch.pending,
+            Some(1),
+            "only a redraw commits the switch"
+        );
+    }
+
+    #[test]
+    fn a_slide_records_each_visible_page_once() {
+        let motion = Motion::new();
+        let build = |current: usize| -> TestStack<'_> {
+            content_stack(pages(2))
+                .current(current)
+                .motion(motion.clone())
+        };
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let mut tree = tree_of(&build(0));
+        let mut stack = build(1);
+        stack.diff(&mut tree);
+
+        let start = Instant::now();
+        let _ = motion.tick(start);
+        let style = renderer::Style {
+            text_color: Color::BLACK,
+        };
+        let mut frame = 0;
+        loop {
+            frame += 1;
+            assert!(frame < 600, "the slide never settled");
+            let now = start + Duration::from_millis(16 * frame);
+            let _ = motion.tick(now);
+            let node = stack.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+            let mut messages: Vec<()> = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            stack.update(
+                &mut tree,
+                &Event::Window(window::Event::RedrawRequested(now)),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport(),
+            );
+            iced_core::Renderer::reset(&mut renderer, viewport());
+            stack.draw(
+                &tree,
+                &mut renderer,
+                &Theme::Light,
+                &style,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &viewport(),
+            );
+            if !state(&tree).is_sliding() {
+                break;
+            }
+        }
+        // Each page is a layer, recorded once and carried by the slide.
+        let counts: Vec<u64> = tree
+            .children
+            .iter()
+            .map(|page| crate::cached::record_count(page).expect("a page is a layer"))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![1, 1],
+            "each page is recorded exactly once per slide"
+        );
+    }
+
+    #[test]
+    fn max_height_and_a_fixed_width_are_honoured() {
+        let renderer = crate::testing::headless_tiny_skia();
+        let mut stack: TestStack<'_> = content_stack(pages(2)).max_height(5.0);
+        let mut tree = tree_of(&stack);
+        let node = stack.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        assert!(node.size().height <= 5.0, "clamped: {}", node.size().height);
+
+        let mut stack: TestStack<'_> = content_stack(pages(2)).width(120.0);
+        let mut tree = tree_of(&stack);
+        let node = stack.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        assert_eq!(node.size().width, 120.0);
+    }
+
+    #[test]
+    fn an_empty_stack_lays_out_and_draws_nothing() {
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let mut stack: TestStack<'_> = content_stack(Vec::<crate::Element<'_, ()>>::new());
+        let mut tree = tree_of(&stack);
+        let node = stack.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        assert_eq!(node.size().height, 0.0);
+        iced_core::Renderer::reset(&mut renderer, viewport());
+        stack.draw(
+            &tree,
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &viewport(),
+        );
+    }
+
+    #[test]
+    fn inside_unbounded_vertical_and_horizontal_scrollables_layout_stays_finite() {
+        let renderer = crate::testing::headless_tiny_skia();
+
+        // Vertical scrollable: height is infinite with height compression enabled.
+        let mut v_stack: TestStack<'_> = content_stack([
+            iced::widget::container(text("page 0")).height(Length::Fill),
+            iced::widget::container(text("page 1")).height(Length::Fill),
+        ]);
+        let mut v_tree = tree_of(&v_stack);
+        let v_limits = Limits::with_compression(
+            Size::ZERO,
+            Size::new(300.0, f32::INFINITY),
+            Size::new(false, true),
+        );
+        let v_node = v_stack.layout(&mut v_tree, &renderer, &v_limits);
+        assert_eq!(v_node.size().width, 300.0);
+        assert!(
+            v_node.size().height.is_finite() && v_node.size().height > 0.0,
+            "vertical scrollable must compress Fill height instead of exploding: {:?}",
+            v_node.size()
+        );
+
+        // Horizontal scrollable: width is infinite.
+        let mut h_stack: TestStack<'_> = content_stack([
+            iced::widget::container(text("short")).width(Length::Fixed(80.0)),
+            iced::widget::container(text("wider")).width(Length::Fixed(140.0)),
+        ])
+        .current(1);
+        let mut h_tree = tree_of(&h_stack);
+        let h_limits = Limits::new(Size::ZERO, Size::new(f32::INFINITY, 200.0));
+        let h_node = h_stack.layout(&mut h_tree, &renderer, &h_limits);
+        assert!(
+            h_node.size().width.is_finite() && (h_node.size().width - 140.0).abs() < 1e-3,
+            "horizontal scrollable must measure finite width: {:?}",
+            h_node.size()
+        );
+    }
+
+    #[test]
+    fn ime_caret_on_page_one_is_translated_back_into_stack_space() {
+        use iced_core::input_method::{self, InputMethod};
+
+        let renderer = crate::testing::headless_tiny_skia();
+        let make = |current: usize| -> Pager<'_, String, Theme, crate::Renderer> {
+            content_stack([
+                iced::widget::text_input("", "same")
+                    .on_input(|s| s)
+                    .size(14)
+                    .width(80),
+                iced::widget::text_input("", "same")
+                    .on_input(|s| s)
+                    .size(14)
+                    .width(80),
+            ])
+            .width(200.0)
+            .current(current)
+        };
+
+        let mut stack0 = make(0);
+        let mut tree0 = Tree::new(&stack0 as &dyn Widget<String, Theme, crate::Renderer>);
+        let node0 = stack0.layout(&mut tree0, &renderer, &limits(200.0, 100.0));
+        let mut msgs0 = Vec::new();
+        let mut shell0 = Shell::new(&mut msgs0);
+        let vp = Rectangle::with_size(Size::new(200.0, 100.0));
+        let click = Point::new(10.0, 10.0);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let preedit = Event::InputMethod(input_method::Event::Preedit("a".into(), Some(0..1)));
+        let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        for ev in [&redraw, &press, &preedit, &redraw] {
+            stack0.update(
+                &mut tree0,
+                ev,
+                Layout::new(&node0),
+                mouse::Cursor::Available(click),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell0,
+                &vp,
+            );
+        }
+        let InputMethod::Enabled { cursor: caret0, .. } = *shell0.input_method() else {
+            panic!("expected enabled IME on page 0");
+        };
+
+        let mut stack1 = make(1);
+        let mut tree1 = Tree::new(&stack1 as &dyn Widget<String, Theme, crate::Renderer>);
+        let node1 = stack1.layout(&mut tree1, &renderer, &limits(200.0, 100.0));
+        let mut msgs1 = Vec::new();
+        let mut shell1 = Shell::new(&mut msgs1);
+        for ev in [&redraw, &press, &preedit, &redraw] {
+            stack1.update(
+                &mut tree1,
+                ev,
+                Layout::new(&node1),
+                mouse::Cursor::Available(click),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell1,
+                &vp,
+            );
+        }
+        let InputMethod::Enabled { cursor: caret1, .. } = *shell1.input_method() else {
+            panic!("expected enabled IME on page 1");
+        };
+
+        assert!(
+            (caret1.x - caret0.x).abs() < 1e-3 && (caret1.y - caret0.y).abs() < 1e-3,
+            "page 1 IME caret {caret1:?} must match page 0 {caret0:?} in stack space (not shifted by +200)"
+        );
+    }
+
+    #[test]
+    fn fixed_and_moving_layouts_work_inside_culled_discovery_layer() {
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let outer = crate::TextureCache::new();
+        let stack = content_stack([text("p0"), text("p1")]).current(1);
+        let pager = crate::Pager::new([text("q0"), text("q1")]).current(1);
+        let mut layer = crate::Layer::with_cache(outer, iced::widget::column![stack, pager])
+            .culled_discovery(true);
+        let mut tree = Tree::new(&layer as &dyn Widget<(), Theme, crate::Renderer>);
+        let vp = Rectangle::with_size(Size::new(300.0, 200.0));
+        let node = layer.layout(&mut tree, &renderer, &limits(300.0, 200.0));
+        let now = Instant::now();
+        let mut msgs = Vec::new();
+        let mut shell = Shell::new(&mut msgs);
+        layer.update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(now)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &vp,
+        );
+        iced_core::Renderer::reset(&mut renderer, vp);
+        layer.draw(
+            &tree,
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &vp,
+        );
+        // Second frame exercises culled discovery with the DrawReports installed.
+        let mut shell = Shell::new(&mut msgs);
+        layer.update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(
+                now + Duration::from_millis(16),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &vp,
+        );
+        iced_core::Renderer::reset(&mut renderer, vp);
+        layer.draw(
+            &tree,
+            &mut renderer,
+            &Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &vp,
+        );
     }
 }

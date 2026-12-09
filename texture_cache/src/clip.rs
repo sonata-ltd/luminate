@@ -320,7 +320,7 @@ mod tests {
         Rectangle::new(Point::new(x, y), Size::new(w, h))
     }
 
-    /// Review round 6, findings 5 and 6's class: an edge longer than `f32`
+    /// An edge longer than `f32`
     /// holds (from −2e38 to 2e38) still gives a finite half-plane.
     #[test]
     fn edges_past_f32_give_finite_half_planes() {

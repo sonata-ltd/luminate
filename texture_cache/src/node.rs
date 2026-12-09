@@ -13,6 +13,7 @@
 //! [`Layer`]: crate::Layer
 
 mod context3d;
+mod frame;
 mod glass;
 mod id;
 mod picture;
@@ -49,13 +50,13 @@ use runtime::{
     registry_of, release_closing, resolve, shared_id, to_root, with_store_runtime_mut,
 };
 use snapshot::{
-    CAPTURING, PLACEMENTS, Previous, Snapshot, SurfaceEvidence, backdrop_rect, demand_snapshot,
-    has_tiled_layer, in_own_pixels, note_reader, owner_placement, parts_cover_demand, placed_stamp,
-    placing, published_snapshot, reads_placed, snapshot_demanded_source_rects, surface_evidence,
+    Previous, Snapshot, SurfaceEvidence, backdrop_rect, demand_snapshot, has_tiled_layer,
+    in_own_pixels, note_reader, owner_placement, parts_cover_demand, placed_stamp, placing,
+    published_snapshot, reads_placed, snapshot_demanded_source_rects, surface_evidence,
     with_capturing,
 };
 use tiles::{
-    PLANNING, device_scale, directly_reads, draw_tile, everything, everything_rect, mip,
+    device_scale, directly_reads, draw_tile, everything, everything_rect, mip,
     native_visible_tiles, note_past_exact, owned_rect, reader_tile_sampling, recorded, stretch_at,
     surface_tiles_forced, tile_composite, tiles, want, with_plan_scale,
 };
@@ -127,8 +128,8 @@ pub(crate) use runtime::{
 };
 #[cfg(any(test, feature = "internal-testing"))]
 pub(crate) use runtime::{
-    Probe, closing_sources, foreign_source_reads, glass_registrations, held_tiles, snapshot_counts,
-    snapshot_probe, snapshot_stats, snapshot_version,
+    Probe, closing_sources, glass_registrations, held_tiles, snapshot_counts, snapshot_probe,
+    snapshot_stats, snapshot_version,
 };
 pub(crate) use snapshot::{
     DemandRegion, Held, Part, SNAPSHOT_GUTTER, begin_local_read_phase, demand_backdrop,
@@ -145,8 +146,8 @@ pub(crate) use tiles::{
     Area, AreaKey, EXACT_LEVELS, MAX_LEVEL, TILE_TEXELS, Tile, TileEntry, TileKey, area_level,
     evict_areas, next_frame, plan, tile_of, tiled_past_exact, visible_tiles,
 };
-#[cfg(feature = "tiny-skia")]
+#[cfg(any(feature = "tiny-skia", feature = "wgpu"))]
 pub(crate) use tree::quietly;
-pub(crate) use tree::{
-    Damage, Node, note_visible, release_dropped, scene_changed, visible_part,
-};
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) use tree::scene_epoch;
+pub(crate) use tree::{Damage, Node, note_visible, release_dropped, scene_changed, visible_part};

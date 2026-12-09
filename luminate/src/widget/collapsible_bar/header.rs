@@ -528,4 +528,125 @@ mod tests {
         assert_eq!(shadow.blur_radius, 20.0);
         assert!((shadow.color.a - 0.05).abs() < f32::EPSILON);
     }
+
+    /// A child taller than a collapsed horizontal header is clipped, and past
+    /// the header's bottom edge it is neither hovered nor pressable.
+    #[test]
+    fn a_child_clipped_by_a_collapsed_header_is_not_hovered_or_pressed_past_its_edge() {
+        use iced::Point;
+        use iced_test::Simulator;
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct Pressed;
+
+        let build = || -> Header<'_, Pressed, crate::Theme, crate::Renderer> {
+            header([iced::widget::button(text("tall"))
+                .width(100)
+                .height(120)
+                .on_press(Pressed)
+                .into()])
+            .padding(0)
+            .collapsed_size(40.0)
+            .collapsed(true)
+        };
+
+        let presses_at = |y: f32| {
+            let mut ui = Simulator::with_size(
+                iced::Settings::default(),
+                Size::new(300.0, 200.0),
+                iced::Element::from(build()),
+            );
+            ui.point_at(Point::new(20.0, y));
+            let _ = ui.simulate(iced_test::simulator::click());
+            ui.into_messages().collect::<Vec<_>>()
+        };
+
+        assert_eq!(presses_at(20.0), vec![Pressed], "inside the header");
+        assert_eq!(
+            presses_at(90.0),
+            Vec::<Pressed>::new(),
+            "past the header's bottom edge",
+        );
+
+        let mut bar = build();
+        let renderer = headless();
+        let mut tree = Tree::new(&bar as &dyn Widget<_, _, _>);
+        let node = bar.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0)),
+        );
+        let viewport = Rectangle::with_size(Size::new(300.0, 200.0));
+
+        assert_eq!(
+            bar.mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 20.0)),
+                &viewport,
+                &renderer,
+            ),
+            mouse::Interaction::Pointer,
+            "inside the header",
+        );
+        assert_eq!(
+            bar.mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 90.0)),
+                &viewport,
+                &renderer,
+            ),
+            mouse::Interaction::None,
+            "past the header's bottom edge",
+        );
+    }
+
+    /// Dragging a slider inside a header keeps updating even after the pointer
+    /// moves past the header's bottom edge.
+    #[test]
+    fn dragging_a_slider_past_the_header_edge_keeps_updating() {
+        use iced::Point;
+        use iced_test::Simulator;
+
+        #[derive(Debug, Clone, PartialEq)]
+        struct Value(f32);
+
+        let root: iced::Element<'_, Value, crate::Theme, crate::Renderer> =
+            header([iced::widget::slider(0.0..=100.0, 0.0_f32, Value)
+                .width(100.0)
+                .height(20.0)
+                .into()])
+            .padding(0)
+            .width(100.0)
+            .height(30.0)
+            .into();
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(300.0, 200.0), root);
+
+        let start = Point::new(25.0, 10.0);
+        ui.point_at(start);
+        let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))]);
+
+        // Past the header's bottom edge (y = 100 > 30) while dragging horizontally.
+        let past_bottom = Point::new(70.0, 100.0);
+        ui.point_at(past_bottom);
+        let _ = ui.simulate([Event::Mouse(mouse::Event::CursorMoved {
+            position: past_bottom,
+        })]);
+
+        // Past both the header's right (x = 150 > 100) and bottom edges.
+        let past_right = Point::new(150.0, 100.0);
+        ui.point_at(past_right);
+        let _ = ui.simulate([
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: past_right,
+            }),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+
+        let values: Vec<f32> = ui.into_messages().map(|Value(v)| v).collect();
+        assert_eq!(values, vec![25.0, 70.0, 100.0]);
+    }
 }

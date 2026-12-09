@@ -54,7 +54,7 @@ Add to `Cargo.toml`:
 ```toml
 [dependencies]
 iced = "0.14"
-iced_animate = "0.1"
+iced_animate = "0.2"
 ```
 
 ## Concepts
@@ -88,8 +88,12 @@ makes exit animations possible.
 | `play(key, curve, from, to)` | One-shot: restart from `from` every time it is called. |
 | `enter(key, curve, from, to)` | Like `play`, but replays only the first time the key is seen. |
 | `retire(key, curve, to)` | Start the exit animation; `presence(key)` reports `Exiting` then `Gone`. |
+| `set(key, value)` | Jump to `value` at once, stopping any motion (CSS `transition: none`). |
 | `get::<T>(key)` | Look a track up without retargeting it. |
 | `transition(key, curve, value)` | Animate a custom `Interpolate` value towards `value` through a 0→1 progress; idempotent, and a retarget starts from the current pose. |
+| `animate(key, curve, keyframes)` | Play a `Keyframes` list (CSS `@keyframes`) under the curve's duration, delay, repeat and fill. |
+| `pause`, `resume`, `seek`, `cancel`, `play_state` | Control a key's animation (CSS `animation-play-state`, `currentTime`, cancelling). |
+| `drain_events()` | What happened since the last call, in order: `MotionEvent`s of kind `Run`, `Start`, `Iteration`, `End` and `Cancel`. |
 | `host(content)` | Wrap the root of the view; ticks the engine on every redraw. |
 
 `Motion::end_build()` and `Motion::collect()` are for hosts that are not the
@@ -110,11 +114,26 @@ no widget has marked yet is treated as `Paint`.
 `curves::SMOOTH`, `QUICK`, `BOUNCY`, and `STRUCTURAL` are springs. They keep
 velocity across retargets and use a closed-form calculation, so any frame
 interval is exact. `FADE` and `COLLAPSE` are eases. Build your own with
-`Curve::spring(SpringParams::new(bounce, duration))`,
-`Curve::ease(Easing::EaseInOut, duration)`, or
-`Curve::timing(TimingFunction::..., duration)` (CSS Easing Functions Levels 1
-& 2: `CubicBezier`, `Steps` with `StepPosition`, `PiecewiseLinear`, `Linear`);
-`.delayed(duration)` sets the delay before the curve runs.
+`Curve::spring(SpringParams::new(bounce, duration))` or
+`Curve::ease(timing, duration)`, where `timing` is a `TimingFunction` (CSS
+Easing Functions Levels 1 & 2: the keywords `EASE`, `EASE_IN`, `EASE_OUT`,
+`EASE_IN_OUT`, `STEP_START`, `STEP_END`, plus `Linear`, `CubicBezier`,
+`Steps` with a `StepPosition`, and `linear()` stops through
+`TimingFunction::linear`). `Curve::INSTANT` jumps. `.delayed(duration)` sets
+the delay before the curve runs; a `Delay` may be negative (`Delay::before`),
+which starts the run part of the way in, as a negative CSS delay does.
+`.fill(Fill::..)` chooses what shows during the delay and after the end (CSS
+`animation-fill-mode`; the default is `Fill::Both`).
+
+```rust
+use std::time::Duration;
+use iced_animate::{Curve, Delay, Repeat, TimingFunction};
+
+let pulse = Curve::ease(TimingFunction::EASE_IN_OUT, Duration::from_millis(600))
+    .with_delay(Delay::before(Duration::from_millis(150)))
+    .repeat(Repeat::iterations(2.5).alternate());
+assert_eq!(pulse.repetition().count(), 2.5);
+```
 
 A spring's `duration` is a *perceptual* duration, calibrated exactly as
 `SwiftUI`'s `Spring(duration:bounce:)` is — `stiffness = (2π / duration)²`,
@@ -126,14 +145,47 @@ remainder takes about half as long again.
 The shipped springs run a little shorter than Apple's own, which are tuned for
 touch, where a finger has already told the eye where things are going. A
 pointer-driven interface reads the same motion as unhurried at these lengths.
-`curves::sharp::{SMOOTH, QUICK, BOUNCY, STRUCTURAL}` is the same set about
-1.6× brisker again, for interfaces that want to feel immediate. Switch a whole
-interface, not half of one.
 
-A curve can run more than once: `Curve::repeat(Repeat::forever().alternate())`
-pulses, `Repeat::times(3).gap(ms)` plays three runs with a pause between.
+An eased curve can run more than once:
+`Curve::repeat(Repeat::forever().alternate())` pulses,
+`Repeat::times(3).gap(ms)` plays three runs with a pause between (`gap` is an
+extension; CSS has none), and `Repeat::iterations(1.5)` stops half way
+through the second run (a fractional CSS `animation-iteration-count`).
 `times(n)` counts runs in total. A curve repeating for ever asks for a frame
-on every frame while it is on screen.
+on every frame while it is on screen. A spring has no length, so a repeat on
+a spring curve is ignored (with a warning) and the spring runs once; use
+keyframes under an ease instead.
+
+### Keyframes, control and events
+
+`Keyframes` is CSS `@keyframes`: `Keyframe::new(offset, value)` entries, each
+optionally `.eased(timing)`, played by `Motion::animate(key, curve,
+keyframes)` with the curve's duration, delay, repeat and fill. A running
+animation can be paused, resumed, sought (`seek` takes a time into the run,
+its delay included), cancelled or set, and `Motion::drain_events` reports
+what happened to each key in order, as CSS's transition and animation events
+do.
+
+Every animatable value implements `Interpolate`: a pure blend
+`interpolate(&to, t, &InterpolateContext)` with no engine behind it. It is
+what transitions, keyframes and an externally driven progress evaluate.
+`Progress` is a progress the host sets itself (a scroll position, say), and
+`Anim::driven(&progress, f)` is a handle whose value is `f` of it, computed on
+every read:
+
+```rust
+use iced_animate::{Anim, Keyframe, Keyframes, Progress};
+
+let scroll = Progress::new(0.0);
+let fade = Keyframes::new([
+    Keyframe::new(0.0, 0.0_f32),
+    Keyframe::new(0.5, 1.0),
+    Keyframe::new(1.0, 1.0),
+]);
+let opacity = Anim::driven(&scroll, move |p| fade.at(p));
+scroll.set(0.25);
+assert_eq!(opacity.get(), 0.5);
+```
 
 ### Widget-owned values
 
@@ -148,22 +200,28 @@ to the value is too loose on a long axis.
 ### Widgets
 
 `widget::Shape` (`shape()`): a rectangle whose fill, radius and border are
-animated; resolved in `draw`. `widget::Sized` (`sized(content)`): a box whose
+animated; resolved in `draw`. `widget::Sizer` (`sized(content)`): a box whose
 width, height, padding and collapse are animated; resolved in `layout`.
-`Sized` requires its renderer to implement `DeviceGrid` — enable the matching
+`Sizer` requires its renderer to implement `DeviceGrid` — enable the matching
 `wgpu` and/or `tiny-skia` features on `iced_animate` when using iced's stock
 renderer. `widget::Host` (`host(motion, content)`): the clock. All three are
 generic over iced's `Theme` and `Renderer`.
 
+`Corners` holds CSS `border-radius` corners, elliptical ones included
+(`Corners::uniform(rx, ry)`). It animates as its eight radii and converts from
+an `f32` or an iced `border::Radius`.
+
 ### Settling frames
 
-Widgets whose resting appearance differs from their moving appearance (such as
-`widget::Shape` or `iced_texture_cache::Layer`) request a single settling frame
-via `settle::ask` when they draw soft-edged after a discrete change. Requests
-are served by one outermost `settle::root` (or a top-level `widget::Host`)
-wrapping the complete view of each window, guaranteeing at most one settling
-frame per ordinary frame with no redraw loops. `iced_luminate::application`
-and `iced_luminate::daemon` install `settle::root` automatically.
+A widget whose resting appearance differs from its moving one (a
+`widget::Shape` snaps its quad to the device grid only once its box stands
+still) asks for one more frame with `settle::ask(shell, reason)` when it drew
+soft-edged because it moved. The ask is a plain redraw request, so it needs
+no root and no wiring in the application, and it ends on its own: the next
+frame draws the widget at rest and asks for nothing. A container that reads
+its content's redraw requests as changes (an `iced_texture_cache` layer) runs
+the content's `update` inside `settle::capture`, so that a settling ask is not
+taken for new content.
 
 ### Paths
 
@@ -235,19 +293,19 @@ Values 4 mixes.
 
 `gradient` is CSS gradients as backend-free arithmetic: linear, radial and
 conic, repeating, hints, every CSS Color 4 interpolation space, missing
-components, and gamut mapping. `Resolved::pixel` gives the box-filtered
-colour of a destination pixel. `filter` is CSS Filter Effects 1 & 2
-(`Filter`, `FilterList`, `DropShadow`, colour matrices, Gaussian kernels and
-plans). `iced_texture_cache` paints both on its wgpu and software backends.
-`docs/design/gradient.md` and `docs/design/filter.md` pin the CSS drafts the
-semantics follow and list every extension and departure.
+components, and gamut mapping. `Gradient::resolve(size)` gives a `Resolved`
+gradient: `sample(t, encoding)` and `sample_at(point, encoding)` are the exact
+colour at a position on the gradient line or a point of the box, and
+`gradient::bake` turns it into the piecewise-linear ramp a renderer filters
+per pixel. `filter` is CSS Filter Effects 1 (`Filter`, `FilterList`,
+`DropShadow`) as used values, with their animation. `iced_texture_cache`
+paints both on its wgpu and software backends, with one gradient evaluator
+shared by the two. `docs/design/gradient.md` and `docs/design/filter.md` pin
+the CSS drafts the semantics follow and list every extension and departure.
 
-Supporting backend-free CSS building blocks are also public at the crate root:
-`color` (CSS Color 4 colour spaces, interpolation and Ray Trace gamut
-mapping), `geometry` (device-pixel `RoundedRect` geometry and exact sub-pixel
-area coverage), `dither` (64×64 blue-noise triangular dithering and
-quantisation), `premultiplied` (sRGB premultiplied validity caps), and
-`TimingFunction` / `StepPosition` (CSS Easing Functions Levels 1 & 2).
+`color` (CSS Color 4 colour spaces, interpolation and Ray Trace gamut mapping)
+and `TimingFunction` / `StepPosition` (CSS Easing Functions Levels 1 & 2) are
+public too.
 
 ```rust
 use iced_animate::gradient::{Encoding, Gradient, Side};
@@ -258,7 +316,7 @@ let line = Gradient::linear(Side::Right)
     .stop(Color::WHITE)
     .resolve(Size::new(100.0, 10.0))
     .unwrap();
-// Half way along, mid grey in sRGB storage encoding.
+// 50 px along the 100 px line: mid grey in the sRGB storage encoding.
 let grey = line.sample(50.0, Encoding::Srgb);
 assert!((grey[0] - 0.5).abs() < 1e-6);
 ```
@@ -272,9 +330,10 @@ there; parts new in it enter at zero. Gradients follow CSS Images 4 §7.4:
 corresponding gradients move stop by stop, repeating ones meet in their common
 cycle, and the rest cross-fade, each weight a spring whose rendered value is
 clamped to [0, 1] (so under overshoot the blend can hold still, then move
-back). Pass `gradient::GradientAnimation` or `filter::FilterAnimation` to
-`Motion::to_with` to configure the reference box, colour interpolation space,
-or discrete switch timing.
+back). A change that cannot interpolate switches half way, as CSS's discrete
+animation does. Pass `gradient::GradientAnimation` or
+`filter::FilterAnimation` to `Motion::to_with` to configure the reference box
+or the colour interpolation space.
 
 ```rust
 use iced_animate::gradient::{Gradient, Side};
@@ -305,6 +364,9 @@ The animation engine and path math build with no features or renderer backend.
 - `x11`, `wayland` — pass-throughs to `iced_tiny_skia`, which on Linux does
   not build without a platform. An iced application already enables them
   through `iced`; they matter only when the crate is built alone.
+- `testing` — `iced_animate::testing`: a deterministic frame clock and
+  declaration instants (`testing::declare_at`) for the tests of widgets built
+  on this crate. Enable it in `[dev-dependencies]` only.
 
 ## Limitations
 
@@ -312,20 +374,23 @@ The animation engine and path math build with no features or renderer backend.
   storing up to `INLINE_COMPONENTS` (= 4) scalars inline with no heap
   allocation and spilling larger values onto the heap; a path or
   `TransformList` is animated through a 0→1 progress instead (see Paths and
-  Transforms, above), and there is still no keyframe or timeline animation.
+  Transforms, above).
 * A progress-based transition (`Motion::to` on `TransformList`, or
   `Motion::transition`) restarts its progress at each retarget: it starts from
   the current pose, not with the previous run's velocity.
+* Keyframes always replace the underlying value: CSS's `add` and `accumulate`
+  composition is not implemented.
 * Non-finite targets are replaced by the current value and logged as an error.
 * A track is advanced only while a `Host` is in the view; without one, nothing
   moves. One `Motion` per window: two hosts ticking one engine in the same
   build is reported once and the second host is ignored for timing.
-* An animation retargeted from rest first moves on the *second* frame after
-  it. Frames are drawn on demand, so an interface at rest draws none, and the
-  interval before an animation started is idle time rather than motion that
-  was missed: the engine restarts its clock instead of spending it. Beyond
-  that, one frame spends at most 1/15 s, so a stall resumes an animation
-  where it stopped rather than landing it in a single step.
+* Animation time is real time, as on a CSS document timeline: values are a
+  function of the clock, the same at any frame rate. A frame is charged the
+  whole time since the previous one, so after a stall (an occluded window, a
+  pipeline compiling) an animation is where real time puts it, and a run
+  shorter than the stall has finished. After an idle stretch (no frames,
+  because nothing moved) a run starts at the instant it is declared, and the
+  first frame after it already moves.
 
 ## Related crates
 

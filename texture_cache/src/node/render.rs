@@ -14,18 +14,19 @@ use crate::geometry::Cut;
 use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
+use super::frame::{capturing, planning};
 use super::{
-    CAPTURING, Damage, DemandRegion, EXACT_LEVELS, GroupOp, MAX_LEVEL, Node, OutputDemand,
-    PLANNING, Picture, SourceRead, Strategy, TILE_TEXELS, Tile, TileKey, backdrop_rect, clipped,
-    context_group_filter, covered, device_scale, directly_reads, draw_tile, everything,
-    everything_rect, forget_context, forget_for_glass, has_tiled_layer, hash_attachment,
-    hash_entry_placement, hash_f32, hash_filter_list, hash_held, hash_opt_picture, hash_rect,
-    hash_texel_rect, matrix_of_homography, member_damage, mip, native_visible_tiles,
-    note_for_glass, note_past_exact, note_reader, note_visible, output_demand, owner_placement,
-    placed_stamp, placement, placing, published_snapshot, reader_layer, reader_tile_sampling,
-    recorded, render_context, snapshot_demanded_source_rects, spacing, stretch_at,
-    surface_evidence, surface_tiles_forced, tile_composite, tile_of, tiles, to_window,
-    visible_local, visible_part, visible_tiles, want, with_capturing, with_plan_scale,
+    Damage, DemandRegion, EXACT_LEVELS, GroupOp, MAX_LEVEL, Node, OutputDemand, Picture,
+    SourceRead, Strategy, TILE_TEXELS, Tile, TileKey, backdrop_rect, clipped, context_group_filter,
+    covered, device_scale, directly_reads, draw_tile, everything, everything_rect, forget_context,
+    forget_for_glass, has_tiled_layer, hash_attachment, hash_entry_placement, hash_f32,
+    hash_filter_list, hash_held, hash_opt_picture, hash_rect, hash_texel_rect,
+    matrix_of_homography, member_damage, mip, native_visible_tiles, note_for_glass,
+    note_past_exact, note_reader, note_visible, output_demand, owner_placement, placed_stamp,
+    placement, placing, published_snapshot, reader_layer, reader_tile_sampling, recorded,
+    render_context, snapshot_demanded_source_rects, spacing, stretch_at, surface_evidence,
+    surface_tiles_forced, tile_composite, tile_of, tiles, to_window, visible_local, visible_part,
+    visible_tiles, want, with_capturing, with_plan_scale,
 };
 
 /// The 4×4 form of an iced transformation (a translation and a scale).
@@ -108,7 +109,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
         forget_context(node, renderer.frames_of());
         return;
     }
-    if PLANNING.with(Cell::get) {
+    if planning() {
         node.refresh_reader_selections(renderer);
     }
     // From the node's layout space's parent to the current space.
@@ -123,9 +124,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
         // around it (a path through a preserving parent) keeps that one's
         // depth.
         let in_flat = node
-            .parent
-            .borrow()
-            .upgrade()
+            .parent()
             .and_then(|parent| parent.picture.get())
             .is_none_or(|parent| !parent.preserves);
         let to_current = if in_flat {
@@ -142,7 +141,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
     let members = node.members.borrow().clone();
     let own = node.own.borrow().clone();
     forget_context(node, renderer.frames_of());
-    if !PLANNING.with(Cell::get) {
+    if !planning() {
         let _ = renderer.note_flattened(&own, None);
     }
     let sample_family = crate::sampling::fresh_family();
@@ -188,7 +187,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
     // folded once at the operation's paint position by the deferred
     // evaluator.
     let run_group = picture.effects.backdrop.is_some();
-    if run_group && !PLANNING.with(Cell::get) && CAPTURING.with(Cell::get) == 0 {
+    if run_group && !planning() && capturing() == 0 {
         node.glass_state.parent_to_window.set(to_window(
             renderer,
             to_current.unwrap_or(Matrix3d::IDENTITY).flatten(),
@@ -199,7 +198,7 @@ pub(crate) fn render<R: SnapshotRenderer>(
     if !run_group {
         *node.glass_state.backdrop_history.borrow_mut() = None;
     }
-    if PLANNING.with(Cell::get) && CAPTURING.with(Cell::get) == 0 {
+    if planning() && capturing() == 0 {
         plan_snapshot_demands(node, &picture, renderer, drawn_here.as_ref());
     }
 
@@ -324,7 +323,7 @@ fn draw_group<R: SnapshotRenderer>(
             // layer's own grid. Copying it would only duplicate the
             // texture that the graph is about to read.
             if run_group && !picture.grouped && members.is_empty() {
-                let ready = PLANNING.with(Cell::get)
+                let ready = planning()
                     || node.lifecycle_state.strategy.get() != Strategy::Live
                     || record_list(node, picture, renderer);
                 return ready.then(|| (own.clone(), picture.geometry.cache_bounds));
@@ -355,82 +354,81 @@ fn draw_group<R: SnapshotRenderer>(
                     picture.geometry.texture_scale,
                 ));
                 if run_group {
-                    let post_filter =
-                        if picture.effects.filter.is_identity() || PLANNING.with(Cell::get) {
-                            None
-                        } else {
-                            let demand = output_demand(
-                                &composite,
-                                viewport,
-                                region,
-                                picture.geometry.texture_scale,
-                            );
-                            match bounded_group_filter(picture, renderer, region, shown, demand) {
-                                Ok(planned) => Some(crate::record::GroupedGlassFilter {
-                                    filter: picture.effects.filter.clone(),
-                                    source_bounds: planned.source_bounds,
-                                    output_bounds: planned.output_bounds,
-                                    output_content: planned.output_content,
-                                    parts: planned
-                                        .parts
-                                        .into_iter()
-                                        .map(|part| crate::record::GroupedGlassFilterPart {
-                                            job: part.job,
-                                            source_bounds: part.source_bounds,
-                                            streamed: part.streamed,
-                                            output_bounds: Rectangle {
-                                                x: region.x
-                                                    + part.output.x0 as f32
-                                                        / picture.geometry.texture_scale,
-                                                y: region.y
-                                                    + part.output.y0 as f32
-                                                        / picture.geometry.texture_scale,
-                                                width: (part.output.x1 - part.output.x0) as f32
+                    let post_filter = if picture.effects.filter.is_identity() || planning() {
+                        None
+                    } else {
+                        let demand = output_demand(
+                            &composite,
+                            viewport,
+                            region,
+                            picture.geometry.texture_scale,
+                        );
+                        match bounded_group_filter(picture, renderer, region, shown, demand) {
+                            Ok(planned) => Some(crate::record::GroupedGlassFilter {
+                                filter: picture.effects.filter.clone(),
+                                source_bounds: planned.source_bounds,
+                                output_bounds: planned.output_bounds,
+                                output_content: planned.output_content,
+                                parts: planned
+                                    .parts
+                                    .into_iter()
+                                    .map(|part| crate::record::GroupedGlassFilterPart {
+                                        job: part.job,
+                                        source_bounds: part.source_bounds,
+                                        streamed: part.streamed,
+                                        output_bounds: Rectangle {
+                                            x: region.x
+                                                + part.output.x0 as f32
                                                     / picture.geometry.texture_scale,
-                                                height: (part.output.y1 - part.output.y0) as f32
+                                            y: region.y
+                                                + part.output.y0 as f32
                                                     / picture.geometry.texture_scale,
-                                            },
-                                            owned: Rectangle {
-                                                x: region.x
-                                                    + part.owned.x0 as f32
-                                                        / picture.geometry.texture_scale,
-                                                y: region.y
-                                                    + part.owned.y0 as f32
-                                                        / picture.geometry.texture_scale,
-                                                width: (part.owned.x1 - part.owned.x0) as f32
+                                            width: (part.output.x1 - part.output.x0) as f32
+                                                / picture.geometry.texture_scale,
+                                            height: (part.output.y1 - part.output.y0) as f32
+                                                / picture.geometry.texture_scale,
+                                        },
+                                        owned: Rectangle {
+                                            x: region.x
+                                                + part.owned.x0 as f32
                                                     / picture.geometry.texture_scale,
-                                                height: (part.owned.y1 - part.owned.y0) as f32
+                                            y: region.y
+                                                + part.owned.y0 as f32
                                                     / picture.geometry.texture_scale,
-                                            },
-                                            region_bounds: part.region_bounds,
-                                            region_index: part.region_index,
-                                        })
-                                        .collect(),
-                                }),
-                                // A valid alpha-zero/no-ink filter still
-                                // performs transparent Replace wherever the
-                                // original Reader consumed the backdrop.
-                                Err(Filtered::Nothing) => Some(crate::record::GroupedGlassFilter {
-                                    filter: picture.effects.filter.clone(),
-                                    source_bounds: region,
-                                    output_bounds: Rectangle::new(region.position(), Size::ZERO),
-                                    output_content: shown,
-                                    parts: Vec::new(),
-                                }),
-                                Err(Filtered::PastOneTexture) => {
-                                    panic!(
-                                        "the device limit cannot hold one post-group output texel \
+                                            width: (part.owned.x1 - part.owned.x0) as f32
+                                                / picture.geometry.texture_scale,
+                                            height: (part.owned.y1 - part.owned.y0) as f32
+                                                / picture.geometry.texture_scale,
+                                        },
+                                        region_bounds: part.region_bounds,
+                                        region_index: part.region_index,
+                                    })
+                                    .collect(),
+                            }),
+                            // A valid alpha-zero/no-ink filter still
+                            // performs transparent Replace wherever the
+                            // original Reader consumed the backdrop.
+                            Err(Filtered::Nothing) => Some(crate::record::GroupedGlassFilter {
+                                filter: picture.effects.filter.clone(),
+                                source_bounds: region,
+                                output_bounds: Rectangle::new(region.position(), Size::ZERO),
+                                output_content: shown,
+                                parts: Vec::new(),
+                            }),
+                            Err(Filtered::PastOneTexture) => {
+                                panic!(
+                                    "the device limit cannot hold one post-group output texel \
                                      plus its exact reconstruction gutter"
-                                    )
-                                }
-                                Err(Filtered::Unprepared) => {
-                                    panic!("a post-group CSS filter needs a prepared P surface")
-                                }
-                                Err(Filtered::Failed | Filtered::Done { .. }) => {
-                                    unreachable!("filter_job does not run the filter")
-                                }
+                                )
                             }
-                        };
+                            Err(Filtered::Unprepared) => {
+                                panic!("a post-group CSS filter needs a prepared P surface")
+                            }
+                            Err(Filtered::Failed | Filtered::Done { .. }) => {
+                                unreachable!("filter_job does not run the filter")
+                            }
+                        }
+                    };
                     draw_grouped_backdrop(
                         node,
                         grouped_read
@@ -481,8 +479,8 @@ fn draw_group<R: SnapshotRenderer>(
 
 /// Whether a layer is a backdrop root (Filter Effects 2 §3): an opacity
 /// below one, a filter, a backdrop filter; and, with no CSS counterpart, a
-/// warp or a morph, which cannot be read through member by member (F13).
-/// Corners are not one, as in CSS (Q2).
+/// warp or a morph, which cannot be read through member by member.
+/// Corners are not one, as in CSS.
 pub(super) fn is_backdrop_root(picture: &Picture) -> bool {
     picture.effects.requires_isolation()
 }
@@ -505,16 +503,16 @@ pub(crate) fn isolates_backdrop_reads(node: &Node, picture: &Picture) -> bool {
         })
     }
     (!picture.effects.filter.is_none() || picture.effects.backdrop.is_some())
-        && node.parent.borrow().upgrade().is_some()
+        && node.parent().is_some()
         && reads_parent(node)
 }
 
 /// The layers from `node`'s nearest backdrop root (or, without one, its
-/// outermost ancestor) down to `node`; `None` when it has no ancestor —
-/// nothing lies behind it within luminate.
+/// outermost ancestor) down to `node`; `None` when it has no ancestor
+/// layer.
 pub(super) fn backdrop_path(node: &Rc<Node>) -> Option<Vec<Rc<Node>>> {
     let mut path = vec![Rc::clone(node)];
-    let mut current = node.parent.borrow().upgrade();
+    let mut current = node.parent();
     while let Some(parent) = current {
         path.push(Rc::clone(&parent));
         if parent
@@ -524,7 +522,7 @@ pub(super) fn backdrop_path(node: &Rc<Node>) -> Option<Vec<Rc<Node>>> {
         {
             break;
         }
-        current = parent.parent.borrow().upgrade();
+        current = parent.parent();
     }
     (path.len() >= 2).then(|| {
         path.reverse();
@@ -647,7 +645,7 @@ pub(super) fn prefix_stamp(node: &Node) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let mut child_id = node.id;
-    let mut current = node.parent.borrow().upgrade();
+    let mut current = node.parent();
     hash_attachment(node.attachment.get(), &mut hasher);
     while let Some(parent) = current {
         parent.damage_state.version.get().hash(&mut hasher);
@@ -672,7 +670,7 @@ pub(super) fn prefix_stamp(node: &Node) -> u64 {
             break;
         }
         child_id = parent.id;
-        current = parent.parent.borrow().upgrade();
+        current = parent.parent();
     }
     hasher.finish()
 }
@@ -793,10 +791,10 @@ pub(super) fn backdrop_stamp(node: &Node) -> u64 {
                     None => 0_u8.hash(hasher),
                 }
             };
-        let mut top = node.parent.borrow().upgrade();
+        let mut top = node.parent();
         let mut outermost = None;
         while let Some(layer) = top {
-            top = layer.parent.borrow().upgrade();
+            top = layer.parent();
             outermost = Some(layer);
         }
         let outermost =
@@ -821,7 +819,7 @@ pub(super) fn backdrop_stamp(node: &Node) -> u64 {
     // `pane_from_root` composes it.
     let mut map = pane.composite.transform.to_matrix();
     let mut relative = node.attachment.get().relative;
-    let mut current = node.parent.borrow().upgrade();
+    let mut current = node.parent();
     while let Some(parent) = current {
         let Some(picture) = parent.picture.get() else {
             break;
@@ -839,7 +837,7 @@ pub(super) fn backdrop_stamp(node: &Node) -> u64 {
             break;
         }
         relative = parent.attachment.get().relative;
-        current = parent.parent.borrow().upgrade();
+        current = parent.parent();
     }
     hasher.finish()
 }
@@ -1114,7 +1112,7 @@ pub(super) fn prepare_grouped_glass_read<R: SnapshotRenderer>(
         // A capture of the completed frame must sample the Root pane as it
         // was drawn. Re-filtering the current destination would turn each
         // snapshot part's storage boundary into an edge of its backdrop.
-        if CAPTURING.with(Cell::get) > 0
+        if capturing() > 0
             && let Some(published) = node
                 .glass_state
                 .publication
@@ -1126,7 +1124,7 @@ pub(super) fn prepare_grouped_glass_read<R: SnapshotRenderer>(
         }
         return GroupedGlassRead::Root;
     };
-    if CAPTURING.with(Cell::get) > 0 {
+    if capturing() > 0 {
         return node
             .glass_state
             .publication
@@ -1166,7 +1164,7 @@ pub(super) fn prepare_grouped_glass_read<R: SnapshotRenderer>(
         // preserved. It never falls through to an ordinary P draw.
         return named_transparent_grouped_read();
     };
-    if PLANNING.with(Cell::get) {
+    if planning() {
         return named_transparent_grouped_read();
     }
     let input = snapshot.frosted_input(named.id(), node.own.borrow().id(), drawn.quality);
@@ -1243,7 +1241,7 @@ pub(super) fn draw_grouped_backdrop<R: SnapshotRenderer>(
             effect.edge() == crate::effect::BackdropEdge::Mirror,
         )
     };
-    if PLANNING.with(Cell::get) {
+    if planning() {
         ordinary(renderer);
         return;
     }
@@ -1291,7 +1289,7 @@ pub(super) fn draw_grouped_backdrop<R: SnapshotRenderer>(
     }
 }
 
-/// During `PLANNING`, plans tiles for any active snapshot demands targeting
+/// While planning, plans tiles for any active snapshot demands targeting
 /// `node` — both `node`'s own tiles (when `Strategy::Tiled`) and any nested
 /// tiled descendants reachable through `node`'s members — in snapshot space
 /// matching `render_source` and `take_parts`.
@@ -1836,7 +1834,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
             // A coarse group tile reads the same prefiltered own level as
             // the tiled-source route. Reading the full texture bilinearly
             // here aliases, even though the surface itself is one group.
-            let reduced = (!PLANNING.with(Cell::get))
+            let reduced = (!planning())
                 .then(|| mip(node, picture, r, &flat, tile.texture))
                 .flatten();
             let (source, flat) = match reduced {
@@ -1862,7 +1860,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
             render_members(node, r, None, picture.perspective, None, tile.texture);
         }
     };
-    if PLANNING.with(Cell::get) {
+    if planning() {
         for tile in &visible {
             with_plan_scale(tile.scale, || draw(renderer, tile, &[]));
         }
@@ -2452,7 +2450,7 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
             );
         }
     };
-    if PLANNING.with(Cell::get) {
+    if planning() {
         // What the surface will show, as it will draw it.
         draw_own(renderer);
         render_members(node, renderer, None, picture.perspective, None, region);
@@ -2827,7 +2825,7 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
         if node.lifecycle_state.strategy.get() == Strategy::Tiled {
             return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
         }
-        if PLANNING.with(Cell::get) {
+        if planning() {
             return true;
         }
         if node.lifecycle_state.strategy.get() == Strategy::Live
@@ -2840,7 +2838,7 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
         if node.lifecycle_state.strategy.get() == Strategy::Tiled {
             return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
         }
-        if PLANNING.with(Cell::get) {
+        if planning() {
             if build_surface(node, picture, renderer, drawn, true).is_none() {
                 return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
             }
@@ -2927,7 +2925,7 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
     if glass {
         renderer.set_evictable(&filtered, false);
     }
-    // Minified: reduced from the filtered picture (Q6), never read at full
+    // Minified: reduced from the filtered picture, never read at full
     // resolution, which aliases.
     if let Some((texture, level_scale, reduced)) = filtered_mip(
         &node.filter_state.mip,
@@ -3437,12 +3435,18 @@ pub(super) struct Chunks {
     pub(super) parts: Vec<Chunk>,
     pub(super) shown: Rectangle,
     pub(super) whole: Rectangle,
+    /// `whole` in the filtered picture's texel grid.
+    pub(super) whole_texels: crate::effect::TexelRect,
     pub(super) scale: f32,
 }
 
 impl Chunks {
-    /// One immutable native owner for the logical filtered output. Flat
-    /// composites and context planes must use the same producer grid.
+    /// One immutable native owner for the logical filtered output, when a
+    /// chunk read glass: flat composites and context planes then use the
+    /// same producer grid. Offsets and the grid are taken in texels, as the
+    /// chunks were cut. `None` (each chunk then reads alone, as chunks
+    /// without a reader do) when no chunk is reader-derived, when a chunk
+    /// has no stored view, or when the windows do not lie in the grid.
     pub(super) fn reader_sampling<R: SnapshotRenderer>(
         &self,
         renderer: &R,
@@ -3454,34 +3458,26 @@ impl Chunks {
         {
             return None;
         }
+        let whole = self.whole_texels;
         let parts = self
             .parts
             .iter()
             .map(|part| {
-                let sampling = renderer.reader_sampling(&part.texture)?;
                 Some((
-                    sampling,
+                    renderer.reader_sampling(&part.texture)?,
                     (
-                        ((f64::from(part.bounds.x) - f64::from(self.whole.x))
-                            * f64::from(self.scale))
-                        .round() as i32,
-                        ((f64::from(part.bounds.y) - f64::from(self.whole.y))
-                            * f64::from(self.scale))
-                        .round() as i32,
+                        i32::try_from(part.texels.x0 - whole.x0).ok()?,
+                        i32::try_from(part.texels.y0 - whole.y0).ok()?,
                     ),
                 ))
             })
-            .collect::<Option<Vec<_>>>()
-            .expect("a retained reader output must retain every native window");
-        Some(
-            crate::snapshot::Sampling::combine(
-                Size::new(
-                    (f64::from(self.whole.width) * f64::from(self.scale)).round() as u32,
-                    (f64::from(self.whole.height) * f64::from(self.scale)).round() as u32,
-                ),
-                parts,
-            )
-            .expect("reader output windows must share the full grid"),
+            .collect::<Option<Vec<_>>>()?;
+        crate::snapshot::Sampling::combine(
+            Size::new(
+                u32::try_from(whole.x1 - whole.x0).ok()?,
+                u32::try_from(whole.y1 - whole.y0).ok()?,
+            ),
+            parts,
         )
     }
 }
@@ -3492,6 +3488,8 @@ impl Chunks {
 pub(super) struct Chunk {
     pub(super) texture: TextureCache,
     pub(super) bounds: Rectangle,
+    /// `bounds` in the filtered picture's texel grid.
+    pub(super) texels: crate::effect::TexelRect,
     pub(super) edges: [f32; 4],
 }
 
@@ -3647,7 +3645,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
             reads.and_then(|reads| local(reads).intersection(&picture.geometry.cache_bounds)),
         );
     }
-    if PLANNING.with(Cell::get) {
+    if planning() {
         with_plan_scale(scale, || {
             for &(_, _, input, _) in &jobs {
                 let _ = draw_window(node, picture, renderer, local(input), grouped);
@@ -3977,6 +3975,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         parts.push(Chunk {
             texture: filtered,
             bounds: local(out),
+            texels: out,
             edges,
         });
     }
@@ -3984,6 +3983,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         parts,
         shown,
         whole: whole_local,
+        whole_texels: whole,
         scale,
     })
 }
@@ -4005,7 +4005,7 @@ pub(super) fn draw_window<R: SnapshotRenderer>(
         let grid = addressed(node, picture);
         let visible = visible_tiles(&grid, &flat, rect, device_scale(renderer));
         want(node, &visible);
-        if !PLANNING.with(Cell::get) {
+        if !planning() {
             let wanted_keys: Vec<TileKey> = visible.iter().map(|tile| tile.key).collect();
             let shown = recorded(node, &grid, visible);
             complete = shown.len() == wanted_keys.len()
@@ -4103,9 +4103,10 @@ pub(super) fn filtered_mip<R: SnapshotRenderer>(
     size: Size<u32>,
     stamp: u64,
 ) -> Option<(TextureCache, f32, Size<u32>)> {
-    // R4 is the first projection of a directly recorded reader lattice.
-    // Its native-storage mip policy is applied per destination pixel by the
-    // compositor. Ordinary CSS pictures retain the existing Q-R6 reducer.
+    // A reader-derived picture is the first projection of a directly
+    // recorded reader lattice: its native-storage mip policy is applied per
+    // destination pixel by the compositor. Ordinary CSS pictures are
+    // reduced here.
     if renderer.reader_derived(filtered) {
         return None;
     }
@@ -4269,5 +4270,40 @@ mod filter_capacity_tests {
         const { assert!(crate::record::CPU_MAX_DIMENSION >= MIN_FILTER_TEXTURE_SIDE) };
         #[cfg(feature = "wgpu")]
         assert!(wgpu::Limits::defaults().max_texture_dimension_2d >= MIN_FILTER_TEXTURE_SIDE);
+    }
+}
+
+#[cfg(all(test, feature = "tiny-skia"))]
+mod reader_chunk_tests {
+    use super::*;
+    use crate::record::{InternalRenderer as _, TextureRenderer as _};
+
+    fn chunk(texture: TextureCache, x: f32) -> Chunk {
+        let bounds = Rectangle::new(Point::new(x, 0.0), Size::new(4.0, 4.0));
+        Chunk {
+            texture,
+            bounds,
+            texels: crate::effect::TexelRect::new(x as i64, 0, x as i64 + 4, 4),
+            edges: [bounds.x, bounds.y, bounds.x + 4.0, 4.0],
+        }
+    }
+
+    /// A reader-derived filtered picture whose chunk has no stored view
+    /// (never stored, or gone from the store) reads its chunks alone, as
+    /// chunks without a reader do: it never panics.
+    #[test]
+    fn a_reader_chunk_without_a_stored_view_reads_alone() {
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let read = TextureCache::new();
+        let _ = renderer.record(&read, Size::new(4, 4), 1.0, |r| r.mark_reader_recording());
+        assert!(renderer.reader_derived(&read), "the fixture reads glass");
+        let chunks = Chunks {
+            parts: vec![chunk(read, 0.0), chunk(TextureCache::new(), 4.0)],
+            shown: Rectangle::new(Point::ORIGIN, Size::new(8.0, 4.0)),
+            whole: Rectangle::new(Point::ORIGIN, Size::new(8.0, 4.0)),
+            whole_texels: crate::effect::TexelRect::new(0, 0, 8, 4),
+            scale: 1.0,
+        };
+        assert!(chunks.reader_sampling(&renderer).is_none());
     }
 }

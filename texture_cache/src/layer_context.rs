@@ -92,7 +92,7 @@ impl Parent {
                 member.discovery_state.visible.set(None);
             }
         }
-        *member.parent.borrow_mut() = Rc::downgrade(&self.node);
+        member.set_parent(&self.node);
         member.discovery_state.asked.set(None);
         self.node.members.borrow_mut().push(Rc::clone(member));
     }
@@ -131,6 +131,7 @@ pub(crate) type Hit = Option<(TextureCacheId, Point)>;
 #[derive(Debug, Clone)]
 pub(crate) struct PointerHits {
     pub(crate) cursor: Hit,
+    pub(crate) levitating: bool,
     pub(crate) press: Option<CaptureRequest>,
     pub(crate) viewport: Rectangle,
     root: Rc<Node>,
@@ -164,25 +165,38 @@ impl PointerHits {
         cursor: mouse::Cursor,
         event: Option<&Event>,
         viewport: Rectangle,
+        event_to_content: Transformation,
     ) -> Self {
         use crate::node::{captured_point, context_hit};
         let (press, captured) = event.map_or((None, None), |event| {
             node.context_state.captures.borrow_mut().route(event)
         });
-        let hit = |point| match captured {
+        let active_mouse = match event {
+            Some(Event::Mouse(
+                mouse::Event::CursorMoved { .. } | mouse::Event::ButtonReleased(_),
+            )) => captured,
+            None | Some(Event::Window(_)) => node.context_state.captures.borrow().active_mouse(),
+            _ => None,
+        };
+        let cursor_owner = captured.or(active_mouse);
+        let cursor_pos = if cursor_owner.is_some() {
+            cursor.land().position()
+        } else {
+            cursor.position()
+        };
+        let hit_for = |owner: Option<TextureCacheId>, point: Point| match owner {
             Some(owner) => captured_point(node, owner, point).map(|point| (owner, point)),
             None => context_hit(node, point),
         };
-        let cursor_hit = cursor.position().and_then(hit);
+        let cursor_hit = cursor_pos.and_then(|point| hit_for(cursor_owner, point));
         let positional = event.and_then(Pointer::read).map(|(pointer, point)| {
-            (
-                pointer,
-                if cursor.position() == Some(point) {
-                    cursor_hit
-                } else {
-                    hit(point)
-                },
-            )
+            let content_point = point * event_to_content;
+            let hit = if cursor_pos == Some(content_point) && captured == cursor_owner {
+                cursor_hit
+            } else {
+                hit_for(captured, content_point)
+            };
+            (pointer, hit)
         });
         let target = positional.map_or(cursor_hit, |(_, target)| target);
         let press = press
@@ -202,11 +216,12 @@ impl PointerHits {
         };
         Self {
             cursor: cursor_hit,
+            levitating: matches!(cursor, mouse::Cursor::Levitating(_)),
             event: positional,
             press,
             viewport,
             root: Rc::clone(node),
-            captured,
+            captured: cursor_owner,
             release,
             wheel,
         }
@@ -364,6 +379,16 @@ pub(crate) fn to_layer<R: TextureRenderer>(renderer: &R) -> Option<Transformatio
         Some(Frame::Skip(origin)) => Some(origin.inverse() * renderer.transformation()),
         _ => None,
     })
+}
+
+/// The transformation from incoming positional-event coordinates (window
+/// space, or the enclosing [`Layer`]'s local space) into the current widget's
+/// layout/content space — capturing any ancestor `Scrollable` translations
+/// that shifted `cursor` and `viewport` without rewriting `event`.
+pub(crate) fn event_to_content<R: TextureRenderer>(renderer: &R) -> Transformation {
+    to_layer(renderer)
+        .unwrap_or_else(|| renderer.transformation())
+        .inverse()
 }
 
 /// During `update` and `mouse_interaction`: the perspective of the layer

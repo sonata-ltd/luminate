@@ -1,4 +1,4 @@
-//! R4.6–R4.10: gradients animated leaf by leaf.
+//! Gradients animated leaf by leaf.
 #![allow(clippy::many_single_char_names)] // gradients a, b, c; motion m, key k
 
 use std::borrow::Borrow;
@@ -157,7 +157,7 @@ fn corresponding_gradients_move_leaf_by_leaf_and_rest_exactly() {
     );
 }
 
-/// R4.7's default: a legacy pair moves in gamma-encoded sRGB, each
+/// The default: a legacy pair moves in gamma-encoded sRGB, each
 /// premultiplied component an independent spring.
 #[test]
 fn legacy_stop_colours_move_in_srgb_as_independent_springs() {
@@ -200,7 +200,7 @@ fn legacy_stop_colours_move_in_srgb_as_independent_springs() {
     }
 }
 
-/// R4.7's default otherwise: Oklab, rectangular.
+/// The default otherwise: Oklab, rectangular.
 #[test]
 fn a_non_legacy_pair_moves_in_oklab() {
     let params = SpringParams::new(0.0, Duration::from_millis(300));
@@ -293,7 +293,7 @@ fn different_functions_cross_fade_and_rest_as_the_target() {
     assert_eq!(shared.published.load().state.term_count(), 1);
 }
 
-/// R4.10: the weight springs unclamped; the blend shows it clamped and
+/// The weight springs unclamped; the blend shows it clamped and
 /// holds still while it is beyond; settlement follows the spring.
 #[test]
 fn an_overshooting_weight_holds_the_blend_but_not_settlement() {
@@ -323,7 +323,7 @@ fn an_overshooting_weight_holds_the_blend_but_not_settlement() {
     assert!(pinned > 0, "bounce 0.7 overshoots");
 }
 
-/// R4.10: 200 retargets, each inside a clipped interval: the display is
+/// 200 retargets, each inside a clipped interval: the display is
 /// continuous in weight and in velocity, and the terms stay bounded.
 #[test]
 fn retargeting_while_clipped_is_continuous_and_bounded() {
@@ -396,7 +396,7 @@ fn retargeting_while_clipped_is_continuous_and_bounded() {
     }
 }
 
-/// R4.8: §7.4's px/% switch happens once, at the first frame at or after
+/// §7.4's px/% switch happens once, at the first frame at or after
 /// the timeline's middle, whatever the frame steps.
 #[test]
 fn a_unit_mix_switches_once_at_the_timelines_middle() {
@@ -475,7 +475,7 @@ fn a_unit_mix_switches_once_at_the_timelines_middle() {
     );
 }
 
-/// R4.8: reversal before the switch needs none; after it, a new one.
+/// Reversal before the switch needs none; after it, a new one.
 #[test]
 fn reversing_before_the_switch_never_switches() {
     let a = Gradient::linear(Degrees(0.0))
@@ -648,7 +648,7 @@ fn long_mixed_stop_lists_switch_without_materialising_prefix_maxima() {
     assert!(motion.track_count() <= 10 * COUNT);
 }
 
-/// R4.8: under an ease, CSS's threshold on the curve's own progress — an
+/// Under an ease, CSS's threshold on the curve's own progress — an
 /// overshooting easing switches as often as it crosses 0.5.
 #[test]
 fn an_ease_switches_on_its_own_progress() {
@@ -744,7 +744,7 @@ fn repeating_gradients_meet_in_their_common_cycle() {
     );
 }
 
-// ---- opt-in polar stop animation (R4.7) ---------------------------------
+// ---- opt-in polar stop animation ---------------------------------------
 
 fn oklch(l: f32, c: f32, h: Component) -> StopColor {
     StopColor::new(
@@ -1034,7 +1034,7 @@ fn renormalised_hues_move_as_unrenormalised_ones() {
     );
 }
 
-/// N3: past [`MAX_TERMS`] cross-fade terms the oldest freeze into one
+/// Past [`MAX_TERMS`] cross-fade terms the oldest freeze into one
 /// snapshot; what is displayed does not change at that instant.
 #[test]
 fn a_ninth_term_freezes_the_oldest_into_a_snapshot() {
@@ -1443,8 +1443,10 @@ fn one_sided_hints_survive_a_moving_retarget() {
     assert_eq!(hints(&handle.get()), [110.0]);
 }
 
-/// Prefix fix-up must stay compact while its winning operand can still
-/// change with both the line length and the movement of a `max()`'s operands.
+/// Long lists stay compact through a retarget, and every frame draws the
+/// fix-up (Images 4 §3.5.3) of the positions mixed as specified (§7.4;
+/// CSS Values 4 §10.14: a `max()` mixes as `(1 − p)·A + p·B`, a constant
+/// of the blend, not operand by operand).
 #[test]
 fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
     const COUNT: usize = 128;
@@ -1471,8 +1473,10 @@ fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
             }
             Gradient::linear(Side::Right).with_items(items)
         };
-        let check = |g: &Gradient, a: f32, b: f32, hint_px: f32| {
+        // `shift`: what the stops' `max()` blend adds to their fraction.
+        let check = |g: &Gradient, shift: f32, hint_px: f32| {
             for width in [64.0, 256.0, 512.0] {
+                let mut largest = f32::NEG_INFINITY;
                 for (index, item) in g.items().iter().enumerate() {
                     let i = if pixel_hints { index / 2 } else { index } as f32;
                     let stop = |i: f32| {
@@ -1480,7 +1484,7 @@ fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
                         if pixel_hints {
                             (fraction * width).max(i * hint_px)
                         } else {
-                            (fraction + a.max(b)) * width
+                            (fraction + shift) * width
                         }
                     };
                     let (at, expected) = match item {
@@ -1489,10 +1493,11 @@ fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
                         Item::Hint(_) => panic!("unauthored midpoint became a hint item"),
                         Item::Stop { at: None, .. } => panic!("expected explicit positions"),
                     };
+                    largest = largest.max(at.length.resolve(width));
+                    // 0.001 px: f32 leaves and f32 evaluation at widths up to 512 px.
                     assert!(
-                        (at.length.resolve(width) - expected).abs() < 0.001,
-                        "item {index}, width {width}, hints {pixel_hints}: {} vs {expected}",
-                        at.length.resolve(width)
+                        (largest - expected).abs() < 0.001,
+                        "item {index}, width {width}, hints {pixel_hints}: {largest} vs {expected}"
                     );
                 }
             }
@@ -1516,23 +1521,18 @@ fn long_stop_lists_keep_box_dependent_positions_through_retarget() {
                 let _ = m.tick(start + Duration::from_millis(elapsed));
             }
         };
+        // Both ends' `max()` is `base + 0.125`: so is every blend of them.
         for ms in [1_u64, 500] {
             advance(ms);
             let t = ms as f32 / 1000.0;
-            check(
-                single(&handle.get()),
-                (1.0 - t) * 0.125,
-                t * 0.125,
-                1.0 + 2.0 * t,
-            );
+            check(single(&handle.get()), 0.125, 1.0 + 2.0 * t);
         }
         let (handle, _) = animate(&m, k, &curve, &gradient(0.1875, 0.0625, 4.0));
-        check(single(&handle.get()), 0.0625, 0.0625, 2.0);
+        check(single(&handle.get()), 0.125, 2.0);
         advance(1499);
         check(
             single(&handle.get()),
-            0.0625 + 0.999 * 0.125,
-            0.0625,
+            0.001 * 0.125 + 0.999 * 0.1875,
             2.0 + 0.999 * 2.0,
         );
     }
@@ -1554,10 +1554,12 @@ fn a_single_wide_winning_stop_shares_its_operands() {
     assert!(shared.leaf_count() < 20 * COUNT);
 }
 
-/// Mixed affine hints can each win the prefix maximum at a distinct line
-/// length. A `min()` hint can also change its winning operand during a move.
+/// Mixed affine hints can each win the fix-up maximum at a distinct line
+/// length, and a `min()` hint's winning operand can change mid-move: every
+/// frame draws the fix-up (Images 4 §3.5.3) of the blend of the specified
+/// values (§7.4, CSS Values 4 §10.14).
 #[test]
-fn shared_prefixes_follow_animated_operands_and_release_old_layouts() {
+fn mixed_hints_draw_the_fix_up_of_the_blend_and_release_old_layouts() {
     const COUNT: usize = 128;
     let gradient = |stretch: f32, capped: bool, hints: bool| {
         let mut items = Vec::new();
@@ -1617,14 +1619,21 @@ fn shared_prefixes_follow_animated_operands_and_release_old_layouts() {
                     let authored = if index % 2 == 0 {
                         0.1 * j * width
                     } else {
-                        let affine = 96.0 * (1.0 - j * j) * (1.0 + t) + (0.12 + 0.5 * j) * width;
+                        let affine = |stretch: f32| {
+                            96.0 * (1.0 - j * j) * stretch + (0.12 + 0.5 * j) * width
+                        };
                         if capped {
-                            affine.min((0.3 + j) * (1.0 - 0.5 * t) * width)
+                            // CSS Values 4 §10.14: the `min()`s mix as
+                            // `(1 − t)·A + t·B`, not operand by operand.
+                            let capped =
+                                |stretch: f32| affine(stretch).min((0.3 + j) / stretch * width);
+                            (1.0 - t) * capped(1.0) + t * capped(2.0)
                         } else {
-                            affine
+                            affine(1.0 + t)
                         }
                     };
                     largest = largest.max(authored);
+                    // 0.001 px: f32 leaves and f32 evaluation of a blended `min()`.
                     assert!(
                         (at - largest).abs() < 0.001,
                         "item {index}, width {width}: {at} vs {largest}"
@@ -1903,8 +1912,8 @@ fn retired_expressions_inside_gradients_are_pruned() {
 
 /// Leaves made from existing ones carry
 /// their motion. Expanding a repeating gradient to its common cycle copies
-/// stops and hints with their velocity plus the moving period's share; a
-/// boundary hint (a cycle's own interval end) moves with its two stops.
+/// stops and authored hints with their velocity plus the moving period's
+/// share; a boundary between periods holds no hint (it is implicit).
 #[test]
 fn expanded_cycles_carry_velocity() {
     let m = Motion::new();
@@ -1924,7 +1933,7 @@ fn expanded_cycles_carry_velocity() {
     let _ = clock.run(6);
     let state = shared.published.load();
     let (hint0, first, last) = state.state.motion_probe();
-    let v_hint = shared.leaf(hint0).1;
+    let v_hint = shared.leaf(hint0.expect("an authored hint")).1;
     let v_period = shared.leaf(last).1 - shared.leaf(first).1;
     assert!(v_period > 10.0, "the period moves: {v_period}");
     // Three stops: the common cycle of 2 and 3 is 6 stops (3 periods).
@@ -1937,25 +1946,18 @@ fn expanded_cycles_carry_velocity() {
     let state = shared.published.load();
     let copies = state.state.hint_probe();
     // Hint k of the expanded list: k = 2 is hint 0 one period on.
-    let (_, v_copy) = shared.leaf(copies[2]);
+    let (_, v_copy) = shared.leaf(copies[2].expect("an authored hint, copied"));
     assert!(
         (v_copy - (v_hint + v_period)).abs() < 1e-3 * v_copy.abs().max(1.0),
         "copied hint {v_copy} vs {v_hint} + {v_period}"
     );
-    // k = 1 is the boundary between periods: the midpoint of two stops
-    // that sit together, moving with them.
-    let stops = state.state.stop_probe();
-    let (_, v1) = shared.leaf(stops[1]);
-    let (_, v2) = shared.leaf(stops[2]);
-    let (_, v_boundary) = shared.leaf(copies[1]);
-    assert!(
-        (v_boundary - f32::midpoint(v1, v2)).abs() < 1e-3 * v_boundary.abs().max(1.0),
-        "boundary hint {v_boundary} vs {v1}, {v2}"
-    );
+    // k = 1 is the boundary between periods: no hint is authored there,
+    // so none is held (an absent hint is the midpoint when drawn).
+    assert_eq!(copies[1], None);
 }
 
 /// Finding 4's class: a size keyword converted to lengths once the box is
-/// known keeps the motion a moving centre gave it (R4.3), so the resolved
+/// known keeps the motion a moving centre gave it, so the resolved
 /// radii are continuous in velocity.
 #[test]
 fn converted_keyword_radii_keep_their_motion() {
@@ -2121,11 +2123,10 @@ impl crate::structured::Reader for AheadOf<'_> {
 
 /// The displayed velocity of a length state, resolved against `reference`:
 /// a central difference of its reads a millisecond either way.
-fn displayed_velocity(shared: &Shared<Animated>, state: &LpState, reference: f32) -> f32 {
-    let published = shared.published.load();
-    let live = published.state.first_live();
+fn displayed_velocity(shared: &Shared<Animated>, state: Option<&LpState>, reference: f32) -> f32 {
+    let state = state.expect("an explicit position");
     let h = 1e-3;
-    let at = |dt: f32| live.placement_reader(&AheadOf(shared, dt))(state).resolve(reference);
+    let at = |dt: f32| LengthPercentage::read(state, &AheadOf(shared, dt)).resolve(reference);
     (at(h) - at(-h)) / (2.0 * h)
 }
 
@@ -2135,8 +2136,7 @@ fn expression_end(end: f32) -> LengthPercentage {
 
 /// Copies made by expanding a repeating gradient
 /// to its common cycle carry the motion of expression-valued positions —
-/// a `min()` endpoint's coefficient and operands as well as its affine
-/// part — and so does a boundary hint made between two such stops.
+/// a `min()` endpoint's weight as well as its affine part.
 #[test]
 fn expression_copies_carry_velocity() {
     let m = Motion::new();
@@ -2155,8 +2155,8 @@ fn expression_copies_carry_velocity() {
     let _ = clock.run(6);
     let reference = 1000.0;
     let (stops, _) = shared.published.load().state.position_states();
-    let v_end = displayed_velocity(&shared, &stops[1], reference);
-    let v_first = displayed_velocity(&shared, &stops[0], reference);
+    let v_end = displayed_velocity(&shared, stops[1].as_ref(), reference);
+    let v_first = displayed_velocity(&shared, stops[0].as_ref(), reference);
     assert!(v_end.abs() > 10.0, "the endpoint moves: {v_end}");
     let three = Gradient::linear(Degrees(90.0))
         .stop_at(Color::BLACK, 0.0)
@@ -2167,20 +2167,15 @@ fn expression_copies_carry_velocity() {
     let (stops, hints) = shared.published.load().state.position_states();
     let period = v_end - v_first;
     // Stop 3 is stop 1 one period on: v_end + period.
-    let v_copy = displayed_velocity(&shared, &stops[3], reference);
+    let v_copy = displayed_velocity(&shared, stops[3].as_ref(), reference);
     assert!(
         (v_copy - (v_end + period)).abs() < 1e-2 * (v_end + period).abs().max(1.0),
         "copied endpoint {v_copy} vs {}",
         v_end + period
     );
-    // Hint 1 is the boundary between periods (stops 1 and 2): their mean.
-    let v1 = displayed_velocity(&shared, &stops[1], reference);
-    let v2 = displayed_velocity(&shared, &stops[2], reference);
-    let v_hint = displayed_velocity(&shared, &hints[1], reference);
-    assert!(
-        (v_hint - f32::midpoint(v1, v2)).abs() < 1e-2 * v_hint.abs().max(1.0),
-        "boundary hint {v_hint} vs mean of {v1}, {v2}"
-    );
+    // Hint 1 is the boundary between periods: no hint is authored there,
+    // so none is held (an absent hint is the midpoint when drawn).
+    assert!(hints[1].is_none());
 }
 
 /// As `random_length`, in pixels only (a mix of lengths and percentages
@@ -2208,7 +2203,7 @@ fn px_length(rng: &mut super::super::tests::Rng, depth: u32) -> LengthPercentage
 /// with expression-valued stops and hints (`min`/`max`/`clamp` of any
 /// shape), moving, retargeted to another stop count: every copy made for
 /// the common cycle moves, as displayed, as its source plus its share of
-/// the moving period, and every boundary hint as the mean of its stops.
+/// the moving period; a boundary between periods holds no hint.
 #[test]
 fn expanded_expression_cycles_keep_displayed_velocity() {
     let mut rng = super::super::tests::Rng::new(77);
@@ -2250,7 +2245,7 @@ fn expanded_expression_cycles_keep_displayed_velocity() {
         if stops.len() <= n {
             continue; // Not expanded (it cross-faded instead).
         }
-        let v = |s: &LpState| displayed_velocity(&shared, s, reference);
+        let v = |s: &Option<LpState>| displayed_velocity(&shared, s.as_ref(), reference);
         let period = v(&stops[n - 1]) - v(&stops[0]);
         let close = |a: f32, b: f32| (a - b).abs() <= 1e-2 * a.abs().max(b.abs()).max(50.0);
         for kk in n..stops.len() {
@@ -2265,11 +2260,12 @@ fn expanded_expression_cycles_keep_displayed_velocity() {
         }
         for kk in n - 1..hints.len() {
             let (i, turns) = (kk % n, (kk / n) as f32);
-            let want = if i + 1 < n {
-                v(&hints[i]) + turns * period
-            } else {
-                f32::midpoint(v(&stops[kk]), v(&stops[kk + 1]))
-            };
+            // An implicit interval (a boundary between periods, or no hint
+            // authored) has nothing to copy.
+            if i + 1 == n || hints[i].is_none() || hints[kk].is_none() {
+                continue;
+            }
+            let want = v(&hints[i]) + turns * period;
             assert!(
                 close(v(&hints[kk]), want),
                 "case {case}: hint {kk}: {} vs {want}",
@@ -2332,11 +2328,8 @@ fn an_unrepresentable_common_cycle_cross_fades() {
     let (stops, _) = shared.published.load().state.position_states();
     let positions: Vec<f32> = stops
         .iter()
-        .map(|s| {
-            let mut out = Vec::new();
-            s.collect(&mut out);
-            shared.leaf(out[0]).0
-        })
+        .flatten()
+        .map(|s| shared.leaf(s.px).0)
         .collect();
     assert_finite_leaves(&shared, "at the retarget");
     assert_eq!(
@@ -2551,15 +2544,15 @@ fn midpoints_of_far_apart_stops_are_finite() {
     let _ = animate(&m, k, &curve, &g(Color::BLACK));
     let _ = clock.run(1);
     let (_, shared) = animate(&m, k, &curve, &g(rgb(1.0, 0.0, 0.0)));
+    // Omitted on both ends, the position and the midpoint stay implicit
+    // (the fix-up places them when drawn); their stand-ins are finite.
     let (stops, hints) = shared.published.load().state.position_states();
-    let px = |s: &LpState| {
-        let mut out = Vec::new();
-        s.collect(&mut out);
-        shared.leaf(out[0]).0
-    };
+    assert!(stops[1].is_none() && hints[0].is_none());
+    let form = explicit(&g(Color::BLACK), None);
+    let px = |s: &LengthPercentage| s.resolve(0.0);
     let middle = -0.25 * f32::MAX;
-    assert_eq!(px(&stops[1]), middle, "the omitted stop");
-    let hint = px(&hints[0]);
+    assert_eq!(px(&form.positions[1]), middle, "the omitted stop");
+    let hint = px(&form.hints[0]);
     let want = f32::midpoint(-f32::MAX, middle);
     assert!(
         (hint - want).abs() <= 1e-6 * want.abs(),
@@ -2767,13 +2760,17 @@ fn assert_finite_display(handle: &Anim<GradientMix>, shared: &Shared<Animated>, 
 
 /// Copy kk of a materialised cycle of `n` stops sits at stop kk mod n
 /// shifted ⌊kk/n⌋ periods (pixels and fraction), to `f32` rounding.
-fn assert_copies_shifted(shared: &Shared<Animated>, stops: &[LpState], n: usize, context: &str) {
-    let leaves = |s: &LpState| {
-        let mut out = Vec::new();
-        s.collect(&mut out);
+fn assert_copies_shifted(
+    shared: &Shared<Animated>,
+    stops: &[Option<LpState>],
+    n: usize,
+    context: &str,
+) {
+    let leaves = |s: &Option<LpState>| {
+        let s = s.as_ref().expect("a materialised cycle is explicit");
         [
-            f64::from(shared.leaf(out[0]).0),
-            f64::from(shared.leaf(out[1]).0),
+            f64::from(shared.leaf(s.px).0),
+            f64::from(shared.leaf(s.fraction).0),
         ]
     };
     let (a, b) = (leaves(&stops[0]), leaves(&stops[n - 1]));
@@ -2920,10 +2917,10 @@ fn extreme_retargets(
 /// The curves an [`extreme_retargets`] case runs under.
 #[derive(Clone, Copy)]
 enum Curves {
-    /// Springs of up to 0.5 bounce, run once: rounds 4 and 5.
+    /// Springs of up to 0.5 bounce, run once.
     Springs,
     /// Every curve family — springs of every bounce up to
-    /// the 0.9 maximum, every easing `iced` has and custom ones that
+    /// the 0.9 maximum, the CSS timing functions and custom ones that
     /// overshoot far either way, delays — each run once or repeated
     /// (counted, alternating, with gaps; for ever when no frame runs).
     Every,

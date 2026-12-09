@@ -1,5 +1,5 @@
 //! Filter lists animated function by function (§14.1) under the
-//! structured engine (R4): correspondence, padding with identities,
+//! structured engine: correspondence, padding with identities,
 //! discrete switches, exact removal, clamping, colours.
 #![allow(clippy::many_single_char_names)] // motion m, key k, lists a, b, progress p
 
@@ -430,7 +430,7 @@ fn shadow_colours_in_a_polar_space_rest_exactly() {
     assert_eq!(handle.get(), to);
 }
 
-/// R4's "removal is exact" under churn: 200 random retargets, mixing
+/// "Removal is exact" under churn: 200 random retargets, mixing
 /// corresponding and mismatched lists, never grow the state; once settled
 /// it holds exactly the last target's leaves and shows it exactly.
 #[test]

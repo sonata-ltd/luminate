@@ -132,7 +132,9 @@ struct Params {
     flags: u32,
     wrap: u32,
     period: u32,
-    _pad: u32,
+    /// Offset of `input`'s first texel along `axis` relative to the mirror box's
+    /// origin (`src_lo - mirror_lo`), subtracted after reflection.
+    mirror_offset: i32,
     /// Added to an output texel's index to place it in `mask_rect`'s frame
     /// (`CornerMask::relative_to`).
     mask_origin: [i32; 2],
@@ -1003,23 +1005,30 @@ impl FilterPipelines {
         let mirror = job.mirror().map(|bounds| job.in_lattice(bounds));
         let limit = side_limit(device);
         if !domains_fit(plan, source_rect, out_rect, mirror, limit) {
-            // Unmirrored, the output in tiles whose domains fit, each a
-            // window of the same lattice-anchored operation; a mirrored
-            // pass's domain is its whole box, so it falls back to the CPU.
-            let Some(side) = mirror
-                .is_none()
-                .then(|| tile_side(plan, source_rect, out_rect, limit))
-                .flatten()
-            else {
+            // Tile the output into bounded GPU tiles whose domains (including
+            // mirrored blurs reflecting against `mirror`) fit `limit`.
+            let Some(side) = tile_side(plan, source_rect, out_rect, mirror, limit) else {
                 crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
                 return self.through_executor(device, queue, source, source_rect, job, target);
             };
             let target = target.unwrap_or_else(|| self.target(device, job.size()));
             for (index, tile) in tiles(out_rect, side).into_iter().enumerate() {
-                let needed = domains(plan, source_rect, tile, None);
+                let needed = domains(plan, source_rect, tile, mirror);
                 let mut run = Run::new(self, device, queue, "iced_texture_cache filter", formats);
                 let current = run.load(source, job, needed[0], source_rect);
-                let current = run.passes(plan, &needed, false, current);
+                let current = run.passes(plan, &needed, mirror, current);
+                if run.oversize {
+                    crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
+                    run.abandon();
+                    return self.through_executor(
+                        device,
+                        queue,
+                        source,
+                        source_rect,
+                        job,
+                        Some(target),
+                    );
+                }
                 run.store_window(&target, &current, out_rect, tile, index == 0);
                 run.submit();
             }
@@ -1028,7 +1037,7 @@ impl FilterPipelines {
         let needed = domains(plan, source_rect, out_rect, mirror);
         let mut run = Run::new(self, device, queue, "iced_texture_cache filter", formats);
         let current = run.load(source, job, needed[0], source_rect);
-        let current = run.passes(plan, &needed, job.mirror().is_some(), current);
+        let current = run.passes(plan, &needed, mirror, current);
         if run.oversize {
             crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
             run.abandon();
@@ -1261,7 +1270,7 @@ impl FilterPipelines {
             texture: Rc::new(upload),
             rect: first,
         };
-        let last = run.passes(plan, &needed, mirror.is_some(), current);
+        let last = run.passes(plan, &needed, mirror, current);
         if run.oversize {
             run.abandon();
             return executor();
@@ -1283,6 +1292,71 @@ impl FilterPipelines {
     }
 }
 
+/// Whether one mirrored axis pass over `out_lo..out_hi` inside `m_lo..m_hi`
+/// (reading `src_lo..src_hi`) fits GPU intermediates of side `limit` and `i32`
+/// shader addressing.
+#[allow(clippy::too_many_arguments)]
+fn mirrored_axis_fits(
+    axis: &Axis,
+    src_lo: i64,
+    src_hi: i64,
+    out_lo: i64,
+    out_hi: i64,
+    m_lo: i64,
+    m_hi: i64,
+    limit: i64,
+) -> bool {
+    if out_hi <= out_lo || m_hi <= m_lo {
+        return true;
+    }
+    let n = m_hi - m_lo;
+    if axis.mirrored_mean(n.unsigned_abs()) {
+        return n <= limit && u32::try_from(n).is_ok();
+    }
+    let Some(two_n) = n.checked_mul(2) else {
+        return false;
+    };
+    if i32::try_from(two_n).is_err()
+        || u32::try_from(n).is_err()
+        || i32::try_from(src_lo.saturating_sub(m_lo)).is_err()
+    {
+        return false;
+    }
+    let out_w = out_hi - out_lo;
+    if out_w > limit {
+        return false;
+    }
+    let taps = axis.taps();
+    let count = i64::try_from(taps.weights().len()).unwrap_or(i64::MAX);
+    if axis.halvings() == 0 {
+        return two_n
+            .checked_add(out_w)
+            .and_then(|v| v.checked_add(count))
+            .is_some_and(|max_i| i32::try_from(max_i).is_ok());
+    }
+    let (ranges, (b_lo, b_hi_excl)) = super::run::reduced_level_ranges(axis, out_lo, out_hi);
+    let blurred_w = b_hi_excl.saturating_sub(b_lo);
+    if blurred_w > limit {
+        return false;
+    }
+    let full_box = src_lo == m_lo && src_hi == m_hi;
+    let l1_w = ranges[0].1.saturating_sub(ranges[0].0);
+    if full_box && n <= limit && l1_w >= n {
+        // Periodic path allocates `period <= n` per halving level and `blurred_w`.
+        return two_n
+            .checked_add(n.saturating_mul(2))
+            .and_then(|v| v.checked_add(3))
+            .is_some_and(|max_i| i32::try_from(max_i).is_ok());
+    }
+    if ranges.iter().any(|&(lo, hi)| hi.saturating_sub(lo) > limit) {
+        return false;
+    }
+    two_n
+        .checked_add(l1_w.saturating_mul(2))
+        .and_then(|v| v.checked_add(3))
+        .is_some_and(|max_i| i32::try_from(max_i).is_ok())
+}
+
 /// Whether every domain of `plan` drawing `output` from `source` (mirrored
 /// at `mirror`) fits a texture of side `limit`, with room for a reduced
 /// axis's reconstruction tail.
@@ -1293,6 +1367,61 @@ fn domains_fit(
     mirror: Option<TexelRect>,
     limit: i64,
 ) -> bool {
+    let needed = domains(plan, source, output, mirror);
+    if let Some(mirror) = mirror {
+        for rect in &needed {
+            if !rect.is_empty()
+                && (i64::from(width(*rect)) > limit || i64::from(height(*rect)) > limit)
+            {
+                return false;
+            }
+        }
+        for (i, pass) in plan.passes().iter().enumerate() {
+            let src = needed[i];
+            let out = needed[i + 1];
+            if out.is_empty() {
+                continue;
+            }
+            match pass {
+                Pass::Matrix(_) => {}
+                Pass::Blur(blur) => {
+                    if !mirrored_axis_fits(
+                        blur.x(),
+                        src.x0,
+                        src.x1,
+                        out.x0,
+                        out.x1,
+                        mirror.x0,
+                        mirror.x1,
+                        limit,
+                    ) || !mirrored_axis_fits(
+                        blur.y(),
+                        src.y0,
+                        src.y1,
+                        out.y0,
+                        out.y1,
+                        mirror.y0,
+                        mirror.y1,
+                        limit,
+                    ) {
+                        return false;
+                    }
+                }
+                Pass::Shadow(shadow) => {
+                    let ex = reduced_axis_extra(shadow.x().halvings() > 0);
+                    let ey = reduced_axis_extra(shadow.y().halvings() > 0);
+                    if i64::from(width(src)).saturating_add(ex) > limit
+                        || i64::from(height(src)).saturating_add(ey) > limit
+                        || i64::from(width(out)).saturating_add(ex) > limit
+                        || i64::from(height(out)).saturating_add(ey) > limit
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
     let (extra_x, extra_y) = plan.passes().iter().fold((0_i64, 0_i64), |(x, y), pass| {
         let (axis_x, axis_y) = match pass {
             Pass::Blur(blur) => (blur.x(), blur.y()),
@@ -1304,20 +1433,25 @@ fn domains_fit(
             y.max(reduced_axis_extra(axis_y.halvings() > 0)),
         )
     });
-    domains(plan, source, output, mirror)
-        .into_iter()
-        .all(|rect| {
-            rect.is_empty()
-                || i64::from(width(rect)).saturating_add(extra_x) <= limit
-                    && i64::from(height(rect)).saturating_add(extra_y) <= limit
-        })
+    needed.into_iter().all(|rect| {
+        rect.is_empty()
+            || i64::from(width(rect)).saturating_add(extra_x) <= limit
+                && i64::from(height(rect)).saturating_add(extra_y) <= limit
+    })
 }
 
-/// The side of the output tiles an unmirrored `plan` over `output` can run
-/// in on the GPU, every tile's domains fitting a texture of side `limit`:
-/// the largest power-of-two fraction of `limit` that works, `None` when not
-/// even 64 does (the reach itself is past a texture).
-fn tile_side(plan: &Plan, source: TexelRect, output: TexelRect, limit: i64) -> Option<i64> {
+/// The side of the output tiles a `plan` over `output` (unmirrored or
+/// mirrored at `mirror`) can run in on the GPU, every tile's domains fitting
+/// a texture of side `limit`: the largest power-of-two fraction of `limit`
+/// that works, `None` when not even 64 does (the reach itself is past a
+/// texture).
+fn tile_side(
+    plan: &Plan,
+    source: TexelRect,
+    output: TexelRect,
+    mirror: Option<TexelRect>,
+    limit: i64,
+) -> Option<i64> {
     let mut side = limit;
     while side >= 64 {
         let across = |lo: i64, hi: i64| (hi.saturating_sub(lo) / side).saturating_add(1);
@@ -1326,7 +1460,7 @@ fn tile_side(plan: &Plan, source: TexelRect, output: TexelRect, limit: i64) -> O
         }
         if tiles(output, side)
             .into_iter()
-            .all(|tile| domains_fit(plan, source, tile, None, limit))
+            .all(|tile| domains_fit(plan, source, tile, mirror, limit))
         {
             return Some(side);
         }
@@ -1357,14 +1491,6 @@ fn tiles(rect: TexelRect, limit: i64) -> Vec<TexelRect> {
     out
 }
 
-/// Spatial passes in the native mirrored executor use the whole mirror box
-/// for every output window.
-pub(crate) fn has_spatial_pass(plan: &Plan) -> bool {
-    plan.passes()
-        .iter()
-        .any(|pass| !matches!(pass, Pass::Matrix(_)))
-}
-
 /// Pairwise non-empty intersections of two region lists.
 fn intersect_regions(a: &[TexelRect], b: &[TexelRect]) -> Vec<TexelRect> {
     let mut out = Vec::new();
@@ -1390,13 +1516,10 @@ fn domains(
     target: TexelRect,
     mirror: Option<TexelRect>,
 ) -> Vec<TexelRect> {
-    let n = plan.passes().len();
     if let Some(mirror) = mirror {
-        if intersect(target, mirror) == target && !has_spatial_pass(plan) {
-            return vec![target; n + 1];
-        }
-        return vec![mirror; n + 1];
+        return super::run::mirrored_domains(plan, mirror, target);
     }
+    let n = plan.passes().len();
     let supports = plan.stage_extents(&[source]);
     let mut needed_sets: Vec<Vec<TexelRect>> = vec![Vec::new(); n + 1];
     needed_sets[n] = intersect_regions(&[target], &supports[n]);
@@ -1420,7 +1543,7 @@ impl Run<'_> {
         &mut self,
         plan: &Plan,
         needed: &[TexelRect],
-        mirrored: bool,
+        mirror: Option<TexelRect>,
         mut current: Tex,
     ) -> Tex {
         for (i, pass) in plan.passes().iter().enumerate() {
@@ -1448,8 +1571,10 @@ impl Run<'_> {
                     }
                     out
                 }
-                Pass::Blur(blur) if mirrored => self.mirrored(current, blur.x(), blur.y()),
-                Pass::Blur(blur) => self.separable(current, blur.x(), blur.y(), rect),
+                Pass::Blur(blur) => match mirror {
+                    Some(bounds) => self.mirrored(current, blur.x(), blur.y(), rect, bounds),
+                    None => self.separable(current, blur.x(), blur.y(), rect),
+                },
                 Pass::Shadow(shadow) => {
                     // The content's alpha blurred in one channel: a quarter of
                     // the four-channel blur's memory and bandwidth.
@@ -1973,17 +2098,44 @@ impl Run<'_> {
         crate::timing::finish(timer, &mut self.encoder);
     }
 
-    /// Mirrored backdrop blur: each axis over the box, mirrored at its ends
-    /// (box mean where `Axis::mirrored_mean` holds, otherwise periodic
-    /// reflection), then clamped.
-    fn mirrored(&mut self, source: Tex, x: &Axis, y: &Axis) -> Tex {
-        let bounds = source.rect;
-        let horizontal = self.mirrored_axis(source, 0, x, false);
-        let vertical = self.mirrored_axis(horizontal, 1, y, true);
-        if vertical.rect == bounds {
+    /// Mirrored backdrop blur: each axis over `out_rect ⊆ mirror`, mirrored
+    /// at `mirror`'s ends (box mean where `Axis::mirrored_mean` holds,
+    /// otherwise periodic or windowed reflection), then clamped.
+    fn mirrored(
+        &mut self,
+        source: Tex,
+        x: &Axis,
+        y: &Axis,
+        out_rect: TexelRect,
+        mirror: TexelRect,
+    ) -> Tex {
+        if out_rect.is_empty() || mirror.is_empty() || source.rect.is_empty() {
+            return self.blank(out_rect, self.formats.rgba);
+        }
+        let horizontal = self.mirrored_axis(
+            source,
+            0,
+            x,
+            out_rect.x0,
+            out_rect.x1,
+            mirror.x0,
+            mirror.x1,
+            false,
+        );
+        let vertical = self.mirrored_axis(
+            horizontal,
+            1,
+            y,
+            out_rect.y0,
+            out_rect.y1,
+            mirror.y0,
+            mirror.y1,
+            true,
+        );
+        if vertical.rect == out_rect {
             return vertical;
         }
-        let out = self.tex(bounds, self.formats.rgba);
+        let out = self.tex(out_rect, self.formats.rgba);
         self.draw(
             PASS_BROADCAST,
             &out,
@@ -1998,23 +2150,32 @@ impl Run<'_> {
         out
     }
 
-    fn mirrored_axis(&mut self, source: Tex, along: u32, axis: &Axis, clamp: bool) -> Tex {
+    #[allow(clippy::too_many_arguments)]
+    fn mirrored_axis(
+        &mut self,
+        source: Tex,
+        along: u32,
+        axis: &Axis,
+        out_lo: i64,
+        out_hi: i64,
+        m_lo: i64,
+        m_hi: i64,
+        clamp: bool,
+    ) -> Tex {
         let b = source.rect;
-        let (lo, hi) = if along == 0 {
-            (b.x0, b.x1)
-        } else {
-            (b.y0, b.y1)
+        let axis_rect = |start, end| {
+            if along == 0 {
+                TexelRect::new(start, b.y0, end, b.y1)
+            } else {
+                TexelRect::new(b.x0, start, b.x1, end)
+            }
         };
-        let n = hi - lo;
-        if n <= 0 || b.is_empty() {
-            return self.blank(b, self.formats.rgba);
+        let n = m_hi - m_lo;
+        if n <= 0 || out_hi <= out_lo || b.is_empty() {
+            return self.blank(axis_rect(out_lo, out_hi), self.formats.rgba);
         }
         if axis.mirrored_mean(n.unsigned_abs()) {
-            let line = if along == 0 {
-                TexelRect::new(b.x0, b.y0, b.x0 + 1, b.y1)
-            } else {
-                TexelRect::new(b.x0, b.y0, b.x1, b.y0 + 1)
-            };
+            let line = axis_rect(m_lo, m_lo + 1);
             let out = self.tex(line, self.formats.rgba);
             let weight = (1.0 / n as f64) as f32;
             self.draw(
@@ -2034,32 +2195,65 @@ impl Run<'_> {
             );
             return out;
         }
-        self.periodic_axis(source, along, axis, n, clamp)
+        self.mirrored_blur_axis(source, along, axis, out_lo, out_hi, m_lo, m_hi, clamp)
     }
 
-    /// Periodic reflection blur without extending the box past `n`.
-    #[allow(clippy::too_many_lines)]
-    fn periodic_axis(&mut self, source: Tex, along: u32, axis: &Axis, n: i64, clamp: bool) -> Tex {
+    /// Mirrored reflection blur over `out_lo..out_hi` inside `m_lo..m_hi`,
+    /// reading `source` (any sub-rect of `m_lo..m_hi` covering the needed
+    /// reflected taps). Uses the `O(n)` periodic reduction when `source` holds
+    /// the whole box and the windowed level-1 span exceeds `n`; otherwise runs
+    /// bounded windowed reductions so oversized boxes tile on GPU without
+    /// readback.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn mirrored_blur_axis(
+        &mut self,
+        source: Tex,
+        along: u32,
+        axis: &Axis,
+        out_lo: i64,
+        out_hi: i64,
+        m_lo: i64,
+        m_hi: i64,
+        clamp: bool,
+    ) -> Tex {
         let b = source.rect;
-        let lo = if along == 0 { b.x0 } else { b.y0 };
-        let (axis_rect, place) = (
-            |start, end| {
-                if along == 0 {
-                    TexelRect::new(start, b.y0, end, b.y1)
-                } else {
-                    TexelRect::new(b.x0, start, b.x1, end)
-                }
-            },
-            |v: i64| {
-                let v = i32::try_from(v).unwrap_or(0);
-                if along == 0 { [v, 0] } else { [0, v] }
-            },
-        );
-        let period_of = |p: i64| u32::try_from(p).unwrap_or(0);
+        let (src_lo, src_hi) = if along == 0 {
+            (b.x0, b.x1)
+        } else {
+            (b.y0, b.y1)
+        };
+        let n = m_hi - m_lo;
+        let axis_rect = |start, end| {
+            if along == 0 {
+                TexelRect::new(start, b.y0, end, b.y1)
+            } else {
+                TexelRect::new(b.x0, start, b.x1, end)
+            }
+        };
+        let place = |v: i64| -> Option<[i32; 2]> {
+            let v = i32::try_from(v).ok()?;
+            Some(if along == 0 { [v, 0] } else { [0, v] })
+        };
+        let (Some(two_n), Ok(period_n), Ok(mirror_offset)) = (
+            n.checked_mul(2).filter(|&v| i32::try_from(v).is_ok()),
+            u32::try_from(n),
+            i32::try_from(src_lo.saturating_sub(m_lo)),
+        ) else {
+            self.oversize = true;
+            return self.blank(axis_rect(out_lo, out_hi), self.formats.rgba);
+        };
         let taps = axis.taps();
         let count = u32::try_from(taps.weights().len()).unwrap_or(0);
         if axis.halvings() == 0 {
-            let output = self.tex(b, self.formats.rgba);
+            let raw_u0 = out_lo
+                .saturating_sub(m_lo)
+                .saturating_add(taps.first())
+                .rem_euclid(two_n);
+            let Some(rel) = place(raw_u0) else {
+                self.oversize = true;
+                return self.blank(axis_rect(out_lo, out_hi), self.formats.rgba);
+            };
+            let output = self.tex(axis_rect(out_lo, out_hi), self.formats.rgba);
             self.draw(
                 PASS_TAPS,
                 &output,
@@ -2067,20 +2261,105 @@ impl Run<'_> {
                 None,
                 taps.weights(),
                 Params {
-                    rel: place(taps.first().rem_euclid(2 * n)),
+                    rel,
                     src_size: source.logical_size(),
                     axis: along,
                     count,
                     flags: if clamp { FLAG_CLAMP } else { 0 },
                     wrap: WRAP_MIRROR,
-                    period: period_of(n),
+                    period: period_n,
+                    mirror_offset,
                     ..Params::default()
                 },
             );
             return output;
         }
-        let mut period = n;
-        let mut level = self.tex(axis_rect(0, period), self.formats.rgba);
+        let (ranges, (b_lo, b_hi_excl)) = super::run::reduced_level_ranges(axis, out_lo, out_hi);
+        let full_box = src_lo == m_lo && src_hi == m_hi;
+        let l1_w = ranges[0].1.saturating_sub(ranges[0].0);
+        if full_box && n <= self.limit && l1_w >= n {
+            // Periodic reduction in `O(n)` width, reconstructing only `out_lo..out_hi`.
+            let period_of = |p: i64| u32::try_from(p).unwrap_or(0);
+            let Some(rel0) = place((-1 - m_lo).rem_euclid(two_n)) else {
+                self.oversize = true;
+                return self.blank(axis_rect(out_lo, out_hi), self.formats.rgba);
+            };
+            let mut period = n;
+            let mut level = self.tex(axis_rect(0, period), self.formats.rgba);
+            self.draw(
+                PASS_HALVE,
+                &level,
+                &source.view,
+                None,
+                &[],
+                Params {
+                    rel: rel0,
+                    src_size: source.logical_size(),
+                    axis: along,
+                    wrap: WRAP_MIRROR,
+                    period: period_n,
+                    mirror_offset: 0,
+                    ..Params::default()
+                },
+            );
+            drop(source);
+            for _ in 1..axis.halvings() {
+                let next_period = if period % 2 == 0 { period / 2 } else { period };
+                let next = self.tex(axis_rect(0, next_period), self.formats.rgba);
+                self.draw(
+                    PASS_HALVE,
+                    &next,
+                    &level.view,
+                    None,
+                    &[],
+                    Params {
+                        rel: place(period - 1).unwrap_or([0, 0]),
+                        src_size: level.logical_size(),
+                        axis: along,
+                        wrap: WRAP_PERIODIC,
+                        period: period_of(period),
+                        ..Params::default()
+                    },
+                );
+                level = next;
+                period = next_period;
+            }
+            let blurred = self.tex(axis_rect(b_lo, b_hi_excl), self.formats.rgba);
+            self.draw(
+                PASS_TAPS,
+                &blurred,
+                &level.view,
+                None,
+                taps.weights(),
+                Params {
+                    rel: place(b_lo.saturating_add(taps.first()).rem_euclid(period))
+                        .unwrap_or([0, 0]),
+                    src_size: level.logical_size(),
+                    axis: along,
+                    count,
+                    wrap: WRAP_PERIODIC,
+                    period: period_of(period),
+                    ..Params::default()
+                },
+            );
+            drop(level);
+            let output = self.tex(axis_rect(out_lo, out_hi), self.formats.rgba);
+            self.reconstruct(axis, &blurred, &output, along, out_lo, clamp, false);
+            return output;
+        }
+        // Bounded windowed mirrored reduction: reflect only at Level 0 -> Level 1,
+        // then run unwrapped halvings, taps, and B-spline reconstruction.
+        let (l1_lo, l1_hi) = ranges[0];
+        let raw_u0 = l1_lo
+            .saturating_mul(2)
+            .saturating_sub(1)
+            .saturating_sub(m_lo)
+            .rem_euclid(two_n);
+        let Some(rel0) = place(raw_u0) else {
+            self.oversize = true;
+            return self.blank(axis_rect(out_lo, out_hi), self.formats.rgba);
+        };
+        let mut level = self.tex(axis_rect(l1_lo, l1_hi), self.formats.rgba);
         self.draw(
             PASS_HALVE,
             &level,
@@ -2088,18 +2367,24 @@ impl Run<'_> {
             None,
             &[],
             Params {
-                rel: place((-1 - lo).rem_euclid(2 * n)),
+                rel: rel0,
                 src_size: source.logical_size(),
                 axis: along,
                 wrap: WRAP_MIRROR,
-                period: period_of(n),
+                period: period_n,
+                mirror_offset,
                 ..Params::default()
             },
         );
         drop(source);
-        for _ in 1..axis.halvings() {
-            let next_period = if period % 2 == 0 { period / 2 } else { period };
-            let next = self.tex(axis_rect(0, next_period), self.formats.rgba);
+        for s in 1..ranges.len() {
+            let prev_lo = ranges[s - 1].0;
+            let (cur_lo, cur_hi) = ranges[s];
+            let next = self.tex(axis_rect(cur_lo, cur_hi), self.formats.rgba);
+            let Some(rel) = place(cur_lo.saturating_mul(2).saturating_sub(1) - prev_lo) else {
+                self.oversize = true;
+                return self.blank(axis_rect(out_lo, out_hi), self.formats.rgba);
+            };
             self.draw(
                 PASS_HALVE,
                 &next,
@@ -2107,21 +2392,20 @@ impl Run<'_> {
                 None,
                 &[],
                 Params {
-                    rel: place(period - 1),
+                    rel,
                     src_size: level.logical_size(),
                     axis: along,
-                    wrap: WRAP_PERIODIC,
-                    period: period_of(period),
                     ..Params::default()
                 },
             );
             level = next;
-            period = next_period;
         }
-        let hi = lo + n;
-        let (m_lo, _) = axis.reconstruction(lo).expect("reduced");
-        let (m_hi, _) = axis.reconstruction(hi - 1).expect("reduced");
-        let blurred = self.tex(axis_rect(m_lo, m_hi.saturating_add(4)), self.formats.rgba);
+        let lh_lo = ranges[ranges.len() - 1].0;
+        let blurred = self.tex(axis_rect(b_lo, b_hi_excl), self.formats.rgba);
+        let Some(rel_taps) = place(b_lo.saturating_add(taps.first()) - lh_lo) else {
+            self.oversize = true;
+            return self.blank(axis_rect(out_lo, out_hi), self.formats.rgba);
+        };
         self.draw(
             PASS_TAPS,
             &blurred,
@@ -2129,18 +2413,16 @@ impl Run<'_> {
             None,
             taps.weights(),
             Params {
-                rel: place(m_lo.saturating_add(taps.first()).rem_euclid(period)),
+                rel: rel_taps,
                 src_size: level.logical_size(),
                 axis: along,
                 count,
-                wrap: WRAP_PERIODIC,
-                period: period_of(period),
                 ..Params::default()
             },
         );
         drop(level);
-        let output = self.tex(b, self.formats.rgba);
-        self.reconstruct(axis, &blurred, &output, along, lo, clamp, false);
+        let output = self.tex(axis_rect(out_lo, out_hi), self.formats.rgba);
+        self.reconstruct(axis, &blurred, &output, along, out_lo, clamp, false);
         output
     }
 

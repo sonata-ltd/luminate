@@ -1449,19 +1449,35 @@ mod tests {
         assert!(lands((0, 0), (25, 25), 0.75));
     }
 
-    #[test]
-    fn every_shadow_has_an_exact_placement() {
+    /// Every size at every scale in use lands exactly, from origins `step`
+    /// apart.
+    fn assert_every_shadow_lands(step: usize) {
         for scale in [
             0.5, 0.75, 1.0, 1.1, 1.2, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0, 4.0,
         ] {
             for size in 1..=1024_u32 {
-                for origin in (0..8192).step_by(7) {
+                for origin in (0..8192).step_by(step) {
                     assert!(
                         lands((origin, origin / 2), (size, size.max(3) - 2), scale),
                         "scale {scale}, size {size}, origin {origin}"
                     );
                 }
             }
+        }
+    }
+
+    /// The pull-request tier: every size and scale, origins 91 apart.
+    #[test]
+    fn every_shadow_has_an_exact_placement() {
+        assert_every_shadow_lands(91);
+    }
+
+    /// The nightly tier: origins 7 apart (13 times the work).
+    mod nightly {
+        #[test]
+        #[ignore = "nightly: the full sweep (run with the nightly tier)"]
+        fn every_shadow_has_an_exact_placement() {
+            super::assert_every_shadow_lands(7);
         }
     }
 

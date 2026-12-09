@@ -1,7 +1,6 @@
 //! Quadtree tile visibility planning, LOD levels, reduction area pyramids,
 //! tile eviction, and tiled own-plane drawing.
 
-use std::cell::Cell;
 use std::rc::Rc;
 
 use iced_animate::transform::{Homography, Transform};
@@ -10,6 +9,7 @@ use iced_core::{Point, Rectangle, Size};
 use crate::record::{Composite, SnapshotRenderer};
 use crate::texture_cache::TextureCache;
 
+use super::frame::{frame, planning, scoped};
 use super::{
     Node, Picture, Strategy, addressed, aim, cut_for, grid_offset, recorded_grid, render,
     visible_local,
@@ -277,30 +277,20 @@ pub(crate) struct Tile {
     pub(crate) edges: [f32; 4],
 }
 
-thread_local! {
-    /// Set while the scene is planned rather than drawn: see [`plan`].
-    pub(super) static PLANNING: Cell<bool> = const { Cell::new(false) };
-    /// Which planning pass this is, so each node's wanted tiles are those of
-    /// the latest.
-    pub(super) static PLAN: Cell<u64> = const { Cell::new(0) };
-}
-
 /// Plans what drawing `node` needs this frame without drawing it: every
 /// tiled layer works out the tiles it will show — the visible part of it,
 /// under every map and clip around — and, if any is missing or stale, asks
 /// to be reached so that its own `draw` records them. Called with the same
 /// arguments as [`render`], just before it.
 pub(crate) fn plan<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, viewport: Rectangle) {
-    struct Done(bool);
-    impl Drop for Done {
-        fn drop(&mut self) {
-            let _ = PLANNING.try_with(|planning| planning.set(self.0));
-        }
-    }
-    PLAN.with(|plan| plan.set(plan.get().wrapping_add(1)));
-    let before = PLANNING.with(|planning| planning.replace(true));
-    let _done = Done(before);
-    renderer.with_primitives(false, |r| render(node, r, None, None, None, viewport));
+    frame(|frame| frame.plan.set(frame.plan.get().wrapping_add(1)));
+    scoped(
+        |frame| &frame.planning,
+        true,
+        || {
+            renderer.with_primitives(false, |r| render(node, r, None, None, None, viewport));
+        },
+    );
 }
 
 /// Whether `node`'s own plane, drawn as `drawn` within `viewport`, needs a
@@ -348,7 +338,7 @@ pub(super) fn minified_past_exact<R: SnapshotRenderer>(
 /// [`EXACT_LEVELS`] ([`minified_past_exact`]): it is then recorded in tiles
 /// whether or not one texture holds it (`Cached::prepare`).
 pub(crate) fn tiled_past_exact(node: &Node) -> bool {
-    node.tile_state.past_exact.get() == PLAN.with(Cell::get)
+    node.tile_state.past_exact.get() == frame(|frame| frame.plan.get())
 }
 
 /// While planning: notes that `node`'s own plane, drawn as `drawn`, is
@@ -366,10 +356,10 @@ pub(super) fn note_past_exact<R: SnapshotRenderer>(
     if directly_reads(node, renderer) {
         return;
     }
-    if !PLANNING.with(Cell::get) {
+    if !planning() {
         return;
     }
-    let plan = PLAN.with(Cell::get);
+    let plan = frame(|frame| frame.plan.get());
     if node.tile_state.past_exact.get() == plan {
         return;
     }
@@ -385,32 +375,16 @@ pub(super) fn note_past_exact<R: SnapshotRenderer>(
     }
 }
 
-thread_local! {
-    /// While a surface tile's members are planned: the device pixels per
-    /// unit they will be recorded at (the tile's texels per unit), which the
-    /// renderer, not recording, does not say.
-    pub(super) static PLAN_SCALE: Cell<Option<f32>> = const { Cell::new(None) };
-}
-
-/// Runs `f` with [`PLAN_SCALE`] set to `Some(scale)`, restoring the previous
-/// value when `f` returns or unwinds.
+/// Runs `f` with the frame's plan scale set to `Some(scale)`, restoring the
+/// previous value when `f` returns or unwinds.
 pub(super) fn with_plan_scale<R>(scale: f32, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<f32>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let _ = PLAN_SCALE.try_with(|cell| cell.set(self.0));
-        }
-    }
-    let previous = PLAN_SCALE.with(|cell| cell.replace(Some(scale)));
-    let _restore = Restore(previous);
-    f()
+    scoped(|frame| &frame.plan_scale, Some(scale), f)
 }
 
 /// Device pixels per unit of the renderer's current space: what a texel of
 /// a layer has to match to show every detail.
 pub(super) fn device_scale<R: SnapshotRenderer>(renderer: &R) -> f32 {
-    PLAN_SCALE
-        .with(Cell::get)
+    frame(|frame| frame.plan_scale.get())
         .unwrap_or_else(|| renderer.scale_factor() * renderer.transformation().scale_factor())
 }
 
@@ -505,12 +479,12 @@ pub(crate) fn visible_tiles(
     // `2^MAX_TILE_LEVEL` cells a side). A group surface's is
     // `MAX_TILE_LEVEL` whatever its grid (`Picture::grown_from`), so how
     // far its members reach never caps the level a view of it gets: past
-    // its grid's own coarsest level, its one tile there (round 7). A
+    // its grid's own coarsest level, its one tile there. A
     // layer's own starts at its grid's coarsest level, or coarser where
     // what is in view needs it — the coarsest level any visible point
     // needs — so a layer too large for one texture is minified as one in a
     // texture is (`mip`), not left at its grid's coarsest level, which
-    // aliases (round 8), while a view at full resolution splits no more
+    // aliases, while a view at full resolution splits no more
     // levels than its grid has (`tests/extremes.rs`' per-frame budget).
     let mut top = 0;
     while (1_i32 << top) < columns.max(rows) && top < MAX_TILE_LEVEL {
@@ -693,8 +667,8 @@ pub(super) fn mip<R: SnapshotRenderer>(
     // Under perspective the stretch is largest at a corner (where `w` is
     // least). A visible corner at or behind the eye's plane has none to
     // measure: the view runs up to the plane, magnified without bound
-    // there, so it needs full resolution (round 8: dropping such a corner
-    // picked a coarse level for a layer magnified where it was hit).
+    // there, so it needs full resolution (dropping such a corner would pick
+    // a coarse level for a layer magnified where it is hit).
     let mut stretch = 0.0_f32;
     for point in points {
         stretch = stretch.max(stretch_at(map, point)?);
@@ -934,7 +908,7 @@ pub(super) fn tiles<R: SnapshotRenderer>(
         visible_tiles(picture, composite, viewport, device_scale(renderer))
     };
     want(node, &visible);
-    if PLANNING.with(Cell::get) {
+    if planning() {
         return Vec::new();
     }
     recorded(node, picture, visible)
@@ -954,8 +928,9 @@ pub(super) fn directly_reads<R: SnapshotRenderer>(node: &Node, renderer: &R) -> 
             .any(|declaration| declaration.selection(renderer).is_some())
 }
 
-/// A direct reader's native output is the R4 operand. Ordinary coarse
-/// layer recordings would alter its bytes before R4 gets to choose a mip.
+/// A direct reader's native output is what its mip chain is built from.
+/// Ordinary coarse layer recordings would alter its bytes before the
+/// reader gets to choose a mip.
 pub(super) fn native_visible_tiles(
     picture: &Picture,
     composite: &Composite,
@@ -1069,10 +1044,10 @@ pub(super) fn native_tile_sampling<R: SnapshotRenderer>(
 /// Notes `tiles` as wanted by the plan under way, if one is, and asks for
 /// the node to be reached if any is missing or stale.
 pub(super) fn want(node: &Rc<Node>, tiles: &[Tile]) {
-    if !PLANNING.with(Cell::get) {
+    if !planning() {
         return;
     }
-    let plan = PLAN.with(Cell::get);
+    let plan = frame(|frame| frame.plan.get());
     let version = node.tile_state.version.get();
     let mut wanted = node.tile_state.wanted.borrow_mut();
     if wanted.0 != plan {

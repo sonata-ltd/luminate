@@ -1,7 +1,7 @@
 // The test reference for `divide` (`src/shader/divide.wgsl`): the exactly
-// rounded division as item 4 first wrote it (D1, D17), by 24 steps of
+// rounded division as first written for the gradient work, by 24 steps of
 // integer long division over the significands. `divide` must equal it bit
-// for bit on every input (`tests/divide.rs`; the proof is in
+// for bit on every input (`tests/it/sampling/divide.rs`; the proof is in
 // docs/design/gradient.md, "The exact division"). Its loop is what made
 // Mesa ANV's compile of `gradient.wgsl` take 66 s and 3 GB: each of the 14
 // call sites, inlined, had its 24 steps unrolled.

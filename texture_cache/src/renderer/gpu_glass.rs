@@ -1,12 +1,9 @@
 //! Deferred WGPU glass runs: capture immutable inputs at draw time, then
 //! evaluate against the actual prefix after previous iced work completes.
-use super::{Affine, Rectangle, Size, WgpuCacheStore, WgpuRenderer};
+use super::{Affine, Rectangle, Size, WgpuCacheStore, WgpuRenderer, empty_reader};
 use crate::context_gpu::{FrozenSources, RetainedOptions, RootPrefix};
-use crate::glass_graph::{ReaderFailure, ResolveError, Tile};
+use crate::glass_graph::{ReaderFailure, ResolveError, Tile, admit_run_with};
 use iced_wgpu::wgpu;
-
-#[path = "empty_reader.rs"]
-mod empty_reader;
 
 #[derive(Clone)]
 pub(super) struct DeferredGlass {
@@ -592,6 +589,7 @@ impl DeferredGlass {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_frame(
         &self,
         store: &std::sync::Arc<WgpuCacheStore>,
@@ -600,6 +598,7 @@ impl DeferredGlass {
         target: &wgpu::TextureView,
         prefix: &mut Option<RootPrefix>,
         clear: [f32; 4],
+        budget: &mut iced_animate::transform::scene::Budget,
     ) -> Result<(Tile, ExpandedGlass), ReaderFailure> {
         let size = Size::new(target.texture().width(), target.texture().height());
         let whole = Tile::from_grid(self.grid, size)?;
@@ -639,6 +638,7 @@ impl DeferredGlass {
                 prefix.as_ref(),
                 &self.frozen,
                 &self.named_keys,
+                budget,
             )?
         };
         // Publication commits only after every backdrop of the run has
@@ -660,6 +660,7 @@ impl DeferredGlass {
     /// Evaluates and draws the run over `target`. `retained_prefix` is a
     /// copy of the whole target when the caller already holds one. `clear`
     /// is the colour `target` was cleared to (see `RetainedOptions::clear`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render(
         &self,
         store: &std::sync::Arc<WgpuCacheStore>,
@@ -668,6 +669,7 @@ impl DeferredGlass {
         target: &wgpu::TextureView,
         retained_prefix: Option<RootPrefix>,
         clear: iced_core::Color,
+        budget: &mut iced_animate::transform::scene::Budget,
     ) -> Result<(), ResolveError> {
         let _render_span = crate::timing::cpu_span("GPU DeferredGlass render total");
         let clear = iced_graphics::color::pack(clear).components();
@@ -688,7 +690,7 @@ impl DeferredGlass {
                     std::borrow::Cow::Owned(cloned)
                 }
             };
-            candidate.prepare_frame(store, cache, frame, target, &mut prefix, clear)
+            candidate.prepare_frame(store, cache, frame, target, &mut prefix, clear, budget)
         })?
         else {
             return Ok(());
@@ -716,66 +718,9 @@ impl DeferredGlass {
                 grid: self.grid,
             },
             target,
+            budget,
         );
         Ok(())
-    }
-}
-
-/// Prepares a run, degrading a pane whose backdrop fails instead of dropping
-/// it: its backdrop becomes transparent, so its own content still draws.
-/// Only a pane that fails again is left out. A failure that names no pane
-/// fails the run.
-fn admit_run_with<T>(
-    run: &crate::glass_graph::Run,
-    mut attempt: impl FnMut(
-        &std::borrow::Cow<'_, [crate::glass_graph::RunElement]>,
-    ) -> Result<T, ReaderFailure>,
-) -> Result<Option<T>, ResolveError> {
-    let mut elements = std::borrow::Cow::Borrowed(run.elements.as_slice());
-    let mut degraded = Vec::new();
-    loop {
-        match attempt(&elements) {
-            Ok(frame) => return Ok(Some(frame)),
-            Err(ReaderFailure {
-                identity: failed,
-                error,
-            }) => {
-                let Some(failed_id) = failed else {
-                    log::error!("GPU glass run not drawn: {error}");
-                    return Err(error);
-                };
-                let owned = elements.to_mut();
-                let count = owned.len();
-                if degraded.contains(&failed_id) {
-                    log::error!("glass pane {failed_id:?} not drawn: {error}");
-                    owned.retain(|element| {
-                        element
-                            .plane
-                            .glass
-                            .as_ref()
-                            .is_none_or(|glass| glass.identity != failed_id)
-                    });
-                    if count == owned.len() {
-                        return Err(error);
-                    }
-                } else {
-                    log::warn!(
-                        "glass pane {failed_id:?} drawn without its backdrop filter: {error}"
-                    );
-                    degraded.push(failed_id);
-                    for element in owned.iter_mut() {
-                        if let Some(glass) = element.plane.glass.as_mut()
-                            && glass.identity == failed_id
-                        {
-                            glass.backdrop = crate::glass_graph::GlassBackdrop::NamedTransparent;
-                        }
-                    }
-                }
-                if owned.is_empty() {
-                    return Ok(None);
-                }
-            }
-        }
     }
 }
 
@@ -886,5 +831,99 @@ mod tests {
             Ok(panes(elements))
         });
         assert_eq!(dropped, Ok(Some(vec![(id_b, true)])));
+    }
+
+    /// T6 (wgpu): When a glass pane with an invalid `Frost` (NaN radius)
+    /// degrades to `GlassBackdrop::NamedTransparent`, the GPU path must skip
+    /// `FrostPlan::resolve` so its valid foreground content `P` still renders.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn named_transparent_skips_invalid_frost_and_preserves_foreground_p_wgpu() {
+        use crate::glass_graph::{GlassBackdrop, GlassPlane, RunElement, RunOp};
+        use crate::record::{InternalRenderer as _, TextureRenderer as _};
+        use crate::renderer::WgpuRenderer;
+        use crate::texture_cache::TextureCache;
+        use iced_animate::filter::FilterList;
+        use iced_animate::transform::Matrix3d;
+        use iced_core::renderer::{self, Headless};
+        use iced_core::{Color, Font, Pixels, Point, Rectangle, Size};
+
+        let _permit = crate::gpu_permit::acquire();
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            WgpuRenderer::headless_new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("an adapter is available");
+        let canvas = Rectangle::with_size(Size::new(40.0, 40.0));
+        let phys = Size::new(40, 40);
+
+        let solid_cache = |r: &mut WgpuRenderer, size: Size<u32>, color: Color| {
+            let cache = TextureCache::new();
+            let _ = r.record(&cache, size, 1.0, |rec| {
+                renderer::Renderer::fill_quad(
+                    rec,
+                    renderer::Quad {
+                        bounds: Rectangle::with_size(Size::new(
+                            size.width as f32,
+                            size.height as f32,
+                        )),
+                        ..renderer::Quad::default()
+                    },
+                    color,
+                );
+            });
+            cache
+        };
+
+        let solid_green = solid_cache(
+            &mut renderer,
+            Size::new(30, 30),
+            Color::from_rgb(0.0, 1.0, 0.0),
+        );
+        let solid_red = solid_cache(
+            &mut renderer,
+            Size::new(30, 30),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            renderer::Quad {
+                bounds: canvas,
+                ..renderer::Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        let root = renderer.core.root.id();
+        let rect = Rectangle::new(Point::new(5.0, 5.0), Size::new(30.0, 30.0));
+        let mut plane = crate::ContextPlane::new(solid_red.clone(), rect, rect, Matrix3d::IDENTITY);
+        plane.op = RunOp::Replace { opacity: 1.0 };
+        plane.glass = Some(GlassPlane {
+            identity: TextureCache::new().id(),
+            root,
+            backdrop: GlassBackdrop::Root,
+            reader: Box::new(plane.clone()),
+            source: solid_red,
+            picture: Some(solid_green),
+            post_filter: None,
+            picture_version: 1,
+            publication: None,
+            frost: crate::Frost {
+                radius: f32::NAN,
+                corners: iced_animate::Corners::ZERO,
+                filter: FilterList::none(),
+            },
+            mirror: false,
+            filtered: None,
+        });
+        renderer.push_run_element(RunElement { plane, block: 0 }, canvas);
+
+        let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::WHITE);
+        let i = (20 * 40 + 20) * 4;
+        let px = [shot[i], shot[i + 1], shot[i + 2], shot[i + 3]];
+        assert!(
+            px[0] < 10 && px[1] > 240 && px[2] < 10,
+            "wgpu degraded pane with invalid frost must still render its green foreground P, got {px:?}"
+        );
     }
 }

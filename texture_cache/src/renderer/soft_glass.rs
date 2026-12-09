@@ -17,14 +17,14 @@ impl TinySkiaRenderer {
         &mut self,
         run: &crate::glass_graph::Run,
         to_device: Affine,
-    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ResolveError> {
+    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ReaderFailure> {
         let prefix = self
             .soft_segments
             .prefix
             .as_ref()
             .ok_or_else(|| crate::glass_graph::ResolveError::unsupported(Backend::TinySkia))?;
         let ((x, y), size) = prefix.target;
-        crate::glass_graph::prepare_run_scene(
+        crate::glass_graph::prepare_run_scene_attributed(
             run,
             to_device,
             crate::glass_graph::Tile::from_grid([x, y], size)?,
@@ -42,9 +42,9 @@ impl TinySkiaRenderer {
         scene: &crate::glass_graph::RunScene,
         plan: &crate::glass_graph::Plan,
         to_device: Affine,
-    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ResolveError> {
+    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ReaderFailure> {
         use crate::glass_graph::{
-            ResolveError, Tile, named_source_plane, reader_piece_regions, soft,
+            ReaderFailure, ResolveError, Tile, named_source_plane, reader_piece_regions, soft,
         };
 
         let prefix = self
@@ -69,18 +69,11 @@ impl TinySkiaRenderer {
                 plane.cache = picture;
             }
         }
-        // The whole target: the prefix copy holds only the window the root
-        // readers read.
-        let ((target_x, target_y), target_size) = prefix.target;
-        let full = Rectangle::new(
-            Point::new(target_x as f32, target_y as f32),
-            Size::new(target_size.width as f32, target_size.height as f32),
-        );
-        let prepared = crate::context::prepare_with_options(&planes, to_device, full, None, None)
-            .ok_or(ResolveError::InvalidPicture {
-            region: Tile::new(0, 0, 0, 0),
-            bytes: 0,
-        })?;
+        // `sample_at` uses only `to_device` and lazy per-plane reads; running
+        // `prepare_with_options` here would double-spend `order_budget`, lock
+        // `BudgetSlot` before `soft::backdrop`, and reject offscreen panes that
+        // still contribute an onscreen `post_filter`.
+        let prepared = crate::context::Prepared::for_sampling(to_device, planes.len());
         let filter_scales: Vec<f32> = scene
             .glasses
             .iter()
@@ -98,10 +91,10 @@ impl TinySkiaRenderer {
                     crate::glass_graph::GlassBackdrop::Root => self
                         .store
                         .glass_source_scale(payload.source.id())
-                        .ok_or(ResolveError::InvalidFilter),
+                        .ok_or_else(|| ResolveError::InvalidFilter.for_reader(glass.identity)),
                 }
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, ReaderFailure>>()?;
         // Named backdrops are immutable selected source pictures, sampled
         // with their own map and edge coverage. Keep their texture borrows
         // beside the run planes, but prepare each as a one-plane context so
@@ -140,8 +133,9 @@ impl TinySkiaRenderer {
                 continue;
             };
             let resolved = crate::effect::FrostPlan::resolve(&payload.frost, named.filter_scale)
-                .ok_or(ResolveError::InvalidFilter)?;
-            let regions = reader_piece_regions(run, &glass.pieces, to_device, Some(&resolved))?;
+                .ok_or_else(|| ResolveError::InvalidFilter.for_reader(glass.identity))?;
+            let regions = reader_piece_regions(run, &glass.pieces, to_device, Some(&resolved))
+                .map_err(|error| error.for_reader(glass.identity))?;
             let mut windows = Vec::with_capacity(glass.inputs.len());
             for &window in &glass.inputs {
                 let mut inputs = Vec::with_capacity(regions.len());
@@ -157,9 +151,12 @@ impl TinySkiaRenderer {
                         .as_ref()
                         .expect("validated glass piece");
                     let crate::glass_graph::GlassBackdrop::Named(named) = &payload.backdrop else {
-                        return Err(ResolveError::InvalidPicture { region, bytes: 0 });
+                        return Err(ResolveError::InvalidPicture { region, bytes: 0 }
+                            .for_reader(glass.identity));
                     };
-                    let mut plane = named_source_plane(named)?;
+                    let mut plane = named_source_plane(named)
+                        .map_err(|error| error.for_reader(glass.identity))?;
+                    let mut budget = self.core.order_budget();
                     let prepared = crate::context::prepare_with_options(
                         std::slice::from_ref(&plane),
                         to_device,
@@ -172,7 +169,9 @@ impl TinySkiaRenderer {
                         ),
                         None,
                         None,
+                        &mut budget,
                     );
+                    self.core.set_order_budget(budget);
                     let mut read = crate::sampling::WindowRead::new(&plane, to_device, named.size);
                     if let (Some(sampling), Some(current_read)) = (plane.snapshot.clone(), read) {
                         let device_rect = Rectangle::new(
@@ -216,6 +215,7 @@ impl TinySkiaRenderer {
         let root = run.root.id();
         let store = Arc::clone(&self.store);
 
+        let order_budget = Arc::clone(&self.core.order_budget);
         let evaluated = store.with_context_textures(&texture_planes, |textures| {
             for &node_index in &plan.order {
                 let node = &plan.nodes[node_index];
@@ -237,222 +237,362 @@ impl TinySkiaRenderer {
                 if cache.get(root, scene, node, frame).is_some() {
                     continue;
                 }
-                let region = glass.inputs.iter().copied().reduce(Tile::union).ok_or(
-                    ResolveError::InvalidPicture {
-                        region: Tile::new(0, 0, 0, 0),
-                        bytes: 0,
-                    },
-                )?;
-                if matches!(
-                    payload.backdrop,
-                    crate::glass_graph::GlassBackdrop::Prepared(_)
-                        | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
-                ) {
-                    let (published, prior_reader, texture_indices) = prepared_inputs[node.glass]
-                        .as_ref()
-                        .expect("a prepared node has a published input");
-                    let current_reader = crate::read::Map64::from_affine(to_device)
-                        .then_after(crate::read::Map64::from_plane(payload.reader.transform));
-                    let current_from_prior = if current_reader == *prior_reader {
-                        crate::read::Map64::translate(0., 0.)
-                    } else {
-                        current_reader.then_after(
-                            prior_reader
-                                .inverse()
-                                .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?,
-                        )
-                    };
-                    let [rx0, ry0, rx1, ry1] = published.region;
-                    let prior_region = Rectangle::new(
-                        Point::new(rx0 as f32, ry0 as f32),
-                        Size::new((rx1 - rx0) as f32, (ry1 - ry0) as f32),
-                    );
-                    let ownership_read = crate::read::ReadMap::new(
-                        current_from_prior,
-                        prior_region,
-                        (prior_region.width, prior_region.height),
-                    )
-                    .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
-                    let readers = published
-                        .parts
-                        .iter()
-                        .zip(texture_indices)
-                        .map(|(part, texture)| {
-                            let [sx, sy, ex, ey] = part.storage;
-                            if part.to_device
-                                != crate::read::Map64::translate(f64::from(sx), f64::from(sy))
-                                || i64::from(ex) - i64::from(sx) != i64::from(part.size.width)
-                                || i64::from(ey) - i64::from(sy) != i64::from(part.size.height)
-                            {
-                                return Err(ResolveError::InvalidPicture { region, bytes: 0 });
-                            }
-                            Ok((part, *texture))
-                        })
-                        .collect::<Result<Vec<_>, ResolveError>>()?;
-                    let picture = soft::picture(region, &|px, py| {
-                        let Some((ox, oy)) = ownership_read.eval((i64::from(px), i64::from(py)))
-                        else {
-                            return Ok([0; 4]);
+                let node_result = (|| -> Result<(), ResolveError> {
+                    let region = glass.inputs.iter().copied().reduce(Tile::union).ok_or(
+                        ResolveError::InvalidPicture {
+                            region: Tile::new(0, 0, 0, 0),
+                            bytes: 0,
+                        },
+                    )?;
+                    if matches!(
+                        payload.backdrop,
+                        crate::glass_graph::GlassBackdrop::Prepared(_)
+                            | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
+                    ) {
+                        let (published, prior_reader, texture_indices) = prepared_inputs
+                            [node.glass]
+                            .as_ref()
+                            .expect("a prepared node has a published input");
+                        let current_reader = crate::read::Map64::from_affine(to_device)
+                            .then_after(crate::read::Map64::from_plane(payload.reader.transform));
+                        let current_from_prior = if current_reader == *prior_reader {
+                            crate::read::Map64::translate(0., 0.)
+                        } else {
+                            current_reader.then_after(
+                                prior_reader
+                                    .inverse()
+                                    .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?,
+                            )
                         };
-                        if ox < 0.
-                            || oy < 0.
-                            || ox >= prior_region.width
-                            || oy >= prior_region.height
-                        {
-                            return Ok([0; 4]);
-                        }
-                        // Match the ordinary Bilinear kernel in the common F
-                        // lattice. Each tap finds its own immutable native
-                        // owner; physical part edges never clamp the kernel.
-                        let x = ox.clamp(0.5, (prior_region.width - 0.5).max(0.5)) - 0.5;
-                        let y = oy.clamp(0.5, (prior_region.height - 0.5).max(0.5)) - 0.5;
-                        let (x0, y0) = (x.floor(), y.floor());
-                        let (fx, fy) = (x - x0, y - y0);
-                        let mut bgra = [0_f32; 4];
-                        for (dy, wy) in [(0, 1. - fy), (1, fy)] {
-                            if wy == 0. {
-                                continue;
+                        let [rx0, ry0, rx1, ry1] = published.region;
+                        let prior_region = Rectangle::new(
+                            Point::new(rx0 as f32, ry0 as f32),
+                            Size::new((rx1 - rx0) as f32, (ry1 - ry0) as f32),
+                        );
+                        let ownership_read = crate::read::ReadMap::new(
+                            current_from_prior,
+                            prior_region,
+                            (prior_region.width, prior_region.height),
+                        )
+                        .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
+                        let readers = published
+                            .parts
+                            .iter()
+                            .zip(texture_indices)
+                            .map(|(part, texture)| {
+                                let [sx, sy, ex, ey] = part.storage;
+                                if part.to_device
+                                    != crate::read::Map64::translate(f64::from(sx), f64::from(sy))
+                                    || i64::from(ex) - i64::from(sx) != i64::from(part.size.width)
+                                    || i64::from(ey) - i64::from(sy) != i64::from(part.size.height)
+                                {
+                                    return Err(ResolveError::InvalidPicture { region, bytes: 0 });
+                                }
+                                Ok((part, *texture))
+                            })
+                            .collect::<Result<Vec<_>, ResolveError>>()?;
+                        let picture = soft::picture(region, &|px, py| {
+                            let Some((ox, oy)) =
+                                ownership_read.eval((i64::from(px), i64::from(py)))
+                            else {
+                                return Ok([0; 4]);
+                            };
+                            if ox < 0.
+                                || oy < 0.
+                                || ox >= prior_region.width
+                                || oy >= prior_region.height
+                            {
+                                return Ok([0; 4]);
                             }
-                            for (dx, wx) in [(0, 1. - fx), (1, fx)] {
-                                let weight = wx * wy;
-                                if weight == 0. {
+                            // Match the ordinary Bilinear kernel in the common F
+                            // lattice. Each tap finds its own immutable native
+                            // owner; physical part edges never clamp the kernel.
+                            let x = ox.clamp(0.5, (prior_region.width - 0.5).max(0.5)) - 0.5;
+                            let y = oy.clamp(0.5, (prior_region.height - 0.5).max(0.5)) - 0.5;
+                            let (x0, y0) = (x.floor(), y.floor());
+                            let (fx, fy) = (x - x0, y - y0);
+                            let mut bgra = [0_f32; 4];
+                            for (dy, wy) in [(0, 1. - fy), (1, fy)] {
+                                if wy == 0. {
                                     continue;
                                 }
-                                let tx = i64::from(rx0) + x0 as i64 + dx;
-                                let ty = i64::from(ry0) + y0 as i64 + dy;
-                                let (part, texture) = readers
-                                    .iter()
-                                    .find(|(part, _)| {
-                                        let [left, top, right, bottom] = part.owned;
-                                        tx >= i64::from(left)
-                                            && ty >= i64::from(top)
-                                            && tx < i64::from(right)
-                                            && ty < i64::from(bottom)
-                                    })
-                                    .ok_or(soft::Error::InvalidPicture { region, bytes: 0 })?;
-                                let texels = textures[*texture]
-                                    .ok_or(soft::Error::InvalidPicture { region, bytes: 0 })?;
-                                let lx = tx - i64::from(part.storage[0]);
-                                let ly = ty - i64::from(part.storage[1]);
-                                if lx < 0
-                                    || ly < 0
-                                    || lx >= i64::from(texels.size.width)
-                                    || ly >= i64::from(texels.size.height)
-                                {
-                                    return Err(soft::Error::InvalidPicture {
-                                        region,
-                                        bytes: texels.bytes.len(),
-                                    });
-                                }
-                                let at =
-                                    (ly as usize * texels.size.width as usize + lx as usize) * 4;
-                                for (index, channel) in bgra.iter_mut().enumerate() {
-                                    *channel += f32::from(texels.bytes[at + index]) * weight;
+                                for (dx, wx) in [(0, 1. - fx), (1, fx)] {
+                                    let weight = wx * wy;
+                                    if weight == 0. {
+                                        continue;
+                                    }
+                                    let tx = i64::from(rx0) + x0 as i64 + dx;
+                                    let ty = i64::from(ry0) + y0 as i64 + dy;
+                                    let (part, texture) = readers
+                                        .iter()
+                                        .find(|(part, _)| {
+                                            let [left, top, right, bottom] = part.owned;
+                                            tx >= i64::from(left)
+                                                && ty >= i64::from(top)
+                                                && tx < i64::from(right)
+                                                && ty < i64::from(bottom)
+                                        })
+                                        .ok_or(soft::Error::InvalidPicture { region, bytes: 0 })?;
+                                    let texels = textures[*texture]
+                                        .ok_or(soft::Error::InvalidPicture { region, bytes: 0 })?;
+                                    let lx = tx - i64::from(part.storage[0]);
+                                    let ly = ty - i64::from(part.storage[1]);
+                                    if lx < 0
+                                        || ly < 0
+                                        || lx >= i64::from(texels.size.width)
+                                        || ly >= i64::from(texels.size.height)
+                                    {
+                                        return Err(soft::Error::InvalidPicture {
+                                            region,
+                                            bytes: texels.bytes.len(),
+                                        });
+                                    }
+                                    let at = (ly as usize * texels.size.width as usize
+                                        + lx as usize)
+                                        * 4;
+                                    for (index, channel) in bgra.iter_mut().enumerate() {
+                                        *channel += f32::from(texels.bytes[at + index]) * weight;
+                                    }
                                 }
                             }
-                        }
-                        let mut rgba = [0; 4];
-                        for (byte, channel) in rgba.iter_mut().zip(bgra) {
-                            if !(channel.is_finite() && (0.0..=255.0).contains(&channel)) {
-                                return Err(soft::Error::InvalidPicture { region, bytes: 0 });
+                            let mut rgba = [0; 4];
+                            for (byte, channel) in rgba.iter_mut().zip(bgra) {
+                                if !(channel.is_finite() && (0.0..=255.0).contains(&channel)) {
+                                    return Err(soft::Error::InvalidPicture { region, bytes: 0 });
+                                }
+                                *byte = channel.round() as u8;
                             }
-                            *byte = channel.round() as u8;
-                        }
-                        rgba.swap(0, 2);
-                        Ok(rgba)
-                    })?;
-                    cache.insert(
-                        root,
-                        scene,
-                        node,
-                        soft::CachedPicture {
-                            filtered: picture,
-                            post: Vec::new(),
-                            stored: None,
-                        },
-                        frame,
-                    );
-                    continue;
-                }
-                if matches!(
-                    payload.backdrop,
-                    crate::glass_graph::GlassBackdrop::NamedTransparent
-                ) {
-                    let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
-                    let backdrop = soft::picture(region, &|_, _| Ok([0; 4]))?;
-                    let mirror = payload
-                        .mirror
-                        .then(|| {
-                            crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
-                        })
-                        .transpose()?;
-                    let filtered = soft::filter_region_at_mirror(
-                        &backdrop,
-                        &payload.frost,
-                        1.0,
-                        (i64::from(region.x0), i64::from(region.y0)),
-                        pane,
-                        mirror,
-                    )?;
-                    cache.insert(
-                        root,
-                        scene,
-                        node,
-                        soft::CachedPicture {
-                            filtered,
-                            post: Vec::new(),
-                            stored: None,
-                        },
-                        frame,
-                    );
-                    continue;
-                }
-                if let crate::glass_graph::GlassBackdrop::Named(named) = &payload.backdrop {
-                    let windows = named_inputs[node.glass]
-                        .as_ref()
-                        .expect("prepared named inputs");
-                    let mut backdrops = Vec::with_capacity(windows.len());
-                    for (&window, inputs) in glass.inputs.iter().zip(windows) {
-                        let backdrop = soft::picture(window, &|px, py| {
-                            let Some(owner) = crate::sampling::owner_if_retained(
-                                0,
-                                (i64::from(px), i64::from(py)),
-                                |index| inputs[index].2.sample_family,
-                                |index| inputs[index].5,
-                                inputs.len(),
-                            ) else {
-                                return Ok([0; 4]);
-                            };
-                            let (_, _, source_plane, source_prepared, texture, read) =
-                                &inputs[owner];
-                            let Some(source_prepared) = source_prepared else {
-                                return Ok([0; 4]);
-                            };
-                            let rgba = crate::context::named_source_pixel(
-                                source_prepared,
-                                source_plane,
-                                textures[*texture],
-                                *read,
-                                px,
-                                py,
-                            );
+                            rgba.swap(0, 2);
                             Ok(rgba)
                         })?;
-                        backdrops.push(backdrop);
+                        cache.insert(
+                            root,
+                            scene,
+                            node,
+                            soft::CachedPicture {
+                                filtered: picture,
+                                post: Vec::new(),
+                                stored: None,
+                            },
+                            frame,
+                        );
+                        return Ok(());
                     }
+                    if matches!(
+                        payload.backdrop,
+                        crate::glass_graph::GlassBackdrop::NamedTransparent
+                    ) {
+                        let pane =
+                            crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
+                        let filtered = soft::picture(pane, &|_, _| Ok([0; 4]))?;
+                        cache.insert(
+                            root,
+                            scene,
+                            node,
+                            soft::CachedPicture {
+                                filtered,
+                                post: Vec::new(),
+                                stored: None,
+                            },
+                            frame,
+                        );
+                        return Ok(());
+                    }
+                    if let crate::glass_graph::GlassBackdrop::Named(named) = &payload.backdrop {
+                        let windows = named_inputs[node.glass]
+                            .as_ref()
+                            .expect("prepared named inputs");
+                        let mut backdrops = Vec::with_capacity(windows.len());
+                        for (&window, inputs) in glass.inputs.iter().zip(windows) {
+                            let backdrop = soft::picture(window, &|px, py| {
+                                let Some(owner) = crate::sampling::owner_if_retained(
+                                    0,
+                                    (i64::from(px), i64::from(py)),
+                                    |index| inputs[index].2.sample_family,
+                                    |index| inputs[index].5,
+                                    inputs.len(),
+                                ) else {
+                                    return Ok([0; 4]);
+                                };
+                                let (_, _, source_plane, source_prepared, texture, read) =
+                                    &inputs[owner];
+                                let Some(source_prepared) = source_prepared else {
+                                    return Ok([0; 4]);
+                                };
+                                let rgba = crate::context::named_source_pixel(
+                                    source_prepared,
+                                    source_plane,
+                                    textures[*texture],
+                                    *read,
+                                    px,
+                                    py,
+                                );
+                                Ok(rgba)
+                            })?;
+                            backdrops.push(backdrop);
+                        }
+                        let pane =
+                            crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
+                        let filtered = soft::filter_inputs(
+                            &backdrops,
+                            &payload.frost,
+                            named.filter_scale,
+                            pane,
+                            glass.mirror_box,
+                            named.lattice_shift,
+                        )?;
+                        cache.insert(
+                            root,
+                            scene,
+                            node,
+                            soft::CachedPicture {
+                                filtered,
+                                post: Vec::new(),
+                                stored: None,
+                            },
+                            frame,
+                        );
+                        return Ok(());
+                    }
+                    let mut active_planes = Vec::with_capacity(planes.len() + 1);
+                    let mut active_glasses: Vec<Option<soft::Glass>> =
+                        Vec::with_capacity(planes.len() + 1);
+                    let mut originals = Vec::with_capacity(planes.len() + 1);
+                    let mut marker_index = None;
+                    let mut marker_plane = (*payload.reader).clone();
+                    marker_plane.block = run.elements[first].block;
+                    marker_plane.glass = None;
+                    marker_plane.sample_only = false;
+                    for (plane_idx, plane) in planes.iter().enumerate() {
+                        if marker_index.is_none() && plane_idx >= first {
+                            marker_index = Some(active_planes.len());
+                            active_planes.push(marker_plane.clone());
+                            active_glasses.push(None);
+                            originals.push(None);
+                        }
+                        if glass.pieces.contains(&plane_idx) {
+                            continue;
+                        }
+                        let other =
+                            run.elements[plane_idx]
+                                .plane
+                                .glass
+                                .as_ref()
+                                .and_then(|glass| {
+                                    scene
+                                        .glasses
+                                        .iter()
+                                        .position(|prepared| prepared.identity == glass.identity)
+                                        .map(|identity| soft::Glass {
+                                            identity,
+                                            opacity: match run.elements[plane_idx].plane.op {
+                                                crate::glass_graph::RunOp::Replace { opacity } => {
+                                                    opacity.clamp(0.0, 1.0)
+                                                }
+                                                crate::glass_graph::RunOp::Over => 1.0,
+                                            },
+                                        })
+                                });
+                        active_planes.push(plane.clone());
+                        active_glasses.push(other);
+                        originals.push(Some(plane_idx));
+                    }
+                    let marker_index = marker_index.unwrap_or_else(|| {
+                        let index = active_planes.len();
+                        active_planes.push(marker_plane);
+                        active_glasses.push(None);
+                        originals.push(None);
+                        index
+                    });
+                    let sample = |index: usize, px: i32, py: i32| -> [f64; 4] {
+                        let Some(plane) = originals[index] else {
+                            return [0.0; 4];
+                        };
+                        if run.elements[plane]
+                            .plane
+                            .glass
+                            .as_ref()
+                            .is_some_and(|glass| glass.picture.is_none())
+                        {
+                            return [0.0; 4];
+                        }
+                        let bgra = crate::context::sample_at(
+                            &prepared,
+                            &planes,
+                            &textures[..planes.len()],
+                            plane,
+                            px,
+                            py,
+                        );
+                        [
+                            bgra[2] / 255.0,
+                            bgra[1] / 255.0,
+                            bgra[0] / 255.0,
+                            bgra[3] / 255.0,
+                        ]
+                    };
+                    let nested = |dense: usize, px: i32, py: i32| {
+                        let Some(child) = node
+                            .children
+                            .iter()
+                            .find(|(glass, _)| *glass == dense)
+                            .map(|(_, child)| *child)
+                        else {
+                            return Some([0; 4]);
+                        };
+                        cache
+                            .picture(root, scene, &plan.nodes[child])
+                            .map(|picture| picture.filtered.sample(px, py).unwrap_or([0; 4]))
+                    };
+                    let destination = |px: i32, py: i32| {
+                        let px = i64::from(px) - i64::from(prefix.grid.0);
+                        let py = i64::from(py) - i64::from(prefix.grid.1);
+                        if px < 0
+                            || py < 0
+                            || px >= i64::from(prefix.size.width)
+                            || py >= i64::from(prefix.size.height)
+                        {
+                            return [0; 4];
+                        }
+                        let at = (py as usize * prefix.size.width as usize + px as usize) * 4;
+                        prefix.rgba[at..at + 4]
+                            .try_into()
+                            .expect("one prefix texel")
+                    };
+                    let backdrops = glass
+                        .inputs
+                        .iter()
+                        .map(|&input| {
+                            let mut budget = *order_budget
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let res = soft::backdrop(
+                                input,
+                                &active_planes,
+                                &active_glasses,
+                                to_device,
+                                marker_index,
+                                &node.excluded,
+                                &sample,
+                                &nested,
+                                &destination,
+                                &mut budget,
+                            );
+                            *order_budget
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) = budget;
+                            res
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let source_scale = filter_scales[node.glass];
                     let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
                     let filtered = soft::filter_inputs(
                         &backdrops,
                         &payload.frost,
-                        named.filter_scale,
+                        source_scale,
                         pane,
-                        payload
-                            .mirror
-                            .then(|| {
-                                crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
-                            })
-                            .transpose()?,
-                        named.lattice_shift,
+                        glass.mirror_box,
+                        (0, 0),
                     )?;
                     cache.insert(
                         root,
@@ -465,157 +605,11 @@ impl TinySkiaRenderer {
                         },
                         frame,
                     );
-                    continue;
-                }
-                let mut active_planes = Vec::with_capacity(planes.len() + 1);
-                let mut active_glasses: Vec<Option<soft::Glass>> =
-                    Vec::with_capacity(planes.len() + 1);
-                let mut originals = Vec::with_capacity(planes.len() + 1);
-                let mut marker_index = None;
-                let mut marker_plane = (*payload.reader).clone();
-                marker_plane.block = run.elements[first].block;
-                marker_plane.glass = None;
-                marker_plane.sample_only = false;
-                for (plane_idx, plane) in planes.iter().enumerate() {
-                    if marker_index.is_none() && plane_idx >= first {
-                        marker_index = Some(active_planes.len());
-                        active_planes.push(marker_plane.clone());
-                        active_glasses.push(None);
-                        originals.push(None);
-                    }
-                    if glass.pieces.contains(&plane_idx) {
-                        continue;
-                    }
-                    let other = run.elements[plane_idx]
-                        .plane
-                        .glass
-                        .as_ref()
-                        .and_then(|glass| {
-                            scene
-                                .glasses
-                                .iter()
-                                .position(|prepared| prepared.identity == glass.identity)
-                                .map(|identity| soft::Glass {
-                                    identity,
-                                    opacity: match run.elements[plane_idx].plane.op {
-                                        crate::glass_graph::RunOp::Replace { opacity } => {
-                                            opacity.clamp(0.0, 1.0)
-                                        }
-                                        crate::glass_graph::RunOp::Over => 1.0,
-                                    },
-                                })
-                        });
-                    active_planes.push(plane.clone());
-                    active_glasses.push(other);
-                    originals.push(Some(plane_idx));
-                }
-                let marker_index = marker_index.unwrap_or_else(|| {
-                    let index = active_planes.len();
-                    active_planes.push(marker_plane);
-                    active_glasses.push(None);
-                    originals.push(None);
-                    index
-                });
-                let sample = |index: usize, px: i32, py: i32| -> [f64; 4] {
-                    let Some(plane) = originals[index] else {
-                        return [0.0; 4];
-                    };
-                    if run.elements[plane]
-                        .plane
-                        .glass
-                        .as_ref()
-                        .is_some_and(|glass| glass.picture.is_none())
-                    {
-                        return [0.0; 4];
-                    }
-                    let bgra = crate::context::sample_at(
-                        &prepared,
-                        &planes,
-                        &textures[..planes.len()],
-                        plane,
-                        px,
-                        py,
-                    );
-                    [
-                        bgra[2] / 255.0,
-                        bgra[1] / 255.0,
-                        bgra[0] / 255.0,
-                        bgra[3] / 255.0,
-                    ]
-                };
-                let nested = |dense: usize, px: i32, py: i32| {
-                    let Some(child) = node
-                        .children
-                        .iter()
-                        .find(|(glass, _)| *glass == dense)
-                        .map(|(_, child)| *child)
-                    else {
-                        return Some([0; 4]);
-                    };
-                    cache
-                        .picture(root, scene, &plan.nodes[child])
-                        .map(|picture| picture.filtered.sample(px, py).unwrap_or([0; 4]))
-                };
-                let destination = |px: i32, py: i32| {
-                    let px = i64::from(px) - i64::from(prefix.grid.0);
-                    let py = i64::from(py) - i64::from(prefix.grid.1);
-                    if px < 0
-                        || py < 0
-                        || px >= i64::from(prefix.size.width)
-                        || py >= i64::from(prefix.size.height)
-                    {
-                        return [0; 4];
-                    }
-                    let at = (py as usize * prefix.size.width as usize + px as usize) * 4;
-                    prefix.rgba[at..at + 4]
-                        .try_into()
-                        .expect("one prefix texel")
-                };
-                let backdrops = glass
-                    .inputs
-                    .iter()
-                    .map(|&input| {
-                        soft::backdrop(
-                            input,
-                            &active_planes,
-                            &active_glasses,
-                            to_device,
-                            marker_index,
-                            &node.excluded,
-                            &sample,
-                            &nested,
-                            &destination,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let source_scale = filter_scales[node.glass];
-                let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
-                let filtered = soft::filter_inputs(
-                    &backdrops,
-                    &payload.frost,
-                    source_scale,
-                    pane,
-                    payload
-                        .mirror
-                        .then(|| {
-                            crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
-                        })
-                        .transpose()?,
-                    (0, 0),
-                )?;
-                cache.insert(
-                    root,
-                    scene,
-                    node,
-                    soft::CachedPicture {
-                        filtered,
-                        post: Vec::new(),
-                        stored: None,
-                    },
-                    frame,
-                );
+                    Ok(())
+                })();
+                node_result.map_err(|error| error.for_reader(glass.identity))?;
             }
-            Ok::<_, ResolveError>(())
+            Ok::<_, ReaderFailure>(())
         });
         if let Err(error) = evaluated {
             self.soft_segments.cache = cache;
@@ -627,9 +621,10 @@ impl TinySkiaRenderer {
         // cache; later top-level folds and nested readers reuse the same
         // immutable resources instead of generating fresh cache identities
         // or rerunning the authored CSS filter every frame.
-        let pass2 = (|| -> Result<Vec<crate::glass_graph::GlassPicture>, ResolveError> {
+        let pass2 = (|| -> Result<Vec<crate::glass_graph::GlassPicture>, ReaderFailure> {
             for &node_index in &plan.order {
                 let node = &plan.nodes[node_index];
+                let identity = scene.glasses[node.glass].identity;
                 let payload = run.elements[scene.glasses[node.glass].pieces[0]]
                     .plane
                     .glass
@@ -651,101 +646,102 @@ impl TinySkiaRenderer {
                 {
                     continue;
                 }
-                let filtered = if is_nested_root {
-                    // The backend-neutral first pass establishes every leaf F.
-                    // Once child F/G resources exist, a parent Root node is
-                    // computed once here through the same independent
-                    // Reader/P/G group fold as the final target.
-                    let glass = &scene.glasses[node.glass];
-                    let backdrops = glass
-                        .inputs
-                        .iter()
-                        .map(|&region| {
-                            self.nested_root_backdrop_soft(
-                                run, scene, plan, node.glass, node, to_device, &prefix, &cache,
-                                region,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let pane = crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
-                    crate::glass_graph::soft::filter_inputs(
-                        &backdrops,
-                        &payload.frost,
-                        filter_scales[node.glass],
-                        pane,
-                        payload
-                            .mirror
-                            .then(|| {
-                                crate::glass_graph::reader_mirror_box(run, &glass.pieces, to_device)
+                let node_result = (|| -> Result<(), ResolveError> {
+                    let filtered = if is_nested_root {
+                        // The backend-neutral first pass establishes every leaf F.
+                        // Once child F/G resources exist, a parent Root node is
+                        // computed once here through the same independent
+                        // Reader/P/G group fold as the final target.
+                        let glass = &scene.glasses[node.glass];
+                        let backdrops = glass
+                            .inputs
+                            .iter()
+                            .map(|&region| {
+                                self.nested_root_backdrop_soft(
+                                    run, scene, plan, node.glass, node, to_device, &prefix, &cache,
+                                    region,
+                                )
                             })
-                            .transpose()?,
-                        (0, 0),
-                    )?
-                } else {
-                    cache
-                        .picture(root, scene, node)
-                        .map(|picture| picture.filtered.clone())
-                        .ok_or(ResolveError::MissingNested {
-                            glass: node.glass,
-                            px: 0,
-                            py: 0,
-                        })?
-                };
-                let texture = TextureCache::new();
-                let filter_scale = filter_scales[node.glass];
-                if !self
-                    .store
-                    .store_glass_picture(&texture, &filtered, filter_scale)
-                {
-                    return Err(ResolveError::Allocation {
-                        region: filtered.region,
-                        bytes: filtered.rgba.len(),
-                    });
-                }
-                let size = Size::new(
-                    u32::try_from(filtered.region.x1 - filtered.region.x0).unwrap_or(0),
-                    u32::try_from(filtered.region.y1 - filtered.region.y0).unwrap_or(0),
-                );
-                let mut stored = crate::glass_graph::GlassPicture::one(
-                    texture,
-                    crate::read::Map64::translate(
-                        f64::from(filtered.region.x0),
-                        f64::from(filtered.region.y0),
-                    ),
-                    size,
-                    [
-                        filtered.region.x0,
-                        filtered.region.y0,
-                        filtered.region.x1,
-                        filtered.region.y1,
-                    ],
-                    Vec::new(),
-                );
-                let post = match &payload.post_filter {
-                    Some(filter) => self.post_filter_soft_group(filter, &stored, to_device)?,
-                    None => Vec::new(),
-                };
-                stored.post = post.iter().map(|(_, cache)| cache.clone()).collect();
-                let post_pictures: Vec<_> = post.into_iter().map(|(picture, _)| picture).collect();
-                if is_nested_root {
-                    cache.insert(
-                        root,
-                        scene,
-                        node,
-                        soft::CachedPicture {
-                            filtered,
-                            post: post_pictures,
-                            stored: Some(stored),
-                        },
-                        frame,
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let pane =
+                            crate::glass_graph::reader_region(run, &glass.pieces, to_device)?;
+                        crate::glass_graph::soft::filter_inputs(
+                            &backdrops,
+                            &payload.frost,
+                            filter_scales[node.glass],
+                            pane,
+                            glass.mirror_box,
+                            (0, 0),
+                        )?
+                    } else {
+                        cache
+                            .picture(root, scene, node)
+                            .map(|picture| picture.filtered.clone())
+                            .ok_or(ResolveError::MissingNested {
+                                glass: node.glass,
+                                px: 0,
+                                py: 0,
+                            })?
+                    };
+                    let texture = TextureCache::new();
+                    let filter_scale = filter_scales[node.glass];
+                    if !self
+                        .store
+                        .store_glass_picture(&texture, &filtered, filter_scale)
+                    {
+                        return Err(ResolveError::Allocation {
+                            region: filtered.region,
+                            bytes: filtered.rgba.len(),
+                        });
+                    }
+                    let size = Size::new(
+                        u32::try_from(filtered.region.x1 - filtered.region.x0).unwrap_or(0),
+                        u32::try_from(filtered.region.y1 - filtered.region.y0).unwrap_or(0),
                     );
-                } else {
-                    let picture = cache
-                        .picture_mut(root, scene, node)
-                        .expect("the evaluated node remains cached");
-                    picture.post = post_pictures;
-                    picture.stored = Some(stored);
-                }
+                    let mut stored = crate::glass_graph::GlassPicture::one(
+                        texture,
+                        crate::read::Map64::translate(
+                            f64::from(filtered.region.x0),
+                            f64::from(filtered.region.y0),
+                        ),
+                        size,
+                        [
+                            filtered.region.x0,
+                            filtered.region.y0,
+                            filtered.region.x1,
+                            filtered.region.y1,
+                        ],
+                        Vec::new(),
+                    );
+                    let post = match &payload.post_filter {
+                        Some(filter) => self.post_filter_soft_group(filter, &stored, to_device)?,
+                        None => Vec::new(),
+                    };
+                    stored.post = post.iter().map(|(_, cache)| cache.clone()).collect();
+                    let post_pictures: Vec<_> =
+                        post.into_iter().map(|(picture, _)| picture).collect();
+                    if is_nested_root {
+                        cache.insert(
+                            root,
+                            scene,
+                            node,
+                            soft::CachedPicture {
+                                filtered,
+                                post: post_pictures,
+                                stored: Some(stored),
+                            },
+                            frame,
+                        );
+                    } else {
+                        let picture = cache
+                            .picture_mut(root, scene, node)
+                            .expect("the evaluated node remains cached");
+                        picture.post = post_pictures;
+                        picture.stored = Some(stored);
+                    }
+                    Ok(())
+                })();
+                node_result.map_err(|error| error.for_reader(identity))?;
             }
 
             let mut pictures = Vec::with_capacity(scene.glasses.len());
@@ -753,10 +749,13 @@ impl TinySkiaRenderer {
                 let picture = cache
                     .picture(root, scene, &plan.nodes[plan.roots[dense]])
                     .and_then(|picture| picture.stored.clone())
-                    .ok_or(ResolveError::MissingNested {
-                        glass: dense,
-                        px: 0,
-                        py: 0,
+                    .ok_or_else(|| {
+                        ResolveError::MissingNested {
+                            glass: dense,
+                            px: 0,
+                            py: 0,
+                        }
+                        .for_reader(scene.glasses[dense].identity)
                     })?;
                 pictures.push(picture);
             }
@@ -770,32 +769,62 @@ impl TinySkiaRenderer {
     /// A cache handle may be re-recorded before presentation; a deferred
     /// run must retain the exact version it accepted, and an unavailable
     /// sample is an explicit render failure rather than transparent black.
+    /// Failures on a glass pane are attributed to its `identity` so
+    /// [`crate::glass_graph::admit_run_with`] degrades or drops only that pane.
     fn freeze_run_sources(
         &self,
-        run: &mut crate::glass_graph::Run,
-    ) -> Result<(), crate::TextureCacheId> {
+        elements: &mut [crate::glass_graph::RunElement],
+    ) -> Result<(), crate::glass_graph::ReaderFailure> {
+        use crate::glass_graph::{GlassBackdrop, ReaderFailure, ResolveError, Tile};
+
         fn one(
             store: &crate::record::TinySkiaCacheStore,
             frozen: &mut std::collections::HashMap<crate::TextureCacheId, TextureCache>,
             cache: &TextureCache,
-            _role: &'static str,
-        ) -> Result<TextureCache, crate::TextureCacheId> {
+            identity: Option<crate::TextureCacheId>,
+        ) -> Result<TextureCache, ReaderFailure> {
             if let Some(cache) = frozen.get(&cache.id()) {
                 return Ok(cache.clone());
             }
             let Some(retained) = store.freeze_texture(cache) else {
-                return Err(cache.id());
+                let error = ResolveError::InvalidPicture {
+                    region: Tile::new(0, 0, 0, 0),
+                    bytes: 0,
+                };
+                return Err(match identity {
+                    Some(id) => error.for_reader(id),
+                    None => error.into(),
+                });
             };
             frozen.insert(cache.id(), retained.clone());
             Ok(retained)
         }
 
         let mut frozen = std::collections::HashMap::new();
-        for element in &mut run.elements {
-            element.plane.cache = one(&self.store, &mut frozen, &element.plane.cache, "plane")?;
+        for element in elements {
+            let glass_identity = element.plane.glass.as_ref().map(|glass| glass.identity);
+            let transparent_without_picture = element.plane.glass.as_ref().is_some_and(|glass| {
+                matches!(glass.backdrop, GlassBackdrop::NamedTransparent) && glass.picture.is_none()
+            });
+            // When a pane has degraded to `NamedTransparent`, its backdrop
+            // samples transparent black directly and only its own `picture` P
+            // (or `post_filter`) is read; skip freezing its reader/plane handle.
+            let transparent_with_picture = element.plane.glass.as_ref().is_some_and(|glass| {
+                matches!(glass.backdrop, GlassBackdrop::NamedTransparent) && glass.picture.is_some()
+            });
+            if !transparent_without_picture && !transparent_with_picture {
+                element.plane.cache = one(
+                    &self.store,
+                    &mut frozen,
+                    &element.plane.cache,
+                    glass_identity,
+                )?;
+            }
             let Some(glass) = element.plane.glass.as_mut() else {
                 continue;
             };
+            let identity = Some(glass.identity);
+            let degraded = matches!(glass.backdrop, GlassBackdrop::NamedTransparent);
             // P pieces carry a deliberately empty boxed Reader so the one
             // real Reader element owns the group's backdrop footprint. It
             // has no geometry and is never sampled; its cache may already
@@ -807,8 +836,8 @@ impl TinySkiaRenderer {
                 && glass.reader.bounds.height == 0.0
                 && glass.reader.content.width == 0.0
                 && glass.reader.content.height == 0.0;
-            if !empty_reader {
-                glass.reader.cache = one(&self.store, &mut frozen, &glass.reader.cache, "reader")?;
+            if !empty_reader && !degraded {
+                glass.reader.cache = one(&self.store, &mut frozen, &glass.reader.cache, identity)?;
             }
             // Prepared backdrops sample their immutable published windows,
             // not the compatibility source handle carried by the plane. A
@@ -817,39 +846,42 @@ impl TinySkiaRenderer {
             // Named and Root backdrops still depend on their selected source.
             if !matches!(
                 glass.backdrop,
-                crate::glass_graph::GlassBackdrop::Prepared(_)
-                    | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
-                    | crate::glass_graph::GlassBackdrop::NamedTransparent
+                GlassBackdrop::Prepared(_)
+                    | GlassBackdrop::NamedPrepared(_)
+                    | GlassBackdrop::NamedTransparent
             ) {
-                glass.source = one(&self.store, &mut frozen, &glass.source, "source")?;
+                glass.source = one(&self.store, &mut frozen, &glass.source, identity)?;
             }
             if let Some(picture) = &mut glass.picture {
-                *picture = one(&self.store, &mut frozen, picture, "picture")?;
+                *picture = one(&self.store, &mut frozen, picture, identity)?;
+                if degraded {
+                    element.plane.cache = picture.clone();
+                }
             }
             if let Some(filter) = glass.post_filter.as_mut() {
                 let filter = Arc::make_mut(filter);
-                filter.local_reader.cache = one(
-                    &self.store,
-                    &mut frozen,
-                    &filter.local_reader.cache,
-                    "post reader",
-                )?;
+                if !degraded {
+                    filter.local_reader.cache = one(
+                        &self.store,
+                        &mut frozen,
+                        &filter.local_reader.cache,
+                        identity,
+                    )?;
+                }
                 for plane in &mut filter.local_pictures {
-                    plane.cache = one(&self.store, &mut frozen, &plane.cache, "post picture")?;
+                    plane.cache = one(&self.store, &mut frozen, &plane.cache, identity)?;
                 }
             }
             match &mut glass.backdrop {
-                crate::glass_graph::GlassBackdrop::Named(named) => {
-                    named.cache = one(&self.store, &mut frozen, &named.cache, "named")?;
+                GlassBackdrop::Named(named) => {
+                    named.cache = one(&self.store, &mut frozen, &named.cache, identity)?;
                 }
-                crate::glass_graph::GlassBackdrop::Prepared(published)
-                | crate::glass_graph::GlassBackdrop::NamedPrepared(published) => {
+                GlassBackdrop::Prepared(published) | GlassBackdrop::NamedPrepared(published) => {
                     for part in &mut published.picture.parts {
-                        part.cache = one(&self.store, &mut frozen, &part.cache, "prepared part")?;
+                        part.cache = one(&self.store, &mut frozen, &part.cache, identity)?;
                     }
                 }
-                crate::glass_graph::GlassBackdrop::NamedTransparent
-                | crate::glass_graph::GlassBackdrop::Root => {}
+                GlassBackdrop::NamedTransparent | GlassBackdrop::Root => {}
             }
         }
         Ok(())
@@ -891,7 +923,7 @@ impl TinySkiaRenderer {
     ) -> Vec<crate::tape::SegmentImage> {
         use crate::glass_graph::Tile;
 
-        let Some(mut deferred) = self.soft_segments.take(token) else {
+        let Some(deferred) = self.soft_segments.take(token) else {
             log::error!("software composition segment {token} has no retained run payload");
             return Vec::new();
         };
@@ -900,31 +932,48 @@ impl TinySkiaRenderer {
             log::error!("software composition segment {token} lies outside the target lattice");
             return Vec::new();
         };
-        // Copy only the part of the target the run's root backdrops read.
-        // If the scene cannot be prepared here, copy it all and let the
-        // resolve below report the failure.
-        let window = crate::glass_graph::prepare_run_scene(
-            &deferred.run,
-            deferred.to_device,
-            target,
-            |source| self.store.glass_source_scale(source),
-        )
-        .map_or(Some(target), |scene| {
-            crate::glass_graph::root_input_region(&deferred.run, &scene)
-        })
-        .and_then(|window| window.intersect(target));
-        self.soft_segments.prefix =
-            Some(soft_prefix_window(prefix, physical, deferred.grid, window));
-        let resolved = crate::glass_graph::resolve_run(self, &mut deferred.run, deferred.to_device);
-        self.soft_segments.prefix = None;
-        match resolved {
-            Ok(_) => self.raster_resolved_frame(
-                &deferred.run,
+        let admitted = crate::glass_graph::admit_run_with(&deferred.run, |elements| {
+            let mut candidate = crate::glass_graph::Run {
+                root: deferred.run.root.clone(),
+                elements: elements.to_vec(),
+                clip: deferred.run.clip,
+            };
+            // Copy only the part of the target the run's root backdrops read.
+            let window = if candidate
+                .elements
+                .iter()
+                .any(|element| element.plane.glass.is_some())
+            {
+                let scene = crate::glass_graph::prepare_run_scene_attributed(
+                    &candidate,
+                    deferred.to_device,
+                    target,
+                    |source| self.store.glass_source_scale(source),
+                )?;
+                crate::glass_graph::root_input_region(&candidate, &scene)
+                    .and_then(|window| window.intersect(target))
+            } else {
+                None
+            };
+            self.soft_segments.prefix =
+                Some(soft_prefix_window(prefix, physical, deferred.grid, window));
+            let resolved =
+                crate::glass_graph::resolve_run(self, &mut candidate, deferred.to_device);
+            self.soft_segments.prefix = None;
+            resolved?;
+            let _ = crate::glass_graph::prepare_group_planes(&candidate)
+                .map_err(|error| crate::glass_graph::attribute_run_error(&candidate, error))?;
+            Ok(candidate)
+        });
+        match admitted {
+            Ok(Some(resolved)) => self.raster_resolved_frame(
+                &resolved,
                 deferred.to_device,
                 prefix,
                 (physical, scale_factor),
                 deferred.grid,
             ),
+            Ok(None) => Vec::new(),
             Err(error) => {
                 log::error!("deferred software composition run not drawn: {error}");
                 Vec::new()
@@ -1114,13 +1163,17 @@ impl TinySkiaRenderer {
             Point::new(region.x0 as f32, region.y0 as f32),
             Size::new(width as f32, height as f32),
         );
-        let Some(prepared) = crate::context::prepare_with_options(
+        let mut budget = self.core.order_budget();
+        let prepared = crate::context::prepare_with_options(
             &active_planes,
             to_device,
             region_rect,
             Some(&paintings),
             Some(marker_index),
-        ) else {
+            &mut budget,
+        );
+        self.core.set_order_budget(budget);
+        let Some(prepared) = prepared else {
             return Ok(soft::Picture::new(region, rgba)?);
         };
 
@@ -1297,8 +1350,11 @@ impl TinySkiaRenderer {
             source_size.width as f32,
             source_size.height as f32,
         ));
-        let prepared = crate::context::prepare_with_options(&planes, to_store, full, None, None)
-            .ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
+        let mut budget = self.core.order_budget();
+        let prepared =
+            crate::context::prepare_with_options(&planes, to_store, full, None, None, &mut budget);
+        self.core.set_order_budget(budget);
+        let prepared = prepared.ok_or(ResolveError::InvalidPicture { region, bytes: 0 })?;
         let groups: Vec<Option<Group>> = (0..planes.len())
             .map(|plane| {
                 Some(Group {
@@ -1484,9 +1540,17 @@ impl TinySkiaRenderer {
         let paintings: Vec<usize> = grouped.roles.iter().map(|role| role.painting).collect();
         let groups: Vec<Option<crate::glass_graph::Group>> =
             grouped.roles.iter().map(|role| role.group).collect();
-        let Some(prepared) =
-            crate::context::prepare_with_options(&planes, to_device, shown, Some(&paintings), None)
-        else {
+        let mut budget = self.core.order_budget();
+        let prepared = crate::context::prepare_with_options(
+            &planes,
+            to_device,
+            shown,
+            Some(&paintings),
+            None,
+            &mut budget,
+        );
+        self.core.set_order_budget(budget);
+        let Some(prepared) = prepared else {
             return Vec::new();
         };
         let mut caches: Vec<_> = planes
@@ -1724,9 +1788,11 @@ impl TinySkiaRenderer {
         } else {
             planes
         };
-        let Some(prepared) =
-            crate::context::prepare_with_options(planes, to_device, shown, None, None)
-        else {
+        let mut budget = self.core.order_budget();
+        let prepared =
+            crate::context::prepare_with_options(planes, to_device, shown, None, None, &mut budget);
+        self.core.set_order_budget(budget);
+        let Some(prepared) = prepared else {
             return;
         };
         let raster = prepared.device;
@@ -1810,6 +1876,13 @@ impl TinySkiaRenderer {
                 // glass. Freeze all accepted source versions now, before
                 // frame cleanup or a same-handle re-record can mutate them.
                 if run.elements.iter().any(|e| e.plane.glass.is_some()) {
+                    super::empty_reader::lower(&mut run);
+                    if run.elements.is_empty() {
+                        let _ = renderer.core.primitives.pop();
+                        return;
+                    }
+                }
+                if run.elements.iter().any(|e| e.plane.glass.is_some()) {
                     renderer.store.mark_reader();
                 } else {
                     if let Some(planes) = run.planes() {
@@ -1819,11 +1892,30 @@ impl TinySkiaRenderer {
                     return;
                 }
                 let clip = run.clip;
-                if let Err(source) = renderer.freeze_run_sources(&mut run) {
-                    log::error!(
-                        "deferred software composition source {source:?} is unavailable at its \
-                         ordering boundary; skipping run"
-                    );
+                let frozen_elements = match crate::glass_graph::admit_run_with(&run, |elements| {
+                    let mut candidate = elements.to_vec();
+                    renderer.freeze_run_sources(&mut candidate)?;
+                    Ok(candidate)
+                }) {
+                    Ok(Some(elements)) => elements,
+                    Ok(None) => {
+                        let _ = renderer.core.primitives.pop();
+                        return;
+                    }
+                    Err(error) => {
+                        log::error!(
+                            "deferred software composition source is unavailable at its \
+                             ordering boundary ({error}); skipping run"
+                        );
+                        let _ = renderer.core.primitives.pop();
+                        return;
+                    }
+                };
+                run.elements = frozen_elements;
+                if !run.elements.iter().any(|e| e.plane.glass.is_some()) {
+                    if let Some(planes) = run.planes() {
+                        renderer.draw_context_soft(&planes, run.clip);
+                    }
                     let _ = renderer.core.primitives.pop();
                     return;
                 }
@@ -1871,5 +1963,573 @@ fn soft_prefix_window(
         size: Size::new(width as u32, height as u32),
         grid: (window.x0, window.y0),
         target: whole,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glass_graph::{GlassBackdrop, GlassPlane, RunElement, RunOp};
+    use crate::record::{InternalRenderer as _, TextureRenderer as _};
+    use iced_animate::filter::FilterList;
+    use iced_animate::transform::Matrix3d;
+    use iced_core::{Degrees, Font, Pixels};
+
+    fn solid_cache(
+        renderer: &mut TinySkiaRenderer,
+        size: Size<u32>,
+        colour: Color,
+    ) -> TextureCache {
+        let cache = TextureCache::new();
+        let _ = renderer.record(&cache, size, 1.0, |r| {
+            renderer::Renderer::fill_quad(
+                r,
+                renderer::Quad {
+                    bounds: Rectangle::with_size(Size::new(size.width as f32, size.height as f32)),
+                    ..renderer::Quad::default()
+                },
+                colour,
+            );
+        });
+        cache
+    }
+
+    fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+        let i = (y as usize * width as usize + x as usize) * 4;
+        rgba[i..i + 4].try_into().unwrap()
+    }
+
+    /// Issue #4: On `tiny-skia`, a failing glass pane must degrade or drop ONLY
+    /// itself while preserving sibling glass panes and ordinary planes in the
+    /// same composition run (both at resolve time and at freeze time).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn failing_glass_pane_on_tiny_skia_preserves_siblings_and_ordinary_planes() {
+        let mut renderer = TinySkiaRenderer::headless(Font::DEFAULT, Pixels(16.0));
+        let canvas = Rectangle::with_size(Size::new(90.0, 30.0));
+        let phys = Size::new(90, 30);
+
+        let solid_blue = solid_cache(
+            &mut renderer,
+            Size::new(30, 30),
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+        let solid_green = solid_cache(
+            &mut renderer,
+            Size::new(30, 30),
+            Color::from_rgb(0.0, 1.0, 0.0),
+        );
+        let solid_red = solid_cache(
+            &mut renderer,
+            Size::new(30, 30),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+
+        // Case 1: Resolve-time failure (pane A has NaN blur radius -> InvalidFilter)
+        // alongside healthy sibling glass pane B (blurred over red background)
+        // and ordinary blue plane C.
+        {
+            renderer::Renderer::reset(&mut renderer, canvas);
+            renderer::Renderer::fill_quad(
+                &mut renderer,
+                renderer::Quad {
+                    bounds: canvas,
+                    ..renderer::Quad::default()
+                },
+                Color::from_rgb(1.0, 0.0, 0.0),
+            );
+            let root = renderer.core.root.id();
+
+            // Pane A at x = 0..30: invalid NaN radius (fails on resolve).
+            let bad_id = TextureCache::new().id();
+            let rect_a = Rectangle::new(Point::new(0.0, 0.0), Size::new(30.0, 30.0));
+            let mut plane_a =
+                crate::ContextPlane::new(solid_red.clone(), rect_a, rect_a, Matrix3d::IDENTITY);
+            plane_a.op = RunOp::Replace { opacity: 1.0 };
+            plane_a.glass = Some(GlassPlane {
+                identity: bad_id,
+                root,
+                backdrop: GlassBackdrop::Root,
+                reader: Box::new(plane_a.clone()),
+                source: solid_red.clone(),
+                picture: None,
+                post_filter: None,
+                picture_version: 0,
+                publication: None,
+                frost: crate::Frost {
+                    radius: f32::NAN,
+                    corners: iced_animate::Corners::ZERO,
+                    filter: FilterList::none(),
+                },
+                mirror: false,
+                filtered: None,
+            });
+            renderer.push_run_element(
+                RunElement {
+                    plane: plane_a,
+                    block: 0,
+                },
+                canvas,
+            );
+
+            // Pane B at x = 30..60: healthy glass pane over red prefix with
+            // invert(1.0) so its filtered output turns red -> cyan [0, 255, 255].
+            let good_id = TextureCache::new().id();
+            let rect_b = Rectangle::new(Point::new(30.0, 0.0), Size::new(30.0, 30.0));
+            let mut plane_b =
+                crate::ContextPlane::new(solid_red.clone(), rect_b, rect_b, Matrix3d::IDENTITY);
+            plane_b.op = RunOp::Replace { opacity: 1.0 };
+            plane_b.glass = Some(GlassPlane {
+                identity: good_id,
+                root,
+                backdrop: GlassBackdrop::Root,
+                reader: Box::new(plane_b.clone()),
+                source: solid_red.clone(),
+                picture: None,
+                post_filter: None,
+                picture_version: 0,
+                publication: None,
+                frost: crate::Frost {
+                    radius: 0.0,
+                    corners: iced_animate::Corners::ZERO,
+                    filter: FilterList::new([iced_animate::filter::Filter::Invert(1.0)]),
+                },
+                mirror: false,
+                filtered: None,
+            });
+            renderer.push_run_element(
+                RunElement {
+                    plane: plane_b,
+                    block: 0,
+                },
+                canvas,
+            );
+
+            // Ordinary plane C at x = 60..90: solid blue.
+            let rect_c = Rectangle::new(Point::new(60.0, 0.0), Size::new(30.0, 30.0));
+            let plane_c =
+                crate::ContextPlane::new(solid_blue.clone(), rect_c, rect_c, Matrix3d::IDENTITY);
+            renderer.push_run_element(
+                RunElement {
+                    plane: plane_c,
+                    block: 0,
+                },
+                canvas,
+            );
+
+            let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::WHITE);
+            let px_b = pixel_at(&shot, 90, 45, 15);
+            let px_c = pixel_at(&shot, 90, 75, 15);
+            assert!(
+                px_b[0] < 10 && px_b[1] > 240 && px_b[2] > 240,
+                "sibling glass pane B must still render cyan (inverted red), got {px_b:?}"
+            );
+            assert!(
+                px_c[0] < 10 && px_c[1] < 10 && px_c[2] > 240,
+                "ordinary sibling plane C must still render blue, got {px_c:?}"
+            );
+        }
+
+        // Case 2: Freeze-time failure (pane A has an unrecorded missing backdrop
+        // source handle, but a valid own `picture` P = solid_green) alongside
+        // sibling glass pane B and ordinary plane C. Pane A must degrade to
+        // NamedTransparent so its own green P STILL draws, and B & C draw too!
+        {
+            renderer::Renderer::reset(&mut renderer, canvas);
+            renderer::Renderer::fill_quad(
+                &mut renderer,
+                renderer::Quad {
+                    bounds: canvas,
+                    ..renderer::Quad::default()
+                },
+                Color::from_rgb(1.0, 0.0, 0.0),
+            );
+            let root = renderer.core.root.id();
+
+            let missing_source = TextureCache::new(); // never recorded in store!
+            let bad_id = TextureCache::new().id();
+            let rect_a = Rectangle::new(Point::new(0.0, 0.0), Size::new(30.0, 30.0));
+            let mut plane_a = crate::ContextPlane::new(
+                missing_source.clone(),
+                rect_a,
+                rect_a,
+                Matrix3d::IDENTITY,
+            );
+            plane_a.op = RunOp::Replace { opacity: 1.0 };
+            plane_a.glass = Some(GlassPlane {
+                identity: bad_id,
+                root,
+                backdrop: GlassBackdrop::Root,
+                reader: Box::new(plane_a.clone()),
+                source: missing_source,
+                picture: Some(solid_green.clone()),
+                post_filter: None,
+                picture_version: 1,
+                publication: None,
+                frost: crate::Frost {
+                    radius: 2.0,
+                    corners: iced_animate::Corners::ZERO,
+                    filter: FilterList::none(),
+                },
+                mirror: false,
+                filtered: None,
+            });
+            renderer.push_run_element(
+                RunElement {
+                    plane: plane_a,
+                    block: 0,
+                },
+                canvas,
+            );
+
+            let good_id = TextureCache::new().id();
+            let rect_b = Rectangle::new(Point::new(30.0, 0.0), Size::new(30.0, 30.0));
+            let mut plane_b =
+                crate::ContextPlane::new(solid_red.clone(), rect_b, rect_b, Matrix3d::IDENTITY);
+            plane_b.op = RunOp::Replace { opacity: 1.0 };
+            plane_b.glass = Some(GlassPlane {
+                identity: good_id,
+                root,
+                backdrop: GlassBackdrop::Root,
+                reader: Box::new(plane_b.clone()),
+                source: solid_red.clone(),
+                picture: None,
+                post_filter: None,
+                picture_version: 0,
+                publication: None,
+                frost: crate::Frost {
+                    radius: 0.0,
+                    corners: iced_animate::Corners::ZERO,
+                    filter: FilterList::new([iced_animate::filter::Filter::Invert(1.0)]),
+                },
+                mirror: false,
+                filtered: None,
+            });
+            renderer.push_run_element(
+                RunElement {
+                    plane: plane_b,
+                    block: 0,
+                },
+                canvas,
+            );
+
+            let rect_c = Rectangle::new(Point::new(60.0, 0.0), Size::new(30.0, 30.0));
+            let plane_c =
+                crate::ContextPlane::new(solid_blue.clone(), rect_c, rect_c, Matrix3d::IDENTITY);
+            renderer.push_run_element(
+                RunElement {
+                    plane: plane_c,
+                    block: 0,
+                },
+                canvas,
+            );
+
+            let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::WHITE);
+            let px_a = pixel_at(&shot, 90, 15, 15);
+            let px_b = pixel_at(&shot, 90, 45, 15);
+            let px_c = pixel_at(&shot, 90, 75, 15);
+            assert!(
+                px_a[0] < 10 && px_a[1] > 240 && px_a[2] < 10,
+                "degraded pane A must still render its own green content P, got {px_a:?}"
+            );
+            assert!(
+                px_b[0] < 10 && px_b[1] > 240 && px_b[2] > 240,
+                "sibling glass pane B must still render cyan, got {px_b:?}"
+            );
+            assert!(
+                px_c[0] < 10 && px_c[1] < 10 && px_c[2] > 240,
+                "ordinary sibling plane C must still render blue, got {px_c:?}"
+            );
+        }
+    }
+
+    /// Issue #6: Two separate `preserve-3d` contexts drawn in the SAME frame
+    /// share one `scene::Budget` (spending budget in context 1 reduces what
+    /// remains for context 2), and `reset` for the next frame restores the
+    /// full budget; `LastContext` hit-testing matches the drawn ordering.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn two_3d_contexts_in_same_frame_share_order_budget_and_reset_next_frame() {
+        let mut renderer = TinySkiaRenderer::headless(Font::DEFAULT, Pixels(16.0));
+        let canvas = Rectangle::with_size(Size::new(200.0, 100.0));
+        let phys = Size::new(200, 100);
+        let red = solid_cache(
+            &mut renderer,
+            Size::new(100, 100),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        let blue = solid_cache(
+            &mut renderer,
+            Size::new(100, 100),
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+        let rect = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let around = |cx: f32, deg: f32| {
+            Matrix3d::with_translation(cx, 50.0, 0.0)
+                * Matrix3d::with_rotation_y(Degrees(deg))
+                * Matrix3d::with_translation(-50.0, -50.0, 0.0)
+        };
+
+        // Frame 1: lower the frame's ordering budget to 3 pieces (2 planes +
+        // 1 split) so Context 1 consumes the entire frame budget, leaving 0 for
+        // Context 2.
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer
+            .core
+            .set_order_budget(iced_animate::transform::scene::Budget::new(3));
+
+        // Context 1 at x = 0..100: splits once (consumes 1 piece of budget).
+        let ctx1 = [
+            crate::ContextPlane::new(red.clone(), rect, rect, around(50.0, 45.0)),
+            crate::ContextPlane::new(blue.clone(), rect, rect, around(50.0, -45.0)),
+        ];
+        renderer.draw_context(&ctx1, canvas);
+        renderer.flush_run();
+
+        // Context 2 at x = 100..200: same crossing pair with a wired BudgetSlot.
+        let slot2 = crate::context::BudgetSlot::default();
+        let mut p2_a = crate::ContextPlane::new(red.clone(), rect, rect, around(150.0, 45.0));
+        let mut p2_b = crate::ContextPlane::new(blue.clone(), rect, rect, around(150.0, -45.0));
+        p2_a.budget_slot = Some(slot2.clone());
+        p2_b.budget_slot = Some(slot2.clone());
+        let ctx2 = [p2_a, p2_b];
+        let mut last2 = crate::context::LastContext::default();
+        let hit_planes = vec![
+            crate::context::HitPlane::from_context_plane(red.id(), &ctx2[0]),
+            crate::context::HitPlane::from_context_plane(blue.id(), &ctx2[1]),
+        ];
+        last2.update_hit_planes(
+            1.0,
+            hit_planes,
+            std::collections::HashMap::new(),
+            Some(slot2),
+        );
+        renderer.draw_context(&ctx2, canvas);
+
+        let frame1 = Headless::screenshot(&mut renderer, phys, 1.0, Color::WHITE);
+        // Context 1 split cleanly (different colours on left vs right of x = 50).
+        let c1_left = pixel_at(&frame1, 200, 30, 50);
+        let c1_right = pixel_at(&frame1, 200, 70, 50);
+        assert_ne!(
+            c1_left[0] > 200,
+            c1_right[0] > 200,
+            "context 1 must split within the frame budget: left={c1_left:?} right={c1_right:?}"
+        );
+        // Context 2 exhausted the shared frame budget -> drawn unsplit in paint
+        // order (blue over all of red on both sides of x = 150).
+        let c2_left = pixel_at(&frame1, 200, 130, 50);
+        let c2_right = pixel_at(&frame1, 200, 170, 50);
+        assert!(
+            c2_left[2] > 200 && c2_left[0] < 20 && c2_right[2] > 200 && c2_right[0] < 20,
+            "context 2 must reflect exhausted frame budget (blue on both halves): left={c2_left:?} right={c2_right:?}"
+        );
+        assert_eq!(
+            last2.hit(Point::new(130.0, 50.0)).map(|(id, _)| id),
+            Some(blue.id())
+        );
+        assert_eq!(
+            last2.hit(Point::new(170.0, 50.0)).map(|(id, _)| id),
+            Some(blue.id())
+        );
+
+        // Frame 2: reset restores the full default budget -> Context 2 splits!
+        renderer::Renderer::reset(&mut renderer, canvas);
+        let slot2_f2 = crate::context::BudgetSlot::default();
+        let mut p2_a_f2 = crate::ContextPlane::new(red.clone(), rect, rect, around(150.0, 45.0));
+        let mut p2_b_f2 = crate::ContextPlane::new(blue.clone(), rect, rect, around(150.0, -45.0));
+        p2_a_f2.budget_slot = Some(slot2_f2.clone());
+        p2_b_f2.budget_slot = Some(slot2_f2.clone());
+        let ctx2_f2 = [p2_a_f2, p2_b_f2];
+        let mut last2_f2 = crate::context::LastContext::default();
+        let hit_planes_f2 = vec![
+            crate::context::HitPlane::from_context_plane(red.id(), &ctx2_f2[0]),
+            crate::context::HitPlane::from_context_plane(blue.id(), &ctx2_f2[1]),
+        ];
+        last2_f2.update_hit_planes(
+            1.0,
+            hit_planes_f2,
+            std::collections::HashMap::new(),
+            Some(slot2_f2),
+        );
+        renderer.draw_context(&ctx2_f2, canvas);
+
+        let frame2 = Headless::screenshot(&mut renderer, phys, 1.0, Color::WHITE);
+        let f2_left = pixel_at(&frame2, 200, 130, 50);
+        let f2_right = pixel_at(&frame2, 200, 170, 50);
+        assert_ne!(
+            f2_left[0] > 200,
+            f2_right[0] > 200,
+            "next frame must restore budget so context 2 splits: left={f2_left:?} right={f2_right:?}"
+        );
+        let h_left = last2_f2.hit(Point::new(130.0, 50.0)).expect("hit left").0;
+        let h_right = last2_f2.hit(Point::new(170.0, 50.0)).expect("hit right").0;
+        assert_ne!(
+            h_left, h_right,
+            "next frame hit-testing must match split order"
+        );
+    }
+
+    /// T4: `evaluate_glass_plan_soft` must not run a throwaway
+    /// `prepare_with_options` that prematurely locks `BudgetSlot` or double-
+    /// spends `order_budget`.
+    #[test]
+    fn evaluate_glass_plan_soft_does_not_lock_budget_slot_or_double_spend() {
+        use iced_animate::transform::scene::Budget;
+
+        let mut renderer = TinySkiaRenderer::headless(Font::DEFAULT, Pixels(16.0));
+        let canvas = Rectangle::with_size(Size::new(100.0, 100.0));
+        let phys = Size::new(100, 100);
+        let red = solid_cache(
+            &mut renderer,
+            Size::new(40, 40),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        let blue = solid_cache(
+            &mut renderer,
+            Size::new(40, 40),
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+        let glass_src = solid_cache(
+            &mut renderer,
+            Size::new(20, 20),
+            Color::from_rgba(0.0, 0.0, 0.0, 0.0),
+        );
+
+        let rect = Rectangle::new(Point::new(30.0, 30.0), Size::new(40.0, 40.0));
+        let around = |deg: f32| {
+            Matrix3d::with_translation(50.0, 50.0, 0.0)
+                * Matrix3d::with_rotation_y(Degrees(deg))
+                * Matrix3d::with_translation(-50.0, -50.0, 0.0)
+        };
+
+        // Measure the exact piece budget spent by one crossing pair + a glass
+        // pane. Without the throwaway `prepare_with_options`, only `soft::backdrop`
+        // (4 pieces) and final composite (4 pieces) spend budget (= 8 pieces).
+        // With the throwaway `prepare_with_options`, it spends an extra pass
+        // beforehand (12 pieces total) and exhausts `Budget::new(8)`!
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer.core.set_order_budget(Budget::new(8));
+        let root = renderer.core.root.id();
+        let slot = crate::context::BudgetSlot::default();
+        let mut p_red = crate::ContextPlane::new(red.clone(), rect, rect, around(45.0));
+        let mut p_blue = crate::ContextPlane::new(blue.clone(), rect, rect, around(-45.0));
+        p_red.budget_slot = Some(slot.clone());
+        p_blue.budget_slot = Some(slot.clone());
+
+        let glass_rect = Rectangle::new(Point::new(40.0, 40.0), Size::new(20.0, 20.0));
+        let mut p_glass = crate::ContextPlane::new(
+            glass_src.clone(),
+            glass_rect,
+            glass_rect,
+            Matrix3d::with_translation(0.0, 0.0, 50.0),
+        );
+        p_glass.budget_slot = Some(slot.clone());
+        p_glass.op = RunOp::Replace { opacity: 1.0 };
+        p_glass.glass = Some(GlassPlane {
+            identity: TextureCache::new().id(),
+            root,
+            backdrop: GlassBackdrop::Root,
+            reader: Box::new(p_glass.clone()),
+            source: glass_src,
+            picture: None,
+            post_filter: None,
+            picture_version: 0,
+            publication: None,
+            frost: crate::Frost {
+                radius: 0.0,
+                corners: iced_animate::Corners::ZERO,
+                filter: FilterList::none(),
+            },
+            mirror: false,
+            filtered: None,
+        });
+
+        renderer.push_run_element(
+            RunElement {
+                plane: p_red,
+                block: 0,
+            },
+            canvas,
+        );
+        renderer.push_run_element(
+            RunElement {
+                plane: p_blue,
+                block: 0,
+            },
+            canvas,
+        );
+        renderer.push_run_element(
+            RunElement {
+                plane: p_glass,
+                block: 0,
+            },
+            canvas,
+        );
+        let _shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::WHITE);
+
+        assert!(
+            !renderer.core.order_budget().is_exceeded(),
+            "two real passes within Budget::new(8) must not be exhausted by a throwaway prepare_with_options"
+        );
+    }
+
+    /// T6 (tiny-skia): When a glass pane with an invalid `Frost` (NaN radius)
+    /// degrades to `GlassBackdrop::NamedTransparent`, it must skip running
+    /// `payload.frost` so its valid foreground content `P` still renders!
+    #[test]
+    fn named_transparent_skips_invalid_frost_and_preserves_foreground_p_soft() {
+        let mut renderer = TinySkiaRenderer::headless(Font::DEFAULT, Pixels(16.0));
+        let canvas = Rectangle::with_size(Size::new(40.0, 40.0));
+        let phys = Size::new(40, 40);
+        let solid_green = solid_cache(
+            &mut renderer,
+            Size::new(30, 30),
+            Color::from_rgb(0.0, 1.0, 0.0),
+        );
+        let solid_red = solid_cache(
+            &mut renderer,
+            Size::new(30, 30),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            renderer::Quad {
+                bounds: canvas,
+                ..renderer::Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        let root = renderer.core.root.id();
+        let rect = Rectangle::new(Point::new(5.0, 5.0), Size::new(30.0, 30.0));
+        let mut plane = crate::ContextPlane::new(solid_red.clone(), rect, rect, Matrix3d::IDENTITY);
+        plane.op = RunOp::Replace { opacity: 1.0 };
+        plane.glass = Some(GlassPlane {
+            identity: TextureCache::new().id(),
+            root,
+            backdrop: GlassBackdrop::Root,
+            reader: Box::new(plane.clone()),
+            source: solid_red,
+            picture: Some(solid_green),
+            post_filter: None,
+            picture_version: 1,
+            publication: None,
+            frost: crate::Frost {
+                radius: f32::NAN,
+                corners: iced_animate::Corners::ZERO,
+                filter: FilterList::none(),
+            },
+            mirror: false,
+            filtered: None,
+        });
+        renderer.push_run_element(RunElement { plane, block: 0 }, canvas);
+
+        let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::WHITE);
+        let px = pixel_at(&shot, 40, 20, 20);
+        assert!(
+            px[0] < 10 && px[1] > 240 && px[2] < 10,
+            "degraded pane with invalid frost must still render its green foreground P, got {px:?}"
+        );
     }
 }

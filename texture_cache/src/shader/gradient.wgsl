@@ -459,8 +459,9 @@ fn eval_term(t: Term, p_rel: vec2<f32>, half_dev: vec2<f32>) -> Eval {
             acc += slice * select(select(1.0, 0.5, s == 0u || s == n_slices) * inv_slices, 1.0, lines == 1u);
             bend += slice * select(select(0.25, -0.25, (s & 1u) == 1u), 0.125, s == 0u || s == 4u);
         }
+        if n_slices != 4u { break; }
         let slope = min(vec4<f32>(12.92), 0.43958 * pow(max(abs(acc), vec4<f32>(1e-6)), vec4<f32>(-0.58333)));
-        if n_slices != 4u || all(abs(bend) * slope <= vec4<f32>(BEND)) { break; }
+        if all(abs(bend) * slope <= vec4<f32>(BEND)) { break; }
         n_slices = 16u;
     }
     return Eval(acc, flat);
@@ -522,7 +523,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // sub-pixels' colours, each times the share of it the shape covers.
     // `ramp.rs` runs the same arithmetic.
     let arc = cover < sides;
-    let grid = select(select(1u, 4u, needs_supersample(p_rel)), select(8u, 16u, fine_period()), arc);
+    var grid = 1u;
+    if arc { grid = select(8u, 16u, fine_period()); } else if needs_supersample(p_rel) { grid = 4u; }
     let total = grid * grid;
     let inv_grid = 1.0 / f32(grid);
     let sub_half = vec2<f32>(0.5 * inv_grid);
@@ -532,7 +534,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     for (var idx = 0u; idx < total; idx = idx + 1u) {
         let sx = f32(idx % grid); let sy = f32(idx / grid);
         let sp = p_rel + (vec2<f32>(sx, sy) + vec2<f32>(0.5) - vec2<f32>(0.5 * f32(grid))) * inv_grid;
-        let sc = select(1.0, select(rect_coverage(sp, sub_half, params.rect), shape_coverage(sp, sub_half), arc), cover < 1.0); if sc <= 0.0 { continue; }
+        var sc = 1.0;
+        if cover < 1.0 {
+            if arc { sc = shape_coverage(sp, sub_half); } else { sc = rect_coverage(sp, sub_half, params.rect); }
+            if sc <= 0.0 { continue; }
+        }
         let blo = max(sp - sub_half, params.rect.xy); let bhi = min(sp + sub_half, params.rect.zw);
         for (var ti = 0u; ti < params.info.x; ti = ti + 1u) {
             let term = load_term(ti);

@@ -11,7 +11,6 @@ license = "LGPL-2.1-or-later AND MIT"
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-build = false
 # Cargo removes path-only dev-dependencies from release manifests. Keep
 # examples and workspace-only test fixtures in the checkout.
 exclude = [
@@ -19,8 +18,9 @@ exclude = [
     "*.rej",
     "*~",
     "examples/**",
-    "build.rs",
     "tests/data/frosted_compat/**",
+    # The integration tests need the workspace-only `luminate_testkit`.
+    "tests/**",
 ]
 
 [lints]
@@ -47,12 +47,19 @@ tiny-skia = { workspace = true, optional = true }
 softbuffer = { version = "0.4", default-features = false, optional = true }
 iced_animate.workspace = true
 log.workspace = true
+# Rasterises software gradient tiles in parallel, on rayon's global pool.
 rayon = "1.12"
 
 [dev-dependencies]
 # Integration tests and examples opt into white-box testing hooks; normal
-# library/production builds never enable `internal-testing`.
-iced_texture_cache = { workspace = true, features = ["internal-testing"] }
+# library/production builds never enable `internal-testing`. Path-only, like
+# iced_animate's own self dev-dependency: cargo drops it from the published
+# manifest, so publishing never looks the crate up on crates.io (a version
+# requirement on itself resolves to an older release there, or to nothing
+# before the new version is uploaded).
+iced_texture_cache = { path = ".", default-features = false, features = ["internal-testing"] }
+# The shared test helpers (tolerance policy, renderer builders, models).
+luminate_testkit.workspace = true
 iced_animate = { workspace = true, features = ["testing"] }
 # Tests and examples use the facade; the library never does. `x11`/`wayland`
 # are needed because winit refuses to build on Linux without a platform.
@@ -76,6 +83,10 @@ env_logger = "0.11"
 luminate_examples_support = { workspace = true, features = ["texture"] }
 
 [features]
+# The defaults suit an iced application: both backends, iced's `crisp` text
+# and both Linux platforms. `crisp` and the platform features unify into the
+# whole application, so a crate that wants to leave those choices to the
+# application depends with `default-features = false` and enables a backend.
 default = ["wgpu", "tiny-skia", "crisp", "x11", "wayland"]
 # Backends. At least one is required; with both, `Renderer`/`Compositor` are
 # iced's fallback pair (wgpu when an adapter exists, tiny_skia otherwise).
@@ -85,7 +96,8 @@ wgpu = ["dep:iced_wgpu", "dep:wgpu", "dep:bytemuck", "iced_renderer/wgpu", "iced
 # end (`tape`): an editor's text goes over as a one-item geometry text group
 # (`geometry`), and luminate presents it itself (`softbuffer`, `bytemuck`).
 tiny-skia = ["dep:iced_tiny_skia", "dep:tiny-skia", "dep:softbuffer", "dep:bytemuck", "iced_renderer/tiny-skia", "iced_tiny_skia/image", "iced_tiny_skia/geometry", "iced_animate/tiny-skia"]
-# Pass-throughs.
+# Pass-throughs to iced. `crisp` snaps quads to the pixel grid
+# (`iced_core/crisp`) for the whole application.
 crisp = ["iced_core/crisp"]
 # `web-colors` is not enabled by default (gamma-correct linear colour is the
 # default), but if another crate enables `iced/web-colors` via Cargo feature
@@ -93,6 +105,8 @@ crisp = ["iced_core/crisp"]
 # `Rgba8Unorm` / sRGB encoding to match `iced_wgpu`.
 x11 = ["iced_renderer/x11", "softbuffer?/x11", "softbuffer?/x11-dlopen"]
 wayland = ["iced_renderer/wayland", "softbuffer?/wayland", "softbuffer?/wayland-dlopen"]
+# Images, SVG and canvas geometry inside layers (iced's features of the same
+# name; `canvas` also enables `iced_animate`'s path widget).
 image = ["iced_renderer/image"]
 svg = ["iced_renderer/svg"]
 canvas = ["iced_renderer/geometry", "iced_animate/geometry"]
@@ -100,7 +114,8 @@ canvas = ["iced_renderer/geometry", "iced_animate/geometry"]
 # feature of the same name.
 strict-assertions = ["iced_renderer/strict-assertions"]
 # Opt-in white-box testing hooks (`testing` module, `Layer::test_resolution`,
-# and thread-local diagnostic toggles). Never enabled in default/production builds.
+# thread-local diagnostic toggles and the cross-process GPU permits that
+# serialise GPU tests). Never enabled in default/production builds.
 internal-testing = []
 
 [package.metadata.docs.rs]

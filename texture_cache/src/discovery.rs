@@ -46,10 +46,10 @@ use crate::node::{Node, NodeId, matrix_of};
 pub(crate) enum Announcement {
     /// A layer: a member of the layer walking, whose content is its own.
     Layer(Rc<Node>),
-    /// A luminate container (`Stack::clip(true)`, `Pager`, `ContentStack`)
+    /// A luminate container (`Stack::clip(true)`, `Pager`)
     /// that clips its children to its layout bounds.
     Clip,
-    /// An explicit state token (such as `ContentStack`'s slide offset) that
+    /// An explicit state token (such as a fixed-layout `Pager`'s slide offset) that
     /// refreshes discovery when it changes.
     Token(u64),
 }
@@ -65,7 +65,7 @@ pub(crate) fn announce(
 }
 
 /// One ancestor clip/translation scope (a stock `Scrollable`, or a clipping
-/// `Stack`, `Pager`, or `ContentStack`).
+/// `Stack`, or `Pager`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Scope {
     /// The clip rectangle in the scope's own coordinate space.
@@ -318,7 +318,7 @@ pub(crate) fn discover(
     let shown = {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for candidate in &candidates {
-            match candidate.node.walked.get() {
+            match candidate.node.walked() {
                 Some(picture) => {
                     1_u8.hash(&mut hasher);
                     for component in picture.composite.transform.to_matrix().to_array() {
@@ -438,7 +438,7 @@ fn footprint(node: &Node, depth: usize) -> Footprint {
     }
     // As it shows now where that could be worked out before drawing (its
     // transform standing still), as last drawn otherwise.
-    let Some(picture) = node.walked.get().or_else(|| node.picture.get()) else {
+    let Some(picture) = node.walked().or_else(|| node.picture.get()) else {
         return Footprint::Anywhere;
     };
     if picture.hidden {
@@ -532,7 +532,7 @@ pub(crate) fn may_cull(node: &Node) -> bool {
     if node.own.borrow().is_glass_source() {
         return false;
     }
-    let mut parent = node.parent.borrow().upgrade();
+    let mut parent = node.parent();
     let mut first = true;
     while let Some(around) = parent {
         let around_picture = around.picture.get();
@@ -546,7 +546,7 @@ pub(crate) fn may_cull(node: &Node) -> bool {
             return false;
         }
         first = false;
-        parent = around.parent.borrow().upgrade();
+        parent = around.parent();
     }
     true
 }
@@ -990,7 +990,7 @@ mod footprint_tests {
     }
 
     /// A member whose box lies just above the view, but whose blur halo
-    /// reaches into it, is selected: its ink is in view (SCENE-1).
+    /// reaches into it, is selected: its ink is in view.
     #[test]
     fn a_filtered_member_whose_halo_is_in_view_is_selected() {
         let node = Node::new(TextureCache::new());

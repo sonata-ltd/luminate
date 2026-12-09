@@ -5,52 +5,49 @@ CSS `filter` and `backdrop-filter` on `Layer`s on both backends, plus the
 
 ## Current architecture
 
-- **`animate/src/filter/`:** backend-free CSS Filter Effects arithmetic,
-  public as `iced_animate::filter`:
-  - `mod.rs`: authored values (`Filter`, `FilterList`, `DropShadow`), omitted
-    arguments, identities, clamps.
-  - `matrix.rs`: Filter Effects 1 colour matrices (§9.6, §9.7), range
-    analysis, and exact fusion.
-  - `kernel.rs`: shared Gaussian kernel with box-texel weights computed in
-    `f64` and reduced grids within a measured accuracy bound (`Accuracy`), for
-    any σ.
-  - `chain.rs`: compiles a filter list into executable passes (`Plan`),
-    output extents, input reach (`input_for`), damage, and precision-aware
-    error bounds (`IntermediatePrecision`, `Plan::error_bound`,
-    `Plan::error_bound_for`, `Plan::meets_budget`, `Plan::meets_budget_for`).
-  - `run.rs`: `f32` CPU executor (`Plan::run`, `Plan::run_mirrored`) used by
-    the software backend.
+- **`animate/src/filter/`:** the authored values, public as
+  `iced_animate::filter`:
+  - `mod.rs`: `Filter`, `FilterList`, `DropShadow`, omitted arguments,
+    identities, clamps, bitwise program identity (`exact_eq`, `hash_exact`;
+    `-0.0` and `0.0` differ) and `Interpolate` for `FilterList`.
   - `motion.rs`: structured spring/ease animation (`FilterAnimation`,
-    `Target` implementation for `FilterList` via `Motion::to` /
-    `Motion::to_with`).
-- **`texture_cache/src/effect/`:**
+    `Target` for `FilterList` through `Motion::to` / `Motion::to_with`).
+- **`texture_cache/src/effect/`:** the executor and what a layer brings to
+  it. The executor modules are `#[doc(hidden)]` internals, not public API:
+  - `matrix.rs`: Filter Effects 1 colour matrices (§9.6, §9.7), range
+    analysis and exact fusion.
+  - `kernel.rs`: the Gaussian both backends blur with: box-texel weights
+    computed in `f64`, reduced grids, and two accuracy levels
+    (`Accuracy::Standard`, `Accuracy::Fine`). σ is clamped to `MAX_SIGMA`
+    (10⁶ texels) and offsets to `MAX_SHIFT` (10⁷).
+  - `chain.rs`: a filter list resolved for one texel grid (`Plan`): passes,
+    output extent, input reach, damage, and whether the GPU needs `f32`
+    intermediates (`Plan::precise`). Plans are cached per (list, scale).
+  - `run.rs` (+ `run/stream.rs`): the `f32` CPU executor (`Plan::run`,
+    `Plan::run_mirrored`, one streamed executor for windows past one
+    texture), used by the software backend.
   - `mod.rs`: `FilterJob` (offset, size, pre-filter rounded corners, mirror
-    box, lattice anchor), `FrostPlan`, type-safe `Backdrop` / `RootBackdrop` /
-    `NamedBackdrop` and `BackdropEdge`, analytic IEC 61966-2-1 sRGB conversion
-    (`cache_to_working` / `working_to_cache`), and software execution
-    (`run_software`, `run_software_streamed`).
-  - `mapping.rs`: explicit backdrop placement and cross-window publisher
-    identity (`SourceMapping`, `Mapping`, `Anchor`, `Fit`, `FitAlign`,
-    `Publisher`, `DesktopOrigins`).
-  - `gpu.rs` + single static `shader/effect.wgsl`: compiles one consolidated
-    WGSL module (12 fragment entry points: `fs_load`, `fs_matrix`, `fs_taps`,
-    `fs_halve`, `fs_reconstruct`, `fs_line`, `fs_broadcast`, `fs_taps_r`,
-    `fs_halve_r`, `fs_reconstruct_r`, `fs_shadow`, `fs_store`) executing with
-    standard floating-point / FMA arithmetic on `Rgba16Float` (4-channel) and
-    `R16Float` (1-channel shadow blur) intermediates backed by a bucketed
-    intermediate texture pool. Load and store passes convert analytically
-    between sRGB cache textures and CSS Filter Effects' premultiplied
-    encoded-sRGB working space without lookup tables, preserving half-float
-    precision at low alphas, alongside analytic rounded-rect coverage and
-    analytic WGSL cubic B-spline reconstruction.
-- **`texture_cache/src/node.rs`, `glass_graph.rs`, `publication.rs`:**
-  scene-level filter execution (including windowed/chunked filtering past one
-  texture), backdrop-root prefix rendering, source-owned immutable
-  frame-boundary snapshots, copy-on-write snapshot tiles, cross-window
-  publication, feedback fixed-point settling, and 3D context flattening.
-- **`filter_reference/` & `workspace_tests/`:** independent `f64`
-  implementation from the CSS specs; reference integration tests against
-  `filter_reference` live in `workspace_tests/`.
+    box, lattice anchor), `FrostPlan`, the type-safe `Backdrop` /
+    `RootBackdrop` / `NamedBackdrop` and `BackdropEdge`, and the analytic
+    IEC 61966-2-1 sRGB conversions between cache texels and the working
+    space.
+  - `mapping.rs`: backdrop placement and cross-window publisher identity
+    (`SourceMapping`, `Mapping`, `Anchor`, `Fit`, `FitAlign`, `Publisher`,
+    `DesktopOrigins`).
+  - `gpu.rs` + the static `shader/effect.wgsl`: one WGSL module with twelve
+    fragment entry points (`fs_load`, `fs_matrix`, `fs_taps`, `fs_halve`,
+    `fs_reconstruct`, `fs_line`, `fs_broadcast`, `fs_taps_r`, `fs_halve_r`,
+    `fs_reconstruct_r`, `fs_shadow`, `fs_store`) that mirrors the CPU
+    executor step for step. Parameters come from one uniform ring per run
+    (no storage buffer), and nothing in a run waits on the GPU.
+- **`texture_cache/src/node/`, `glass_graph.rs`, `publication.rs`:**
+  scene-level filter execution (windowed and chunked past one texture),
+  backdrop prefixes, source-owned frame-boundary snapshots, copy-on-write
+  snapshot tiles, cross-window publication, feedback settling and 3D
+  context flattening.
+- **`filter_reference/`:** an independent `f64` implementation from the CSS
+  specs. The tests that use it live in the unpublished `workspace_tests`
+  crate.
 
 ## Semantics baseline
 
@@ -68,166 +65,168 @@ hex digits of the HTML SHA-256:
 
 Readings (INTERP), extensions (EXT) and departures (DEPART):
 
-| # | Kind | What |
-|---|---|---|
-| F1 | INTERP | "sRGB" is CSS Filter Effects' premultiplied encoded-sRGB working space on both backends. |
-| F3 | INTERP | Clamped after each function (§9.1); colour matrix stages fuse only where provably exact. |
-| F4 | INTERP | `hue-rotate` uses §9.6's matrix coefficients (Chromium agrees), not the prose example. |
-| F6 | INTERP | A true Gaussian (§9.14's text) on box texels, not a three-box approximation. |
-| F8 | INTERP | Amounts above 1 for `grayscale`/`invert`/`opacity`/`sepia` clamp before interpolation. |
-| F9 | INTERP | A layer's rounded corners are an overflow clip cut before its filter: a drop shadow follows the rounding. |
-| F10 | DEPART | No `currentcolor`: a shadow's colour is explicit. |
-| F11 | INTERP | A backdrop is filtered in the pane's own grid; mirror edges follow its local border box. |
-| F12 | DEPART | Content outside every luminate layer is no backdrop; the outermost layer is the window's backdrop root. |
-| F13 | EXT | Warp and morph groups are backdrop roots. |
-| F15 | EXT | `BackdropEdge::Surrounding` and `Backdrop::of(source)` (named source, as `frosted` reads). |
-| F16 | DEPART | Non-corresponding filter lists switch on the discrete timeline (`Discrete`). |
+| Kind | What |
+|---|---|
+| INTERP | "sRGB" is CSS Filter Effects' premultiplied encoded-sRGB working space on both backends. |
+| INTERP | Clamped after each function (§9.1); colour matrix stages fuse only where that is exact. |
+| INTERP | `hue-rotate` uses §9.6's matrix coefficients (Chromium agrees), not the prose example. |
+| INTERP | A true Gaussian (§9.14's text) on box texels, not a three-box approximation. |
+| INTERP | Amounts above 1 for `grayscale`/`invert`/`opacity`/`sepia` clamp before interpolation. |
+| INTERP | A layer's rounded corners are an overflow clip cut before its filter: a drop shadow follows the rounding. |
+| DEPART | No `currentcolor`: a shadow's colour is explicit. |
+| INTERP | A backdrop is filtered in the pane's own grid. Mirror edges follow the pane's border box, not the part a clip leaves visible (the clip cuts only the result); for a pane that is not axis-aligned on screen, the box is the screen-space bounding box of its border box. |
+| EXT | Warp and morph groups are backdrop roots (they cannot be read through member by member). |
+| EXT | `BackdropEdge::Surrounding`, and `Backdrop::of(source)` (a named source, as `frosted` reads). |
+| INTERP | Non-corresponding filter lists switch once, by CSS's 50% rule (at progress ½ of an ease, at half of a spring's perceptual duration). |
+| DEPART | `DropShadow::offset` is a pixel `Vector`, as iced's `Shadow`; the blur length (`with_blur`) is the standard deviation σ. A box- or text-shadow blur radius r is σ = r / 2. |
 
-## Texel model, Gaussian kernel, and accuracy bound
+## Texel model, Gaussian kernel and accuracy
 
 A texel represents the average over its unit square. A blur convolves that
 piecewise-constant image with a true Gaussian of standard deviation σ and
 averages over each output texel square: per axis, the weight of texel `s` for
-output `x` is `∫ tent(u) G_σ(s − x − u) du` (σ = 0 is the identity; discrete
-variance is `σ² + 1/6`). Outside finite input support is transparent
-(`edgeMode="none"`).
+output `x` is `∫ tent(u) G_σ(s − x − u) du` (σ = 0 is the identity; the
+discrete variance is `σ² + 1/6`). Outside the finite input support is
+transparent (`edgeMode="none"`).
 
 Wide blurs run on reduced grids: `log₂ d` halvings by `[1, 3, 3, 1]/8`, a
 reduced Gaussian, and cubic B-spline reconstruction (evaluated analytically in
-WGSL and Rust), accounting for the added variance so the requested σ is
-preserved. Reduction level is chosen per blur from the downstream chain's
-amplification, with no cap on σ.
+WGSL and Rust), with the added variance accounted for so the requested σ is
+kept.
 
-Error bounds are reported per intermediate storage precision
-(`IntermediatePrecision`):
+**Accuracy policy.** A blur runs at `Accuracy::Standard` unless the matrices
+after it amplify its error by more than 2, then at `Accuracy::Fine`.
+`Accuracy::estimate` is a measured estimate, not a guarantee; the policy is
+checked against `filter_reference` by the `filters::chains` tests in
+`workspace_tests`. CPU sums run sequentially in the shader's order, so both
+backends add the same terms in the same order.
 
-- **`IntermediatePrecision::Float32`** (`Plan::error_bound()` /
-  `Plan::meets_budget()`, equivalent to
-  `Plan::error_bound_for(IntermediatePrecision::Float32)`): models the software
-  CPU executor (`Plan::run`, `Plan::run_mirrored`, `tiny-skia`), which retains
-  `f32` intermediates between passes and uses pairwise summation.
-- **`IntermediatePrecision::Float16`**
-  (`Plan::error_bound_for(IntermediatePrecision::Float16)` /
-  `Plan::meets_budget_for(IntermediatePrecision::Float16)`): models the `wgpu`
-  pipeline (`Rgba16Float` / `R16Float` intermediates, WGSL sequential sums,
-  2.5 ULP division, and analytic B-spline weights), adding IEEE-754 binary16
-  storage quantisation (`2⁻¹¹·|x| + 2⁻¹⁴`) at `fs_load` and after every
-  intermediate pass write (each matrix, halving, tap, reconstruction,
-  line-mean, and shadow pass). Callers can query the active backend's precision
-  directly via `Backend::filter_precision()` or
-  `TextureRenderer::filter_precision()`.
-
-## Working space and GPU execution (`effect/gpu.rs`, `shader/effect.wgsl`)
+## Working space and GPU execution
 
 Both backends evaluate CSS filters in premultiplied encoded-sRGB working
-values, matching Filter Effects 1 §5:
+values (Filter Effects 1 §5):
 
-- **Software (`tiny-skia`):** cache pixmaps already hold premultiplied
-  encoded-sRGB BGRA8 bytes; `effect::run_software` / `run_software_streamed`
-  decode to `f32`, run `Plan::run` / `Plan::run_mirrored`, and round once on
-  store.
+- **Software (`tiny-skia`):** cache pixmaps hold premultiplied encoded-sRGB
+  bytes; the executor decodes them to `f32`, runs the plan and rounds once
+  on store.
 - **GPU (`wgpu`):** `CACHE_FORMAT` is `Rgba8UnormSrgb` by default (linear
-  light when `GAMMA_CORRECTION` is enabled) or `Rgba8Unorm` under
-  `iced/web-colors`. When `FLAG_GAMMA` is set, `fs_load` converts
-  hardware-decoded linear premultiplied texels analytically (IEC 61966-2-1)
-  into premultiplied encoded-sRGB `Rgba16Float` intermediates, and `fs_store`
-  converts analytically back to linear premultiplied values for the sRGB
-  target. Under `iced/web-colors` (`FLAG_GAMMA` clear), load and store pass
-  encoded values directly.
-- **Intermediates & pooling:** 4-channel filter passes use `Rgba16Float`
-  intermediates; drop-shadow alpha blurs use single-channel `R16Float`
-  intermediates (`PASS_TAPS_R`, `PASS_HALVE_R`, `PASS_RECONSTRUCT_R`), cutting
-  memory bandwidth by 4×. Half-float quantisation across these intermediates is
-  accounted for by `Plan::error_bound_for(IntermediatePrecision::Float16)` and
-  `Plan::meets_budget_for(IntermediatePrecision::Float16)`. Intermediate
-  textures are reused from a bucketed pool (`Tex`), with shader reads bounded
-  to logical `Params::src_size`.
-- **Standard FMA arithmetic:** `shader/effect.wgsl` is a single static WGSL
-  module using ordinary hardware floating-point / FMA instructions (no
-  bitwise compiler-defeating guards, no software integer division, no
-  per-chain shader code generation).
+  light) or `Rgba8Unorm` under `iced/web-colors`. In linear light `fs_load`
+  converts the hardware-decoded premultiplied texels analytically into the
+  working space and `fs_store` converts back; under `web-colors` both pass
+  encoded values through.
+- **Intermediates:** 4-channel passes use `Rgba16Float`, drop-shadow alpha
+  blurs single-channel `R16Float`, from a bucketed pool. A precise plan (a
+  `Fine` blur, a chain that amplifies its stored input more than 8 times,
+  or more than 16 passes) uses `Rgba32Float` / `R32Float` where the device
+  can render to them. The wgpu GL backend cannot; it keeps `Rgba16Float`
+  for those plans too, with wider stated tolerances in the tests.
+- **Past the texture limit:** filters whose intermediates exceed the texture
+  limit — mirrored (backdrop) filters included, using bounded windowed
+  reductions — run on the GPU in lattice-anchored tiles whenever a tile side
+  of at least 64 texels fits. Only when no tile side ≥ 64 fits (for instance,
+  when a blur's reach itself exceeds the limit or a mirrored-mean blur spans a
+  box wider than the limit) does execution fall back to the bounded streaming
+  CPU executor (see `docs/known-issues.md`).
 
 ## Where filters apply
 
 `Layer::filter` filters the layer and its members as one group in local space
 after its rounded corners (an overflow clip) and before its opacity and
 transform (Filter Effects 1 §5, Compositing §3.1). The picture is filtered at
-full resolution and reduced for minified composites; minified layers retain
+full resolution and reduced for minified composites; a minified layer keeps
 only the reduced level once the full-resolution texture goes unused (unless a
-glass pane is actively reading it).
+glass pane is reading it).
 
 Past one texture (tiled layers or oversized extents), filters run in bounded
-output chunks on one logical lattice (`draw_filtered_windowed`), reading only
-the intersection of the plan's reach with finite source support through a
-bounded resident set of immutable windows. Global phase/reduction anchors
-keep chunked output seam-free. A supported `TextureRenderer` must fit at
-least 5×5 texels (one output texel plus a 2-texel reconstruction gutter on
-each side).
+output chunks on one logical lattice, reading only the intersection of the
+plan's reach with the finite source support through a bounded set of
+immutable windows. Global phase and reduction anchors keep chunked output
+seam-free.
 
-The filtered texture's stamp (`Node::filtered_version`) tracks only inputs
-that affect the filtered pixels (content version, members, filter list,
-region, corners, scale), so a pure transform or opacity change never re-runs
-the filter.
+The filtered texture's stamp tracks only inputs that change the filtered
+pixels (content version, members, filter list, region, corners, scale), so a
+pure transform or opacity change never re-runs the filter.
 
-## Backdrop filters, type-safe `Backdrop`, and snapshots
+## Backdrop filters and snapshots
 
 - **Type-safe configuration (`effect/mod.rs`):**
-  - `Backdrop::root()` returns `RootBackdrop`, exposing only `.edge(...)`
+  - `Backdrop::root()` returns a `RootBackdrop` with only `.edge(..)`
     (default `BackdropEdge::Mirror`; `BackdropEdge::Surrounding` reads past
-    the border box). Source-only `.mapping(...)` and `.publisher(...)` are
-    compile-time errors on `RootBackdrop`.
-  - `Backdrop::of(source)` returns `NamedBackdrop`, exposing `.edge(...)`
-    (default `BackdropEdge::Surrounding`), `.mapping(...)` (`SourceMapping`),
-    and `.publisher(...)` (`Publisher`).
+    the border box). `.mapping(..)` and `.publisher(..)` do not compile on
+    it.
+  - `Backdrop::of(source)` returns a `NamedBackdrop` with `.edge(..)`
+    (default `BackdropEdge::Surrounding`), `.mapping(..)` (`SourceMapping`)
+    and `.publisher(..)` (`Publisher`).
 - **Backdrop roots:** `Backdrop::root()` reads what is painted behind the
-  layer from its nearest backdrop root (opacity < 1, filter, backdrop filter,
-  warp, morph; otherwise the outermost layer), down to the layer in paint
-  order (`render_prefix`), mapped into the layer's own grid, filtered, cut by
-  its corners, and drawn under its content.
-- **3D context flattening (D16, D18):** any `preserve-3d` layer with a
-  non-`none` `filter` or `backdrop-filter` (identities such as `invert(0)` or
-  `blur(0)` included) has a used `transform-style` of `flat`, matching CSS
-  Transforms 2 §7.1 and browser behaviour. Within a 3D rendering context, a
-  participating plane's backdrop filter reads what is ordered before each BSP
-  piece (`context_with_backdrops` / `glass_graph`).
-- **Source-owned immutable snapshots & cross-window publication:**
+  layer from its nearest backdrop root down to the layer, in paint order,
+  mapped into the layer's grid, filtered, cut by its corners and drawn under
+  its content. A backdrop root is a layer with an opacity below one, a
+  filter, a backdrop filter (identities such as `blur(0)` included), a warp
+  or a morph, or the window. Corners are not a backdrop root, as in CSS.
+  With no backdrop root above a pane, its backdrop is everything painted in
+  the window before it, the window's clear colour and stock iced content
+  included, as a page's canvas background is in a browser. So a
+  `drop-shadow` backdrop filter over an opaque clear shows no shadow: it
+  lies behind the clear.
+- **Root backdrops are not cached across frames;** they are filtered again
+  on every drawn frame. Named and prepared backdrops are cached, and each
+  pane keeps its previous filtered version too, so toggling a pane back (to
+  its previous blur, say) does not filter again.
+- **A pane that cannot be prepared** (over the per-pane reader budget of
+  512 MiB, or an invalid filter) draws its own content over a transparent
+  backdrop and logs a warning. Only if that also fails is it left out,
+  logged as an error.
+- **Glass in 3D.** A filter or backdrop filter other than `none` gives a
+  `preserve-3d` layer a used `transform-style` of `flat` (its members are
+  drawn into its plane). `backdrop-filter` is not a grouping property for
+  the layer itself (CSS Transforms 2 §7.1): a glass plane takes part in its
+  parent's 3D context as one plane. Each glass plane gets one backdrop:
+  what lies behind it (by depth inside a 3D context, by painting order
+  outside one), over what was painted before the run. Glass planes are
+  evaluated in dependency order. When glass planes are each partly behind
+  the other (a cycle), the cycle is broken by painting order: the
+  earlier-painted plane is evaluated first and does not see the later ones;
+  the later ones see it filtered.
+- **Source-owned snapshots and cross-window publication:**
   `Backdrop::of(source)` and `frosted(source)` read the source's immutable
-  frame-boundary snapshot (`SnapshotStore`), owned by the renderer's texture
-  store and shared across every reader in that frame regardless of draw order.
-  Before a source completes its first frame, readers draw transparent and
-  request the next frame; a removed source closes cleanly at frame `N + 1`.
-  Past one texture, snapshots are stored in copy-on-write 512×512 tiles
-  (`SNAPSHOT_TILE`) recorded in a shared logical grid (`record_in_grid`).
-  Cross-window reads wrap the publishing window in `publishing(publisher, ..)`
-  and configure `.publisher(..)` + `.mapping(..)` on the reader; independent
-  compositors share a `PublicationScope` and wire `scope.wakes()`.
+  frame-boundary snapshot, owned by the renderer's texture store and shared
+  by every reader of that frame whatever their draw order. Such a read shows
+  the source's content as of the previous frame boundary (its placement is
+  current). Before a source completes its first frame, readers draw
+  transparent and ask for the next frame; a removed source closes at frame
+  `N + 1`. Past one texture, snapshots are stored in copy-on-write 512×512
+  tiles recorded in a shared logical grid. Cross-window reads wrap the
+  publishing window in `publishing(publisher, ..)` and set `.publisher(..)`
+  and `.mapping(..)` on the reader; independent compositors share a
+  `PublicationScope`.
 - **Feedback settling:** a named read whose source encloses the pane reads
-  the previous frame's snapshot (a deliberate one-frame delay) and requests
-  frames until consecutive snapshots compare identical (`compare_textures`,
-  async `shader/change.wgsl` on wgpu) with unchanged structured inputs.
-- **Canonical glass:** `frosted(source)` and `Backdrop::of` share the
-  canonical device-lattice filtering order and cache derivatives per
-  `(source, chain, kernel, device scale)` so moving, resizing, or fading a
-  pane within its cached derivative costs only a composite.
+  the previous frame's snapshot (a deliberate one-frame delay) and asks for
+  frames until consecutive snapshots compare identical (on wgpu with
+  `shader/change.wgsl`) with unchanged inputs.
 
-## Animation (`animate/src/filter/motion.rs`)
+## Animation
 
-`FilterList` implements `Target`: `Motion::to` / `Motion::to_with` (passing
-`FilterAnimation { shadow_colors, discrete }`) animates lists function by
-function where one's kinds are a prefix of the other's (padding missing
-functions with identities, dropping settled identities cleanly), keeping
-spring velocity per leaf. Non-corresponding lists switch on `Discrete`.
+`FilterList` implements `Target` and `Interpolate`. `Motion::to` /
+`Motion::to_with` (with `FilterAnimation { shadow_colors }`) animates lists
+function by function where one's kinds are a prefix of the other's: missing
+functions are padded with their identities, settled identities are removed
+exactly, and each number keeps its own spring velocity. Lists that do not
+correspond switch once by CSS's 50% rule. `Interpolate::interpolate` is the
+same blend as a pure function of a progress (drop-shadow colours in
+`InterpolateContext::colors`' space).
 
 ## Tests
 
-- Unit tests in `animate/src/filter/` (colour matrices, fusion, kernel
-  weights, variance preservation, error bounds, structured motion).
-- `animate/tests/filter_browser_vectors.rs`: Chromium/Firefox comparison
-  vectors.
-- `texture_cache/tests/filters.rs`, `filter_tiles.rs`, `backdrop.rs`,
-  `backdrop_3d.rs`, `backdrop_flattens.rs`, `backdrop_equivalence.rs`,
-  `frosted.rs`, `frosted_compat.rs`, `glass_cache.rs`, `glass_reach.rs`,
-  `glass_order.rs`, `named_group.rs`, `cross_scene.rs`, `snapshot_tiles.rs`,
-  `feedback_lifetime.rs`: CPU and wgpu integration suites.
-- `workspace_tests/`: independent `f64` reference tests against
-  `filter_reference`.
+- Unit tests in `animate/src/filter/` (values, identities, structured
+  motion) and in `texture_cache/src/effect/` (colour matrices, fusion,
+  kernel weights, variance, executor bit-identity, GPU pipeline).
+- Chromium/Firefox comparison vectors (`filters::browser_vectors` in
+  `iced_texture_cache`).
+- `iced_texture_cache`'s integration suites for filters, filter tiles,
+  backdrops (3D, flattening, equivalence, minified, rest), frosted glass,
+  glass caching, reach, order and tiles, named groups, cross-scene reads,
+  snapshot tiles and feedback, on tiny-skia and (ignored without an
+  adapter) on wgpu.
+- `workspace_tests`: the independent `f64` reference tests against
+  `filter_reference` (`filters::{reference, chains, end_to_end}`,
+  `backdrop::{reads, frosted_compat, named_group}`).

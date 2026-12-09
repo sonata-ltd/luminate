@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Stress harness for B4 (a rare spin of the sidebar tests under the wgpu
-# simulator; see docs/known-issues.md). Runs the `iced_luminate` widgets
-# test binary without ICED_TEST_BACKEND (iced_test then picks wgpu) in
+# Stress harness for a rare spin of the sidebar tests under the wgpu
+# simulator (see docs/known-issues.md). Runs the `iced_luminate` widget
+# interaction tests (`widgets::interaction::`) without ICED_TEST_BACKEND
+# (iced_test then picks wgpu) in
 # parallel lanes, each run under `gdb`, until a deadline:
-# - the tests' own watchdog (`luminate/tests/watchdog`) bounds each test;
+# - the tests' own watchdog (`luminate/tests/it/watchdog.rs`) bounds each test;
 #   under gdb (LUMINATE_TEST_UNDER_GDB=1) a timeout interrupts the process
 #   and gdb prints every thread's backtrace before the run ends;
 # - per run: its duration and each test's (LUMINATE_TEST_TIMING=1);
@@ -22,9 +23,9 @@ SECONDS_BUDGET=${2:-3600}
 LANES=${3:-4}
 mkdir -p "$OUT"
 GDB=${GDB:-$(command -v gdb || nix-shell -p gdb --run 'command -v gdb' 2>/dev/null | tail -1)}
-cargo test -p iced_luminate --all-features --test widgets --no-run 2> "$OUT/build.log"
-BIN=$(grep -o 'target/debug/deps/widgets-[0-9a-f]*' "$OUT/build.log" | tail -1)
-[ -x "$BIN" ] || { echo "no widgets binary" >&2; exit 1; }
+cargo test -p iced_luminate --all-features --test it --no-run 2> "$OUT/build.log"
+BIN=$(grep -o 'target/debug/deps/it-[0-9a-f]*' "$OUT/build.log" | tail -1)
+[ -x "$BIN" ] || { echo "no iced_luminate test binary" >&2; exit 1; }
 BIN=$PWD/$BIN
 DEADLINE=$(( $(date +%s) + SECONDS_BUDGET ))
 echo "binary $BIN, gdb $GDB, $LANES lanes until $(date -d @$DEADLINE +%T)" | tee "$OUT/summary.log"
@@ -47,7 +48,7 @@ lane() {
     start=$(date +%s.%N)
     env -u ICED_TEST_BACKEND LUMINATE_TEST_TIMING=1 LUMINATE_TEST_UNDER_GDB=1 \
       "$GDB" -q -batch -ex 'handle SIGPIPE nostop noprint' -ex run \
-      -ex 'thread apply all bt 40' -ex kill --args "$BIN" --nocapture > "$log" 2>&1 || true
+      -ex 'thread apply all bt 40' -ex kill --args "$BIN" --nocapture widgets::interaction:: > "$log" 2>&1 || true
     end=$(date +%s.%N)
     local status=ok
     grep -q '=== watchdog' "$log" && status=WATCHDOG

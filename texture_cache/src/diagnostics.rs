@@ -278,6 +278,9 @@ pub(crate) struct Local {
     /// permanent public GPU fixture uses this to distinguish one working
     /// set from per-sample readback thrashing.
     pub(crate) streamed_filter_windows: Cell<u64>,
+    /// Reads of a source only another renderer drew, reported
+    /// (`testing::foreign_source_reads`).
+    pub(crate) foreign_source_reads: Cell<u64>,
     /// WGPU post-C parts whose logical C was consumed through bounded
     /// rendered/read-back windows instead of one input texture.
     pub(crate) streamed_gpu_filter_parts: Cell<u64>,
@@ -369,6 +372,7 @@ impl Local {
             planned_filter_chunks: Cell::new(0),
             streamed_filter_chunks: Cell::new(0),
             streamed_filter_windows: Cell::new(0),
+            foreign_source_reads: Cell::new(0),
             streamed_gpu_filter_parts: Cell::new(0),
             multipart_gpu_filter_outputs: Cell::new(0),
             multipart_gpu_filter_inputs: Cell::new(0),

@@ -42,7 +42,7 @@ pub const QUICK: Curve = Curve::spring(SpringParams::new(0.0, Duration::from_mil
 /// is plenty. Keep it for small elements — a chip, a badge, a toggle.
 /// Overshoot on something large,
 /// and especially on something carrying text through
-/// [`Cached`](https://docs.rs/iced_texture_cache), spends extra frames off
+/// [`Layer`](https://docs.rs/iced_texture_cache), spends extra frames off
 /// the pixel grid, where the compositor has to resample and the text softens.
 pub const BOUNCY: Curve = Curve::spring(SpringParams::new(0.35, Duration::from_millis(500)));
 

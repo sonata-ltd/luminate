@@ -1,24 +1,20 @@
 # `iced_luminate`
 
 The Luminate design kit for [iced](https://iced.rs) 0.14. It provides a theme,
-descriptors that `Luminate` turns into elements, and supporting widgets.
-It re-exports `iced_animate`, `iced_texture_cache`, and `iced_page_router`, so
-an application needs one dependency line.
+pre-styled builders that `Luminate` hands out, and the widgets they are made
+of. It re-exports `iced_animate`, `iced_texture_cache`, and `iced_page_router`,
+so an application needs one dependency line.
 
 ## Minimal example
 
 ```rust,no_run
-use iced_luminate::descriptor::Button;
-use iced_luminate::iced::{self, Task};
-use iced_luminate::theme::typography::FONT;
-use iced_luminate::widget::column;
+use iced_luminate::iced;
+use iced_luminate::widget::{column, text};
 use iced_luminate::{Element, Luminate};
 
 struct App {
     luminate: Luminate,
     clicks: u32,
-    // Descriptors borrow their text, so the label lives in state.
-    label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -27,42 +23,36 @@ enum Message {
 }
 
 impl App {
-    fn new() -> (Self, Task<Message>) {
-        let app = Self {
-            luminate: Luminate::new(),
-            clicks: 0,
-            label: String::from("clicked 0"),
-        };
-        (app, Task::none())
-    }
-
-    fn update(&mut self, message: Message) -> Task<Message> {
+    fn update(&mut self, message: Message) {
         match message {
-            Message::Clicked => {
-                self.clicks += 1;
-                self.label = format!("clicked {}", self.clicks);
-            }
+            Message::Clicked => self.clicks += 1,
         }
-        Task::none()
     }
 
     fn view(&self) -> Element<'_, Message> {
-        // `host` wraps the root in the motion engine's clock.
-        self.luminate.host(column![
-            self.luminate.button(Button::new(&self.label).on_press(Message::Clicked)),
-        ])
+        column![
+            // A pre-styled builder: the theme's tokens are its defaults, and
+            // every builder call made afterwards overrides them.
+            self.luminate.button("Click").on_press(Message::Clicked),
+            text(format!("clicked {}", self.clicks)),
+        ]
+        .into()
     }
 }
 
 fn main() -> iced::Result {
-    // Before the application starts: text shaped earlier would not see them.
-    Luminate::load_fonts();
+    let luminate = Luminate::new();
+    let kit = luminate.clone();
 
-    // iced's `application`, every window's view under its settling root.
-    iced_luminate::application(App::new, App::update, App::view)
-        // The kit's theme is the application's theme (`Theme` is `Copy`).
-        .theme(|app: &App| *app.luminate.theme())
-        .default_font(FONT)
+    // iced's application builder, with the bundled fonts loaded, the kit's
+    // theme and default font set, and the view hosted in the kit's engine.
+    luminate
+        .application(
+            move || App { luminate: kit.clone(), clicks: 0 },
+            App::update,
+            App::view,
+        )
+        .title("Luminate")
         .run()
 }
 ```
@@ -71,7 +61,7 @@ Add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-iced_luminate = "0.1"
+iced_luminate = "0.2"
 ```
 
 ## Concepts
@@ -79,72 +69,75 @@ iced_luminate = "0.1"
 ### `Luminate`
 
 `Luminate::new()` (or `with_theme(Theme::DARK)`) holds a `Theme` and a `Motion`
-engine. It is `Clone`, so pages can keep their own copy. `host(content)`
-wraps the root of the view in the engine's clock. Nothing animates without
-it. `button`, `input`, `sidebar`, `header`, `card`, `pager`, `progress_bar`,
-and `tabs` turn descriptors into `Element`s; `theme()` and `motion()` expose
+engine. It is `Clone`, and clones share both, so pages can keep their own
+copy and everything animates off one clock. `theme()` and `motion()` expose
 the parts, so a page animates its own values against `luminate.motion()`.
 
-### Entry points and settling frames
+`Luminate::application(boot, update, view)` returns iced's application
+builder with the kit wired in: it loads the bundled fonts, sets the kit's
+theme and Inter as the default font, and wraps the view in the engine's
+host. Every other option of iced's builder (`title`, `subscription`, …)
+still applies. Without it, call `Luminate::load_fonts()` before the
+application starts, return `*luminate.theme()` from the application's
+`theme`, and wrap the root of the view in `luminate.host(..)` yourself:
+nothing animates without a host.
+
+### Entry points
 
 `iced_luminate::application` and `iced_luminate::daemon` are iced's
 `application` and `daemon` (they return iced's own builder) with every
-window's view under its settling root (`animate::settle`): a frame that draws
-something soft-edged as moving (a shape or a layer after a discrete move) gets
-one more frame, which draws it at rest, and no more. A daemon's roots are keyed
-by the window's `window::Id`. Started from `iced::application` instead, an
-application puts `animate::settle::root` around its complete view itself (a
-`host` wrapping the complete view is a root too); without one, a window draws
-no settling frame, and the first ask is warned about. A root enables the
-mechanism; it is complete only for what iced lets it observe: what iced 0.14
-does not tell an application is listed in the repository's
-`docs/known-issues.md`.
+window's view in its publication scope, so a texture published in one window
+wakes the windows that read it. A daemon's publishers are keyed by the
+window's `window::Id`. `Luminate::application` is built on
+`iced_luminate::application`.
 
-### Descriptors
+### The kit's builders
 
-`descriptor::Button`, `Input`, `Sidebar`, `Header`, `Card`, `Pager`,
-`ProgressBar` and `Tabs` are plain data with public fields and builder
-methods: `Button::new("Save").hierarchy(ButtonHierarchy::Secondary).on_press(msg)`,
-`Input::new(placeholder, value).label("Name").error(Some("required")).on_input(msg)`,
-`Sidebar::new(items).axis(Axis::Vertical).collapsed(false)`,
-`Header::new(items).shadow_side(ShadowSide::Trailing)`,
-`Card::new("Title").pages(steps, current).controls(row)`,
-`Pager::new(pages).current(i)`.
+Each `Luminate` method returns a builder with the theme's tokens already
+applied; any builder call the application makes afterwards overrides the
+token it sets. Builders convert into an `Element` with `.into()`. The
+composite controls have their own builder types in `kit`:
 
-Button labels are centred by default. Use
-`Button::new("Save").width(220).align_x(iced::alignment::Horizontal::Left)`
-to align the text to the left padding. With `.icon(handle)`, the label starts
-immediately after the icon and its theme spacing.
-The icon-to-label gap is configured per size through
-`theme.button.small.icon_spacing`, `.medium.icon_spacing`, and `.large.icon_spacing`.
-
-`Luminate::progress_bar(ProgressBar::new(0.0..=100.0, value))` follows iced's
-range/value API, with `length`, `girth` and `vertical`. Use
-`.indeterminate(true)` for the classic macOS animation, `.show_progress(true)`
-for a percentage, and `.errored(true)` for the error variant. An error without
-a percentage fills the track; with a percentage it keeps the current value.
-Errors take precedence over indeterminate mode. Percentages use `styled_text`
-in the wrapper; the low-level `widget::progress_bar` draws only the track.
-`Theme::progress_bar` supplies geometry, typography and colours, derived from
-the palette's accent and red 500. Indeterminate highlights run on iced's redraw
-clock with a linear 2-second cycle and delays of 0, 1 and 2 seconds.
-
-Add `.smoothed()` to animate changes in the filled fraction through Luminate's
-shared `Motion` (keep the application root wrapped in `luminate.host(..)`).
-The default is `animate::curves::QUICK`, a brisk 220 ms spring without bounce;
-`.smoothing_curve(curve)` overrides it. The initial value appears immediately,
-and new targets preserve spring velocity during a transition. Percentage text
-shows the target value. Without `.smoothed()`, updates remain instant.
+* `luminate.button("Save")` and `luminate.icon_button(icon)` (`kit::Button`):
+  `.hierarchy(ButtonHierarchy::Secondary)`, `.size(ButtonSize::Large)`,
+  `.icon(handle)`, `.label(..)`, `.padding(..)`, `.width(..)`,
+  `.align_x(..)`, `.on_press(msg)`, `.default_interaction()`, `.flat()`,
+  `.style(..)`. Labels are centred by default; with `.icon(handle)` the label
+  starts right after the icon and the size's `icon_spacing`.
+* `luminate.input(placeholder, value)` (`kit::Input`): `.on_input(..)`,
+  `.on_submit(..)`, `.label(..)`, `.hint(..)`, `.error(Some(msg))` (shown in
+  an error bubble), `.secure(true)`, metrics and `.style(..)`.
+* `luminate.dropdown(&options, selected, on_select)` (`kit::Dropdown`): a
+  `widget::Dropdown` styled as a Luminate input, with `.label(..)`,
+  `.hint(..)`, `.error(..)`, `.action(..)` and every `widget::Dropdown`
+  builder method.
+* `luminate.card(title)` (`kit::Card`): `.content(..)`, `.controls(..)`,
+  `.no_content_screen(..)`, `.background_shadow(bool)`,
+  `.decorations(bool)`, `.clip(bool)`. A card holds one content element;
+  pages that slide are a `luminate.pager(..)` passed as that content.
+* `luminate.tabs(["A", "B"])` (`kit::Tabs`): `.active(i)`, `.on_select(..)`;
+  every pushed label is a tab.
+* `luminate.progress_bar(0.0..=100.0, value)` (`kit::ProgressBar`), iced's
+  range/value API: `.length(..)`, `.girth(..)`, `.vertical()`,
+  `.indeterminate(true)`, `.errored(true)`, `.show_progress(true)` for a
+  percentage, and `.smoothed()` to animate the filled fraction on the kit's
+  engine (`animate::curves::QUICK` by default, `.smoothing_curve(curve)` to
+  change it). An error takes precedence over indeterminate mode.
+* `luminate.sidebar(children)`, `luminate.header(children)`,
+  `luminate.table(columns, rows)` and `luminate.pager(pages)` return the
+  widgets themselves (`widget::Sidebar`, `widget::Header`, `widget::Table`,
+  `iced_texture_cache::Pager`), pre-styled and on the kit's engine.
 
 ### Theme
 
 `theme::Theme` is a value of every colour, metric and `TextStyle` the kit
-draws with (`Theme::LIGHT`, `Theme::DARK`). It implements `iced::theme::Base`
-and the `Catalog`s of the stock widgets (button, text input, container, text,
-svg, scrollable, rule, checkbox, toggler, slider, radio, pick list, progress
-bar, text editor, combo box) plus the kit's own widgets, so
-`iced::application(..).theme(..)` hands one theme to everything and any stock
+draws with (`Theme::LIGHT`, `Theme::DARK`). Luminate has one theme: it
+implements `iced::theme::Base`, the `Catalog`s of the stock widgets (button,
+text input, container, text, svg, scrollable, rule, checkbox, toggler, slider,
+radio, pick list, combo box, menu, pane grid, progress bar, text editor) and
+the `Catalog` of every kit widget, so one theme styles everything and any stock
 widget can sit inside an `iced_luminate::Element`, which is typed with it.
+The kit widgets implement their `Catalog`s for this theme only.
 Customise it with struct update syntax, such as
 `Theme { name: "Mine", ..Theme::LIGHT }`. Give each look a distinct `name`
 so iced can detect theme changes. You can also derive a look from a palette
@@ -155,9 +148,9 @@ with `Theme::light` or `Theme::dark`.
 
 The kit ships Inter (variable, upright and italic) under the SIL Open Font
 License 1.1 (feature `bundled-font`, on by default). `Luminate::load_fonts()`
-registers them with iced's text stack (call it before the application starts);
-`typography::FONT` is the matching `iced::Font` for `default_font`. The licence
-text is at
+registers them with iced's text stack (call it before the application starts;
+`Luminate::application` does); `typography::FONT` is the matching
+`iced::Font` for `default_font`. The licence text is at
 <https://github.com/sonata-ltd/luminate/blob/master/luminate/src/theme/typography/assets/OFL.txt>.
 With `bundled-font` off, `FAMILY` still names the family and you provide the
 files.
@@ -166,31 +159,33 @@ files.
 
 `iced_luminate::router` is `iced_page_router`; `iced_luminate::Router` is
 `Router<Luminate, Theme, Renderer>`, i.e. pages receive the `Luminate` as their
-context. `iced_luminate::texture` is `iced_texture_cache`, and the full
-compositing vocabulary (`Layer`, `Frosted`, `Pager`, `ContentStack`, `Stack`,
-`Publishing`, `GradientLayer`, `TextureCache`, `Backdrop`, `RootBackdrop`,
-`NamedBackdrop`, CSS filters, 2D/3D transforms, CSS gradients, and
-cross-window publication) lives under `iced_luminate::widget::compositing`
-with widget type aliases defaulting to `iced_luminate::Theme` and
-`iced_luminate::Renderer`.
+context. `iced_luminate::texture` is `iced_texture_cache`, and the
+compositing vocabulary (`Layer`, `Frosted`, `Pager`, `Stack`, `Publishing`,
+`GradientLayer`, `TextureCache`, `Backdrop`, `RootBackdrop`, `NamedBackdrop`,
+`Corners`, CSS filters, 2D/3D transforms, CSS gradients, and cross-window
+publication) lives under `iced_luminate::widget::compositing`, with widget
+type aliases defaulting to `iced_luminate::Theme` and
+`iced_luminate::Renderer`. A pager whose pages keep their layout while the
+slide happens in the composite is `pager(pages).fixed_layout(true)`.
 
 ### Widgets
 
-`widget::multi_border::MultiBorder` (`multi_border(..)`),
-`widget::sidebar::Sidebar` (`sidebar(..)`), `widget::header::Header`
-(`header(..)`), `widget::error_bubble::ErrorBubble` (`error_bubble(..)`),
-`widget::progress_bar`, `widget::table`, `widget::tabs`, `widget::dropdown`,
-`widget::animated_text`, `widget::fading_scrollable`, and `widget::virtual_list`
-are ordinary iced widgets with `Catalog`s for both `iced::Theme` and
-`theme::Theme`; the descriptors above are the usual way in. Sidebar and Header
-share their implementation in `widget::collapsible_bar`; the former has an
-inner trailing-edge shade, while the latter has an external edge-directed
-shadow.
+The kit widgets are re-exported at the root of `iced_luminate::widget`, as
+iced puts its own: `Tabs`/`tabs`, `Dropdown`/`dropdown`, `Table`/`table`,
+`VirtualList`/`virtual_list`, `ProgressBar`/`progress_bar`,
+`FadingScrollable`/`fading_scrollable`, `ErrorBubble`/`error_bubble`,
+`MultiBorder`/`multi_border`, `PickIndicator`/`pick_indicator`,
+`InteractionOverride`/`interaction_override`, `AnimatedText`/`animated_text`,
+`Header`/`header` and `Sidebar`/`sidebar`. Their `Style`, `Status`,
+`Catalog` and `StyleFn` live in their modules (`widget::tabs::Style`, …).
+Sidebar and Header share their implementation in `widget::collapsible_bar`
+(which also holds `Axis` and `ShadowSide`); the former has an inner
+trailing-edge shade, the latter an external edge-directed shadow.
 
 `iced_luminate::widget` is also the namespace to build views from: `column`,
 `row`, `grid`, `keyed::column`, `container`, `button`, and `scrollable` (plus
 `column!` and `row!`) are stock `iced::widget::*` types with type aliases
-defaulting to `iced_luminate::Theme` and `iced_luminate::Renderer` — every
+defaulting to `iced_luminate::Theme` and `iced_luminate::Renderer`; every
 stock iced container works natively inside a `Layer` with
 `Layer::culled_discovery(true)`. `stack` (`Stack` and `stack!`) is
 `iced_texture_cache::Stack` (preserving overflow for nested layers),
@@ -221,11 +216,9 @@ fn view<'a>() -> Element<'a, Message> {
 
 Styles and container types are iced's own (`widget::button::Style`,
 `widget::container::Catalog`, `widget::scrollable::Direction`, …), with type
-aliases defaulting to Luminate's `Theme` and `Renderer`, so closures and themes
-carry over directly. `stack` is `iced_texture_cache::Stack` (preserving
-overflow for nested layers), and `progress_bar` and `table` are Luminate's
-widgets. Stock `iced::widget::*` containers work natively inside layers with
-culled discovery enabled: `layer(content).culled_discovery(true)`.
+aliases defaulting to Luminate's `Theme` and `Renderer`, so closures carry
+over directly. An application that styled its views with `iced::Theme`
+switches to `iced_luminate::Theme::LIGHT` or `DARK`.
 
 ## Feature flags
 
@@ -252,8 +245,10 @@ its wgpu cache format and gradient encoding to match `iced_wgpu`.
 * The theme is a value, not a trait: custom looks are a modified `Theme`, not
   a new type. `Theme::DARK` is a first pass: the light metrics on dark
   surfaces, checked for contrast but not yet designed.
-* Descriptors cover the kit's own vocabulary; anything else is a stock iced
-  widget typed with `iced_luminate::Theme`.
+* The kit's builders cover the kit's own vocabulary; anything else is a stock
+  iced widget typed with `iced_luminate::Theme`.
+* Known issues of the whole workspace are listed in the repository's
+  [docs/known-issues.md](https://github.com/sonata-ltd/luminate/blob/master/docs/known-issues.md).
 
 ## Related crates
 

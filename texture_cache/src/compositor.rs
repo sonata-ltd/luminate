@@ -23,7 +23,7 @@ use iced_graphics::{Shell, Viewport};
 /// redraw at once, with no input event needed — drawn at the adopted
 /// scale, that frame is presented. So no frame is ever presented at a
 /// scale it was not drawn for; until the redraw lands, the window keeps
-/// its previous frame. `tests/iced_redraw.rs` pins the `iced_winit`
+/// its previous frame. `tests/it/presentation/` pins the `iced_winit`
 /// behaviour relied upon.
 #[cfg(any(feature = "wgpu", feature = "tiny-skia"))]
 pub(crate) fn skip_mismatch(finished: Result<(), crate::FrameError>) -> Result<(), SurfaceError> {

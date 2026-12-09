@@ -200,6 +200,11 @@ impl Shape {
 #[derive(Debug, Default)]
 struct State {
     last_bounds: Cell<Option<Rectangle>>,
+    /// Bounds already asked for without an intervening draw: caps settling
+    /// asks at one if a parent skips `draw()` for an in-viewport shape, and
+    /// promotes to `last_bounds` on the next `RedrawRequested` at those bounds
+    /// so a later draw snaps crisp immediately.
+    asked_bounds: Cell<Option<Rectangle>>,
 }
 
 /// When a [`Shape`] rounds its quad to the device pixel grid.
@@ -243,6 +248,7 @@ impl Shape {
     /// cannot see in its own values.
     fn snaps(&self, state: &State, bounds: Rectangle) -> bool {
         let moved = state.last_bounds.replace(Some(bounds)) != Some(bounds);
+        state.asked_bounds.set(None);
         // Bound, not merely moving. A size that is going to animate again must
         // not snap on the frame its track settles: the quad would step up to
         // half a device pixel just as the eye is told the motion is over,
@@ -302,16 +308,28 @@ where
         _renderer: &Renderer,
         _clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         // The frame drawing the shape soft-edged as moved asks for the one
         // after, which draws it at rest: through `settle`, so a layer around
         // it tells a settling ask apart from a change of its content.
+        // Offscreen shapes return early in `draw` and need no settling frame
+        // until they enter the viewport; remembering `asked_bounds` caps asks
+        // at one if a parent skips `draw`, and promoting it to `last_bounds`
+        // on the next `RedrawRequested` at the same bounds ensures a later
+        // draw snaps crisp immediately.
         let state = tree.state.downcast_ref::<State>();
+        let bounds = layout.bounds();
         if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
-            && let Some(reason) = self.settles(state, layout.bounds())
+            && bounds.intersection(viewport).is_some()
         {
-            settle::ask(shell, reason);
+            if state.asked_bounds.get() == Some(bounds) {
+                state.last_bounds.set(Some(bounds));
+                state.asked_bounds.set(None);
+            } else if let Some(reason) = self.settles(state, bounds) {
+                state.asked_bounds.set(Some(bounds));
+                settle::ask(shell, reason);
+            }
         }
     }
 
@@ -618,6 +636,189 @@ mod tests {
 
         assert!(shape().border_width(width).is_animating());
         assert!(!shape().fill(Color::WHITE).is_animating());
+    }
+
+    fn drive_update(
+        widget: &mut Shape,
+        tree: &mut iced_core::widget::Tree,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+    ) -> iced_core::window::RedrawRequest {
+        use iced_core::{Event, Layout, Shell, clipboard, layout, mouse, time::Instant, window};
+
+        let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let node = layout::Node::new(bounds.size()).move_to(Point::new(bounds.x, bounds.y));
+        let layout = Layout::new(&node);
+        let mut messages: Vec<()> = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut null = clipboard::Null;
+        Widget::<(), (), ()>::update(
+            widget,
+            tree,
+            &redraw,
+            layout,
+            mouse::Cursor::Unavailable,
+            &(),
+            &mut null,
+            &mut shell,
+            viewport,
+        );
+        shell.redraw_request()
+    }
+
+    fn drive_draw(
+        widget: &Shape,
+        tree: &iced_core::widget::Tree,
+        bounds: Rectangle,
+        viewport: &Rectangle,
+    ) {
+        use iced_core::{Layout, layout, mouse, renderer};
+
+        let node = layout::Node::new(bounds.size()).move_to(Point::new(bounds.x, bounds.y));
+        let layout = Layout::new(&node);
+        let mut r = ();
+        Widget::<(), (), ()>::draw(
+            widget,
+            tree,
+            &mut r,
+            &(),
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            viewport,
+        );
+    }
+
+    #[test]
+    fn offscreen_shape_never_asks_until_it_enters_the_viewport() {
+        use iced_core::widget::Tree;
+        use iced_core::window::RedrawRequest;
+
+        if !iced_core::renderer::Quad::default().snap {
+            return;
+        }
+
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let mut offscreen = shape().width(40.0).height(40.0);
+        let mut tree = Tree::new(&offscreen as &dyn Widget<(), (), ()>);
+        let outside = Rectangle::new(Point::new(0.0, 500.0), Size::new(40.0, 40.0));
+
+        for _ in 0..5 {
+            assert_eq!(
+                drive_update(&mut offscreen, &mut tree, outside, &viewport),
+                RedrawRequest::Wait,
+                "an offscreen shape must never request a settling frame"
+            );
+        }
+
+        let inside = Rectangle::new(Point::new(10.0, 10.0), Size::new(40.0, 40.0));
+        assert_eq!(
+            drive_update(&mut offscreen, &mut tree, inside, &viewport),
+            RedrawRequest::NextFrame,
+            "entering the viewport asks for one settling frame"
+        );
+        drive_draw(&offscreen, &tree, inside, &viewport);
+        assert_eq!(
+            drive_update(&mut offscreen, &mut tree, inside, &viewport),
+            RedrawRequest::Wait,
+            "after drawing at the same bounds, the window goes idle"
+        );
+    }
+
+    #[test]
+    fn undrawn_in_viewport_shape_asks_at_most_once_until_it_moves_or_draws() {
+        use iced_core::Vector;
+        use iced_core::widget::Tree;
+        use iced_core::window::RedrawRequest;
+
+        if !iced_core::renderer::Quad::default().snap {
+            return;
+        }
+
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let mut hidden = shape().width(40.0).height(40.0);
+        let mut tree = Tree::new(&hidden as &dyn Widget<(), (), ()>);
+        let pos_a = Rectangle::new(Point::new(20.0, 20.0), Size::new(40.0, 40.0));
+        let pos_b = Rectangle::new(Point::new(20.0, 60.0), Size::new(40.0, 40.0));
+
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_a, &viewport),
+            RedrawRequest::NextFrame,
+            "first frame in viewport asks once"
+        );
+        for _ in 0..5 {
+            assert_eq!(
+                drive_update(&mut hidden, &mut tree, pos_a, &viewport),
+                RedrawRequest::Wait,
+                "without draw(), repeated frames at the same bounds do not loop"
+            );
+        }
+
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_b, &viewport),
+            RedrawRequest::NextFrame,
+            "moving to new bounds re-asks once"
+        );
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_b, &viewport),
+            RedrawRequest::Wait,
+            "and stops again if still undrawn"
+        );
+
+        drive_draw(&hidden, &tree, pos_b, &viewport);
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_b, &viewport),
+            RedrawRequest::Wait,
+            "at rest after draw"
+        );
+        let pos_c = pos_b + Vector::new(5.0, 0.0);
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_c, &viewport),
+            RedrawRequest::NextFrame,
+            "moving after a real draw asks again"
+        );
+        drive_draw(&hidden, &tree, pos_c, &viewport);
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_c, &viewport),
+            RedrawRequest::Wait,
+            "settled at new position"
+        );
+    }
+
+    #[test]
+    fn previously_undrawn_in_viewport_shape_snaps_when_later_drawn_at_same_bounds() {
+        use iced_core::widget::Tree;
+        use iced_core::window::RedrawRequest;
+
+        if !iced_core::renderer::Quad::default().snap {
+            return;
+        }
+
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let mut hidden = shape().width(40.0).height(40.0);
+        let mut tree = Tree::new(&hidden as &dyn Widget<(), (), ()>);
+        let pos_a = Rectangle::new(Point::new(20.0, 20.0), Size::new(40.0, 40.0));
+
+        // Frame 1: in-viewport, parent skips draw.
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_a, &viewport),
+            RedrawRequest::NextFrame
+        );
+        // Frame 2: still undrawn, caps asks at 1 and promotes settled bounds.
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_a, &viewport),
+            RedrawRequest::Wait
+        );
+        // Frame 3: parent finally draws at the same bounds.
+        assert_eq!(
+            drive_update(&mut hidden, &mut tree, pos_a, &viewport),
+            RedrawRequest::Wait
+        );
+        let state = tree.state.downcast_ref::<State>();
+        assert!(
+            hidden.snaps(state, pos_a),
+            "first draw at settled bounds must snap instead of staying permanently unsnapped"
+        );
     }
 }
 

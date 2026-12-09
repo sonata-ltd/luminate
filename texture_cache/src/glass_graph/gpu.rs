@@ -14,8 +14,7 @@ use iced_wgpu::wgpu;
 
 use super::{
     CachedPictureBytes, GlassBackdrop, GroupRole, Plan, ReaderFailure, ResolveError, Run, RunCache,
-    RunOp, RunScene, Tile, prepare_run_scene_attributed, reader_mirror_box, reader_piece_regions,
-    reader_region,
+    RunOp, RunScene, Tile, prepare_run_scene_attributed, reader_piece_regions, reader_region,
 };
 use crate::context_gpu::{FrozenSources, RetainedOptions, RootPrefix};
 use crate::record::WgpuCacheStore;
@@ -41,7 +40,7 @@ fn invalid_picture(region: Tile, bytes: usize) -> ResolveError {
 #[derive(Clone)]
 pub(crate) struct StoredPart {
     /// Stable store token for this exact immutable native-storage view.
-    /// R4's mip chain reads the token; `view` remains the graph's direct
+    /// The reader's mip chain reads the token; `view` remains the graph's direct
     /// sampling handle.
     pub(crate) cache: crate::TextureCache,
     pub(crate) view: crate::stored_view::StoredView,
@@ -629,11 +628,6 @@ fn refine_filter_windows(
     fits_size: impl Fn(Size<u32>) -> bool,
     inputs_fit: impl Fn(TexelRect, &crate::effect::FilterJob) -> bool,
 ) -> Result<Vec<(Tile, Tile)>, ResolveError> {
-    // Subdivision cannot shrink a mirrored spatial pass's native domains.
-    // Try each bounded storage window once, streaming it if the box is too large.
-    if job.mirror().is_some() && crate::effect::gpu::has_spatial_pass(job.plan()) {
-        return Ok(pending);
-    }
     let window_fits = |storage: Tile| -> Result<bool, ResolveError> {
         let tile_rect = TexelRect::new(
             i64::from(storage.x0),
@@ -906,6 +900,7 @@ fn initialise_from_prefix(
     prefix: &RootPrefix,
     region: Tile,
     output: &wgpu::TextureView,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<(), ResolveError> {
     let view = &prefix.view;
     let plane = device_cover(run.root.clone(), region, to_device)?;
@@ -931,6 +926,7 @@ fn initialise_from_prefix(
             grid: [region.x0, region.y0],
         },
         output,
+        budget,
     );
     Ok(())
 }
@@ -1025,6 +1021,7 @@ fn source_cover_clip(
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "validate all source pieces before capturing one backdrop"
 )]
@@ -1036,6 +1033,7 @@ fn named_backdrop(
     region: Tile,
     to_device: Affine,
     frozen: &FrozenSources,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<Picture, ResolveError> {
     let glass = &scene.glasses[dense];
     let payload = run.elements[glass.pieces[0]]
@@ -1170,6 +1168,7 @@ fn named_backdrop(
                 grid: [tile.x0, tile.y0],
             },
             output,
+            budget,
         );
         Ok(())
     })?;
@@ -1187,6 +1186,7 @@ fn prepared_backdrop(
     destination: Tile,
     to_device: Affine,
     frozen: &FrozenSources,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<Picture, ResolveError> {
     let [x0, y0, x1, y1] = published.picture.region;
     let region = Tile::new(x0, y0, x1, y1);
@@ -1280,6 +1280,7 @@ fn prepared_backdrop(
                     grid: [tile.x0, tile.y0],
                 },
                 output,
+                budget,
             );
             Ok(())
         })?
@@ -1313,6 +1314,7 @@ fn root_backdrop(
     prefix: &RootPrefix,
     frozen: &FrozenSources,
     region: Tile,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<Picture, ResolveError> {
     let prepared = super::prepare_group_planes(run)?;
     let views = prepared
@@ -1507,7 +1509,7 @@ fn root_backdrop(
     active_groups.push(None);
     active_samples.push(None);
     let stored = render_stored_picture(store, region, |tile, output| {
-        initialise_from_prefix(store, run, to_device, prefix, tile, output)?;
+        initialise_from_prefix(store, run, to_device, prefix, tile, output, budget)?;
         crate::context_gpu::render_retained_planes(
             store.gpu(),
             &RetainedOptions {
@@ -1524,6 +1526,7 @@ fn root_backdrop(
                 grid: [tile.x0, tile.y0],
             },
             output,
+            budget,
         );
         Ok(())
     })?;
@@ -1599,10 +1602,11 @@ fn filter(
             crate::diagnostics::add(|local| &local.named_gpu_filter_runs, 1);
             (named.filter_scale, named.lattice_shift)
         }
-        GlassBackdrop::Prepared(_) | GlassBackdrop::NamedPrepared(_) => {
+        GlassBackdrop::Prepared(_)
+        | GlassBackdrop::NamedPrepared(_)
+        | GlassBackdrop::NamedTransparent => {
             return Ok(backdrop.clone());
         }
-        GlassBackdrop::NamedTransparent => (1.0, (0, 0)),
         GlassBackdrop::Root => (
             frozen
                 .scales
@@ -1637,8 +1641,7 @@ fn filter(
         i64::from(backdrop.stored.region.y0) + shift.1,
     );
     let mut job = resolved.job_over(rect, scale, anchor);
-    if payload.mirror {
-        let mirror = reader_mirror_box(run, &scene.glasses[dense].pieces, to_device)?;
+    if let Some(mirror) = scene.glasses[dense].mirror_box {
         job = job.with_mirror(TexelRect::new(
             i64::from(mirror.x0) - i64::from(backdrop.stored.region.x0),
             i64::from(mirror.y0) - i64::from(backdrop.stored.region.y0),
@@ -1781,6 +1784,7 @@ fn post_filter(
     filtered: &Picture,
     frozen: &FrozenSources,
     to_device: Affine,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<Vec<PostPicture>, ResolveError> {
     let payload = run.elements[scene.glasses[dense].pieces[0]]
         .plane
@@ -1793,11 +1797,12 @@ fn post_filter(
     filter
         .parts
         .iter()
-        .map(|part| post_filter_part(store, filter, part, filtered, frozen, to_device))
+        .map(|part| post_filter_part(store, filter, part, filtered, frozen, to_device, budget))
         .collect()
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "keep whole and streamed C with the same output job"
 )]
@@ -1808,6 +1813,7 @@ fn post_filter_part(
     filtered: &Picture,
     frozen: &FrozenSources,
     to_device: Affine,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<PostPicture, ResolveError> {
     use crate::glass_graph::{Group, GroupMode, GroupRole};
 
@@ -1938,6 +1944,7 @@ fn post_filter_part(
                 grid: [0, 0],
             },
             target.render(),
+            budget,
         );
         let mut parts = Vec::with_capacity(output_windows.len());
         for &(storage, owned) in &output_windows {
@@ -2004,6 +2011,7 @@ fn post_filter_part(
             bytes: 0,
         });
         let failure = std::cell::RefCell::new(None::<ResolveError>);
+        let budget_cell = std::cell::RefCell::new(*budget);
         let side = crate::effect::gpu::side_limit(&store.gpu().device).clamp(1, 256);
         let load = |x: i64, y: i64| -> [u8; 4] {
             if x < 0 || y < 0 || x >= i64::from(x1) || y >= i64::from(y1) {
@@ -2037,6 +2045,7 @@ fn post_filter_part(
                             grid: [tile.x0, tile.y0],
                         },
                         target.render(),
+                        &mut budget_cell.borrow_mut(),
                     );
                     let width =
                         usize::try_from(tile.x1 - tile.x0).map_err(|_| invalid_picture(tile, 0))?;
@@ -2074,6 +2083,7 @@ fn post_filter_part(
                 owned,
             )?);
         }
+        *budget = budget_cell.into_inner();
         if let Some(error) = failure.into_inner() {
             return Err(error);
         }
@@ -2100,6 +2110,7 @@ pub(crate) fn evaluate_run(
     let keys = named_cache::Keys::new(store, run, to_device);
     let scene = prepare_scene(run, to_device, prefix_region(prefix)?, frozen)
         .map_err(|failure| failure.error)?;
+    let mut budget = iced_animate::transform::scene::Budget::default();
     evaluate_run_with_named_keys(
         store,
         cache,
@@ -2110,6 +2121,7 @@ pub(crate) fn evaluate_run(
         Some(prefix),
         frozen,
         &keys,
+        &mut budget,
     )
     .map_err(|failure| failure.error)
 }
@@ -2143,6 +2155,7 @@ pub(crate) fn evaluate_run_with_named_keys(
     prefix: Option<&RootPrefix>,
     frozen: &FrozenSources,
     named_keys: &named_cache::Keys,
+    budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<Vec<(crate::TextureCacheId, Picture, u64)>, ReaderFailure> {
     let traced = |stage: &str, error: ResolveError| {
         log::trace!(target: "iced_texture_cache::glass", "GPU glass run failed at {stage}: {error}");
@@ -2196,7 +2209,9 @@ pub(crate) fn evaluate_run_with_named_keys(
                         .inputs
                         .iter()
                         .map(|&input| {
-                            named_backdrop(store, run, scene, node.glass, input, to_device, frozen)
+                            named_backdrop(
+                                store, run, scene, node.glass, input, to_device, frozen, budget,
+                            )
                         })
                         .collect::<Result<_, _>>()
                         .map_err(|error| traced("named_backdrop", error))?,
@@ -2209,6 +2224,7 @@ pub(crate) fn evaluate_run_with_named_keys(
                             requested,
                             to_device,
                             frozen,
+                            budget,
                         )
                         .map_err(|error| traced("prepared_backdrop", error))?,
                     ],
@@ -2223,7 +2239,7 @@ pub(crate) fn evaluate_run_with_named_keys(
                             let prefix = prefix.ok_or_else(|| invalid_picture(input, 0))?;
                             root_backdrop(
                                 store, cache, run, scene, &plan, node.glass, node, to_device,
-                                prefix, frozen, input,
+                                prefix, frozen, input, budget,
                             )
                         })
                         .collect::<Result<_, _>>()
@@ -2237,7 +2253,9 @@ pub(crate) fn evaluate_run_with_named_keys(
             .map_err(|error| traced("filter", error))?;
             if !matches!(
                 payload.backdrop,
-                GlassBackdrop::Prepared(_) | GlassBackdrop::NamedPrepared(_)
+                GlassBackdrop::Prepared(_)
+                    | GlassBackdrop::NamedPrepared(_)
+                    | GlassBackdrop::NamedTransparent
             ) {
                 crate::diagnostics::add(|local| &local.canonical_gpu_backdrop_filter_runs, 1);
             }
@@ -2252,7 +2270,9 @@ pub(crate) fn evaluate_run_with_named_keys(
         };
         filtered.post = {
             let _span = crate::timing::cpu_span("GPU glass evaluate postfilter");
-            post_filter(store, run, scene, node.glass, &filtered, frozen, to_device)
+            post_filter(
+                store, run, scene, node.glass, &filtered, frozen, to_device, budget,
+            )
         }
         .map_err(|error| traced("post_filter", error))?;
         let _span = crate::timing::cpu_span("GPU glass evaluate cache insert");

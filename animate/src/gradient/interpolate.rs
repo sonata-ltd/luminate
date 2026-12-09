@@ -38,7 +38,9 @@ fn lerp_position(a: &Position, b: &Position, t: f32) -> Position {
 }
 
 impl crate::Interpolate for Gradient {
-    /// CSS Images 4 §7.4: see the [module](self). Keywords that need a box
+    /// CSS Images 4 §7.4: two gradients of the same function, method and
+    /// stop count (repeating ones through their common cycle) blend number
+    /// by number; any other pair switches at `t = 0.5`. Keywords that need a box
     /// (`to <corner>`, a radial extent) become numbers when `cx` has a
     /// reference box; without one they must be equal on both ends.
     fn interpolate(&self, to: &Self, t: f32, cx: &crate::InterpolateContext) -> Self {
@@ -158,24 +160,40 @@ fn blend(
     } else {
         n
     };
-    let (pa, ha) = cycle(a, count)?;
-    let (pb, hb) = cycle(b, count)?;
+    let pa = cycle(a, count)?;
+    let pb = cycle(b, count)?;
     let shape = blend_shape(from, to, &a.geometry, &b.geometry, t)?;
     let mut items = Vec::with_capacity(2 * count);
-    let authored = |form: &Explicit, i: usize| {
-        let n = form.colors.len();
-        i % n + 1 < n && form.authored_hints[i % n]
+    // §7.4: positions interpolate as specified. Omitted on both ends, a
+    // position stays omitted (the fix-up, §3.5.3, places it when drawn);
+    // omitted on one, that end's fix-up stands in for it. Hints likewise.
+    let pair = |x: &Option<LengthPercentage>,
+                y: &Option<LengthPercentage>,
+                x_in: &LengthPercentage,
+                y_in: &LengthPercentage| {
+        (x.is_some() || y.is_some()).then(|| {
+            LineOffset::from(lerp_lp(
+                x.as_ref().unwrap_or(x_in),
+                y.as_ref().unwrap_or(y_in),
+                t,
+            ))
+        })
     };
     for i in 0..count {
         if i > 0 {
             let k = i - 1;
-            if authored(a, k) || authored(b, k) {
-                items.push(Item::Hint(LineOffset::from(lerp_lp(&ha[k], &hb[k], t))));
+            if let Some(hint) = pair(
+                &pa.hints[k],
+                &pb.hints[k],
+                &pa.stand_in_hints[k],
+                &pb.stand_in_hints[k],
+            ) {
+                items.push(Item::Hint(hint));
             }
         }
         items.push(Item::Stop {
             color: blend_color(&a.colors[i % n], &b.colors[i % m], t, colors),
-            at: Some(LineOffset::from(lerp_lp(&pa[i], &pb[i], t))),
+            at: pair(&pa.at[i], &pb.at[i], &pa.stand_ins[i], &pb.stand_ins[i]),
         });
     }
     let interpolation = if t < 0.5 {

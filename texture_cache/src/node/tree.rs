@@ -14,9 +14,9 @@ use crate::record::{Composite, Record, SnapshotRenderer};
 use crate::texture_cache::TextureCache;
 
 use super::{
-    Area, AreaKey, Attachment, ContextPart, NodeId, PLANNING, Picture, PictureCell, ReadInstance,
-    Reader, ReaderDeclaration, ReaderSelection, Strategy, SurfaceEvidence, Tile, TileEntry,
-    TileKey, backdrop_stamp, hash_attachment, hash_opt_picture, matrix_of, placing, reads_placed,
+    Area, AreaKey, Attachment, ContextPart, NodeId, Picture, PictureCell, ReadInstance, Reader,
+    ReaderDeclaration, ReaderSelection, Strategy, SurfaceEvidence, Tile, TileEntry, TileKey,
+    backdrop_stamp, hash_attachment, hash_opt_picture, matrix_of, placing, reads_placed,
     same_content, same_picture, then,
 };
 
@@ -34,15 +34,10 @@ static SCENE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// The one bump site of [`SCENE_EPOCH`]: every path that changes what the
 /// evidence holds calls it (through [`Tracked`]).
 pub(crate) fn scene_changed() {
-    if QUIET.with(Cell::get) > 0 {
+    if super::frame::frame(|frame| frame.quiet.get()) > 0 {
         return;
     }
     let _ = SCENE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-}
-
-thread_local! {
-    /// Above zero inside [`quietly`].
-    static QUIET: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Runs `f`, whose changes to textures no surface's evidence can hold (a
@@ -50,17 +45,10 @@ thread_local! {
 /// Only for code that touches nothing else: a node or another texture
 /// changed inside would be missed (tests catch it: the evidence is still
 /// walked and compared in debug builds).
-#[cfg(feature = "tiny-skia")]
+#[cfg(any(feature = "tiny-skia", feature = "wgpu"))]
 pub(crate) fn quietly<R>(f: impl FnOnce() -> R) -> R {
-    struct Loud;
-    impl Drop for Loud {
-        fn drop(&mut self) {
-            QUIET.with(|quiet| quiet.set(quiet.get() - 1));
-        }
-    }
-    QUIET.with(|quiet| quiet.set(quiet.get() + 1));
-    let _loud = Loud;
-    f()
+    let quiet = super::frame::frame(|frame| frame.quiet.get());
+    super::frame::scoped(|frame| &frame.quiet, quiet + 1, f)
 }
 
 /// The current [`SCENE_EPOCH`].
@@ -237,7 +225,7 @@ pub(super) struct FilterCacheState {
     /// last filtered from (`stamp`): freed as the surface is.
     pub(super) filtered: RefCell<TextureCache>,
     pub(super) stamp: Cell<Option<u64>>,
-    /// The filtered picture reduced for a minified composite (Q6: filtered
+    /// The filtered picture reduced for a minified composite (filtered
     /// at full resolution, then reduced): its level, the stamp it was
     /// reduced from, and the texture.
     pub(super) mip: RefCell<Option<(u32, u64, TextureCache)>>,
@@ -458,13 +446,13 @@ pub(crate) struct Node {
     /// as the frame before left it, its textures' picture, which a feedback
     /// capture at the boundary draws (`as_last_drawn`), as the frame's
     /// own pictures are written (by `update`) before the boundary.
-    pub(super) before: RefCell<Option<Before>>,
+    before: RefCell<Option<Before>>,
     /// Its picture as its widget would draw it now, worked out when it was
     /// last walked (`operate`) since it was last drawn, and only when its
     /// transform is not moving: what the walk of the layer around selects
     /// it by (`crate::discovery`). `None` once it is drawn (the picture
     /// drawn is then as current), or when it could not be said.
-    pub(crate) walked: PictureCell,
+    walked: PictureCell,
     /// Where it lies in its parent's content.
     pub(crate) attachment: Tracked<Cell<Attachment>>,
     /// Its members, in paint order, as its content was last drawn.
@@ -477,12 +465,12 @@ pub(crate) struct Node {
     /// takes the source as the frame before completed it, members
     /// included (`as_last_drawn`); the next draw of its content clears
     /// it (`Node::members_drawn_again`). `None` while `members` are as drawn.
-    pub(super) members_drawn: RefCell<Option<Vec<Rc<Node>>>>,
+    members_drawn: RefCell<Option<Vec<Rc<Node>>>>,
     /// The layer whose member it is.
-    pub(crate) parent: RefCell<Weak<Node>>,
+    parent: RefCell<Weak<Node>>,
     /// Whether a member somewhere inside needs its texture recorded: its
     /// content must then be reached.
-    pub(crate) pending: Cell<bool>,
+    pending: Cell<bool>,
     /// Group surface cache state.
     pub(crate) surface_state: SurfaceState,
     /// CSS filter output & chunk cache state.
@@ -540,6 +528,53 @@ impl Node {
         };
         self.own
             .set_unless(own.clone(), |held, new| key(held) == key(new));
+    }
+
+    /// The layer whose member it is, while that is alive.
+    pub(crate) fn parent(&self) -> Option<Rc<Node>> {
+        self.parent.borrow().upgrade()
+    }
+
+    /// Makes it a member of `parent`.
+    pub(crate) fn set_parent(&self, parent: &Rc<Node>) {
+        *self.parent.borrow_mut() = Rc::downgrade(parent);
+    }
+
+    /// Whether a member somewhere inside needs its texture recorded.
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending.get()
+    }
+
+    /// Notes whether a member somewhere inside needs its texture recorded.
+    pub(crate) fn set_pending(&self, pending: bool) {
+        self.pending.set(pending);
+    }
+
+    /// Its picture as last walked (`walked`).
+    pub(crate) fn walked(&self) -> Option<Picture> {
+        self.walked.get()
+    }
+
+    /// Notes its picture as walked now (`walked`).
+    pub(crate) fn set_walked(&self, picture: Option<Picture>) {
+        self.walked.set(picture);
+    }
+
+    /// Whether `frame` changed its picture or version since the frame
+    /// before left them (`set_picture`), or it had no picture then.
+    pub(super) fn changed_in(&self, frame: u64) -> bool {
+        self.before.borrow().as_ref().is_some_and(|before| {
+            before.frame == frame
+                && (before.picture.is_none() || before.version != self.damage_state.version.get())
+        })
+    }
+
+    /// Its members as its content was last drawn (`members_drawn`).
+    pub(super) fn members_as_drawn(&self) -> Vec<Rc<Node>> {
+        self.members_drawn
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| self.members.borrow().clone())
     }
 
     pub(crate) fn new(own: TextureCache) -> Rc<Self> {
@@ -667,7 +702,7 @@ impl Node {
     /// frame before.
     pub(crate) fn release_unused<R: SnapshotRenderer>(&self, renderer: &mut R) {
         // A planning pass uses nothing: the drawing pass after it decides.
-        if PLANNING.with(Cell::get) {
+        if super::frame::planning() {
             return;
         }
         // Once a frame: a layer drawn again (into each surface tile its
@@ -1693,10 +1728,10 @@ mod scene_graph_invariants_tests {
     use super::*;
     use crate::filter::FilterQuality;
     use crate::geometry::CompositeGeometry;
+    use crate::node::frame::{capturing, frame};
     use crate::node::snapshot::with_capturing;
-    use crate::node::tiles::PLAN_SCALE;
     use crate::node::{
-        CAPTURING, ContextSource, SnapshotStore, TiledSource, VisualEffects, closing_sources,
+        ContextSource, SnapshotStore, TiledSource, VisualEffects, closing_sources,
         glass_registrations, with_plan_scale, with_store_runtime_mut,
     };
     use iced_animate::transform::scene::BackfaceVisibility;
@@ -1770,28 +1805,28 @@ mod scene_graph_invariants_tests {
 
     #[test]
     fn panic_inside_capturing_and_plan_scale_restores_tls() {
-        assert_eq!(CAPTURING.with(Cell::get), 0);
+        assert_eq!(capturing(), 0);
         let res = std::panic::catch_unwind(|| {
             with_capturing(|| {
-                assert_eq!(CAPTURING.with(Cell::get), 1);
+                assert_eq!(capturing(), 1);
                 panic!("unwind during capturing");
             });
         });
         assert!(res.is_err());
-        assert_eq!(CAPTURING.with(Cell::get), 0);
+        assert_eq!(capturing(), 0);
 
-        assert_eq!(PLAN_SCALE.with(Cell::get), None);
+        assert_eq!(frame(|frame| frame.plan_scale.get()), None);
         let res = std::panic::catch_unwind(|| {
             with_plan_scale(2.5, || {
-                assert_eq!(PLAN_SCALE.with(Cell::get), Some(2.5));
+                assert_eq!(frame(|frame| frame.plan_scale.get()), Some(2.5));
                 with_plan_scale(4.0, || {
-                    assert_eq!(PLAN_SCALE.with(Cell::get), Some(4.0));
+                    assert_eq!(frame(|frame| frame.plan_scale.get()), Some(4.0));
                     panic!("unwind during nested plan_scale");
                 });
             });
         });
         assert!(res.is_err());
-        assert_eq!(PLAN_SCALE.with(Cell::get), None);
+        assert_eq!(frame(|frame| frame.plan_scale.get()), None);
     }
 
     #[test]
@@ -1832,7 +1867,7 @@ mod scene_graph_invariants_tests {
     /// A layer that leaves the tree is forgotten at its store's next
     /// boundary (kept until then: a reader that first appears in the same
     /// rebuild takes it as last drawn): a list whose rows come and go keeps
-    /// no noting per row ever drawn (SCENE-2).
+    /// no noting per row ever drawn.
     #[test]
     fn a_layer_leaving_the_tree_is_forgotten() {
         let store = SnapshotStore::new();
@@ -1849,7 +1884,7 @@ mod scene_graph_invariants_tests {
 
     /// A layer not drawn in surface tiles never takes what its members
     /// told; members that came, changed and went leave no entry behind
-    /// past a small multiple of the members it has (SCENE-3).
+    /// past a small multiple of the members it has.
     #[test]
     fn what_departed_members_told_is_let_go() {
         let parent = Node::new(TextureCache::new());

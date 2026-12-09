@@ -639,6 +639,7 @@ impl TextureRenderer for TinySkiaRenderer {
             nested.core.target = Some(RecordingTarget::new(cache, size));
             nested.core.root = cache.clone();
             nested.reset(Rectangle::with_size(viewport.logical_size()));
+            nested.core.order_budget = Arc::clone(&self.core.order_budget);
             // The wrapper retains the physical viewport; stock root is a logical clip.
             nested.inner.reset(Rectangle::INFINITE);
             nested.enter_grid(grid);
@@ -1187,7 +1188,7 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         &mut self,
         run: &crate::glass_graph::Run,
         to_device: Affine,
-    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ResolveError> {
+    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ReaderFailure> {
         self.prepare_glass_scene_soft(run, to_device)
     }
 
@@ -1197,7 +1198,7 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         scene: &crate::glass_graph::RunScene,
         plan: &crate::glass_graph::Plan,
         to_device: Affine,
-    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ResolveError> {
+    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ReaderFailure> {
         self.evaluate_glass_plan_soft(run, scene, plan, to_device)
     }
 

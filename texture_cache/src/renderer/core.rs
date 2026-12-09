@@ -178,6 +178,10 @@ pub(crate) struct RendererCore {
     /// The current frosted call's rectangle is generated viewport culling,
     /// not authored coverage. Scoped by `draw_frosted_in_viewport`.
     pub(super) frosted_viewport_clip: bool,
+    /// Per-frame 3D BSP ordering budget shared across every context ordered in
+    /// the frame (including nested recordings and deferred glass segments).
+    pub(super) order_budget:
+        std::sync::Arc<std::sync::Mutex<iced_animate::transform::scene::Budget>>,
 }
 
 impl RendererCore {
@@ -198,7 +202,24 @@ impl RendererCore {
             run: crate::glass_graph::PendingRun::default(),
             root: TextureCache::new(),
             frosted_viewport_clip: false,
+            order_budget: std::sync::Arc::new(std::sync::Mutex::new(
+                iced_animate::transform::scene::Budget::default(),
+            )),
         }
+    }
+
+    pub(super) fn order_budget(&self) -> iced_animate::transform::scene::Budget {
+        *self
+            .order_budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn set_order_budget(&self, budget: iced_animate::transform::scene::Budget) {
+        *self
+            .order_budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = budget;
     }
 
     /// `clip` (current space) within every iced layer open now,
@@ -455,6 +476,7 @@ impl RendererCore {
         self.primitives.clear();
         self.clips.clear();
         self.opening.clear();
+        self.set_order_budget(iced_animate::transform::scene::Budget::default());
     }
 
     /// The device pixels the frame can show: the viewport the

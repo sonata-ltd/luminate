@@ -37,7 +37,7 @@ pub(super) fn fill(style: &Style, reveal: f32, expand: f32, press: f32) -> Color
     mix(engaged, style.scroller_dragged, press).scale_alpha(reveal)
 }
 
-/// One of the two scrollbars a [`FadingScrollable`] can show.
+/// One of the two scrollbars a [`FadingScrollable`](super::FadingScrollable) can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Axis {
     /// The bar down the trailing edge, scrolling the content vertically.

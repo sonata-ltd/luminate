@@ -414,6 +414,12 @@ impl FrostPlan {
         self.plan.input_for(&[output])
     }
 
+    /// Exact bounded source rectangle within `mirror` read by this mirrored
+    /// plan to produce `output`.
+    pub(crate) fn mirrored_input(&self, mirror: TexelRect, output: TexelRect) -> TexelRect {
+        run::mirrored_domains(&self.plan, mirror, output)[0]
+    }
+
     /// The coarsest reduction block of the chain, in texels
     /// ([`reduction_block`]).
     #[cfg(test)]
@@ -1049,7 +1055,7 @@ impl CornerMask {
     }
 
     /// Whether `(x, y)` falls in one of the four corner squares.
-    #[cfg(feature = "internal-testing")]
+    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub(crate) fn in_corner_square(&self, x: i64, y: i64) -> bool {
         self.corner_squares()
@@ -1059,7 +1065,7 @@ impl CornerMask {
     }
 
     /// Exact `f64` coverage area of texel `(x, y)` for workspace reference tests.
-    #[cfg(feature = "internal-testing")]
+    #[cfg(any(test, feature = "internal-testing"))]
     #[must_use]
     pub(crate) fn exact_area(&self, x: i64, y: i64) -> f64 {
         self.area(x, y)
@@ -1096,7 +1102,7 @@ impl CornerMask {
             // cx = ex − sx·r, formed as sx·(x − ex) + r — the difference
             // of two nearby coordinates first, so a large radius keeps the
             // texel's position exact rather than rounding it at r's scale
-            // (review r1 #11) — then cut to the corner's square [0, r]².
+            // — then cut to the corner's square [0, r]².
             let (u_a, u_b) = order(sx * (tx0 - ex) + rx, sx * (tx1 - ex) + rx);
             let (v_a, v_b) = order(sy * (ty0 - ey) + ry, sy * (ty1 - ey) + ry);
             let (ua, ub) = (u_a.max(0.0), u_b.min(rx));
@@ -1143,7 +1149,7 @@ fn order(a: f64, b: f64) -> (f64, f64) {
 /// radius `r` about the origin: `∫ (clamp(s(u), va, vb) − va) du` with
 /// `s(u) = √(r² − u²)`.
 ///
-/// Numerically stable at any radius (review r1 #11): the closed form's
+/// Numerically stable at any radius: the closed form's
 /// antiderivatives are of size `r²` and their difference, the texel's area,
 /// of size 1, so at a radius of 1e8 the subtraction kept no correct digit.
 /// Here every quantity that is subtracted is small, and the large ones only
@@ -1290,17 +1296,11 @@ fn run_image(
         }
     }
     let output = match job.mirror {
-        Some(bounds) => {
-            let mirrored = job.plan.run_mirrored(&input, job.in_lattice(bounds));
-            let target = job.in_lattice(job.target_rect());
-            let mut out = Image::new(target);
-            for y in target.y0..target.y1 {
-                for x in target.x0..target.x1 {
-                    out.set(x, y, mirrored.at(x, y));
-                }
-            }
-            out
-        }
+        Some(bounds) => job.plan.run_mirrored_over(
+            &input,
+            job.in_lattice(bounds),
+            job.in_lattice(job.target_rect()),
+        ),
         None => job.plan.run(&input, job.in_lattice(job.target_rect())),
     };
     let mut bytes = vec![0; job.size.width as usize * job.size.height as usize * 4];

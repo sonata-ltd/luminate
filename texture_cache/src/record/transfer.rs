@@ -171,25 +171,9 @@ impl TransferPump {
             },
         ) in recorded.into_iter().enumerate()
         {
-            let row = (size.width * 4).div_ceil(256) * 256;
-            let copy_size = u64::from(row) * u64::from(size.height);
+            let (row, copy_size) = staging_layout(size);
             let buffer = self.acquire_staging(device, copy_size);
-            encoder.copy_texture_to_buffer(
-                view.texture().as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row),
-                        rows_per_image: None,
-                    },
-                },
-                wgpu::Extent3d {
-                    width: size.width,
-                    height: size.height,
-                    depth_or_array_layers: 1,
-                },
-            );
+            encode_staging_copy(&mut encoder, view.texture(), size, &buffer);
             maps.push((index, buffer, copy_size, row, size, scale, format));
         }
         let submission = queue.submit([encoder.finish()]);
@@ -380,6 +364,45 @@ fn transfer_rgba(format: wgpu::TextureFormat, bytes: &mut [u8]) {
     }
 }
 
+/// The padded row pitch and the mapped byte count of one part's staging copy.
+fn staging_layout(size: Size<u32>) -> (u32, u64) {
+    let row = (size.width * 4).div_ceil(256) * 256;
+    (row, u64::from(row) * u64::from(size.height))
+}
+
+/// Records the copy of `texture` into a pooled staging `buffer`.
+fn encode_staging_copy(
+    encoder: &mut wgpu::CommandEncoder,
+    texture: &wgpu::Texture,
+    size: Size<u32>,
+    buffer: &wgpu::Buffer,
+) {
+    let (row, copy_size) = staging_layout(size);
+    // The copy leaves each row's padding unwritten. wgpu 27 zero-fills such
+    // bytes of a read mapping on the CPU without flushing them, so on
+    // non-coherent memory (Intel ANV) a dirty cache line straddling the end
+    // of the data is later written back over a following copy into the
+    // pooled buffer: the last texels of a publication came back stale.
+    // Clearing the mapped range on the GPU first leaves no byte to fill.
+    encoder.clear_buffer(buffer, 0, Some(copy_size));
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 fn finish_transfer_part(
     pending: &Mutex<PendingTransfer>,
     index: usize,
@@ -456,6 +479,106 @@ mod tests {
         let mut bgra = original;
         transfer_rgba(wgpu::TextureFormat::Bgra8UnormSrgb, &mut bgra);
         assert_eq!(bgra, [33, 22, 11, 44, 77, 66, 55, 88]);
+    }
+
+    /// A pooled staging buffer read back many times, alternating between two
+    /// textures, returns each texture's bytes exactly. The copies leave each
+    /// row's padding unwritten; on non-coherent memory (Intel ANV) wgpu's
+    /// CPU zero-fill of those bytes could write a stale cache line back over
+    /// the last texels of a later copy.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn pooled_staging_reads_back_every_texel_on_reuse() {
+        use iced_test::futures::futures::executor::block_on;
+        let gpu = block_on(async {
+            let instance = {
+                let _probe = crate::compositor::ProbeLock::acquire();
+                wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY),
+                    flags: crate::compositor::instance_flags(),
+                    ..Default::default()
+                })
+            };
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .ok()?;
+            crate::compositor::request_gpu(
+                &adapter,
+                crate::compositor::headless_format(),
+                None,
+                iced_graphics::Shell::headless(),
+                "staging reuse test",
+            )
+            .await
+            .ok()
+        })
+        .expect("a GPU adapter");
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        // 3 texels wide: 12 data bytes in each 256-byte row, so every row
+        // and the end of the mapped range carry unwritten padding.
+        let size = Size::new(3, 5);
+        let texture = |seed: u8| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let bytes: Vec<u8> = (0..size.width * size.height * 4)
+                .map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed))
+                .collect();
+            queue.write_texture(
+                texture.as_image_copy(),
+                &bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(size.width * 4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            (texture, bytes)
+        };
+        let sources = [texture(1), texture(101)];
+        let pool = StagingPool::new();
+        let (row, copy_size) = staging_layout(size);
+        for round in 0..64 {
+            let (texture, expected) = &sources[round % 2];
+            let buffer = pool.acquire(device, copy_size);
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encode_staging_copy(&mut encoder, texture, size, &buffer);
+            let _ = queue.submit([encoder.finish()]);
+            buffer
+                .slice(..copy_size)
+                .map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let mut read = Vec::new();
+            {
+                let mapped = buffer.slice(..copy_size).get_mapped_range();
+                for y in 0..size.height as usize {
+                    let start = y * row as usize;
+                    read.extend_from_slice(&mapped[start..start + size.width as usize * 4]);
+                }
+            }
+            buffer.unmap();
+            // Exact: a copy moves bytes; nothing is computed.
+            assert_eq!(&read, expected, "round {round}");
+            pool.release(buffer);
+        }
     }
 
     #[test]

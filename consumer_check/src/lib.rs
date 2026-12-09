@@ -64,12 +64,12 @@ pub fn inferred<'a>() -> Element<'a, Message> {
 pub fn filtered<'a>() -> Element<'a, Message> {
     use lum::iced::{Color, Vector};
     use widget::compositing::{
-        Anchor, Backdrop, BackdropEdge, BackfaceVisibility, ContentStack, Corner, Corners,
-        DesktopOrigins, DropShadow, Filter, FilterList, FilterQuality, Fit, FitAlign, Frosted,
-        GenieShape, Gradient, GradientLayer, Layer, Length, LengthPercentage, Mapping, Morph,
-        NamedBackdrop, Pager, PixelSnap, PublicationScope, Publisher, Publishing, RootBackdrop,
-        SourceMapping, Stack, TextureCache, TransformList, TransformOrigin, TransformStyle, Warp,
-        content_stack, frosted, gradient, layer, pager, publishing, stack,
+        Anchor, Backdrop, BackdropEdge, BackfaceVisibility, Corner, Corners, DesktopOrigins,
+        DropShadow, Filter, FilterList, FilterQuality, Fit, FitAlign, Frosted, GenieShape,
+        Gradient, GradientLayer, Layer, Length, LengthPercentage, Mapping, Morph, NamedBackdrop,
+        Pager, PixelSnap, PublicationScope, Publisher, Publishing, RootBackdrop, SourceMapping,
+        Stack, TextureCache, TransformList, TransformOrigin, TransformStyle, Warp, frosted,
+        gradient, layer, pager, publishing, stack,
     };
     let source = TextureCache::new();
     let chain = FilterList::new([
@@ -129,7 +129,7 @@ pub fn filtered<'a>() -> Element<'a, Message> {
         .mapping(Mapping::at_origin())
         .height(20);
     let typed_pager: Pager<'a, Message> = pager([text("p0")]);
-    let typed_cstack: ContentStack<'a, Message> = content_stack([text("c0")]);
+    let typed_cstack: Pager<'a, Message> = pager([text("c0")]).fixed_layout(true);
     let typed_stack: Stack<'a, Message> = stack(vec![text("s0").into()]);
     let _: Element<'a, Message> = Layer::new(text("direct")).into();
     column![
@@ -235,9 +235,8 @@ mod tests {
     #[test]
     fn compositing_widgets_default_to_luminate_theme_and_element() {
         use widget::compositing::{
-            Backdrop, BackdropEdge, ContentStack, Frosted, Layer, Pager, PublicationScope,
-            Publishing, Stack, TextureCache, content_stack, frosted, layer, pager, publishing,
-            stack,
+            Backdrop, BackdropEdge, Frosted, Layer, Pager, PublicationScope, Publishing, Stack,
+            TextureCache, frosted, layer, pager, publishing, stack,
         };
 
         let cache = TextureCache::new();
@@ -258,7 +257,7 @@ mod tests {
         let p: Pager<'_, ()> = pager([text("a")]);
         let _: Element<'_, ()> = p.into();
 
-        let cs: ContentStack<'_, ()> = content_stack([text("a")]);
+        let cs: Pager<'_, ()> = pager([text("a")]).fixed_layout(true);
         let _: Element<'_, ()> = cs.into();
 
         let s: Stack<'_, ()> = stack(vec![text("a").into()]);

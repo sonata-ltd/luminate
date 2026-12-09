@@ -154,7 +154,7 @@ impl Fill {
         matches!(self, Self::Backwards | Self::Both)
     }
 
-    const fn forwards(self) -> bool {
+    pub(crate) const fn forwards(self) -> bool {
         matches!(self, Self::Forwards | Self::Both)
     }
 }
@@ -435,6 +435,13 @@ struct State {
     delay: f64,
     repeat: Repeat,
     fill: Fill,
+    /// Hold `base` through `Where::Before` without marking the sample
+    /// `outside` (transitions hold their start pose through any delay, even
+    /// under reversed curves).
+    hold_before: bool,
+    /// Whether the current run is a one-shot (`restart` / `restart_with`),
+    /// honouring `curve.fill` and `hold_before = false`.
+    one_shot: bool,
     /// The cycle's ends: where the first forward run starts and ends.
     origin: Slots,
     declared: Slots,
@@ -519,6 +526,8 @@ impl State {
             delay: 0.0,
             repeat: Repeat::ONCE,
             fill: Fill::Both,
+            hold_before: false,
+            one_shot: false,
             origin: start.clone(),
             declared: start.clone(),
             base: start.clone(),
@@ -664,6 +673,14 @@ impl State {
         match &self.kind {
             CurveKind::Spring(_) => {
                 if local < self.delay {
+                    if self.hold_before {
+                        return Sample {
+                            value: self.base.clone(),
+                            at: Where::Before,
+                            finished: false,
+                            outside: false,
+                        };
+                    }
                     let value = if self.fill.backwards() {
                         self.origin.clone()
                     } else {
@@ -710,6 +727,7 @@ impl State {
             CurveKind::Ease { .. } => {
                 let at = self.locate(local);
                 let value = match at {
+                    Where::Before if self.hold_before => self.base.clone(),
                     Where::Before if self.fill.backwards() => {
                         self.eased(0, 0.0, !self.repeat.is_reversed(0), shown)
                     }
@@ -725,7 +743,7 @@ impl State {
                     at,
                     finished: at == Where::After,
                     outside: match at {
-                        Where::Before => !self.fill.backwards(),
+                        Where::Before => !self.hold_before && !self.fill.backwards(),
                         Where::After => !self.fill.forwards(),
                         Where::Active { .. } => false,
                     },
@@ -757,6 +775,7 @@ impl State {
         self.kind = curve.kind.clone();
         self.delay = curve.delay.seconds;
         self.fill = curve.fill;
+        self.hold_before = false;
         self.shortening = 1.0;
         let spring = matches!(curve.kind, CurveKind::Spring(_));
         let ignored = spring && !curve.repeat.is_once();
@@ -804,6 +823,8 @@ pub(crate) struct Track {
     dirty: AtomicBool,
     /// The value published is the base (see [`Fill`]).
     outside: AtomicBool,
+    /// Whether the current run is a one-shot (`restart` / `restart_with`).
+    one_shot: AtomicBool,
     tier: AtomicU8,
     last_touched: AtomicU64,
     phase: AtomicU8,
@@ -853,6 +874,7 @@ impl Track {
             paused: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             outside: AtomicBool::new(false),
+            one_shot: AtomicBool::new(false),
             tier: AtomicU8::new(UNMARKED),
             last_touched: AtomicU64::new(cx.build.load(Ordering::Relaxed)),
             phase: AtomicU8::new(Phase::Present as u8),
@@ -863,41 +885,6 @@ impl Track {
             warned_forever_layout: AtomicBool::new(false),
             state: Mutex::new(State::new(curve, &start)),
         }
-    }
-
-    /// An independent copy under `key`, in the same run.
-    pub(crate) fn fork(&self, key: TrackKey) -> Self {
-        let state = self.lock();
-        let value = self.value();
-        let mut target = Slots::zeroed(self.components);
-        self.target_into(&mut target);
-        let relaxed = |flag: &AtomicBool| AtomicBool::new(flag.load(Ordering::Relaxed));
-
-        let track = Self {
-            key,
-            cx: self.cx.clone(),
-            value: AtomicSlots::new(&value),
-            target: AtomicSlots::new(&target),
-            run: AtomicU64::new(self.run.load(Ordering::Acquire)),
-            ends: self.ends,
-            components: self.components,
-            ends_at_declaration: relaxed(&self.ends_at_declaration),
-            settled: AtomicBool::new(self.settled.load(Ordering::Acquire)),
-            paused: relaxed(&self.paused),
-            dirty: AtomicBool::new(self.dirty.load(Ordering::Acquire)),
-            outside: relaxed(&self.outside),
-            tier: AtomicU8::new(self.tier.load(Ordering::Relaxed)),
-            last_touched: AtomicU64::new(self.cx.build.load(Ordering::Relaxed)),
-            phase: AtomicU8::new(self.phase.load(Ordering::Relaxed)),
-            warned_non_finite: relaxed(&self.warned_non_finite),
-            forever: relaxed(&self.forever),
-            warned_ignored_repeat: relaxed(&self.warned_ignored_repeat),
-            warned_spring_repeat: relaxed(&self.warned_spring_repeat),
-            warned_forever_layout: relaxed(&self.warned_forever_layout),
-            state: Mutex::new(state.clone()),
-        };
-        drop(state);
-        track
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -997,17 +984,28 @@ impl Track {
         self.dirty.load(Ordering::Acquire)
     }
 
+    /// Marks the track as having an unreported visual change and wakes it.
+    pub(crate) fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
+        self.wake();
+    }
+
     /// Whether the value shown is a one-shot's base: outside its run, where
     /// its [`Fill`] does not reach.
     pub(crate) fn is_outside(&self) -> bool {
         self.outside.load(Ordering::Acquire)
     }
 
+    /// Whether the current run is a one-shot (`restart` / `restart_with`).
+    pub(crate) fn is_one_shot(&self) -> bool {
+        self.one_shot.load(Ordering::Acquire)
+    }
+
     /// Whether `curve` and `target` are what the track was last declared
     /// with: a declaration that would change nothing.
     pub(crate) fn is_declared(&self, curve: &Curve, target: &[f32]) -> bool {
         let state = self.lock();
-        state.requested == *curve && same(&state.declared, target)
+        !state.one_shot && state.requested == *curve && same(&state.declared, target)
     }
 
     /// How long the run has moved, its delay not counted, as of the last
@@ -1142,11 +1140,56 @@ impl Track {
     /// velocity; an ease starts a new run from the value now, shortened
     /// when it reverses a run still in progress (CSS Transitions §3).
     /// An instant curve lands at once.
+    /// Whether pointing this ease at `target` under `curve` now reverses
+    /// the run in progress back to where it started (CSS Transitions
+    /// §3's reversing-adjusted start value), which shortens it.
+    fn reverses(&self, state: &State, curve: &Curve, target: &[f32]) -> bool {
+        !self.is_settled()
+            && matches!(state.kind, CurveKind::Ease { .. })
+            && matches!(curve.kind, CurveKind::Ease { .. })
+            && state.repeat.is_once()
+            && curve.repeat.is_once()
+            && same(target, &state.reversing_start)
+    }
+
+    /// Whether the run would reverse (see [`Self::reverses`]) or is a
+    /// still value pointed where it is, for a group deciding together.
+    pub(crate) fn reverses_or_holds(&self, curve: &Curve, target: &[f32]) -> bool {
+        let state = self.lock();
+        self.reverses(&state, curve, target)
+            || (self.is_settled() && same(target, &self.value()) && same(target, &state.declared))
+    }
+
+    /// Starts a new run of the group this track is one value of: from
+    /// where it is to `target`, beginning now even when `target` is
+    /// unchanged, and shortened only when the whole group `reversing`. So
+    /// every member shares one run, as the parts of one CSS value do.
+    pub(crate) fn retarget_in_group(
+        &self,
+        curve: &Curve,
+        target: &[f32],
+        now: Nanos,
+        reversing: bool,
+    ) {
+        self.retarget_inner(curve, target, now, Some(reversing), |_| {});
+    }
+
     pub(crate) fn retarget_with(
         &self,
         curve: &Curve,
         target: &[f32],
         now: Nanos,
+        publish_rest: impl FnOnce(&[f32]),
+    ) {
+        self.retarget_inner(curve, target, now, None, publish_rest);
+    }
+
+    fn retarget_inner(
+        &self,
+        curve: &Curve,
+        target: &[f32],
+        now: Nanos,
+        group: Option<bool>,
         publish_rest: impl FnOnce(&[f32]),
     ) {
         debug_assert!(
@@ -1162,17 +1205,19 @@ impl Track {
             self.report_non_finite();
         }
 
-        if state.requested == *curve && same(&state.declared, &target) {
+        if group.is_none()
+            && !state.one_shot
+            && state.requested == *curve
+            && same(&state.declared, &target)
+        {
             return;
         }
 
         let (current, springs) = self.current(&state, now);
-        let reversing = !self.is_settled()
-            && matches!(state.kind, CurveKind::Ease { .. })
-            && matches!(curve.kind, CurveKind::Ease { .. })
-            && state.repeat.is_once()
-            && curve.repeat.is_once()
-            && same(&target, &state.reversing_start);
+        let reversing = match group {
+            Some(reversing) => reversing && self.reverses(&state, curve, &target),
+            None => self.reverses(&state, curve, &target),
+        };
         let factor = if reversing {
             let previous = state.shortening;
             let eased = state.eased_progress(state.local(now));
@@ -1194,8 +1239,12 @@ impl Track {
             self.warn_spring_repeat();
         }
         // A transition holds the value it starts from through its delay and
-        // its end after it, whatever the curve says (a reversed one too).
-        state.fill = Fill::Forwards;
+        // its end after it, whatever the curve says (a reversed one too),
+        // without reporting `outside`.
+        state.fill = Fill::Both;
+        state.hold_before = true;
+        state.one_shot = false;
+        self.one_shot.store(false, Ordering::Release);
         state.reversing_start = reversing_start;
         if reversing {
             state.shortening = factor;
@@ -1240,6 +1289,8 @@ impl Track {
         self.begin(&mut state, now);
         if still && !self.is_settled() {
             self.show(&state.declared.clone());
+            self.outside.store(false, Ordering::Release);
+            state.seen.started = true;
             self.settled.store(true, Ordering::Release);
         }
     }
@@ -1280,6 +1331,8 @@ impl Track {
         let _ = state.adopt(&curve.clone().once().with_delay(Delay::ZERO));
         state.requested = curve.clone();
         state.fill = Fill::Both;
+        state.one_shot = false;
+        self.one_shot.store(false, Ordering::Release);
         state.reversing_start = start.clone();
         state.springs = state.springs_at(&start, Some(velocity));
         self.outside.store(false, Ordering::Release);
@@ -1334,7 +1387,14 @@ impl Track {
 
     /// Restarts the track at `from`, headed for `to` (a one-shot).
     pub(crate) fn restart(&self, curve: &Curve, from: &[f32], to: &[f32], now: Nanos) {
-        self.restart_with(curve, from, to, now, |_, _, _| {});
+        self.restart_inner(curve, from, to, now, false, |_, _, _, _| {});
+    }
+
+    /// Restarts the track at `from`, headed for `to`, as a transition: holds
+    /// `from` through any delay and settles on `to` regardless of `curve`'s
+    /// [`Fill`].
+    pub(crate) fn restart_transition(&self, curve: &Curve, from: &[f32], to: &[f32], now: Nanos) {
+        self.restart_inner(curve, from, to, now, true, |_, _, _, _| {});
     }
 
     /// [`restart`](Self::restart), calling `before(previous, run, rest)` under
@@ -1350,6 +1410,35 @@ impl Track {
         to: &[f32],
         now: Nanos,
         before: impl FnOnce(&[f32], u64, &[f32]),
+    ) {
+        self.restart_inner(curve, from, to, now, false, |previous, _, run, rest| {
+            before(previous, run, rest);
+        });
+    }
+
+    /// [`restart_with`](Self::restart_with) for a transition: forces
+    /// [`Fill::Both`] and `hold_before = true` after adopting `curve`, and
+    /// passes whether the previous run was showing its base (`was_outside`) to
+    /// `before`.
+    pub(crate) fn restart_transition_with(
+        &self,
+        curve: &Curve,
+        from: &[f32],
+        to: &[f32],
+        now: Nanos,
+        before: impl FnOnce(&[f32], bool, u64, &[f32]),
+    ) {
+        self.restart_inner(curve, from, to, now, true, before);
+    }
+
+    fn restart_inner(
+        &self,
+        curve: &Curve,
+        from: &[f32],
+        to: &[f32],
+        now: Nanos,
+        transition: bool,
+        before: impl FnOnce(&[f32], bool, u64, &[f32]),
     ) {
         debug_assert!(
             from.len() == self.components
@@ -1368,13 +1457,14 @@ impl Track {
 
         let mut state = self.lock();
         let previous = self.value();
+        let was_outside = self.is_outside();
         let run = self.run.load(Ordering::Relaxed) + 1;
 
         state.origin = start.clone();
         state.declared = goal;
         // A transition's progress has no value before it: its base is its
         // start. A one-shot's is the value the key showed.
-        state.base = if self.ends.is_some() {
+        state.base = if self.ends.is_some() || transition {
             start.clone()
         } else {
             previous.clone()
@@ -1382,14 +1472,26 @@ impl Track {
         if state.adopt(curve) {
             self.warn_spring_repeat();
         }
+        state.one_shot = !transition;
+        self.one_shot.store(!transition, Ordering::Release);
+        if transition {
+            // A transition holds the value it starts from through its delay
+            // and its end after it, whatever the curve says (a reversed one
+            // too), without reporting `outside`.
+            state.fill = Fill::Both;
+            state.hold_before = true;
+        }
         state.reversing_start = start.clone();
         state.springs = state.springs_at(&start, None);
 
         let rest = state.rest(&start);
-        before(&previous, run, &rest);
+        before(&previous, was_outside, run, &rest);
         if self.ends.is_some() {
-            // The ends were just re-anchored on the pose shown, at the
-            // start: the value shown has not moved.
+            // Publish `start` before bumping `run` so a lock-free reader never
+            // pairs the new ends with the previous run's progress. For a
+            // transition, the ends were just re-anchored on the pose shown so
+            // the displayed value has not moved; for a one-shot (`play_blend` /
+            // `animate`), the new ends may jump immediately even at progress 0.
             self.publish(&start);
         }
         let still = same(&start, &state.declared);
@@ -1397,8 +1499,15 @@ impl Track {
         self.begin(&mut state, seconds(now));
         // A run between a value and itself changes nothing: at rest at once.
         if still && !self.is_settled() {
-            self.show(&state.declared.clone());
+            self.show(&rest);
+            self.outside
+                .store(!state.fill.forwards(), Ordering::Release);
+            state.seen.started = true;
             self.settled.store(true, Ordering::Release);
+        }
+        if self.ends.is_some() && !transition && !self.is_outside() {
+            self.dirty.store(true, Ordering::Release);
+            self.wake();
         }
     }
 
@@ -1439,9 +1548,13 @@ impl Track {
             state.begin = now - local;
         }
         state.shown_at = local;
+        let was_outside = self.is_outside();
         let sample = state.sample(local, &self.value());
         self.show(&sample.value);
         self.outside.store(sample.outside, Ordering::Release);
+        if was_outside != sample.outside {
+            self.dirty.store(true, Ordering::Release);
+        }
         state.seen = Seen {
             started: sample.at != Where::Before,
             iteration: match sample.at {
@@ -1460,12 +1573,14 @@ impl Track {
         let was = !self.is_settled();
         state.paused = None;
         self.paused.store(false, Ordering::Relaxed);
+        let was_outside = self.is_outside();
         let rest = state.rest(&self.value());
         self.show(&rest);
-        self.outside.store(
-            !state.fill.forwards() && !state.repeat.is_forever(),
-            Ordering::Release,
-        );
+        let now_outside = !state.fill.forwards() && !state.repeat.is_forever();
+        self.outside.store(now_outside, Ordering::Release);
+        if was_outside != now_outside {
+            self.dirty.store(true, Ordering::Release);
+        }
         self.settled.store(true, Ordering::Release);
         drop(state);
         self.wake();
@@ -1484,13 +1599,14 @@ impl Track {
         let mut state = self.lock();
         let dirty = self.take_dirty();
         let before = self.value();
+        let was_outside = self.is_outside();
         let local = state.local(seconds(now));
         let sample = state.sample(local, &before);
         self.publish(&sample.value);
         self.outside.store(sample.outside, Ordering::Release);
 
         let mut step = Step {
-            changed: dirty || !same(&before, &sample.value),
+            changed: dirty || !same(&before, &sample.value) || was_outside != sample.outside,
             ..Step::default()
         };
         if sample.at != Where::Before && !state.seen.started {
@@ -1935,7 +2051,7 @@ mod tests {
         assert!(track.take_dirty(), "a frame must report it");
     }
 
-    /// D-F6: pause holds, seek jumps, resume runs on from where it was held.
+    /// Pause holds, seek jumps, resume runs on from where it was held.
     #[test]
     fn pause_seek_and_resume() {
         let curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
@@ -1964,5 +2080,47 @@ mod tests {
         b.seek(0.3, at(0.0));
         // Exact: the same closed form at the same local time.
         assert_eq!(a.value()[0], b.value()[0]);
+    }
+
+    /// A retarget onto a delayed curve never sets `outside`: it holds the
+    /// start pose during the delay (even when reversed) and, when already at
+    /// target, settles cleanly with `outside == false`.
+    #[test]
+    fn delayed_retarget_holds_pose_without_outside() {
+        let delayed = Curve::ease(TimingFunction::Linear, Duration::from_secs(1))
+            .delayed(Duration::from_secs(1))
+            .repeat(Repeat::ONCE.reverse());
+
+        // Already at target: settled immediately, not outside.
+        let t = track(&delayed, &[1.0]);
+        t.retarget(&delayed, &[1.0], at(0.0));
+        assert!(t.is_settled());
+        assert!(!t.is_outside());
+        assert_eq!(t.value()[0], 1.0);
+
+        // Mid-flight retarget onto delayed reversed curve: holds base without `outside`.
+        let linear = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
+        let t = track(&linear, &[0.0]);
+        t.retarget(&linear, &[1.0], at(0.0));
+        let _ = t.tick(at(0.4));
+        assert_eq!(t.value()[0], 0.4);
+        t.retarget(&delayed, &[1.0], at(0.4));
+        assert!(!t.is_settled());
+        assert!(!t.is_outside());
+        assert_eq!(t.value()[0], 0.4);
+        let _ = t.tick(at(0.9));
+        assert!(!t.is_outside());
+        assert_eq!(t.value()[0], 0.4);
+
+        // `restart_with` between equal values with `Fill::None` marks `outside`
+        // consistently with `rest` (base).
+        let none = Curve::ease(TimingFunction::Linear, Duration::from_secs(1))
+            .delayed(Duration::from_secs(1))
+            .fill(Fill::None);
+        let t = track(&none, &[7.0]);
+        t.restart(&none, &[5.0], &[5.0], at(0.0));
+        assert!(t.is_settled());
+        assert!(t.is_outside());
+        assert_eq!(t.value()[0], 7.0);
     }
 }

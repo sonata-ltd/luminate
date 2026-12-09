@@ -2,7 +2,7 @@
 //! backends run, and the regions they draw, read and damage.
 //!
 //! A run of pointwise functions becomes one [`MatrixPass`] (fused where
-//! exact, [`super::matrix`]); each `blur()` a [`GaussianPass`]; each
+//! exact, `effect::matrix`); each `blur()` a [`GaussianPass`]; each
 //! `drop-shadow()` a [`ShadowPass`]. Identity functions are dropped: an
 //! identity's clamp is an identity on in-range input, so that is exact.
 //! Blurs are never merged (`blur(a) blur(b)` is `blur(√(a² + b²))` only
@@ -17,7 +17,7 @@
 //! [`STORED_GAIN`], or runs more than [`STORED_PASSES`] passes, asks for
 //! them too. The policy is checked against the
 //! `f64` reference by
-//! `workspace_tests/tests/filter_chains.rs`.
+//! `workspace_tests/tests/it/filters/chains.rs`.
 //!
 //! Regions are half-open [`TexelRect`]s in the grid the plan runs on, and
 //! unions of them: a shadow far from its content draws two separate

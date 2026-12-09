@@ -246,7 +246,7 @@ pub fn draw(
 pub type StyleFn<'a, Theme> = Box<dyn Fn(&Theme, Pick) -> Style + 'a>;
 
 /// A theme that can style this widget. Implemented by Luminate's
-/// [`Theme`](crate::Theme), from its tokens (`theme/catalog.rs`).
+/// [`Theme`], from its tokens (`theme/catalog.rs`).
 pub trait Catalog {
     /// The item class of the [`Catalog`].
     type Class<'a>;

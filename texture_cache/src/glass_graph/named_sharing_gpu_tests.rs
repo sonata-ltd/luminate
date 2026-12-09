@@ -346,7 +346,7 @@ fn immutable_named_f_is_filtered_once_across_81_capture_roots() {
     assert_81_capture_roots(true);
 }
 
-/// Matrix-only filters have no spatial reduction phase. Actual nested R4
+/// Matrix-only filters have no spatial reduction phase. Actual nested reader
 /// captures can therefore share these bytes even when their lattice shift
 /// stays zero while the capture origins change.
 #[test]

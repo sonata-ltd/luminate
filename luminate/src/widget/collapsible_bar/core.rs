@@ -280,7 +280,8 @@ where
         }
 
         // Children overflowing a collapsing bar are clipped, not removed:
-        // past the bar's edge the pointer is not theirs.
+        // past the bar's edge the pointer levitates so clipped children are
+        // neither hoverable nor clickable, while active drags keep tracking.
         let inner = inside(cursor, layout.bounds());
         for ((child, tree), layout) in self
             .children
@@ -524,11 +525,16 @@ where
     }
 }
 
-/// `cursor` where it is over `bounds`, unavailable elsewhere.
+/// `cursor` where it is over `bounds`, levitating elsewhere.
+///
+/// Levitating keeps `is_over`, `position_over`, and `position` false/empty so
+/// clipped children remain unhoverable and unclickable past the bar's edge,
+/// while preserving the pointer coordinates for active drags that read
+/// [`mouse::Cursor::land`].
 fn inside(cursor: mouse::Cursor, bounds: Rectangle) -> mouse::Cursor {
     if cursor.is_over(bounds) {
         cursor
     } else {
-        mouse::Cursor::Unavailable
+        cursor.levitate()
     }
 }

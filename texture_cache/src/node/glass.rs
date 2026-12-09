@@ -7,35 +7,24 @@
 //!
 //! Inside a recording (G5), the lattice is the recording's texel grid: the
 //! source is placed through the recording's placement this frame
-//! (`node::PLACEMENTS`, else where its texture was last composited). A
+//! (`Frame::placements`, else where its texture was last composited). A
 //! recording holding glass notes what each pane read ([`note_drawn`]) and
 //! records again once that changes or becomes placeable: checked when it is
 //! about to record ([`recording`]) and at each frame boundary
 //! ([`frame_boundary`]).
 
-use std::cell::RefCell;
-
 use iced_animate::transform::{Affine, Homography};
 use iced_core::{Point, Rectangle, Size};
 
+use super::frame::{frame, pushed};
 use crate::filter::FilterQuality;
 use crate::record::{GlassRead, SnapshotRenderer};
 use crate::texture_cache::{TextureCache, TextureCacheId};
 
-thread_local! {
-    /// The recordings running now, innermost last ([`recording`]).
-    static ACTIVE: RefCell<Vec<Active>> = const { RefCell::new(Vec::new()) };
-
-    /// The glass each running recording has drawn so far, innermost last
-    /// ([`collecting`], [`note_drawn`]).
-    static COLLECT: RefCell<Vec<(TextureCacheId, Vec<Dep>)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
 /// A recording running now: its texture, size, scale and grid
 /// (`record_in_grid`'s).
 #[derive(Debug, Clone, Copy)]
-struct Active {
+pub(super) struct Active {
     id: TextureCacheId,
     scale: f32,
     grid: (i32, i32),
@@ -365,7 +354,7 @@ pub(crate) fn live_source(
 /// source drawn into the same recording (`internal`), of its rasterisation
 /// only — it moves with the recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Dep {
+pub(super) struct Dep {
     source: TextureCacheId,
     internal: bool,
     placeable: bool,
@@ -393,7 +382,7 @@ fn grid_shift(grid: (i32, i32), scale: f32) -> Homography {
 
 /// The map from the own logical pixels of texture `id` (from its corner) to
 /// the window's logical pixels: with `this_frame`, for a recording running
-/// now that its owner placed (`node::PLACEMENTS`), through that placement;
+/// now that its owner placed (`Frame::placements`), through that placement;
 /// else through where the texture was last placed, and through the
 /// recording that was in, if any. `None` when nothing placed it.
 fn own_to_window(places: &dyn Places, id: TextureCacheId, this_frame: bool) -> Option<Homography> {
@@ -408,8 +397,9 @@ fn own_to_window(places: &dyn Places, id: TextureCacheId, this_frame: bool) -> O
         if !ancestry.insert(current) {
             return None;
         }
-        let active = ACTIVE.with(|active| {
-            active
+        let active = frame(|frame| {
+            frame
+                .recordings
                 .borrow()
                 .iter()
                 .rev()
@@ -417,8 +407,9 @@ fn own_to_window(places: &dyn Places, id: TextureCacheId, this_frame: bool) -> O
                 .copied()
         });
         if let Some(active) = active.filter(|_| this_frame) {
-            let placed = super::PLACEMENTS.with(|placements| {
-                placements
+            let placed = frame(|frame| {
+                frame
+                    .placements
                     .borrow()
                     .iter()
                     .rev()
@@ -535,14 +526,14 @@ pub(crate) struct Running(());
 
 impl Drop for Running {
     fn drop(&mut self) {
-        ACTIVE.with(|active| {
-            let _ = active.borrow_mut().pop();
+        frame(|frame| {
+            let _ = frame.recordings.borrow_mut().pop();
         });
     }
 }
 
 /// A record of `cache` into store `store` (`scale` and `grid` as
-/// `record_in_grid`'s) starts, running ([`ACTIVE`]) until the result is
+/// `record_in_grid`'s) starts, running (`Frame::recordings`) until the result is
 /// dropped: glass drawn into it is placed through its placement this frame
 /// (G5). First, if glass it holds read anything that changed since
 /// ([`stale`]: a source composited earlier this frame moved, say), `cache`
@@ -566,7 +557,12 @@ pub(crate) fn recording(
     if stale_now {
         cache.invalidate();
     }
-    ACTIVE.with(|active| active.borrow_mut().push(Active { id, scale, grid }));
+    frame(|frame| {
+        frame
+            .recordings
+            .borrow_mut()
+            .push(Active { id, scale, grid });
+    });
     Running(())
 }
 
@@ -581,20 +577,23 @@ pub(crate) fn collecting<T>(
     grid: (i32, i32),
     draw: impl FnOnce() -> T,
 ) -> T {
-    struct Pop;
-    impl Drop for Pop {
-        fn drop(&mut self) {
-            let _ = COLLECT.try_with(|collect| {
-                let _ = collect.borrow_mut().pop();
-            });
-        }
-    }
     let id = cache.id();
-    COLLECT.with(|collect| collect.borrow_mut().push((id, Vec::new())));
-    let pop = Pop;
-    let out = draw();
-    let deps = COLLECT.with(|collect| collect.borrow_mut().pop().map(|(_, deps)| deps));
-    std::mem::forget(pop);
+    // What `draw` collected is taken before its entry is popped.
+    let (out, deps) = pushed(
+        |frame| &frame.collected,
+        (id, Vec::new()),
+        || {
+            let out = draw();
+            let deps = frame(|frame| {
+                frame
+                    .collected
+                    .borrow_mut()
+                    .last_mut()
+                    .map(|(_, deps)| std::mem::take(deps))
+            });
+            (out, deps)
+        },
+    );
     let mut holds = store.glass_holds();
     match deps {
         Some(deps) if !deps.is_empty() => {
@@ -630,8 +629,8 @@ pub(crate) fn note_drawn<R: SnapshotRenderer>(
         scale: renderer.scale_factor(),
     };
     let dep = dep_of(places, source, target);
-    COLLECT.with(|collect| {
-        if let Some((recording, deps)) = collect.borrow_mut().last_mut()
+    frame(|frame| {
+        if let Some((recording, deps)) = frame.collected.borrow_mut().last_mut()
             && *recording == id
         {
             deps.push(dep);

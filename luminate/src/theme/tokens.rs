@@ -422,7 +422,7 @@ pub struct FadingScrollableTheme {
     pub radius: f32,
 }
 
-/// Dropdown tokens ([`widget::dropdown`](crate::widget::dropdown)). The field
+/// Dropdown tokens ([`widget::dropdown`](mod@crate::widget::dropdown)). The field
 /// takes its colors and metrics from [`InputTheme`] to look like an input;
 /// these are the menu and its items.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -461,7 +461,7 @@ pub struct DropdownTheme {
     pub handle_size: f32,
 }
 
-/// Pick indicator tokens ([`widget::pick_indicator`](crate::widget::pick_indicator)).
+/// Pick indicator tokens ([`widget::pick_indicator`](mod@crate::widget::pick_indicator)).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PickIndicatorTheme {
     /// Diameter of the outer circle.
@@ -480,7 +480,7 @@ pub struct PickIndicatorTheme {
     pub fill: Color,
 }
 
-/// Table tokens ([`widget::table`](crate::widget::table)).
+/// Table tokens ([`widget::table`](mod@crate::widget::table)).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TableTheme {
     /// Height of a row.

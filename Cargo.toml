@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support", "consumer_check", "gradient_reference", "filter_reference", "workspace_tests"]
+members = ["animate", "texture_cache", "router", "luminate", "luminate_examples_support", "consumer_check", "gradient_reference", "filter_reference", "workspace_tests", "testkit"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-rust-version = "1.95"
+# The toolchain the dev shell (flake.nix, nixpkgs rustc) builds and tests
+# with; CI checks it in its `msrv` job. No older toolchain is tested.
+rust-version = "1.99"
 license = "LGPL-2.1-or-later"
 authors = ["Quartix <qntlink@gmail.com>"]
 repository = "https://github.com/sonata-ltd/luminate"
@@ -29,12 +31,13 @@ log = "0.4"
 arc-swap = "1"
 svgtypes = "0.16"
 lyon_tessellation = "1" # the version iced_wgpu 0.14 already pulls in
-iced_animate = { version = "=0.1.0", path = "animate" } # pinned: texture_cache uses its `__internal` items
-iced_texture_cache = { version = "=0.1.0", path = "texture_cache", default-features = false } # pinned: luminate uses its `__private` items
-iced_page_router = { version = "0.1.0", path = "router" }
+iced_animate = { version = "=0.2.0", path = "animate" } # pinned: texture_cache uses its `__internal` items
+iced_texture_cache = { version = "=0.2.0", path = "texture_cache", default-features = false } # pinned: luminate uses its `__private` items
+iced_page_router = { version = "0.2.0", path = "router" }
 luminate_examples_support = { path = "luminate_examples_support" }
 gradient_reference = { path = "gradient_reference" }
 filter_reference = { path = "filter_reference" }
+luminate_testkit = { path = "testkit" }
 
 # Every crate opts in with `[lints] workspace = true`; CI runs clippy with
 # `-D warnings` on top of this table.

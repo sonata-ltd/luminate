@@ -1,28 +1,22 @@
-//! The read object of a texture read:
-//! where each device pixel of a composite reads its texture, built ONCE on
-//! the CPU in `f64` and evaluated by one fixed sequence of `f32` operations
-//! per backend (`ReadMap::eval` here and in `resample.rs`, `read_point` in
-//! `composite.wgsl`), for snapshot reads, group surfaces, tiles and glass
-//! alike.
+//! The read object of a texture read: where each device pixel of a
+//! composite reads its texture. Built once on the CPU in `f64`, rounded to
+//! `f32` once, and evaluated per pixel by the same short sequence on every
+//! path (`ReadMap::eval` here and in `resample.rs`, `read_point` in
+//! `composite.wgsl`), for snapshot reads, group surfaces, tiles and glass.
 //!
-//! - `H`: the map from a device pixel's position (its centre `m + ½`,
-//!   measured from the integer anchor `L`) to the texel coordinate in the
-//!   layer's grid (texel `k` covers `[k, k + 1)`), measured from the integer
-//!   anchor `U`. Composed in `f64` from the `f32` matrices the scene drew
-//!   with (exact in `f64`), rebased by `L` and `U`, normalised so its `w` is
-//!   one at the anchor pixel, and rounded to `f32` once: nine coefficients.
-//! - Evaluation: `m = pixel − L` (integers), `x = f32(m) + ½`,
-//!   `n = (h0·x + h1·y) + h2` per row, each product and sum rounded on its
-//!   own (the shader guards them against contraction and reassociation),
-//!   `u = n_u / n_w` exactly rounded (the shader's `divide`; `n_w` is exactly
-//!   one for an affine map, whose division is then skipped bit for bit),
-//!   then the texel coordinate `f32(U) + u`.
-//! - Every input is the same bits for a pixel whatever partition (tile,
-//!   part, one texture) draws it, so the coordinate is too: partitioning
-//!   changes no read.
-//! - A whole-texel copy is decided EXACTLY: the `f64` map is an
-//!   integer translation at unit scale (no tolerance). `H′` is then the
-//!   identity exactly, so every pixel lands on a texel centre exactly.
+//! - `H`: the map from a device pixel's centre (`m + ½`, measured from the
+//!   integer anchor `L`) to the texel coordinate in the layer's grid (texel
+//!   `k` covers `[k, k + 1)`), measured from the integer anchor `U`; affine
+//!   maps keep `w` exactly one and skip the division.
+//! - Partition invariance: `L` and `U` depend on the layer, never on the
+//!   tile, part or texture that draws a pixel, so on one backend every
+//!   partition computes the same coordinate for it, bit for bit.
+//! - Across backends the evaluation is the same expression, but a shader
+//!   compiler may contract or reorder it: wgpu and tiny-skia agree within
+//!   the cross-backend tolerance, not bit for bit.
+//! - A whole-texel copy is decided exactly: the `f64` map is an integer
+//!   translation at unit scale (no tolerance). `H′` is then the identity, so
+//!   every pixel lands on a texel centre.
 
 use iced_animate::transform::{Affine, Homography, Matrix3d};
 use iced_core::Rectangle;
@@ -173,33 +167,17 @@ impl ReadMap {
     /// `texels` texels a side, drawn through `to_device` (local units to the
     /// device pixels of the target's grid, in `f64` from the scene's own
     /// `f32` maps). `None` when the map is singular or anything is not
-    /// finite.
+    /// finite. Its near cut is `layer`'s own;
+    /// [`with_near_plane`](Self::with_near_plane) takes one authored elsewhere.
     pub(crate) fn new(to_device: Map64, layer: Rectangle, texels: (f32, f32)) -> Option<Self> {
-        Self::with_near_domain(to_device, layer, texels, layer)
-    }
-
-    /// The texel-grid parameterization and the authored near-cut domain
-    /// are independent. A canonical sample grid may use a synthetic unit
-    /// rectangle; storage windows cannot thereby redefine the near plane.
-    pub(crate) fn with_near_domain(
-        to_device: Map64,
-        layer: Rectangle,
-        texels: (f32, f32),
-        near_domain: Rectangle,
-    ) -> Option<Self> {
-        // Match the authored rectangle endpoint operations in near_w: add
-        // x+width/y+height in f32, then widen the declared endpoints.
-        let x1 = near_domain.x + near_domain.width;
-        let y1 = near_domain.y + near_domain.height;
-        let largest = [
-            (near_domain.x, near_domain.y),
-            (x1, near_domain.y),
-            (x1, y1),
-            (near_domain.x, y1),
-        ]
-        .into_iter()
-        .map(|(x, y)| to_device.apply(f64::from(x), f64::from(y))[2])
-        .fold(0.0_f64, f64::max);
+        // The corners as the coverage's `near_w` computes them: x + width
+        // and y + height added in `f32`, then widened.
+        let x1 = layer.x + layer.width;
+        let y1 = layer.y + layer.height;
+        let largest = [(layer.x, layer.y), (x1, layer.y), (x1, y1), (layer.x, y1)]
+            .into_iter()
+            .map(|(x, y)| to_device.apply(f64::from(x), f64::from(y))[2])
+            .fold(0.0_f64, f64::max);
         Self::with_near_plane(to_device, layer, texels, 1.0e-6 * largest)
     }
 
@@ -219,7 +197,7 @@ impl ReadMap {
         if !(per_unit.0.is_finite() && per_unit.1.is_finite()) || per_unit.0 == 0.0 {
             return None;
         }
-        // L: the device pixel under the layer's origin corner (R2's read
+        // L: the device pixel under the layer's origin corner (the read
         // minimum), the same for every partition of the layer, and for
         // layers of any size that start there (a huge canvas reads as a
         // small one, `tests/tiles.rs`). Behind the eye, the centre's; then 0.
@@ -344,23 +322,15 @@ impl ReadMap {
         ))
     }
 
-    /// The texel coordinate in the layer's grid that the device pixel
-    /// `pixel` (of the target's grid) reads, `None` behind the eye: the
-    /// fixed sequence the shader's `read_point` runs (see the module). Rust
-    /// never contracts `a·b + c` into a fused multiply-add.
+    /// The texel coordinate in the layer's grid that the centre of device
+    /// pixel `pixel` (of the target's grid) reads, `None` behind the eye:
+    /// the sequence the shader's `read_point` runs (see the module).
     #[allow(clippy::cast_precision_loss)] // within 2^22: exact
     #[allow(clippy::many_single_char_names)] // the shader's names
     pub(crate) fn eval(&self, pixel: (i64, i64)) -> Option<(f32, f32)> {
-        self.eval_at(pixel, (0.5, 0.5))
-    }
-
-    /// The source-grid point at one offset in `pixel`'s unit square.
-    #[allow(clippy::cast_precision_loss)] // within 2^22: exact
-    #[allow(clippy::many_single_char_names)]
-    pub(crate) fn eval_at(&self, pixel: (i64, i64), offset: (f32, f32)) -> Option<(f32, f32)> {
         let h = &self.h;
-        let x = (pixel.0 - self.anchor.0) as f32 + offset.0;
-        let y = (pixel.1 - self.anchor.1) as f32 + offset.1;
+        let x = (pixel.0 - self.anchor.0) as f32 + 0.5;
+        let y = (pixel.1 - self.anchor.1) as f32 + 0.5;
         let nu = (h[0] * x + h[1] * y) + h[2];
         let nv = (h[3] * x + h[4] * y) + h[5];
         let (u, v) = if h[6] == 0.0 && h[7] == 0.0 && h[8] == 1.0 {
@@ -469,7 +439,6 @@ mod tests {
         .unwrap();
         assert_ne!(read, old);
         assert_ne!(read.eval((80, 10)), old.eval((80, 10)));
-        assert_eq!(read.eval((80, 10)), read.eval_at((80, 10), (0.5, 0.5)));
     }
 
     #[test]

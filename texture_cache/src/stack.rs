@@ -425,6 +425,9 @@ where
         };
         let clip = self.clip;
         let (cursor, child_viewport) = if clip {
+            tree.state
+                .downcast_ref::<crate::pointer::ClipContacts>()
+                .set_event_to_content(crate::layer_context::event_to_content(renderer));
             (
                 crate::pointer::clipped_cursor(cursor, intersection),
                 intersection,

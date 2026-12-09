@@ -486,7 +486,7 @@ mod tests {
     /// A UNORM cache (iced's `web-colors`, encoded colour premultiplied
     /// after encoding, as on the software backend) halves as
     /// `reduce::halve` does. Tolerance: <= 2 levels per channel, per level
-    /// (D-F2: GPU against a reference; the shader's transfer is `f32`
+    /// (the GPU-against-reference tolerance; the shader's transfer is `f32`
     /// arithmetic where the CPU uses 16-bit tables and a nearest-byte
     /// search).
     #[test]
@@ -555,7 +555,8 @@ mod tests {
     /// An sRGB cache (`CACHE_FORMAT`, `encode(c·a)` with linear alpha)
     /// halves to the linear mean of the four texels. Tolerance: alpha <= 1
     /// level (a mean ending in one half may round either way), colour <= 2
-    /// levels against the `f64` reference (D-F2: the hardware's sRGB decode
+    /// levels against the `f64` reference (the GPU-against-reference
+    /// tolerance: the hardware's sRGB decode
     /// and encode are not required to be exact).
     #[test]
     #[ignore = "needs a GPU adapter"]

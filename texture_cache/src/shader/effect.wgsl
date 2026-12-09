@@ -22,7 +22,9 @@ struct Params {
     flags: u32,
     wrap: u32,
     period: u32,
-    _pad0: u32,
+    // Offset of `input`'s first texel along `axis` relative to the mirror box's
+    // origin (`src_lo - mirror_lo`), subtracted after reflecting into `0..period`.
+    mirror_offset: i32,
     // Added to an output texel to place it in `mask_rect`'s frame, a fixed
     // lattice texel (`CornerMask::relative_to`): a tile and the whole picture
     // cut the same texel with the same numbers.
@@ -215,11 +217,15 @@ fn corner_mask(at: vec2<i32>) -> f32 {
 fn wrapped(i: i32) -> i32 {
     let p = i32(slot.params.period);
     if (slot.params.wrap == 1u) {
-        let m = i % (2 * p);
-        return select(m, 2 * p - 1 - m, m >= p);
+        let two_p = 2 * p;
+        let r = i % two_p;
+        let m = select(r, r + two_p, r < 0);
+        let reflected = select(m, two_p - 1 - m, m >= p);
+        return reflected - slot.params.mirror_offset;
     }
     if (slot.params.wrap == 2u) {
-        return i % p;
+        let r = i % p;
+        return select(r, r + p, r < 0);
     }
     return i;
 }

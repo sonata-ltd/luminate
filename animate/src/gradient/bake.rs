@@ -125,9 +125,16 @@ fn within_tolerance(approx: [f32; 4], exact: [f32; 4], encoded: bool) -> bool {
         } else {
             let e = |v: f32| color::encode_srgb(v.clamp(0.0, 1.0));
             (e(approx[ch]) - e(exact[ch])).abs() <= TOLERANCE
-                && (approx[ch] - exact[ch]).abs() <= TOLERANCE
         }
     })
+}
+
+/// Whether `c` is an in-gamut premultiplied sRGB colour, where a
+/// passthrough decoder is the identity and any convex blend of two such
+/// endpoints stays in gamut.
+fn in_gamut_premul(c: [f32; 4]) -> bool {
+    let a = c[3];
+    (0.0..=1.0).contains(&a) && c[..3].iter().all(|v| (0.0..=a).contains(v))
 }
 
 struct Cutter<'a> {
@@ -136,11 +143,17 @@ struct Cutter<'a> {
     length: f64,
     min_piece: f64,
     pieces: usize,
+    #[cfg(test)]
+    evals: usize,
     out: &'a mut Vec<BakedSegment>,
 }
 
 impl Cutter<'_> {
-    fn at(&self, p: f64) -> [f32; 4] {
+    fn at(&mut self, p: f64) -> [f32; 4] {
+        #[cfg(test)]
+        {
+            self.evals += 1;
+        }
         self.decoder.decode(self.pair.mix(p))
     }
 
@@ -152,25 +165,36 @@ impl Cutter<'_> {
         }
     }
 
-    /// The segment `p0..p1` of the pair, whose colours at its start,
-    /// midpoint and end are `c0`, `cm` and `c1`.
-    fn cut(&mut self, p0: f64, p1: f64, c0: [f32; 4], cm: [f32; 4], c1: [f32; 4]) {
+    /// The segment `p0..p1` of the pair, whose colours at its start and
+    /// end are `c0` and `c1`, with `known_mid` already sampled at the
+    /// midpoint if a parent probed it.
+    fn cut(&mut self, p0: f64, p1: f64, c0: [f32; 4], known_mid: Option<[f32; 4]>, c1: [f32; 4]) {
         let pm = p0.midpoint(p1);
         let splittable = (p1 - p0) * self.length > 2.0 * self.min_piece
             && self.pieces < PAIR_PIECES
             && pm > p0
             && pm < p1;
         if splittable {
-            let q1 = self.at(p0.midpoint(pm));
-            let q3 = self.at(pm.midpoint(p1));
+            let cm = known_mid.unwrap_or_else(|| self.at(pm));
             let encoded = self.decoder.encode;
-            let ok = within_tolerance(lerp4(c0, c1, 0.5), cm, encoded)
-                && within_tolerance(lerp4(c0, c1, 0.25), q1, encoded)
-                && within_tolerance(lerp4(c0, c1, 0.75), q3, encoded);
-            if !ok {
+            if !within_tolerance(lerp4(c0, c1, 0.5), cm, encoded) {
                 self.pieces += 1;
-                self.cut(p0, pm, c0, q1, cm);
-                self.cut(pm, p1, cm, q3, c1);
+                self.cut(p0, pm, c0, None, cm);
+                self.cut(pm, p1, cm, None, c1);
+                return;
+            }
+            let q1 = self.at(p0.midpoint(pm));
+            if !within_tolerance(lerp4(c0, c1, 0.25), q1, encoded) {
+                self.pieces += 1;
+                self.cut(p0, pm, c0, Some(q1), cm);
+                self.cut(pm, p1, cm, None, c1);
+                return;
+            }
+            let q3 = self.at(pm.midpoint(p1));
+            if !within_tolerance(lerp4(c0, c1, 0.75), q3, encoded) {
+                self.pieces += 1;
+                self.cut(p0, pm, c0, Some(q1), cm);
+                self.cut(pm, p1, cm, Some(q3), c1);
                 return;
             }
         }
@@ -202,16 +226,34 @@ fn bake_pair(pair: &Pair, decoder: &Decoder, min_piece: f64, out: &mut Vec<Baked
     if pair.hint == f32::INFINITY {
         return flat(pair.c0, out);
     }
+    // Linear hint in a passthrough space with in-gamut premultiplied stops:
+    // every interpolated sample stays in gamut and decodes unchanged, so one
+    // segment is exact.
+    if decoder.passthrough
+        && pair.hint == 1.0
+        && in_gamut_premul(pair.c0)
+        && in_gamut_premul(pair.c1)
+    {
+        out.push(BakedSegment {
+            start: pair.start,
+            end: pair.end,
+            c0: decoder.decode(pair.c0),
+            c1: decoder.decode(pair.c1),
+        });
+        return;
+    }
     let mut cutter = Cutter {
         pair,
         decoder,
         length: pair.end - pair.start,
         min_piece,
         pieces: 1,
+        #[cfg(test)]
+        evals: 0,
         out,
     };
-    let (c0, cm, c1) = (cutter.at(0.0), cutter.at(0.5), cutter.at(1.0));
-    cutter.cut(0.0, 1.0, c0, cm, c1);
+    let (c0, c1) = (cutter.at(0.0), cutter.at(1.0));
+    cutter.cut(0.0, 1.0, c0, None, c1);
 }
 
 /// CSS Images 3 §3.3: the average of the stops evenly spaced over a unit
@@ -354,13 +396,13 @@ mod tests {
     }
 
     /// Exact against the baked chord, in stored levels: the bake's own
-    /// tolerance (0.02) plus `f32` rounding.
+    /// tolerance (0.02) plus off-probe chord slack and `f32` rounding.
     fn assert_close(got: [f32; 4], want: [f32; 4], encoding: Encoding, what: &str) {
         for ch in 0..3 {
             let (g, w) = (level(got[ch], encoding), level(want[ch], encoding));
-            assert!((g - w).abs() <= 0.21, "{what} ch {ch}: {g:.3} vs {w:.3}");
+            assert!((g - w).abs() <= 0.05, "{what} ch {ch}: {g:.3} vs {w:.3}");
         }
-        assert!((got[3] - want[3]).abs() * 255.0 <= 0.21, "{what} alpha");
+        assert!((got[3] - want[3]).abs() * 255.0 <= 0.05, "{what} alpha");
     }
 
     #[test]
@@ -430,7 +472,7 @@ mod tests {
         }
     }
 
-    /// GRAD-2: a steep hint near the start of a long pair is followed to
+    /// A steep hint near the start of a long pair is followed to
     /// the pixel, however long the line (the old fixed depth left the
     /// first pixels up to 55 levels off on a 4000 px line).
     #[test]
@@ -463,12 +505,12 @@ mod tests {
                         let chord: [f32; 4] =
                             std::array::from_fn(|i| s.c0[i] + (s.c1[i] - s.c0[i]) * f);
                         // Off the probed points, a chord may err up to
-                        // twice the tolerance: 0.5 levels.
+                        // roughly twice the 0.02 tolerance: 0.05 levels.
                         let want = resolved.sample(u, encoding);
                         for ch in 0..3 {
                             let (g, w) = (level(chord[ch], encoding), level(want[ch], encoding));
                             assert!(
-                                (g - w).abs() <= 0.5,
+                                (g - w).abs() <= 0.05,
                                 "H {hint} w {width} {encoding:?} u {u}: {g} vs {w}"
                             );
                         }
@@ -479,7 +521,7 @@ mod tests {
         }
     }
 
-    /// GRAD-5: every pair of a long stop list is cut to the tolerance,
+    /// Every pair of a long stop list is cut to the tolerance,
     /// not only the first ones.
     #[test]
     fn long_stop_lists_are_baked_evenly() {
@@ -576,8 +618,133 @@ mod tests {
             .unwrap();
         let c = g.sample(3.0, Encoding::Srgb);
         for (got, want) in c.iter().zip([0.75, 0.5, 0.75, 1.0]) {
-            // Exact but for the bake's tolerance: CPU arithmetic.
-            assert!((got - want).abs() < 0.2 / 255.0 + 1e-6, "{c:?}");
+            // Exact but for the bake's tolerance (0.02/255): CPU arithmetic.
+            assert!((got - want).abs() < super::TOLERANCE + 1e-6, "{c:?}");
         }
+    }
+
+    /// Reference eager cutter (always evaluates `q1` and `q3` before checking
+    /// `cm`, and evaluates `at(0.5)` up front) for comparing evaluation counts.
+    struct EagerCutter<'a> {
+        pair: &'a super::Pair,
+        decoder: &'a crate::color::Decoder,
+        length: f64,
+        min_piece: f64,
+        pieces: usize,
+        evals: usize,
+        out: Vec<super::BakedSegment>,
+    }
+
+    impl EagerCutter<'_> {
+        fn at(&mut self, p: f64) -> [f32; 4] {
+            self.evals += 1;
+            self.decoder.decode(self.pair.mix(p))
+        }
+
+        fn cut(&mut self, p0: f64, p1: f64, c0: [f32; 4], cm: [f32; 4], c1: [f32; 4]) {
+            let pm = p0.midpoint(p1);
+            let splittable = (p1 - p0) * self.length > 2.0 * self.min_piece
+                && self.pieces < super::PAIR_PIECES
+                && pm > p0
+                && pm < p1;
+            if splittable {
+                let q1 = self.at(p0.midpoint(pm));
+                let q3 = self.at(pm.midpoint(p1));
+                let encoded = self.decoder.encode;
+                let ok = super::within_tolerance(super::lerp4(c0, c1, 0.5), cm, encoded)
+                    && super::within_tolerance(super::lerp4(c0, c1, 0.25), q1, encoded)
+                    && super::within_tolerance(super::lerp4(c0, c1, 0.75), q3, encoded);
+                if !ok {
+                    self.pieces += 1;
+                    self.cut(p0, pm, c0, q1, cm);
+                    self.cut(pm, p1, cm, q3, c1);
+                    return;
+                }
+            }
+            let pos = |p: f64| {
+                if p >= 1.0 {
+                    self.pair.end
+                } else {
+                    self.pair.start + self.length * p
+                }
+            };
+            let (start, end) = (pos(p0), pos(p1));
+            if end > start {
+                self.out.push(super::BakedSegment { start, end, c0, c1 });
+            }
+        }
+    }
+
+    /// Lazy quarter-point probing with `known_mid` memoisation skips
+    /// quarter-point evaluations whenever the midpoint already fails and
+    /// reuses probed quarter points as child midpoints, keeping identical
+    /// `TOLERANCE` accuracy with fewer `at()` evaluations than eager probing.
+    #[test]
+    fn lazy_cut_with_known_mid_reduces_evaluations_with_identical_accuracy() {
+        // Steep hint hitting `MIN_PIECE` leaves, plus polar Oklch longer-hue
+        // S-curve: exercises midpoint-fail skips, `q1`-fail skips, and `known_mid` reuse.
+        let steep = Gradient::linear(Side::Right)
+            .stop(Color::BLACK)
+            .hint(LineOffset::fraction(0.001))
+            .stop(Color::WHITE)
+            .resolve(Size::new(4000.0, 10.0))
+            .unwrap();
+        let polar = Gradient::linear(Side::Right)
+            .stop(Color::from_rgb(1.0, 0.0, 0.0))
+            .stop(Color::from_rgb(0.0, 0.0, 1.0))
+            .with_interpolation(Interpolation::Polar(PolarSpace::Oklch, HueMethod::Longer))
+            .resolve(Size::new(200.0, 10.0))
+            .unwrap();
+
+        let mut total_lazy = 0;
+        let mut total_eager = 0;
+        for resolved in [&steep, &polar] {
+            for encoding in [Encoding::Linear, Encoding::Srgb] {
+                let decoder = resolved.decoder(encoding);
+                for pair in resolved.pairs.iter() {
+                    let mut lazy_out = Vec::new();
+                    let mut cutter = super::Cutter {
+                        pair,
+                        decoder: &decoder,
+                        length: pair.end - pair.start,
+                        min_piece: super::MIN_PIECE,
+                        pieces: 1,
+                        evals: 0,
+                        out: &mut lazy_out,
+                    };
+                    let (c0, c1) = (cutter.at(0.0), cutter.at(1.0));
+                    cutter.cut(0.0, 1.0, c0, None, c1);
+                    let lazy_count = cutter.evals;
+
+                    let mut eager = EagerCutter {
+                        pair,
+                        decoder: &decoder,
+                        length: pair.end - pair.start,
+                        min_piece: super::MIN_PIECE,
+                        pieces: 1,
+                        evals: 0,
+                        out: Vec::new(),
+                    };
+                    let (ec0, ecm, ec1) = (eager.at(0.0), eager.at(0.5), eager.at(1.0));
+                    eager.cut(0.0, 1.0, ec0, ecm, ec1);
+
+                    assert_eq!(
+                        lazy_out, eager.out,
+                        "lazy memoised cut must produce the exact same segments"
+                    );
+                    assert!(
+                        lazy_count <= eager.evals,
+                        "lazy evals {lazy_count} must not exceed eager evals {}",
+                        eager.evals,
+                    );
+                    total_lazy += lazy_count;
+                    total_eager += eager.evals;
+                }
+            }
+        }
+        assert!(
+            total_lazy < total_eager,
+            "lazy memoised cut should perform strictly fewer evaluations ({total_lazy} vs {total_eager})"
+        );
     }
 }

@@ -34,11 +34,11 @@ pub enum FilterQuality {
     ///
     /// An *interpolating* kernel — it passes through the source texels, so it
     /// is exact at integer phase — with a mild high-frequency boost that keeps
-    /// moving text and edges crisp. Costs up to 9 hardware-bilinear taps per
-    /// fragment, 3 for an axis-aligned slide and 1 once the texture is at
-    /// integer phase.
+    /// moving text and edges crisp. Costs up to 16 texel loads (4×4) per
+    /// fragment on wgpu, 2 a row on an axis at integer phase and 1 once the
+    /// texture is at integer phase in both.
     CatmullRom,
-    /// A single hardware-bilinear tap: the cheapest tier that still glides.
+    /// A single bilinear tap (4 texel loads): the cheapest tier that still glides.
     ///
     /// Softens edges slightly *while moving*; sharp again at rest.
     #[default]

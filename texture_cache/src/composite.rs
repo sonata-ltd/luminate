@@ -1717,7 +1717,7 @@ mod tests {
         assert_eq!(frame.corners, [[10.0; 2]; 4]);
     }
 
-    /// Review round 6, findings 5 and 6's class: a mask past `1e19` shape
+    /// A mask past `1e19` shape
     /// units squares nothing past `f32` — not a side's length (which made
     /// a pixel outside a long side measure to its far vertex and lose its
     /// edge), not an arc's or the genie's reach.
@@ -1746,7 +1746,7 @@ mod tests {
         );
     }
 
-    /// Review round 6, finding 5's class: radii whose sum overflows `f32`
+    /// Radii whose sum overflows `f32`
     /// still clamp to the capsule rather than to square corners.
     #[test]
     fn corners_summing_past_f32_still_clamp_to_the_capsule() {

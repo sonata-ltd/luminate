@@ -278,7 +278,10 @@ impl WgpuRenderer {
             .collect();
         let shaded =
             crate::context_gpu::ContextPrimitive::shading_reads(&planes, to_device, &views);
-        let fragments = crate::context::build_fragments(&planes, to_device, None, None);
+        let mut budget = self.core.order_budget();
+        let fragments =
+            crate::context::build_fragments(&planes, to_device, None, None, &mut budget);
+        self.core.set_order_budget(budget);
         if fragments.is_empty() {
             return;
         }
@@ -346,7 +349,7 @@ impl WgpuRenderer {
                             renderer.draw_context_gpu(&planes, run.clip);
                         }
                     }
-                    Err(error) => log::error!("composition run not drawn: {error}"),
+                    Err(failure) => log::error!("composition run not drawn: {}", failure.error),
                 }
                 let _ = renderer.core.primitives.pop();
             }
@@ -864,6 +867,7 @@ impl TextureRenderer for WgpuRenderer {
             nested.core.target = Some(RecordingTarget::new(cache, size));
             nested.core.root = cache.clone();
             nested.reset(Rectangle::with_size(viewport.logical_size()));
+            nested.core.order_budget = Arc::clone(&self.core.order_budget);
             nested.enter_grid(grid);
             // A layer inside is baked into this texture, unless it is the
             // recording layer's own content, which says otherwise inside `f`.

@@ -14,7 +14,7 @@
 //! wgpu, cloned handles to the same device and engines. Nested renderers share
 //! their owning window's store. A record pops a nested renderer from that
 //! store's pool, rasterizes the closure into the cache's texture and pushes
-//! it back; a nested record (a `Cached` inside a `Cached`) pops a second one,
+//! it back; a nested record (a `Layer` inside a `Layer`) pops a second one,
 //! so the pool holds one renderer per nesting depth and nothing per cache
 //! except the texture itself.
 
@@ -64,10 +64,11 @@ pub enum Record {
     Uncacheable,
 }
 
-/// Opaque retained input for the internal grouped-glass protocol. The
-/// public trait stays implementable without exposing graph/publication
-/// internals; crate renderers construct semantic inputs, while direct
-/// protocol tests may use [`Default`] for a root read.
+/// Opaque retained input for the internal grouped-glass protocol.
+/// [`TextureRenderer`] is sealed and implemented only by this crate's
+/// renderers, which construct semantic inputs without exposing
+/// graph/publication internals on the public API; direct protocol tests may
+/// use [`Default`] for a root read.
 #[derive(Debug, Clone)]
 pub(crate) struct GroupedGlassInput {
     pub(crate) publication: crate::glass_graph::GlassPublication,
@@ -209,7 +210,7 @@ impl Default for GroupedGlassInput {
 /// The chain runs on the shared kernel of
 /// [`iced_animate::filter`]: a true Gaussian (Filter Effects 1's
 /// `feGaussianBlur`), reduced where it is wide within a measured bound,
-/// shared by both backends (item 4, Q4/Q5).
+/// shared by both backends.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Frost {
@@ -1005,10 +1006,8 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         &mut self,
         _run: &crate::glass_graph::Run,
         _to_device: TransformAffine,
-    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ResolveError> {
-        Err(crate::glass_graph::ResolveError::unsupported(
-            self.backend(),
-        ))
+    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ReaderFailure> {
+        Err(crate::glass_graph::ResolveError::unsupported(self.backend()).into())
     }
 
     /// Evaluates a validated exclusion-keyed plan using the prepared scene
@@ -1019,10 +1018,8 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         _scene: &crate::glass_graph::RunScene,
         _plan: &crate::glass_graph::Plan,
         _to_device: TransformAffine,
-    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ResolveError> {
-        Err(crate::glass_graph::ResolveError::unsupported(
-            self.backend(),
-        ))
+    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ReaderFailure> {
+        Err(crate::glass_graph::ResolveError::unsupported(self.backend()).into())
     }
 
     /// Whether this store still contains only records older than `epoch`.

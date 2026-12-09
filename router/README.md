@@ -83,7 +83,7 @@ Add to `Cargo.toml`:
 ```toml
 [dependencies]
 iced = "0.14"
-iced_page_router = "0.1"
+iced_page_router = "0.2"
 ```
 
 Wire it into an application by mapping `router.view()`, `router.subscription()`
@@ -131,7 +131,10 @@ event; a host can also send `RouteMessage::Navigate(Navigation::index(i))`.
 
 `Registry` is a type-keyed map of `Shared<T>` values (`Key` trait):
 `insert`, `get`, `get_or_insert_with`. `Shared<T>` offers `read`/`write`
-guards, `get`/`set`, `with`/`update` closures and `ptr_eq`. Clone the registry
+guards, `get`/`set`, `with`/`update` closures and `ptr_eq`. `with` and
+`update` hold the lock while their closure runs, so the closure must not
+reach the same `Shared` again (`update` must not touch it at all, `with`
+must not write to it). Clone the registry
 into a nested router to share state across levels, and turn the nested
 router's `mouse_navigation` off so one press does not move both.
 

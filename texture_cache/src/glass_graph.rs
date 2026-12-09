@@ -921,7 +921,6 @@ impl ResolveError {
     }
 
     /// Attaches a known pane identity to this error.
-    #[cfg(any(feature = "wgpu", test))]
     pub(crate) fn for_reader(self, identity: crate::TextureCacheId) -> ReaderFailure {
         ReaderFailure {
             identity: Some(identity),
@@ -933,14 +932,12 @@ impl ResolveError {
 /// A graph or final-role failure, optionally attributed to the offending glass
 /// pane so per-pane failures drop only that pane while unattributed run errors
 /// propagate cleanly instead of stripping every pane.
-#[cfg(any(feature = "wgpu", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReaderFailure {
     pub(crate) identity: Option<crate::TextureCacheId>,
     pub(crate) error: ResolveError,
 }
 
-#[cfg(any(feature = "wgpu", test))]
 impl From<ResolveError> for ReaderFailure {
     fn from(error: ResolveError) -> Self {
         let identity = match error {
@@ -959,7 +956,6 @@ impl From<ResolveError> for ReaderFailure {
 
 /// Attributes a `ResolveError` to its offending pane identity using `run` when
 /// the error variant identifies a run element index.
-#[cfg(any(feature = "wgpu", test))]
 pub(crate) fn attribute_run_error(run: &Run, error: ResolveError) -> ReaderFailure {
     let direct = ReaderFailure::from(error);
     if direct.identity.is_some() {
@@ -974,6 +970,63 @@ pub(crate) fn attribute_run_error(run: &Run, error: ResolveError) -> ReaderFailu
         _ => None,
     };
     ReaderFailure { identity, error }
+}
+
+/// Prepares a run, degrading a pane whose backdrop fails instead of dropping
+/// it: its backdrop becomes transparent, so its own content still draws.
+/// Only a pane that fails again is left out. A failure that names no pane
+/// fails the run.
+pub(crate) fn admit_run_with<T>(
+    run: &Run,
+    mut attempt: impl FnMut(&std::borrow::Cow<'_, [RunElement]>) -> Result<T, ReaderFailure>,
+) -> Result<Option<T>, ResolveError> {
+    let mut elements = std::borrow::Cow::Borrowed(run.elements.as_slice());
+    let mut degraded = Vec::new();
+    loop {
+        match attempt(&elements) {
+            Ok(frame) => return Ok(Some(frame)),
+            Err(ReaderFailure {
+                identity: failed,
+                error,
+            }) => {
+                let Some(failed_id) = failed else {
+                    log::error!("glass run not drawn: {error}");
+                    return Err(error);
+                };
+                let owned = elements.to_mut();
+                let count = owned.len();
+                if degraded.contains(&failed_id) {
+                    log::error!("glass pane {failed_id:?} not drawn: {error}");
+                    owned.retain(|element| {
+                        element
+                            .plane
+                            .glass
+                            .as_ref()
+                            .is_none_or(|glass| glass.identity != failed_id)
+                    });
+                    if count == owned.len() {
+                        return Err(error);
+                    }
+                } else {
+                    log::warn!(
+                        "glass pane {failed_id:?} drawn without its backdrop filter: {error}"
+                    );
+                    degraded.push(failed_id);
+                    for element in owned.iter_mut() {
+                        if let Some(glass) = element.plane.glass.as_mut()
+                            && glass.identity == failed_id
+                        {
+                            glass.backdrop = GlassBackdrop::NamedTransparent;
+                            glass.publication = None;
+                        }
+                    }
+                }
+                if owned.is_empty() {
+                    return Ok(None);
+                }
+            }
+        }
+    }
 }
 
 /// Maximum RGBA8 storage for eagerly retaining a complete named derivative.
@@ -1010,6 +1063,11 @@ pub(crate) struct RunGlass {
     pub(crate) pieces: Vec<usize>,
     /// Disjoint backdrop input windows on the device lattice.
     pub(crate) inputs: Vec<Tile>,
+    /// Effective mirror reflection bounds on the device lattice when
+    /// `BackdropEdge::Mirror` is active (`border ∩ prefix` for a root
+    /// backdrop so uncaptured overhang cannot leak clear colour; full `border`
+    /// for named/prepared backdrops).
+    pub(crate) mirror_box: Option<Tile>,
     /// Dense indices of the glass planes that lie behind this one somewhere
     /// within its inputs, sorted. Only a backdrop that reads the window
     /// prefix has any.
@@ -1115,7 +1173,7 @@ impl RunScene {
 /// `prefix` is the whole target on the device lattice: where the window
 /// prefix exists. `source_scale` resolves each root reader's texels per
 /// logical pixel.
-#[cfg(any(feature = "tiny-skia", test))]
+#[cfg(test)]
 pub(crate) fn prepare_run_scene(
     run: &Run,
     to_device: Affine,
@@ -1127,7 +1185,6 @@ pub(crate) fn prepare_run_scene(
 
 /// Like [`prepare_run_scene`], preserving the offending pane's identity on
 /// every per-pane failure so admission degrades only the broken pane.
-#[cfg(any(feature = "wgpu", test))]
 pub(crate) fn prepare_run_scene_attributed(
     run: &Run,
     to_device: Affine,
@@ -1355,27 +1412,53 @@ fn prepare_run_scene_inner(
             };
             piece_inputs.push(part);
         }
-        let inputs = match &plan {
+        let (inputs, mirror_box) = match &plan {
             Some(plan) if !payload.mirror => {
                 let sources = if reads_root(&payload.backdrop) {
                     &root_sources
                 } else {
                     &piece_inputs
                 };
-                storage_windows(output, plan, sources)
+                (storage_windows(output, plan, sources), None)
             }
-            // Mirror reads the whole border box (within the target), not
-            // only its clipped part.
-            Some(_) => {
+            // Mirror reflects at the effective border box: for a root backdrop,
+            // clamped to the target window prefix so uncaptured overhang cannot
+            // leak clear colour; for a named/prepared backdrop, the full border
+            // box (independent of a surface tile's prefix). Only the subset of
+            // `effective_border` the mirrored filter actually reads for the
+            // visible output is captured.
+            Some(plan) => {
                 let border = reader_mirror_box(run, pieces, to_device)
                     .map_err(|err| (Some(identity), err))?;
-                vec![
+                let effective_border = if reads_root(&payload.backdrop) {
+                    border.intersect(prefix).unwrap_or(output)
+                } else {
                     border
-                        .intersect(prefix)
-                        .map_or(output, |border| border.union(output)),
-                ]
+                };
+                let shift = match &payload.backdrop {
+                    GlassBackdrop::Named(named) => named.lattice_shift,
+                    _ => (0, 0),
+                };
+                let shift_rect = |rect: crate::effect::TexelRect, (dx, dy): (i64, i64)| {
+                    crate::effect::TexelRect::new(
+                        rect.x0.saturating_add(dx),
+                        rect.y0.saturating_add(dy),
+                        rect.x1.saturating_add(dx),
+                        rect.y1.saturating_add(dy),
+                    )
+                };
+                let visible_output = output.intersect(effective_border).unwrap_or(output);
+                let needed_shifted = plan.mirrored_input(
+                    shift_rect(effective_border.texels(), shift),
+                    shift_rect(visible_output.texels(), shift),
+                );
+                let needed = shift_rect(needed_shifted, (-shift.0, -shift.1));
+                let captured = Tile::from_texels(needed)
+                    .and_then(|tile| tile.intersect(effective_border))
+                    .unwrap_or(visible_output);
+                (vec![captured.union(visible_output)], Some(effective_border))
             }
-            _ => vec![output],
+            _ => (vec![output], None),
         };
         let retained = inputs
             .iter()
@@ -1410,6 +1493,7 @@ fn prepare_run_scene_inner(
             identity,
             pieces: pieces.clone(),
             inputs,
+            mirror_box,
             behind,
             version,
             exact_version,
@@ -1491,7 +1575,7 @@ pub(crate) fn resolve_run<R: crate::record::InternalRenderer>(
     renderer: &mut R,
     run: &mut Run,
     to_device: Affine,
-) -> Result<usize, ResolveError> {
+) -> Result<usize, ReaderFailure> {
     if run
         .elements
         .iter()
@@ -1525,7 +1609,8 @@ pub(crate) fn resolve_run<R: crate::record::InternalRenderer>(
         return Err(ResolveError::PictureCount {
             expected: scene.glasses.len(),
             actual: pictures.len(),
-        });
+        }
+        .into());
     }
 
     // Publication is a commit point: no retained/capturing reader may see a
@@ -1688,6 +1773,18 @@ impl Tile {
             i64::from(self.x1),
             i64::from(self.y1),
         )
+    }
+
+    pub(crate) fn from_texels(rect: crate::effect::TexelRect) -> Option<Self> {
+        if rect.is_empty() {
+            return None;
+        }
+        Some(Self {
+            x0: i32::try_from(rect.x0).ok()?,
+            y0: i32::try_from(rect.y0).ok()?,
+            x1: i32::try_from(rect.x1).ok()?,
+            y1: i32::try_from(rect.y1).ok()?,
+        })
     }
 
     pub(crate) fn contains(self, x: i64, y: i64) -> bool {

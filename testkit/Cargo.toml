@@ -1,0 +1,18 @@
+[package]
+name = "luminate_testkit"
+description = "Workspace-only helpers shared by the integration test harnesses: the tolerance policy, pixel comparisons, renderer builders, a deterministic generator, frame digests and the f64 blending-space model"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+iced = { workspace = true, features = ["wgpu", "tiny-skia", "thread-pool", "x11", "wayland"] }
+iced_core.workspace = true
+iced_test.workspace = true
+iced_texture_cache = { workspace = true, features = ["default", "internal-testing"] }

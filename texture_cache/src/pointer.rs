@@ -1,7 +1,9 @@
 //! Positions embedded in input events. A batch of events can share a cursor,
 //! and a captured drag can still receive moves while the cursor is unavailable.
 
-use iced_core::{Event, Point, Rectangle, Vector, mouse, touch, window};
+use std::cell::Cell;
+
+use iced_core::{Event, Point, Rectangle, Transformation, Vector, mouse, touch, window};
 
 use crate::texture_cache::TextureCacheId;
 
@@ -73,10 +75,28 @@ pub(crate) fn clipped_cursor(cursor: mouse::Cursor, clip: Rectangle) -> mouse::C
 
 /// Contacts that started inside a container's paint clip. Their positional
 /// samples must keep reaching children when a drag crosses the clip edge.
-#[derive(Debug, Default)]
-pub(crate) struct ClipContacts(Captures<()>);
+#[derive(Debug)]
+pub(crate) struct ClipContacts {
+    captures: Captures<()>,
+    event_to_content: Cell<Transformation>,
+}
+
+impl Default for ClipContacts {
+    fn default() -> Self {
+        Self {
+            captures: Captures::default(),
+            event_to_content: Cell::new(Transformation::IDENTITY),
+        }
+    }
+}
 
 impl ClipContacts {
+    /// Records the transformation from incoming positional-event coordinates
+    /// into this container's layout/content space (from the most recent draw).
+    pub(crate) fn set_event_to_content(&self, transform: Transformation) {
+        self.event_to_content.set(transform);
+    }
+
     /// Routes `event` against `clip`, returning the event and cursor to forward
     /// together with any press [`Contact`] eligible to claim capture if a child
     /// captures the event.
@@ -91,10 +111,13 @@ impl ClipContacts {
         cursor: mouse::Cursor,
         clip: Rectangle,
     ) -> (&'e Event, mouse::Cursor, Option<Contact>) {
-        let (press, active) = self.0.route(event);
+        let (press, active) = self.captures.route(event);
         let hovered = clipped_cursor(cursor, clip);
+        let event_to_content = self.event_to_content.get();
         let inside = match event {
-            Event::Touch(touch::Event::FingerPressed { position, .. }) => clip.contains(*position),
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                clip.contains(*position * event_to_content)
+            }
             Event::Mouse(mouse::Event::ButtonPressed(_)) => {
                 if cursor.is_over(clip) {
                     return (event, hovered, press);
@@ -107,7 +130,7 @@ impl ClipContacts {
                 if active.is_some() {
                     return (event, cursor, None);
                 }
-                clip.contains(*position)
+                clip.contains(*position * event_to_content)
             }
             // Deliver releases, cancellations, keyboard input and frame events
             // even when the clip is empty. An active drag's final release keeps
@@ -130,7 +153,7 @@ impl ClipContacts {
     /// Commits a pending press returned by [`route`](Self::route) after a
     /// child has actually captured the event.
     pub(crate) fn claim(&mut self, contact: Contact) {
-        self.0.claim(contact, ());
+        self.captures.claim(contact, ());
     }
 }
 

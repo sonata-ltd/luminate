@@ -1,5 +1,5 @@
 //! Filter lists animated function by function (Filter Effects 1 §14.1),
-//! every number of every function a leaf of its own spring or ease (R4).
+//! every number of every function a leaf of its own spring or ease.
 //!
 //! - **Correspondence.** A new target corresponds to the state when one's
 //!   kinds are a prefix of the other's (`none` being the empty prefix).

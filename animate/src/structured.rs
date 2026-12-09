@@ -759,34 +759,6 @@ impl Leaves<'_> {
         }
     }
 
-    /// Creates an independent copy of `leaf` preserving its live solver state,
-    /// delay, and cycle progress.
-    pub(crate) fn fork(&mut self, leaf: Leaf) -> Leaf {
-        *self.salt += 1;
-        let ordinal = *self.salt;
-        let key = TrackKey::Leaf {
-            parent: self.key,
-            group: self.group,
-            ordinal,
-        };
-        let track = Arc::new(self.track(leaf).fork(key));
-        if let Some(tier) = self.tier {
-            track.mark_tier(tier);
-        }
-        let _ = self.map.insert(key, Arc::clone(&track));
-        self.mutated = true;
-        if let Some(slot) = self.free.pop() {
-            self.tracks[slot as usize] = Some(track);
-            self.ordinals[slot as usize] = Some(ordinal);
-            slot
-        } else {
-            let slot = Leaf::try_from(self.tracks.len()).expect("fewer than 2³² leaves");
-            self.tracks.push(Some(track));
-            self.ordinals.push(Some(ordinal));
-            slot
-        }
-    }
-
     /// A new leaf at `from`, at rest, headed for `to` under the curve.
     pub(crate) fn enter(&mut self, from: f32, to: f32) -> Leaf {
         let leaf = self.rest(from);
@@ -819,6 +791,34 @@ impl Leaves<'_> {
         self.track(leaf).retarget(&curve, &[to], self.clock);
     }
 
+    /// Points every `(leaf, to)` at its target as the parts of one value:
+    /// when any target changed, an ease restarts them all in one run from
+    /// where they are (an unchanged one too), shortened only when every
+    /// moving part reverses (CSS Transitions §3 applies to the value as a
+    /// whole). Springs keep each leaf's motion, as [`retarget`](Self::retarget).
+    pub(crate) fn retarget_together(&mut self, targets: &[(Leaf, f32)]) {
+        let curve = self.curve.clone();
+        if !matches!(curve.kind(), crate::CurveKind::Ease { .. }) {
+            for &(leaf, to) in targets {
+                self.retarget(leaf, to);
+            }
+            return;
+        }
+        if targets
+            .iter()
+            .all(|&(leaf, to)| self.track(leaf).is_declared(&curve, &[to]))
+        {
+            return;
+        }
+        let reversing = targets
+            .iter()
+            .all(|&(leaf, to)| self.track(leaf).reverses_or_holds(&curve, &[to]));
+        for &(leaf, to) in targets {
+            self.track(leaf)
+                .retarget_in_group(&curve, &[to], self.clock, reversing);
+        }
+    }
+
     /// Puts `leaf` at `position`, moving at `velocity`, headed for `to`.
     pub(crate) fn reseat(&mut self, leaf: Leaf, position: f32, velocity: f32, to: f32) {
         let curve = self.curve.clone();
@@ -848,6 +848,12 @@ impl Leaves<'_> {
     /// A leaf returned to its origin still needs its declaration if recurved.
     pub(crate) fn rests_at(&self, leaf: Leaf, value: f32) -> bool {
         self.rests_at_declaration(leaf) && self.value(leaf) == value && self.target(leaf) == value
+    }
+
+    /// Whether the leaf's run ends at its declaration (not, say, back
+    /// at its start after an even number of alternating runs).
+    pub(crate) fn ends_at_declaration(&self, leaf: Leaf) -> bool {
+        self.track(leaf).ends_at_declaration()
     }
 
     pub(crate) fn rests_at_declaration(&self, leaf: Leaf) -> bool {

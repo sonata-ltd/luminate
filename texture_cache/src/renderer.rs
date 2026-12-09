@@ -7,6 +7,7 @@
 //! render-to-texture operations are [`TextureRenderer`](crate::TextureRenderer).
 
 mod core;
+mod empty_reader;
 #[cfg(feature = "wgpu")]
 mod gpu_glass;
 #[cfg(feature = "wgpu")]

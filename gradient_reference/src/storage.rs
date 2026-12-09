@@ -1,4 +1,4 @@
-//! The 8-bit storage boundary a gradient's pixel crosses once (D68, D73),
+//! The 8-bit storage boundary a gradient's pixel crosses once,
 //! modelled independently of the library: from the declared contract in
 //! `docs/design/gradient.md` ("Dithering and quantisation") and the sRGB
 //! transfer of IEC 61966-2-1, in `f64`, sharing no code with
@@ -24,7 +24,7 @@
 //! 6. the target holds the levels; a composite reads them back as
 //!    `decode(k/255)` (sRGB) or `k/255` (encoded) and `qa/255`.
 //!
-//! `n` is the D68 noise ([`noise`]), or 0 undithered.
+//! `n` is the dither noise ([`noise`]), or 0 undithered.
 
 /// The sRGB decode (encoded `0..=1` to linear), IEC 61966-2-1.
 #[must_use]
@@ -89,7 +89,7 @@ pub fn cap(target: Target, qa: u8) -> u8 {
     }
 }
 
-/// The D68 noise for channel `c` (0–3) of texel `(x, y)` measured from the
+/// The dither noise for channel `c` (0–3) of texel `(x, y)` measured from the
 /// gradient box's rounded device origin, in levels: `(B[p₁] + B[p₂] + 1)/256
 /// − 1`, `p₁ = ((x + 13c) mod 64, (y + 7c) mod 64)`, `p₂ = ((x + 13c + 19)
 /// mod 64, (y + 7c + 32) mod 64)`, `B` the 64 × 64 table row by row (the

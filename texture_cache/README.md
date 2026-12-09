@@ -66,7 +66,7 @@ Add to `Cargo.toml`:
 ```toml
 [dependencies]
 iced = "0.14"
-iced_texture_cache = "0.1"
+iced_texture_cache = "0.2"
 ```
 
 `iced_texture_cache` automatically adapts to `iced`'s `web-colors` feature via
@@ -119,17 +119,19 @@ through its own drawing — coarser levels of detail where it is far or
 minified, so any visible region fits a fixed budget — and stays one layer:
 transformed, clipped, ordered, hit-tested, faded, warped and placed in 3D as
 a whole, its group surface in tiles too, drawn exactly as the layer in one
-texture would be. A pager's
-or content stack's pages are layers too, so layers inside a page stay
-members.
+texture would be. A pager's pages are layers too, so layers inside a page
+stay members.
 
 ### 3D rendering contexts
 
 `perspective(distance)` and `perspective_origin` set the perspective a
 layer's members are seen through. `transform_style(TransformStyle::Preserve3d)`
 keeps the members in 3D. Within their shared context, the layer's own plane
-and its members are split back to front in `f64` post-projective space via
-`iced_animate::transform::scene::order`, resolving intersecting planes cleanly.
+and its members are split back to front in `f64` post-projective space by
+`iced_animate::transform::scene`, resolving intersecting planes cleanly. The
+splitting has a budget per frame and context (`scene::MAX_FRAGMENTS`
+pieces); past it the remaining planes are sorted by depth instead, nothing is
+dropped, and a warning is logged once.
 Original and near-plane edges receive analytic 1-pixel anti-aliasing, while
 shared BSP split edges use crisp top-left ownership so crossing planes meet
 without seams or double-blending. On wgpu, contexts draw through a single
@@ -140,7 +142,12 @@ copies, zero blocking readbacks).
 the pointer position, hit testing selects the front-most eligible plane
 whose clipped footprint contains that point. Coplanar ties follow painting
 order, and filter overflow is outside the hit box. As in CSS, opacity below
-one, corners, a warp or a morph flatten the members into the layer's plane.
+one, corners, a filter, a backdrop filter, a warp or a morph flatten the
+members into the layer's plane, and so does a clip between a `Preserve3d`
+layer and a member (a `scrollable`, say), which is a grouping property too.
+A member flattened into a flat layer has its back judged in that layer's
+plane, and the members of a flat layer culled as a hidden back are culled
+with it.
 The `transform3d` example shows two crossing cards.
 
 ### Crispness
@@ -221,14 +228,15 @@ is all iced's own transformations can express.
 ### Reconstruction filter
 
 A texture composited between device pixels has to be resampled, and
-`FilterQuality` picks the kernel that does it. On wgpu, composites sample
-through hardware bilinear filtering (`textureSampleLevel`) and blend directly
+`FilterQuality` picks the kernel that does it. On wgpu, composites load the
+texels they need one by one (`textureLoad`) and weight them in `f32`, so a
+layer drawn from tiles matches itself drawn from one texture. They blend directly
 into the active render pass with hardware premultiplied alpha blending:
 
 | Tier | Cost | Look |
 |---|---|---|
-| `CatmullRom` | up to 9 hardware-bilinear taps, 3 for an axis-aligned slide, 1 at integer phase | sharpest; keeps moving text and edges crisp |
-| `Bilinear` | one hardware-bilinear tap | glides smoothly, slightly soft while moving |
+| `CatmullRom` | up to 16 texel loads (4×4), 2 a row on an axis at integer phase, 1 when snapped | sharpest; keeps moving text and edges crisp |
+| `Bilinear` | one bilinear tap (4 texel loads) | glides smoothly, slightly soft while moving |
 | `Snap` | snapped geometry; nearest texel when chosen explicitly (bilinear when automatic on software adapters) | always crisp, motion steps by whole device pixels |
 
 `Snap` **overrides `pixel_snap`**: its crispness comes from the geometry, not
@@ -356,7 +364,7 @@ cropped reads can instead filter the area the pane needs. Changing that
 area can run the filter again. A new published source version or a new
 radius also requires filtering. Reconstruction is always bilinear, whatever
 `set_filter_quality` says: sharpening what was deliberately blurred would
-ring on flat gradients and cost nine taps instead of one.
+ring on flat gradients and cost up to sixteen texel loads instead of four.
 
 `border_radius` rounds the pane. It is needed even when the content behind is
 already rounded, because a blur spreads outwards: an opaque source under a
@@ -364,17 +372,21 @@ square pane bleeds past its own rounding with nothing to cut it back. Nothing
 in iced does this for you — `iced_tiny_skia` never reads
 `image::Image::border_radius`, and this crate's own composite draws an
 unmasked quad — so `Layer::border_radius` exists for the same reason and does
-the same thing for a plain cached texture. Changing it never re-records and
-never re-blurs.
+the same thing for a plain cached texture. Both take an `Anim` of
+`Corners` (re-exported from `iced_animate`): a plain `f32` or iced
+`border::Radius` gives circular corners, `Corners::uniform(rx, ry)` elliptical
+ones, and overlapping radii are scaled down together as CSS Backgrounds 3
+says. Changing or animating the radii never re-records and never re-blurs.
 
 `frosted` only *reads*: it never records, so pointing any number of panes at
 one handle does not break the one-handle-per-widget rule, which is about two
 writers. It reads the source's immutable frame-boundary snapshot, as
 `Backdrop::of(source)` does; draw order within the reader's frame does not
-select a mutable current-frame texture. Before that renderer has completed a
-publishable source frame, the pane's backdrop is defined transparent and its
-content still draws. A changed source version is adopted at the next frame
-boundary.
+select a mutable current-frame texture, so a pane shows its source's content
+as of the previous frame (its placement is current). Before that renderer has
+completed a publishable source frame, the pane's backdrop is defined
+transparent and its content still draws. A changed source version is adopted
+at the next frame boundary.
 
 Snapshots belong to the renderer/store that drew them. A cache drawn by two
 windows has one version per renderer. To read a source drawn by another
@@ -386,12 +398,12 @@ must include `scope.wakes()` (or its long-lived `wake_task`) in the
 application so completed transfers redraw idle readers. Until a publisher is
 available, or before its first complete version, the backdrop is transparent;
 an ambiguous/unclaimed publisher never binds by draw order.
-There is no backdrop blur of arbitrary screen content: iced gives a widget
-no access to the framebuffer, so what is blurred is always a texture this
-crate recorded.
+What `frosted` blurs is always a texture this crate recorded; for what is
+painted behind a pane in its own window, use `Layer::backdrop_filter`
+(below).
 
-Both backends filter the stored, encoded values (Filter Effects 1's sRGB),
-in either build, so they draw the same picture from the same radius.
+Both backends filter in CSS Filter Effects' working space (premultiplied,
+gamma-encoded sRGB), so they draw the same picture from the same radius.
 
 ### Filters and backdrop filters
 
@@ -418,35 +430,46 @@ layer(card())
 
 `Layer::backdrop_filter` is CSS `backdrop-filter`: what is painted behind
 the layer, from its nearest backdrop root (a layer with opacity below one,
-a filter, a backdrop filter, a warp or a morph; otherwise the outermost
-layer), filtered with mirrored edges at its border box, cut by its corners
-and drawn under its content. `Backdrop` is type-safe: `Backdrop::root()`
+a filter, a backdrop filter, a warp or a morph; otherwise the window, so
+everything painted before the pane counts, the window's clear colour and
+stock iced content included, as a page's canvas does in a browser),
+filtered with mirrored edges at its border box, cut by its corners and drawn
+under its content. A clip cuts only the result: the mirrored edge stays the
+border box (for a pane that is not axis-aligned on screen, the screen-space
+bounding box of its border box). `Backdrop` is type-safe: `Backdrop::root()`
 returns a `RootBackdrop` exposing only `.edge(...)` (for instance
 `Layer::backdrop(Backdrop::root().edge(BackdropEdge::Surrounding))`), while
 `Backdrop::of(source)` returns a `NamedBackdrop` exposing `.edge(...)`,
 `.mapping(...)` and `.publisher(...)`, so attaching source-only options to a
-backdrop root is a compile-time error. In a 3D rendering context each piece of
-the plane reads what is painted before that piece in the context's depth order.
+backdrop root is a compile-time error. A backdrop filter is not a grouping
+property: a glass layer takes part in its parent's 3D rendering context as
+one plane, and reads what lies behind it (in depth order inside a context, in
+painting order outside) over what was painted before. When glass planes are
+each partly behind the other, the one painted first does not see the later
+one, and the later one sees it filtered. A pane whose backdrop cannot be
+prepared (its budget exceeded, say) draws its own content over a transparent
+backdrop and logs a warning, rather than disappearing.
 
 Both `FilterList` properties are animatable with `Motion::to` /
-`Motion::to_with` (passing `FilterAnimation` for shadow colour space or
-discrete timing): lists interpolate function by function where they
-correspond, and switch on the discrete timeline where they do not.
+`Motion::to_with` (passing `FilterAnimation` for the drop-shadow colour
+space): lists interpolate function by function where they correspond, and
+switch half way where they do not, as CSS's discrete animation does.
 
-Both backends share one Gaussian kernel computed in `f64` (a true Gaussian,
-reduced for wide blurs within a measured bound, any σ). The software backend
-evaluates plans in `f32`; wgpu runs a single static shader
-(`shader/effect.wgsl`) with standard FMA arithmetic on `Rgba16Float`
-(4-channel) and `R16Float` (1-channel shadow blur) intermediates, converting
-analytically between sRGB cache textures and CSS Filter Effects' premultiplied
-encoded-sRGB working space on load and store without lookup tables. A filtered
-picture is filtered at full resolution and reduced for a minified composite;
-past one texture it is filtered in chunks with no seam. See
+Both backends share one Gaussian kernel computed in `f64` (a true Gaussian;
+σ is clamped to 10⁶ texels). The software backend evaluates plans in `f32`;
+wgpu runs a single static shader (`shader/effect.wgsl`) on half-float
+intermediates (`Rgba16Float`, and `R16Float` for a shadow's one-channel
+blur), or on full floats (`Rgba32Float`, `R32Float`) where a chain's gain
+would show half-float rounding and the device can render to them. It converts
+analytically between sRGB cache textures and the working space on load and
+store, without lookup tables. A filtered picture is filtered at full
+resolution and reduced for a minified composite; past one texture it is
+filtered in chunks with no seam on the GPU — mirrored (backdrop) filters
+included, using bounded windowed reductions — whenever a tile side of at least
+64 texels fits, falling back to the bounded streaming CPU executor only when
+no tile side ≥ 64 fits (such as when blur reach itself exceeds the limit or a
+mirrored-mean blur spans a box wider than the limit). See
 `docs/design/filter.md`.
-
-A third-party `TextureRenderer` implements `filter_texture` (the job is
-`iced_texture_cache::effect::FilterJob`; `Plan::run` is the reference
-executor) and honours `ContextPlane::piece` in `draw_context`.
 
 ### Z-order
 
@@ -470,11 +493,20 @@ binds it to an engine; without one it switches instantly.
 `pixel_snap` and `filter_quality` apply to the *sliding* frames only — the
 resting page is drawn directly on the device grid under every policy.
 
+`.fixed_layout(true)` keeps the pages still in the layout and applies the
+slide when they are composited instead. A page's layout box then never
+moves, so there is nothing for the device grid to quantise, and the frame
+the slide comes to rest draws every pixel where the previous frame had it;
+the pages snap their layout origin only (`PixelSnap::LayoutOnly`), whatever
+`pixel_snap` says. The default keeps the slide in the layout, so hit-testing
+and overlays need no correction.
+
 The two axes of a slide are not alike. `x` carries the motion and must stay
 fractional or the page steps by whole device pixels; `y` moves only because
 the pager interpolates its height between the two pages and centres each one
 in the result. Leaving `y` fractional is expensive: with both axes off the
-grid the composite runs its full 9-tap kernel and resamples the page
+grid the composite runs its full 4×4 (16-texel) Catmull-Rom kernel instead of
+collapsing to 8 (2×4) loads when one axis is snapped, and resamples the page
 *vertically*, which is the direction text can least afford to lose.
 `LayoutOnly` (the default) snaps `y` and the pager's own `x` origin, keeping
 only the slide fractional, so the blur level cannot breathe when the
@@ -488,29 +520,33 @@ neither and is an escape hatch, not a good default.
 over thin wrappers that add cache storage and a per-window scale factor; iced's
 `application(..)` picks them up from the `Element` alias. Backend selection
 follows iced (`ICED_BACKEND=wgpu|tiny-skia` forces one);
-`TextureRenderer::backend` reports which one is active. `TextureRenderer` is
-the open trait for custom texture operations and reporting containers. Generic
-code that draws a `Layer`, `Frosted`, `ContentStack`, or `Pager` needs
-`SnapshotRenderer`. The wgpu, tiny-skia, and fallback renderers implement
-this sealed capability, which retains immutable pixels across frame boundaries,
-recordings, and window transfers.
+`TextureRenderer::backend` reports which one is active.
 
-A custom renderer can keep its own command type in a display list.
-`capture` returns `DisplayList::from_payload(commands)` for a complete
-recording and `DisplayList::unreplayable()` if any operation could not be
-retained. In `replay`, `list.payload::<MyCommands>()` borrows a complete
-recording of that type. If it returns `None`, return `false` before drawing.
-Use a private payload type for each incompatible command format.
+`TextureRenderer` is the trait generic widget code names
+(`R: TextureRenderer`); it is **sealed**: implemented by this crate's wgpu,
+tiny-skia and fallback renderers only, never outside the crate, since its
+operations share the crate's private store state. Code that draws a `Layer`,
+`Frosted` or `Pager` needs `SnapshotRenderer`, which is sealed the same way
+and retains immutable pixels across frame boundaries, recordings and window
+transfers. `TextureRenderer::record` returns
+`Record::{Fresh, Reused, Uncacheable}`, and `fits` tells a widget beforehand
+whether a texture of a size is allowed (a layer records content too large
+for one in tiles). The renderers also implement `iced_animate::DeviceGrid`
+(for `iced_animate::widget::Sizer`), reporting their own window's adopted
+scale.
 
-`TextureRenderer::record` returns
-`Record::{Fresh, Reused, Uncacheable}`; `fits` tells a widget beforehand
-whether a texture of a size is allowed, and a layer records content too
-large for one in tiles. A renderer used with `iced_animate::widget::Sized`
-also implements `iced_animate::DeviceGrid`; returning `None` keeps the stock
-`set_scale_factor` fallback, while this crate's renderers report their own
-window's adopted scale. For exact bounded filters, `fits` must accept at
-least 5×5 pixels: one output texel plus the mandatory two-texel
-reconstruction gutter on each side.
+On wgpu the adapter must offer storage buffers in fragment shaders and four
+bind groups: every Vulkan, Metal and DX12 adapter does, and so does desktop
+GL 4.3+ / GLES 3.1+ (the native GL backend, `WGPU_BACKEND=gl`, is supported;
+there it draws meshes without MSAA). An adapter without them (WebGL2,
+GLES 3.0) is refused with an error, and iced's fallback compositor uses
+tiny-skia. An adapter without compute shaders skips the area hash and counts
+every redrawn area as changed. A frame with glass on a surface that cannot
+be copied from (no `COPY_SRC`: every GL surface, some Vulkan drivers) is
+drawn offscreen and copied or blitted to it.
+wgpu errors are logged in release builds rather than panicking; a lost
+device is logged but not recovered (iced 0.14 recreates surfaces, not
+compositors), so the application has to restart its window.
 
 ### Colour and formats
 
@@ -518,8 +554,8 @@ When `iced`'s `web-colors` feature is disabled (the recommended configuration),
 colour is gamma-correct: iced hands linear colours to wgpu, which blends
 them in linear light. iced's own `tiny_skia` backend (stock iced 0.14) hands
 the same colours to tiny-skia sRGB-encoded, which blends the encoded
-values. Each backend keeps ONE blending space for everything it draws,
-flat and 3D alike (D62): linear light on wgpu, encoded sRGB on tiny-skia.
+values. Each backend keeps one blending space for everything it draws,
+flat and 3D alike: linear light on wgpu, encoded sRGB on tiny-skia.
 Exactness is within each backend; the two differ for translucent colour by
 design. Equal opacity does not make them equal either: rasterisation,
 sampling and colour conversion are each backend's own.
@@ -532,13 +568,13 @@ sRGB-encoded gradients and transfers to match `iced_wgpu`. Disabling iced's
 default features (`web-colors` off) is still recommended for gamma-correct
 linear blending.
 
-The compositor selects an sRGB surface when gamma correction is enabled (and a
-linear/UNORM surface otherwise). If the adapter offers both BGRA and RGBA with
-the same sample counts and supports copies in both directions on the surface,
-the compositor prefers RGBA. It can then draw the canonical frame directly into
-the window, saving an offscreen texture and a full-window conversion pass.
-Otherwise the adapter's first usable matching format takes priority, falling
-back to the first usable format with a warning.
+The compositor selects the adapter's first usable surface format matching
+iced's colour space (sRGB when gamma correction is enabled, non-sRGB
+otherwise, falling back to the first usable format with a warning). When that
+first match is `Bgra8UnormSrgb` and the surface also supports
+`Rgba8UnormSrgb` (`CACHE_FORMAT`) with the same supported sample counts, the
+compositor switches to `Rgba8UnormSrgb` so the window and caches share one
+`iced_wgpu` engine (pipelines are per format).
 
 Every wgpu cache uses `CACHE_FORMAT` (`Rgba8UnormSrgb` when gamma correction is
 active, `Rgba8Unorm` under `web-colors`). The window and cache share an
@@ -546,8 +582,11 @@ active, `Rgba8Unorm` under `web-colors`). The window and cache share an
 `RUST_LOG=info` prints the adapter's formats and the selected surface format
 once the application installs a `log` backend.
 
-For running the ignored headless GPU test suite under VRAM/device-slot limits
-(`LUMINATE_GPU_PERMITS=on`), see `CONTRIBUTING.md` ("GPU tests").
+Diagnostics go through `log`, under this crate's module paths: for instance
+`RUST_LOG=iced_texture_cache::timing=trace` logs CPU span timings, and
+`RUST_LOG=iced_texture_cache::glass=trace` traces glass. The library reads no
+environment variables of its own. Running the headless GPU tests is described
+in `CONTRIBUTING.md`.
 
 ## Feature flags
 
@@ -561,7 +600,7 @@ For running the ignored headless GPU test suite under VRAM/device-slot limits
 | `svg` | no | The `svg` widget. |
 | `canvas` | no | Geometry (`canvas`). |
 | `strict-assertions` | no | wgpu validation and debugging flags. |
-| `internal-testing` | no | Enables the whitebox `testing` module, `Layer::test_resolution`, and runtime diagnostic counters (off in production builds). |
+| `internal-testing` | no | Enables the whitebox `testing` module, `Layer::test_resolution`, runtime diagnostic counters and the GPU test permits (off in production builds). |
 
 At least one of `wgpu`, `tiny-skia` must be on (`compile_error!` otherwise).
 Disabling a backend really removes it from the build. `thread-pool` and
@@ -602,7 +641,7 @@ This crate has no `web-colors` feature of its own; it automatically adapts to
   whose members lie farther out, is tiled over the window of its grid
   around what is in view, in blocks of 2²⁰ texels, at its own resolution,
   so content far from the view never lowers the resolution of what is in
-  it (`tests/far_content.rs`). The window is coarser only where what is
+  it. The window is coarser only where what is
   shown has no finer detail to give: where `f32` cannot place a texel of
   it (its spacing at the window wider than a texel, layout itself being no
   finer), or when what is in view is itself longer than the grid (seen
@@ -617,9 +656,9 @@ This crate has no `web-colors` feature of its own; it automatically adapts to
   magnifies its texels, and where iced's two backends rasterise an edge
   differently (two quads meeting at a fraction of a pixel: tiny-skia
   lets the background through, wgpu does not) the magnified texel shows
-  it; away from such edges the backends agree within 2/255
-  (`tests/extremes.rs`). A layer under a uniform scale below `1e-4`
-  (a determinant below `1e-8`) is collapsed and hidden, as before.
+  it; away from such edges the backends agree within 2/255. A singular map
+  (determinant zero, or no inverse representable in `f32`, such as `scale(0)`
+  or a 90° skew) collapses the layer: it draws nothing and is not hit.
 * After `invalidate()` of a tiled layer, whether a redrawn area changed is
   decided on the GPU on wgpu (a 128-bit hash, not cryptographic: a change
   goes unseen with probability about 2⁻¹²⁸), so the coarse tiles over
@@ -639,11 +678,11 @@ This crate has no `web-colors` feature of its own; it automatically adapts to
   overflow, draws its surface in tiles over the grown extent. Inside a layer's
   content, every clip the content opens cuts its members — including the
   layers a stock `iced::widget::Stack` opens over its viewport. Use
-  `iced_texture_cache::stack` (or `iced_luminate::stack`), whose layers
+  `iced_texture_cache::stack` (or `iced_luminate::widget::stack`), whose layers
   only stack, for members to overflow its viewport. iced's `float` needs
   no replacement: it opens a layer only when floating, in its overlay,
-  which is drawn outside any layer's content (`float.rs:322`), so it never
-  cuts a layer's members.
+  which is drawn outside any layer's content, so it never cuts a layer's
+  members.
 * A layer finds its members by drawing its content (`Widget::operate` can
   find a member but cannot draw it). Drawn live, in tiles, or reached for a
   stale member, a layer with `Layer::culled_discovery(true)` draws its
@@ -652,7 +691,7 @@ This crate has no `web-colors` feature of its own; it automatically adapts to
   discovery works directly with stock `iced::widget::*` containers
   (`column`, `row`, `grid`, `keyed::column`, `container`, `button`,
   `scrollable`, `mouse_area`, `themer`, `stack`, …), `iced_texture_cache`'s
-  `Stack`, `Pager` and `ContentStack`, and third-party widgets without any
+  `Stack` and `Pager`, and third-party widgets without any
   custom widget forks or reporting trait. Discovery refreshes automatically
   when the content's layout, structure, or a scroll offset changes, when a
   member's transformed footprint enters or leaves view, or when the visible
@@ -678,9 +717,9 @@ This crate has no `web-colors` feature of its own; it automatically adapts to
   any nest of turned clips intersects to the polygon it is, rendered
   consistently across the supported backends within available resources
   and numerical precision (on wgpu, a frame's clip edges are held in a
-  storage buffer, or a float texture where there are no storage buffers,
-  that grows as needed and splits into further stores past the device's
-  limits).
+  storage buffer that grows as needed). A composite whose clip needs more
+  half-planes than the device's storage limit (millions) is not drawn, and
+  the error is logged.
 * The renderer hands the backend no empty layer: a layer reaches it when
   something is drawn inside (an empty one would draw nothing). On
   `iced_wgpu` 0.14 an empty layer can give the layers merged after it its
@@ -734,17 +773,26 @@ This crate has no `web-colors` feature of its own; it automatically adapts to
   inputs use their bounded window/stream paths instead of allocating one
   hidden whole-source raster.
 * Order follows draw order and layers; there is no explicit z-index.
+* In a 3D context, planes that meet along a whole shared edge (the faces of a
+  cube, folds) have that edge welded (`weld_shared_edges`) and drawn as a
+  single crisp cut with zero background bleed, while T-junctions and partial
+  contacts anti-alias independently (so up to a quarter of the background can
+  show through at fractional positions there). When a context runs past its
+  splitting budget, hit testing still uses the exact planes, so a click where
+  crossing planes were only depth-sorted can reach the plane drawn underneath.
 * Textures are bounded by the device limit (GPU) or 16 384 px and 256 MiB
   (software); larger content is tiled (above), over a window of at most
   2²⁴ texels a side around what is in view (above).
 * A record borrows a nested renderer from a pool that holds one per nesting
   depth (a `Layer` inside a `Layer` takes a second one), so nothing is kept
-  per cache except its texture. Composites are sampled bilinearly without
-  mipmaps:
-  keep `supersample ≤ 2 × scale`.
+  per cache except its texture (both backends keep at most four).
+  A plain layer texture has no mip chain, so a minified composite of it is
+  resampled with the composite's kernel: keep `supersample ≤ 2 × scale`.
+  Filtered pictures and backdrop reads are read from reduced levels, and
+  tiled content from coarser levels of detail.
 * Native only; wasm is not supported.
-* `frosted` blurs a texture this crate recorded, never the screen: there is
-  no `backdrop-filter` over arbitrary content without forking the renderer.
+* A backdrop reads only what this crate's renderer painted in the window:
+  nothing outside the window, and no other window unless it publishes.
 * A pane whose source has no completed frame reads a transparent backdrop;
   later reads adopt completed source versions only at frame boundaries.
 * Filters on both backends operate in CSS Filter Effects' premultiplied
@@ -816,12 +864,14 @@ Each pixel is the gradient box-filtered over its footprint, so hard stops,
 repeat wraps and the conic seam are anti-aliased, and a repeating gradient
 too fine for the pixels converges to its average colour. Colours outside
 sRGB are gamut mapped (CSS Color 4 Ray Trace). Output is dithered once
-(deterministic 64×64 blue noise; `.dither(false)` turns it off). The software
-backend evaluates each pixel into a retained image drawn 1:1; on wgpu, each
-resolved gradient is baked on the CPU into premultiplied linear-sRGB
-piecewise-linear segments and drawn with a single static shader
-(`shader/gradient.wgsl`) compiled synchronously, inside iced's active render
-pass using hardware premultiplied alpha blending.
+(deterministic 64×64 blue noise; `.dither(false)` turns it off). Each
+resolved gradient is baked on the CPU into a piecewise-linear ramp in the
+renderer's storage encoding, and both backends evaluate it with the same
+arithmetic: wgpu with a single static shader (`shader/gradient.wgsl`) inside
+iced's active render pass, the software backend with its Rust port into a
+retained image drawn 1:1. `GradientPaint::new(source, shape)` takes a
+`Gradient`, a `GradientMix` or a `Resolved` gradient, and resolves it again
+when its gradient box changes size.
 
 The widget's `opacity` and gradient accept live `Anim` values, read at paint
 time and marked `Tier::Paint`. `Motion::to(key, curve, gradient)` animates a

@@ -656,4 +656,98 @@ mod tests {
             "past the bar's edge"
         );
     }
+
+    /// Hovering past a collapsed bar's edge does not trigger a clipped child's
+    /// pointer interaction.
+    #[test]
+    fn a_child_clipped_by_a_collapsed_bar_is_not_hovered_past_its_edge() {
+        let mut bar: Sidebar<'_, (), crate::Theme, crate::Renderer> =
+            sidebar([iced::widget::button(text("wide"))
+                .width(200)
+                .height(30)
+                .on_press(())
+                .into()])
+            .padding(0)
+            .collapsed_size(50.0)
+            .collapsed(true);
+        let renderer = headless();
+        let mut tree = Tree::new(&bar as &dyn Widget<_, _, _>);
+        let node = bar.layout(&mut tree, &renderer, &limits());
+        let viewport = Rectangle::with_size(Size::new(300.0, 200.0));
+
+        assert_eq!(
+            bar.mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 15.0)),
+                &viewport,
+                &renderer,
+            ),
+            mouse::Interaction::Pointer,
+            "inside the bar",
+        );
+        assert_eq!(
+            bar.mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(150.0, 15.0)),
+                &viewport,
+                &renderer,
+            ),
+            mouse::Interaction::None,
+            "past the bar's edge",
+        );
+    }
+
+    /// Dragging a slider inside a sidebar keeps updating even after the pointer
+    /// leaves the sidebar's right or bottom edge.
+    #[test]
+    fn dragging_a_slider_past_the_sidebar_edge_keeps_updating() {
+        #[derive(Debug, Clone, PartialEq)]
+        struct Value(f32);
+
+        let root: iced::Element<'_, Value, crate::Theme, crate::Renderer> =
+            sidebar([iced::widget::slider(0.0..=100.0, 0.0_f32, Value)
+                .width(100.0)
+                .height(20.0)
+                .into()])
+            .padding(0)
+            .width(100.0)
+            .height(40.0)
+            .into();
+        let mut ui = Simulator::with_size(iced::Settings::default(), Size::new(300.0, 200.0), root);
+
+        let start = Point::new(20.0, 10.0);
+        ui.point_at(start);
+        let _ = ui.simulate([Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        ))]);
+
+        // Past the sidebar's bottom edge (y = 120 > 40) while x moves across the slider.
+        let past_bottom = Point::new(60.0, 120.0);
+        ui.point_at(past_bottom);
+        let _ = ui.simulate([Event::Mouse(mouse::Event::CursorMoved {
+            position: past_bottom,
+        })]);
+
+        // Past both the sidebar's right (x = 180 > 100) and bottom edges.
+        let past_right = Point::new(180.0, 120.0);
+        ui.point_at(past_right);
+        let _ = ui.simulate([Event::Mouse(mouse::Event::CursorMoved {
+            position: past_right,
+        })]);
+
+        // Back left while still outside the sidebar's bottom edge.
+        let back_left = Point::new(40.0, 120.0);
+        ui.point_at(back_left);
+        let _ = ui.simulate([
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: back_left,
+            }),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ]);
+
+        let values: Vec<f32> = ui.into_messages().map(|Value(v)| v).collect();
+        assert_eq!(values, vec![20.0, 60.0, 100.0, 40.0]);
+    }
 }

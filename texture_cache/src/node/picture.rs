@@ -271,7 +271,8 @@ impl VisualEffects {
 pub(crate) enum GroupOp {
     /// `backdrop-filter`: the backdrop under it read, filtered and painted,
     /// with it and its members (one picture, filtered by its CSS `filter`
-    /// if it has one) over it: a composition run. Groups whatever follows.
+    /// if it has one) over it, drawn as one composition run. Groups whatever
+    /// follows.
     Backdrop,
     /// Its CSS `filter`, over it and its members as one picture.
     Filter,
