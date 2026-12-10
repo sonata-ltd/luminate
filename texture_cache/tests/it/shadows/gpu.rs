@@ -14,8 +14,8 @@ use luminate_testkit::space::{Space, decode};
 use luminate_testkit::tolerance::{CROSS_BACKEND, assert_close, pixel};
 
 use super::accuracy::{
-    AccuracyCase, assert_case_against_reference, assert_translucent_knockout_interior, inset_cases,
-    multi_and_knockout_cases, outer_cases,
+    AccuracyCase, assert_case_against_reference, assert_translucent_knockout_interior,
+    fractional_scale_cases, inset_cases, multi_and_knockout_cases, outer_cases,
 };
 use super::interactions::{
     assert_backdrop_filter_invert_border_radius_with_shadows, assert_box_shadow_on_tiled_layer,
@@ -143,6 +143,14 @@ fn wgpu_outer_shadows_match_f64_reference_and_tiny_skia() {
 #[ignore = "needs a GPU adapter"]
 fn wgpu_inset_shadows_match_f64_reference_and_tiny_skia() {
     for case in inset_cases() {
+        let _ = check_gpu_case(&case);
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn wgpu_fractional_scale_box_shadows_match_f64_reference_and_tiny_skia() {
+    for case in fractional_scale_cases() {
         let _ = check_gpu_case(&case);
     }
 }

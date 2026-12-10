@@ -2036,4 +2036,203 @@ mod tests {
             );
         }
     }
+
+    #[cfg(feature = "tiny-skia")]
+    fn non_white_bbox(shot: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0_u32;
+        let mut max_y = 0_u32;
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y as usize * width as usize + x as usize) * 4;
+                if shot[idx] < 240 || shot[idx + 1] < 240 || shot[idx + 2] < 240 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x + 1);
+                    max_y = max_y.max(y + 1);
+                }
+            }
+        }
+        (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y])
+    }
+
+    /// Regression test for `TinySkiaRenderer::draw_box_shadow` across
+    /// `[1.0, 1.25, 1.5, 1.75, 2.0, 3.0]` covering non-identity
+    /// `Transformation`, non-zero `record_in_grid`, and isolated mode
+    /// (`begin_isolation` with both identity and non-identity transform).
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tiny_skia_draw_box_shadow_transform_grid_and_isolation_have_zero_drift() {
+        use crate::{Composite, FilterQuality, TextureCache, TextureRenderer};
+        use iced_core::{Renderer as _, Transformation};
+
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            <crate::TinySkiaRenderer as Headless>::new(
+                Font::DEFAULT,
+                Pixels(16.0),
+                Some("tiny-skia"),
+            ),
+        )
+        .expect("tiny-skia renderer");
+
+        let phys = Size::new(128_u32, 128_u32);
+        let ox = 13_u32;
+        let oy = 5_u32;
+        let dw = 25_u32;
+        let dh = 19_u32;
+        let spread = 4_u32;
+
+        for sf in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let target = FrameTarget::new(phys, sf).expect("valid target");
+            let expected_outer = [ox - spread, oy - spread, ox + dw + spread, oy + dh + spread];
+            let expected_inset = [ox, oy, ox + dw, oy + dh];
+
+            // (a) Direct + non-identity `Transformation` (translate + scale).
+            let transform =
+                Transformation::translate(5.0 / sf, 3.0 / sf) * Transformation::scale(2.0);
+            let local_rect = Rectangle::new(
+                Point::new(
+                    (ox as f32 - 5.0) / (2.0 * sf),
+                    (oy as f32 - 3.0) / (2.0 * sf),
+                ),
+                Size::new(dw as f32 / (2.0 * sf), dh as f32 / (2.0 * sf)),
+            );
+            let local_spread = spread as f32 / (2.0 * sf);
+            let outer_t = ShadowPaint::new(
+                BoxShadowList::from(
+                    BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(local_spread),
+                ),
+                local_rect,
+                ShadowMode::Outer,
+            );
+            let inset_t = ShadowPaint::new(
+                BoxShadowList::from(
+                    BoxShadow::new(Vector::new(local_spread, local_spread), Color::BLACK).inset(),
+                ),
+                local_rect,
+                ShadowMode::Inset,
+            );
+
+            for (label, paint, expected) in [
+                ("outer", &outer_t, expected_outer),
+                ("inset", &inset_t, expected_inset),
+            ] {
+                renderer.begin_frame(target).expect("begin_frame");
+                renderer.with_transformation(transform, |r| {
+                    let cache = ShadowCache::default();
+                    r.draw_box_shadow(paint, &cache);
+                });
+                let shot = renderer
+                    .screenshot_frame(target, Color::WHITE)
+                    .expect("shot");
+                let bbox = non_white_bbox(&shot, phys.width, phys.height)
+                    .expect("transformed shadow must draw");
+                assert_eq!(
+                    bbox, expected,
+                    "transformed {label} shadow drifted at sf={sf}"
+                );
+            }
+
+            // (b) `record_in_grid` with positive and negative non-zero grids.
+            let rec_ox = 20_u32;
+            let rec_oy = 14_u32;
+            let rec_rect = Rectangle::new(
+                Point::new(rec_ox as f32 / sf, rec_oy as f32 / sf),
+                Size::new(dw as f32 / sf, dh as f32 / sf),
+            );
+            let rec_spread = spread as f32 / sf;
+            let outer_grid = ShadowPaint::new(
+                BoxShadowList::from(
+                    BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(rec_spread),
+                ),
+                rec_rect,
+                ShadowMode::Outer,
+            );
+            let inset_grid = ShadowPaint::new(
+                BoxShadowList::from(
+                    BoxShadow::new(Vector::new(rec_spread, rec_spread), Color::BLACK).inset(),
+                ),
+                rec_rect,
+                ShadowMode::Inset,
+            );
+            for grid in [(7_i32, 3_i32), (-5_i32, -3_i32)] {
+                let rec_size = Size::new(96_u32, 96_u32);
+                let rec_target = FrameTarget::new(rec_size, sf).expect("rec target");
+                let drawn_bounds = Rectangle::new(
+                    Point::ORIGIN,
+                    Size::new(rec_size.width as f32 / sf, rec_size.height as f32 / sf),
+                );
+                for (label, paint, pad) in [
+                    ("outer", &outer_grid, spread.cast_signed()),
+                    ("inset", &inset_grid, 0_i32),
+                ] {
+                    let tex = TextureCache::new();
+                    let _ = renderer.record_in_grid(&tex, rec_size, sf, grid, |nested| {
+                        let cache = ShadowCache::default();
+                        nested.draw_box_shadow(paint, &cache);
+                    });
+                    renderer.begin_frame(rec_target).expect("begin_frame");
+                    renderer.draw_cached(
+                        &tex,
+                        drawn_bounds,
+                        drawn_bounds,
+                        drawn_bounds,
+                        Composite::new(FilterQuality::Bilinear),
+                    );
+                    let shot = renderer
+                        .screenshot_frame(rec_target, Color::WHITE)
+                        .expect("shot");
+                    let bbox = non_white_bbox(&shot, rec_size.width, rec_size.height)
+                        .expect("record_in_grid shadow must draw");
+                    let expected = [
+                        (rec_ox.cast_signed() - pad - grid.0) as u32,
+                        (rec_oy.cast_signed() - pad - grid.1) as u32,
+                        (rec_ox.cast_signed() + dw.cast_signed() + pad - grid.0) as u32,
+                        (rec_oy.cast_signed() + dh.cast_signed() + pad - grid.1) as u32,
+                    ];
+                    assert_eq!(
+                        bbox, expected,
+                        "record_in_grid {label} shadow drifted at sf={sf} grid={grid:?}"
+                    );
+                }
+            }
+
+            // (c) Isolated mode (`begin_isolation` .. `end_isolation`) under
+            //     both identity and non-identity `Transformation`.
+            let root_rect = Rectangle::new(
+                Point::new(ox as f32 / sf, oy as f32 / sf),
+                Size::new(dw as f32 / sf, dh as f32 / sf),
+            );
+            let outer_id = ShadowPaint::new(
+                BoxShadowList::from(
+                    BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(spread as f32 / sf),
+                ),
+                root_rect,
+                ShadowMode::Outer,
+            );
+            for (label, t, paint) in [
+                ("identity", Transformation::IDENTITY, &outer_id),
+                ("transformed", transform, &outer_t),
+            ] {
+                renderer.begin_frame(target).expect("begin_frame");
+                renderer.begin_isolation();
+                renderer.with_transformation(t, |r| {
+                    let cache = ShadowCache::default();
+                    r.draw_box_shadow(paint, &cache);
+                });
+                renderer.end_isolation();
+                let shot = renderer
+                    .screenshot_frame(target, Color::WHITE)
+                    .expect("shot");
+                let bbox = non_white_bbox(&shot, phys.width, phys.height)
+                    .expect("isolated shadow must draw");
+                assert_eq!(
+                    bbox, expected_outer,
+                    "isolated ({label}) shadow drifted at sf={sf}"
+                );
+            }
+        }
+    }
 }

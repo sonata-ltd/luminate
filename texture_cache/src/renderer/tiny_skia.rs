@@ -1671,61 +1671,13 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
             return;
         };
         if in_iso {
-            let width = pixels[2].saturating_sub(pixels[0]).max(0).cast_unsigned();
-            let height = pixels[3].saturating_sub(pixels[1]).max(0).cast_unsigned();
-            if width == 0 || height == 0 {
-                return;
-            }
-            let t = transformation.translation();
-            let k = transformation.scale_factor();
-            let root = crate::gradient::logical(pixels, self.core.scale_factor, [0.0, 0.0]);
-            let bounds = Rectangle {
-                x: (root.x - t.x) / k,
-                y: (root.y - t.y) / k,
-                width: root.width / k,
-                height: root.height / k,
-            };
-            let temp = crate::node::quietly(TextureCache::new);
-            let grid = (pixels[0], pixels[1]);
-            let rec = self.record_in_grid(
-                &temp,
-                Size::new(width, height),
-                self.core.scale_factor,
-                grid,
-                |nested| {
-                    nested.with_transformation(transformation, |r| {
-                        r.draw_box_shadow(paint, cache);
-                    });
-                },
-            );
-            if !matches!(rec, Record::Uncacheable) {
-                self.draw_cached(
-                    &temp,
-                    bounds,
-                    bounds,
-                    bounds,
-                    Composite::new(FilterQuality::Bilinear),
-                );
-            }
+            self.draw_isolated_device_rect(pixels, transformation, |r| {
+                r.draw_box_shadow(paint, cache);
+            });
             return;
         }
-        for (handle, rect) in cache.strips(paint, device, pixels) {
-            // 1:1 on whole device pixels: nearest sampling copies the bytes.
-            let bounds = crate::gradient::logical(rect, scale, offset);
-            image::Renderer::draw_image(
-                self.drawing(),
-                image::Image {
-                    handle,
-                    filter_method: image::FilterMethod::Nearest,
-                    rotation: iced_core::Radians(0.0),
-                    border_radius: iced_core::border::Radius::default(),
-                    opacity: 1.0,
-                    snap: false,
-                },
-                bounds,
-                bounds,
-            );
-        }
+        let strips = cache.strips(paint, device, pixels);
+        self.draw_device_strips(strips, transformation);
     }
 
     fn upload_alpha_mask(
@@ -1788,9 +1740,61 @@ impl crate::GradientRenderer for TinySkiaRenderer {
         ) else {
             return;
         };
+        let strips = cache.strips(paint, device, pixels);
+        self.draw_device_strips(strips, transformation);
+    }
+}
+
+/// Returns a logical extent for `texels` device pixels at `sf` that makes
+/// `iced_tiny_skia`'s `sf * (extent / texels)` hit `1.0` exactly when an
+/// adjacent `f32` does so (letting `tiny-skia` take the identity
+/// `scan::fill_rect` fast path instead of building a `Path`), falling back to
+/// `texels / sf`.
+#[allow(clippy::float_cmp)]
+fn exact_extent(texels: f32, sf: f32) -> f32 {
+    let ideal = texels / sf;
+    if sf * (ideal / texels) == 1.0 {
+        return ideal;
+    }
+    for candidate in [ideal.next_up(), ideal.next_down()] {
+        if candidate.is_finite() && sf * (candidate / texels) == 1.0 {
+            return candidate;
+        }
+    }
+    ideal
+}
+
+/// Computes root-logical bounds for a whole-device-pixel strip `rect` at `sf`,
+/// nudging `x`/`y` by a quarter device pixel away from `grid` (the target's
+/// pixel origin) so `iced_tiny_skia`'s `(bounds.x / width_scale) as i32`
+/// truncation towards zero never drops a pixel at non-power-of-two scales,
+/// non-zero recording grids, or `T * T.inverse()` round-trip residuals.
+fn exact_strip_bounds(rect: [i32; 4], grid: iced_core::Vector, sf: f32) -> Rectangle {
+    let nudge = |origin: i32, grid_axis: f32| -> f32 {
+        let v = origin as f32;
+        v + 0.25_f32.copysign(v - grid_axis)
+    };
+    let w = (i64::from(rect[2]) - i64::from(rect[0])) as f32;
+    let h = (i64::from(rect[3]) - i64::from(rect[1])) as f32;
+    Rectangle {
+        x: nudge(rect[0], grid.x) / sf,
+        y: nudge(rect[1], grid.y) / sf,
+        width: exact_extent(w, sf),
+        height: exact_extent(h, sf),
+    }
+}
+
+impl TinySkiaRenderer {
+    /// Emits whole-device-pixel image strips at their exact pixel coordinates,
+    /// cancelling any active `transformation` so [`exact_strip_bounds`] maps
+    /// straight into device pixels without fractional-scale truncation.
+    fn draw_device_strips(
+        &mut self,
+        strips: impl IntoIterator<Item = (image::Handle, [i32; 4])>,
+        transformation: Transformation,
+    ) {
         let sf = self.core.scale_factor;
         let grid = self.core.grid;
-        let strips = cache.strips(paint, device, pixels);
         let draw_strips = |inner: &mut TapeRenderer| {
             for (handle, rect) in strips {
                 // 1:1 on whole device pixels: nearest sampling copies the bytes.
@@ -1817,35 +1821,15 @@ impl crate::GradientRenderer for TinySkiaRenderer {
                 .with_transformation(transformation.inverse(), draw_strips);
         }
     }
-}
 
-/// Computes root-logical bounds for a whole-device-pixel strip `rect` at `sf`,
-/// nudging `x`/`y` by a quarter device pixel away from `grid` (the target's
-/// pixel origin) so `iced_tiny_skia`'s `(bounds.x / width_scale) as i32`
-/// truncation towards zero never drops a pixel at non-power-of-two scales,
-/// non-zero recording grids, or `T * T.inverse()` round-trip residuals.
-fn exact_strip_bounds(rect: [i32; 4], grid: iced_core::Vector, sf: f32) -> Rectangle {
-    let nudge = |origin: i32, grid_axis: f32| -> f32 {
-        let v = origin as f32;
-        v + 0.25_f32.copysign(v - grid_axis)
-    };
-    let w = (i64::from(rect[2]) - i64::from(rect[0])) as f32;
-    let h = (i64::from(rect[3]) - i64::from(rect[1])) as f32;
-    Rectangle {
-        x: nudge(rect[0], grid.x) / sf,
-        y: nudge(rect[1], grid.y) / sf,
-        width: w / sf,
-        height: h / sf,
-    }
-}
-
-impl TinySkiaRenderer {
-    fn draw_decoration_isolated(
+    /// Records `draw` into an exact device-pixel temporary texture anchored at
+    /// `pixels`'s top-left corner and composites it into the active isolation
+    /// run in root logical space, cancelling `transformation`.
+    fn draw_isolated_device_rect(
         &mut self,
-        paint: &crate::DecorationPaint,
-        cache: &crate::DecorationCache,
         pixels: [i32; 4],
         transformation: Transformation,
+        draw: impl FnOnce(&mut Self),
     ) {
         let width = pixels[2].saturating_sub(pixels[0]).max(0).cast_unsigned();
         let height = pixels[3].saturating_sub(pixels[1]).max(0).cast_unsigned();
@@ -1861,13 +1845,11 @@ impl TinySkiaRenderer {
             self.core.scale_factor,
             grid,
             |nested| {
-                nested.with_transformation(transformation, |r| {
-                    crate::DecorationRenderer::draw_decoration(r, paint, cache);
-                });
+                nested.with_transformation(transformation, draw);
             },
         );
         if !matches!(rec, Record::Uncacheable) {
-            let draw = |r: &mut Self| {
+            let composite = |r: &mut Self| {
                 r.draw_cached(
                     &temp,
                     root,
@@ -1877,9 +1859,9 @@ impl TinySkiaRenderer {
                 );
             };
             if transformation == Transformation::IDENTITY {
-                draw(self);
+                composite(self);
             } else {
-                self.with_transformation(transformation.inverse(), draw);
+                self.with_transformation(transformation.inverse(), composite);
             }
         }
     }
@@ -1909,36 +1891,13 @@ impl crate::DecorationRenderer for TinySkiaRenderer {
             return;
         };
         if in_iso {
-            self.draw_decoration_isolated(paint, cache, pixels, transformation);
+            self.draw_isolated_device_rect(pixels, transformation, |r| {
+                crate::DecorationRenderer::draw_decoration(r, paint, cache);
+            });
             return;
         }
-        let sf = self.core.scale_factor;
-        let grid = self.core.grid;
         let strips = cache.strips(paint, device, pixels);
-        let draw_strips = |inner: &mut TapeRenderer| {
-            for (handle, rect) in strips {
-                let bounds = exact_strip_bounds(rect, grid, sf);
-                image::Renderer::draw_image(
-                    inner,
-                    image::Image {
-                        handle,
-                        filter_method: image::FilterMethod::Nearest,
-                        rotation: iced_core::Radians(0.0),
-                        border_radius: iced_core::border::Radius::default(),
-                        opacity: 1.0,
-                        snap: false,
-                    },
-                    bounds,
-                    bounds,
-                );
-            }
-        };
-        if transformation == Transformation::IDENTITY {
-            draw_strips(self.drawing());
-        } else {
-            self.drawing()
-                .with_transformation(transformation.inverse(), draw_strips);
-        }
+        self.draw_device_strips(strips, transformation);
     }
 }
 
@@ -1954,9 +1913,10 @@ mod strip_bounds_tests {
             Transformation::translate(-1024.0, 0.0) * Transformation::scale(41.0),
             Transformation::translate(513.5, -2048.0) * Transformation::scale(3.0),
         ];
-        let grids = [(0_i32, 0_i32), (3, 0), (-10, 0), (3, -7)];
-        let scales = [1.0_f32, 1.25, 1.5, 2.0];
-        let origins = [-15_i32, -10, -3, 0, 1, 3, 4, 10, 27];
+        let grids = [(0_i32, 0_i32), (3, 0), (-10, 0), (3, -7), (13, 5)];
+        let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0];
+        let origins = [-15_i32, -10, -3, -1, 0, 1, 3, 4, 5, 7, 10, 13, 27, 39];
+        let sizes = [(1_i32, 1_i32), (13, 7), (25, 19), (80, 10), (127, 63)];
 
         for &sf in &scales {
             for &(gx, gy) in &grids {
@@ -1968,29 +1928,54 @@ mod strip_bounds_tests {
                 };
                 for &t in &transforms {
                     let round_trip = t_grid * t * t.inverse();
-                    for &ox in &origins {
-                        for &oy in &origins {
-                            let rect = [ox, oy, ox + 80, oy + 10];
-                            let bounds = exact_strip_bounds(rect, grid, sf);
-                            let layer_bounds = bounds * round_trip;
-                            let width_scale = layer_bounds.width / 80.0;
-                            let height_scale = layer_bounds.height / 10.0;
-                            let placed_x = (layer_bounds.x / width_scale) as i32;
-                            let placed_y = (layer_bounds.y / height_scale) as i32;
-                            assert_eq!(
-                                placed_x,
-                                ox - gx,
-                                "x shift for rect={rect:?} grid=({gx},{gy}) sf={sf} t={t:?}"
-                            );
-                            assert_eq!(
-                                placed_y,
-                                oy - gy,
-                                "y shift for rect={rect:?} grid=({gx},{gy}) sf={sf} t={t:?}"
-                            );
+                    for &(w, h) in &sizes {
+                        for &ox in &origins {
+                            for &oy in &origins {
+                                let rect = [ox, oy, ox + w, oy + h];
+                                let bounds = exact_strip_bounds(rect, grid, sf);
+                                let layer_bounds = bounds * round_trip;
+                                let width_scale = layer_bounds.width / w as f32;
+                                let height_scale = layer_bounds.height / h as f32;
+                                let placed_x = (layer_bounds.x / width_scale) as i32;
+                                let placed_y = (layer_bounds.y / height_scale) as i32;
+                                assert_eq!(
+                                    placed_x,
+                                    ox - gx,
+                                    "x shift for rect={rect:?} grid=({gx},{gy}) sf={sf} t={t:?}"
+                                );
+                                assert_eq!(
+                                    placed_y,
+                                    oy - gy,
+                                    "y shift for rect={rect:?} grid=({gx},{gy}) sf={sf} t={t:?}"
+                                );
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn exact_strip_bounds_hits_identity_scale_across_common_sizes() {
+        for sf in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let mut exact_hits = 0_u32;
+            let mut raw_hits = 0_u32;
+            let total = 256_u32;
+            for w in 1..=total.cast_signed() {
+                let bounds = exact_strip_bounds([0, 0, w, w], Vector::ZERO, sf);
+                if sf * (bounds.width / w as f32) == 1.0 {
+                    exact_hits += 1;
+                }
+                if sf * ((w as f32 / sf) / w as f32) == 1.0 {
+                    raw_hits += 1;
+                }
+            }
+            assert!(
+                exact_hits >= raw_hits && exact_hits >= 200,
+                "expected exact_hits ({exact_hits}/{total}) >= raw_hits ({raw_hits}) and >= 200 at sf={sf}"
+            );
         }
     }
 }

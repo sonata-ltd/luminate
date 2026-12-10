@@ -2732,6 +2732,89 @@ mod gpu {
             }
         }
     }
+
+    /// Fractional-scale parity (`1.0, 1.25, 1.5, 1.75, 2.0, 3.0`) between
+    /// `wgpu` and `tiny-skia` for linear, radial, and conic gradients placed
+    /// at non-zero integer and fractional logical origins.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn fractional_scale_gradients_match_between_wgpu_and_tiny_skia() {
+        use iced::widget::container;
+        use iced::{Padding, Point};
+
+        let red = Color::from_rgb8(210, 20, 30);
+        let blue = Color::from_rgb8(20, 40, 220);
+        let green = Color::from_rgb8(20, 170, 60);
+        let kinds = [
+            ("linear", Gradient::linear(Side::Right).stop(red).stop(blue)),
+            (
+                "radial",
+                Gradient::radial(RadialShape::circle(CircleSize::Extent(
+                    Extent::FarthestCorner,
+                )))
+                .stop(red)
+                .stop(blue),
+            ),
+            (
+                "conic",
+                Gradient::conic(Degrees(0.0), Position::center())
+                    .stop(red)
+                    .stop(green)
+                    .stop(blue),
+            ),
+        ];
+
+        let mut gpu = headless_wgpu();
+        let storage = space::Space::of(&gpu);
+        for sf in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let phys = Size::new(120_u32, 96_u32);
+            let logical = Size::new(phys.width as f32 / sf, phys.height as f32 / sf);
+            // Non-zero device origin (13, 5) and odd size (31, 23): hits
+            // fractional truncation at 1.25, 1.5, 1.75, and 3.0 without exact bounds.
+            let ox = 13.0 / sf;
+            let oy = 5.0 / sf;
+            let w = 31.0 / sf;
+            let h = 23.0 / sf;
+            for (name, grad) in &kinds {
+                let padding = Padding::new(0.0).left(ox).top(oy);
+                let gpu_el: El<'static> =
+                    container(gradient(grad.clone()).dither(false).width(w).height(h))
+                        .padding(padding)
+                        .into();
+                let gpu_shot = shot(&mut gpu, gpu_el, logical, sf, Color::WHITE);
+
+                let cpu_shot = if matches!(storage, space::Space::Linear) {
+                    let cpu_el: CpuEl<'static> =
+                        container(gradient(grad.clone()).dither(false).width(w).height(h))
+                            .padding(padding)
+                            .into();
+                    cpu_shot(cpu_el, logical, sf, Color::WHITE)
+                } else {
+                    let mut cpu = headless_tiny_skia();
+                    let cpu_el: El<'static> =
+                        container(gradient(grad.clone()).dither(false).width(w).height(h))
+                            .padding(padding)
+                            .into();
+                    shot(&mut cpu, cpu_el, logical, sf, Color::WHITE)
+                };
+                let (most, count) = worst(&cpu_shot, &gpu_shot);
+                assert!(
+                    most <= GPU_VS_CPU_EDGE_LEVELS,
+                    "{name} @{sf} at {:?}: wgpu vs tiny-skia max diff {most} ({count} bytes)",
+                    Point::new(ox, oy)
+                );
+                // Also verify both backends land on the exact same device-pixel bbox.
+                let gpu_bbox = non_white_bbox(&gpu_shot, phys.width, phys.height)
+                    .expect("wgpu gradient must draw");
+                let cpu_bbox = non_white_bbox(&cpu_shot, phys.width, phys.height)
+                    .expect("tiny-skia gradient must draw");
+                assert_eq!(
+                    gpu_bbox, cpu_bbox,
+                    "{name} @{sf}: wgpu bbox {gpu_bbox:?} != tiny-skia bbox {cpu_bbox:?}"
+                );
+            }
+        }
+    }
 }
 
 fn assert_repeating_large_period_gradient_stays_opaque_near_seam(renderer: &mut Renderer) {
@@ -3031,5 +3114,196 @@ fn gradient_mix_with_more_than_eight_terms_renders_all_terms_on_cpu() {
             space::Space::Encoded,
             ROUNDING,
         );
+    }
+}
+
+fn non_white_bbox(shot: &[u8], width: u32, height: u32) -> Option<[u32; 4]> {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0_u32;
+    let mut max_y = 0_u32;
+    for y in 0..height {
+        for x in 0..width {
+            let idx = (y as usize * width as usize + x as usize) * 4;
+            if shot[idx] < 240 || shot[idx + 1] < 240 || shot[idx + 2] < 240 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        }
+    }
+    (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y])
+}
+
+/// Regression test verifying `tiny-skia` linear, radial, and conic gradients
+/// suffer zero 1px truncation drift across `[1.0, 1.25, 1.5, 1.75, 2.0, 3.0]`
+/// for integer and fractional origins across `0..40`, odd and even sizes,
+/// non-identity `Transformation`, and positive/negative `record_in_grid`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn tiny_skia_fractional_scale_gradients_have_zero_pixel_drift() {
+    use iced::{Point, Transformation};
+    use iced_texture_cache::{
+        Composite, FilterQuality, FrameTarget, GradientCache, GradientPaint, GradientRenderer,
+        TextureCache, TextureRenderer,
+    };
+
+    let red = Color::from_rgb8(210, 20, 30);
+    let blue = Color::from_rgb8(20, 40, 220);
+    let green = Color::from_rgb8(20, 170, 60);
+    let kinds = [
+        ("linear", Gradient::linear(Side::Right).stop(red).stop(blue)),
+        (
+            "radial",
+            Gradient::radial(RadialShape::circle(CircleSize::Extent(
+                Extent::FarthestCorner,
+            )))
+            .stop(red)
+            .stop(blue),
+        ),
+        (
+            "conic",
+            Gradient::conic(Degrees(0.0), Position::center())
+                .stop(red)
+                .stop(green)
+                .stop(blue),
+        ),
+    ];
+    let scales = [1.0_f32, 1.25, 1.5, 1.75, 2.0, 3.0];
+    let sizes_dev: [(u32, u32); 3] = [(17, 13), (24, 18), (31, 21)];
+    let mut cpu = headless_tiny_skia();
+
+    for &sf in &scales {
+        let phys = Size::new(140_u32, 140_u32);
+        let target = FrameTarget::new(phys, sf).expect("frame target");
+
+        // 1. Direct draws across device origins 0..40 (and fractional logical
+        //    origins) with odd and even sizes for linear, radial, and conic.
+        for (idx, ox_dev) in (0_u32..40).step_by(3).enumerate() {
+            let oy_dev = (ox_dev * 5 + 1) % 39;
+            let (dw, dh) = sizes_dev[idx % sizes_dev.len()];
+            let (kind_name, grad) = &kinds[idx % kinds.len()];
+            let bounds = Rectangle::new(
+                Point::new(ox_dev as f32 / sf, oy_dev as f32 / sf),
+                Size::new(dw as f32 / sf, dh as f32 / sf),
+            );
+            let paint = GradientPaint::new(grad.clone(), bounds).with_dither(false);
+            let cache = GradientCache::default();
+            cpu.begin_frame(target).expect("begin_frame");
+            cpu.draw_gradient(&paint, &cache);
+            let shot = cpu
+                .screenshot_frame(target, Color::WHITE)
+                .expect("screenshot");
+            let bbox = non_white_bbox(&shot, phys.width, phys.height)
+                .expect("gradient must draw visible pixels");
+            assert_eq!(
+                bbox,
+                [ox_dev, oy_dev, ox_dev + dw, oy_dev + dh],
+                "{kind_name} gradient drifted at sf={sf} origin=({ox_dev},{oy_dev}) size=({dw},{dh})"
+            );
+        }
+
+        // Also check fractional logical origins (e.g. 13.5, 7.25) for all 3 kinds.
+        let frac_bounds = Rectangle::new(Point::new(13.5, 7.25), Size::new(23.0, 17.0));
+        let exp_x0 = (13.5_f64 * f64::from(sf)).floor() as u32;
+        let exp_y0 = (7.25_f64 * f64::from(sf)).floor() as u32;
+        let exp_x1 = ((13.5_f64 + 23.0) * f64::from(sf)).ceil() as u32;
+        let exp_y1 = ((7.25_f64 + 17.0) * f64::from(sf)).ceil() as u32;
+        for (kind_name, grad) in &kinds {
+            let paint = GradientPaint::new(grad.clone(), frac_bounds).with_dither(false);
+            let cache = GradientCache::default();
+            cpu.begin_frame(target).expect("begin_frame");
+            cpu.draw_gradient(&paint, &cache);
+            let shot = cpu
+                .screenshot_frame(target, Color::WHITE)
+                .expect("screenshot");
+            let bbox = non_white_bbox(&shot, phys.width, phys.height)
+                .expect("fractional gradient must draw");
+            assert_eq!(
+                bbox,
+                [exp_x0, exp_y0, exp_x1, exp_y1],
+                "{kind_name} fractional-origin gradient drifted at sf={sf}"
+            );
+        }
+
+        // 2. Non-identity `Transformation` (translate + scale).
+        let ox = 13_u32;
+        let oy = 5_u32;
+        let dw = 25_u32;
+        let dh = 19_u32;
+        let transform = Transformation::translate(5.0 / sf, 3.0 / sf) * Transformation::scale(2.0);
+        let local_rect = Rectangle::new(
+            Point::new(
+                (ox as f32 - 5.0) / (2.0 * sf),
+                (oy as f32 - 3.0) / (2.0 * sf),
+            ),
+            Size::new(dw as f32 / (2.0 * sf), dh as f32 / (2.0 * sf)),
+        );
+        for (kind_name, grad) in &kinds {
+            let paint = GradientPaint::new(grad.clone(), local_rect).with_dither(false);
+            let cache = GradientCache::default();
+            cpu.begin_frame(target).expect("begin_frame");
+            cpu.with_transformation(transform, |r| {
+                r.draw_gradient(&paint, &cache);
+            });
+            let shot = cpu
+                .screenshot_frame(target, Color::WHITE)
+                .expect("screenshot");
+            let bbox = non_white_bbox(&shot, phys.width, phys.height)
+                .expect("transformed gradient must draw");
+            assert_eq!(
+                bbox,
+                [ox, oy, ox + dw, oy + dh],
+                "transformed {kind_name} gradient drifted at sf={sf}"
+            );
+        }
+
+        // 3. `record_in_grid` with positive and negative non-zero grids.
+        let rec_ox = 20_u32;
+        let rec_oy = 14_u32;
+        let rec_rect = Rectangle::new(
+            Point::new(rec_ox as f32 / sf, rec_oy as f32 / sf),
+            Size::new(dw as f32 / sf, dh as f32 / sf),
+        );
+        for grid in [(7_i32, 3_i32), (-5_i32, -3_i32)] {
+            let rec_size = Size::new(96_u32, 96_u32);
+            let rec_target = FrameTarget::new(rec_size, sf).expect("rec target");
+            let drawn_bounds = Rectangle::new(
+                Point::ORIGIN,
+                Size::new(rec_size.width as f32 / sf, rec_size.height as f32 / sf),
+            );
+            for (kind_name, grad) in &kinds {
+                let paint = GradientPaint::new(grad.clone(), rec_rect).with_dither(false);
+                let cache = GradientCache::default();
+                let tex = TextureCache::new();
+                let _ = cpu.record_in_grid(&tex, rec_size, sf, grid, |nested| {
+                    nested.draw_gradient(&paint, &cache);
+                });
+                cpu.begin_frame(rec_target).expect("begin_frame");
+                cpu.draw_cached(
+                    &tex,
+                    drawn_bounds,
+                    drawn_bounds,
+                    drawn_bounds,
+                    Composite::new(FilterQuality::Bilinear),
+                );
+                let shot = cpu
+                    .screenshot_frame(rec_target, Color::WHITE)
+                    .expect("screenshot");
+                let bbox = non_white_bbox(&shot, rec_size.width, rec_size.height)
+                    .expect("record_in_grid gradient must draw");
+                let expected = [
+                    (rec_ox.cast_signed() - grid.0) as u32,
+                    (rec_oy.cast_signed() - grid.1) as u32,
+                    (rec_ox.cast_signed() + dw.cast_signed() - grid.0) as u32,
+                    (rec_oy.cast_signed() + dh.cast_signed() - grid.1) as u32,
+                ];
+                assert_eq!(
+                    bbox, expected,
+                    "record_in_grid {kind_name} gradient drifted at sf={sf} grid={grid:?}"
+                );
+            }
+        }
     }
 }

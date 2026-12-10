@@ -6,11 +6,17 @@
 //! collapsed cutout), multi-shadow CSS front-to-back stacking (mixing outer
 //! and inset), and translucent box knockout over an opaque background.
 
+use iced::advanced::renderer;
 use iced::widget::space;
 use iced::{Color, Point, Rectangle, Size, Vector};
 use iced_animate::Corners;
+use iced_animate::filter::{Filter, FilterList};
 use iced_animate::shadow::{BoxShadow, BoxShadowList};
-use iced_texture_cache::{Renderer, layer};
+use iced_animate::transform::TransformList;
+use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::{
+    FrameTarget, Isolation, PixelSnap, Renderer, TextureRenderer, layer, stack,
+};
 use luminate_testkit::space::Space;
 use luminate_testkit::tolerance::{GPU_VS_REFERENCE, assert_close, pixel};
 
@@ -47,6 +53,7 @@ impl AccuracyCase {
         };
         at(
             layer(content)
+                .pixel_snap(PixelSnap::Never)
                 .border_radius(self.corners)
                 .box_shadow(self.shadows.clone()),
             self.border.x,
@@ -433,6 +440,338 @@ fn f1_cancelling_huge_offset_and_spread_outer_shadow_not_culled() {
         assert!(
             px[0] < 10 && px[1] < 10 && px[2] < 10,
             "F1 ({label}): expected opaque black outer shadow at {sample:?}, got {px:?}"
+        );
+    }
+}
+
+/// Scale factors covering exact binary scales and those whose reciprocals are
+/// non-terminating in binary (`1.25`, `1.5`, `1.75`, `3.0`).
+pub(super) const FRACTIONAL_SCALES: [f32; 6] = [1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+
+/// Bounding box `[min_x, min_y, max_x_exclusive, max_y_exclusive]` of pixels
+/// that differ from `bg` in at least one RGB channel by more than `threshold`.
+#[cfg(feature = "tiny-skia")]
+fn non_background_bbox(
+    shot: &[u8],
+    width: u32,
+    height: u32,
+    bg: [u8; 3],
+    threshold: u8,
+) -> Option<[u32; 4]> {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0_u32;
+    let mut max_y = 0_u32;
+    for y in 0..height {
+        for x in 0..width {
+            let p = pixel(shot, width, x, y);
+            if p[0].abs_diff(bg[0]) > threshold
+                || p[1].abs_diff(bg[1]) > threshold
+                || p[2].abs_diff(bg[2]) > threshold
+            {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+            }
+        }
+    }
+    (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y])
+}
+
+/// Box-shadow accuracy cases across all [`FRACTIONAL_SCALES`]: sharp (`blur=0`)
+/// and blurred (`blur=4`) outer & inset shadows at non-zero integer and
+/// fractional logical origins with odd and even sizes.
+pub(super) fn fractional_scale_cases() -> Vec<AccuracyCase> {
+    let mut cases = Vec::new();
+    for &scale in &FRACTIONAL_SCALES {
+        // Outer blur=0 at integer logical origin (10, 4), odd size 31x23.
+        cases.push(AccuracyCase {
+            name: "fractional_outer_sharp_int_origin",
+            border: Rectangle {
+                x: 10.0,
+                y: 4.0,
+                width: 31.0,
+                height: 23.0,
+            },
+            corners: Corners::ZERO,
+            box_fill: None,
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::ZERO, Color::from_rgb8(10, 20, 40)).with_spread(4.0),
+            ),
+            bg: Color::WHITE,
+            scale,
+        });
+        // Outer blur=4 at fractional logical origin (13.5, 7.25), even size 32x24.
+        cases.push(AccuracyCase {
+            name: "fractional_outer_blur4_frac_origin",
+            border: Rectangle {
+                x: 13.5,
+                y: 7.25,
+                width: 32.0,
+                height: 24.0,
+            },
+            corners: Corners::from(6.0),
+            box_fill: None,
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(2.0, 3.0), Color::from_rgba(0.1, 0.2, 0.7, 0.7))
+                    .with_blur_radius(4.0),
+            ),
+            bg: Color::WHITE,
+            scale,
+        });
+        // Inset blur=0 at integer logical origin (10, 4), odd size 31x23.
+        cases.push(AccuracyCase {
+            name: "fractional_inset_sharp_int_origin",
+            border: Rectangle {
+                x: 10.0,
+                y: 4.0,
+                width: 31.0,
+                height: 23.0,
+            },
+            corners: Corners::ZERO,
+            box_fill: None,
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(4.0, 4.0), Color::from_rgb8(20, 40, 180)).inset(),
+            ),
+            bg: Color::WHITE,
+            scale,
+        });
+        // Inset blur=4 at fractional logical origin (13.5, 7.25), even size 32x24.
+        cases.push(AccuracyCase {
+            name: "fractional_inset_blur4_frac_origin",
+            border: Rectangle {
+                x: 13.5,
+                y: 7.25,
+                width: 32.0,
+                height: 24.0,
+            },
+            corners: Corners::from(6.0),
+            box_fill: None,
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(3.0, 4.0), Color::from_rgba(0.2, 0.1, 0.6, 0.75))
+                    .with_blur_radius(4.0)
+                    .inset(),
+            ),
+            bg: Color::WHITE,
+            scale,
+        });
+    }
+    cases
+}
+
+/// Regression test for fractional-scale software box-shadow 1px truncation:
+/// verifies zero device-pixel drift across `[1.0, 1.25, 1.5, 1.75, 2.0, 3.0]`
+/// for outer and inset shadows (`blur=0` and `blur=4`), integer and fractional
+/// logical origins across `0..40`, and odd/even sizes.
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn tiny_skia_fractional_scale_box_shadows_have_zero_pixel_drift() {
+    // 1. Exact device-pixel bounding box sweep across device origins 4..40 for
+    //    sharp (`blur = 0`) outer and inset box shadows with odd and even sizes.
+    let sizes_dev: [(u32, u32); 3] = [(17, 13), (24, 18), (31, 21)];
+    let mut renderer = luminate_testkit::gpu::tiny_skia();
+    for &sf in &FRACTIONAL_SCALES {
+        let phys = Size::new(160_u32, 160_u32);
+        let logical_size = Size::new(phys.width as f32 / sf, phys.height as f32 / sf);
+        let target = FrameTarget::new(phys, sf).expect("frame target");
+
+        for (idx, ox_dev) in (4_u32..40).step_by(3).enumerate() {
+            let oy_dev = 4 + ((ox_dev * 5) % 33);
+            let (dw, dh) = sizes_dev[idx % sizes_dev.len()];
+            let spread_dev = 4_u32;
+
+            // Outer sharp shadow: border box at `[ox_dev, oy_dev, ox_dev + dw, oy_dev + dh]`
+            // with spread `4` device pixels covers `[ox_dev - 4, oy_dev - 4, ox_dev + dw + 4, oy_dev + dh + 4)`.
+            let outer_el: El<'static> = at(
+                layer(space().width(dw as f32 / sf).height(dh as f32 / sf)).box_shadow(
+                    BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(spread_dev as f32 / sf),
+                ),
+                ox_dev as f32 / sf,
+                oy_dev as f32 / sf,
+            );
+            let mut ui = UserInterface::build(
+                outer_el,
+                logical_size,
+                user_interface::Cache::default(),
+                &mut renderer,
+            );
+            renderer.begin_frame(target).expect("begin_frame");
+            ui.draw(
+                &mut renderer,
+                &iced::Theme::Light,
+                &renderer::Style {
+                    text_color: Color::BLACK,
+                },
+                iced::mouse::Cursor::Unavailable,
+            );
+            let shot = renderer
+                .screenshot_frame(target, Color::WHITE)
+                .expect("screenshot");
+            let bbox = non_background_bbox(&shot, phys.width, phys.height, [255, 255, 255], 16)
+                .expect("outer shadow must draw visible pixels");
+            assert_eq!(
+                bbox,
+                [
+                    ox_dev - spread_dev,
+                    oy_dev - spread_dev,
+                    ox_dev + dw + spread_dev,
+                    oy_dev + dh + spread_dev,
+                ],
+                "outer sharp box shadow drifted at sf={sf} origin=({ox_dev},{oy_dev}) size=({dw},{dh})"
+            );
+
+            // Inset sharp shadow: top and left 4-device-pixel bands inside
+            // `[ox_dev, oy_dev, ox_dev + dw, oy_dev + dh)`.
+            let inset_el: El<'static> = at(
+                layer(space().width(dw as f32 / sf).height(dh as f32 / sf)).box_shadow(
+                    BoxShadow::new(
+                        Vector::new(spread_dev as f32 / sf, spread_dev as f32 / sf),
+                        Color::BLACK,
+                    )
+                    .inset(),
+                ),
+                ox_dev as f32 / sf,
+                oy_dev as f32 / sf,
+            );
+            let mut ui = UserInterface::build(
+                inset_el,
+                logical_size,
+                user_interface::Cache::default(),
+                &mut renderer,
+            );
+            renderer.begin_frame(target).expect("begin_frame");
+            ui.draw(
+                &mut renderer,
+                &iced::Theme::Light,
+                &renderer::Style {
+                    text_color: Color::BLACK,
+                },
+                iced::mouse::Cursor::Unavailable,
+            );
+            let shot = renderer
+                .screenshot_frame(target, Color::WHITE)
+                .expect("screenshot");
+            let bbox = non_background_bbox(&shot, phys.width, phys.height, [255, 255, 255], 16)
+                .expect("inset shadow must draw visible pixels");
+            assert_eq!(
+                bbox,
+                [ox_dev, oy_dev, ox_dev + dw, oy_dev + dh],
+                "inset sharp box shadow drifted at sf={sf} origin=({ox_dev},{oy_dev}) size=({dw},{dh})"
+            );
+        }
+    }
+
+    // 2. Full `f64` reference pixel accuracy for sharp & blurred (`blur=0`,
+    //    `blur=4`) outer & inset shadows at integer and fractional logical
+    //    origins across all 6 scales.
+    for case in fractional_scale_cases() {
+        let _ = assert_case_against_reference(&case, luminate_testkit::gpu::tiny_skia());
+    }
+}
+
+/// Regression test verifying widget-level box shadows have zero 1px drift
+/// under 2D `Layer::transform` and isolated mode (`Isolation::Isolate` +
+/// root-reading `backdrop_filter` descendant) across all [`FRACTIONAL_SCALES`].
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn tiny_skia_fractional_scale_box_shadow_transform_and_isolation_have_zero_drift() {
+    let mut renderer = luminate_testkit::gpu::tiny_skia();
+
+    for &sf in &FRACTIONAL_SCALES {
+        let phys = Size::new(160_u32, 160_u32);
+        let logical_size = Size::new(phys.width as f32 / sf, phys.height as f32 / sf);
+        let target = FrameTarget::new(phys, sf).expect("frame target");
+
+        // Chosen device origin `(13, 5)` and size `(25, 19)` with spread `4`
+        // (shadow bbox `[9, 1, 42, 28)`): triggers 1px truncation at 1.25, 1.5,
+        // 1.75, and 3.0 without `exact_strip_bounds`.
+        let ox = 13_u32;
+        let oy = 5_u32;
+        let dw = 25_u32;
+        let dh = 19_u32;
+        let spread = 4_u32;
+
+        // (a) 2D `Layer::transform` translation (moves the box by `(7, 5)` device pixels).
+        let dx = 7_u32;
+        let dy = 5_u32;
+        let el_t: El<'static> = at(
+            layer(space().width(dw as f32 / sf).height(dh as f32 / sf))
+                .transform(TransformList::new().translate(dx as f32 / sf, dy as f32 / sf))
+                .box_shadow(
+                    BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(spread as f32 / sf),
+                ),
+            ox as f32 / sf,
+            oy as f32 / sf,
+        );
+        let mut ui = UserInterface::build(
+            el_t,
+            logical_size,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        renderer.begin_frame(target).expect("begin_frame");
+        ui.draw(
+            &mut renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        let shot = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("screenshot");
+        let bbox = non_background_bbox(&shot, phys.width, phys.height, [255, 255, 255], 16)
+            .expect("transformed outer shadow must draw");
+        assert_eq!(
+            bbox,
+            [
+                ox + dx - spread,
+                oy + dy - spread,
+                ox + dx + dw + spread,
+                oy + dy + dh + spread,
+            ],
+            "transformed box shadow drifted at sf={sf}"
+        );
+
+        // (b) Isolated mode (`Isolation::Isolate` + root-reading `backdrop_filter`
+        //     descendant forces `run_isolated = true` -> `begin_isolation()` -> `in_iso = true`).
+        let iso_el: El<'static> = at(
+            layer(stack![
+                space().width(dw as f32 / sf).height(dh as f32 / sf),
+                layer(space().width(2.0).height(2.0))
+                    .backdrop_filter(FilterList::from(Filter::Invert(1.0))),
+            ])
+            .isolation(Isolation::Isolate)
+            .box_shadow(BoxShadow::new(Vector::ZERO, Color::BLACK).with_spread(spread as f32 / sf)),
+            ox as f32 / sf,
+            oy as f32 / sf,
+        );
+        let mut ui = UserInterface::build(
+            iso_el,
+            logical_size,
+            user_interface::Cache::default(),
+            &mut renderer,
+        );
+        renderer.begin_frame(target).expect("begin_frame");
+        ui.draw(
+            &mut renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            iced::mouse::Cursor::Unavailable,
+        );
+        let shot = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("screenshot");
+        let bbox = non_background_bbox(&shot, phys.width, phys.height, [255, 255, 255], 16)
+            .expect("isolated box shadow must draw");
+        assert_eq!(
+            bbox,
+            [ox - spread, oy - spread, ox + dw + spread, oy + dh + spread],
+            "isolated box shadow drifted at sf={sf}"
         );
     }
 }
