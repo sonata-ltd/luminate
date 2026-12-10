@@ -94,21 +94,31 @@ impl ScrollMetrics {
             && self.viewport_size.height.to_bits() == other.viewport_size.height.to_bits()
     }
 
-    /// Extracts `(offset, content_len, viewport_len)` along `axis` in `f64`.
-    pub(crate) fn axis_scalars(self, axis: ScrollAxis) -> (f64, f64, f64) {
+    /// Extracts `(offset, content_len, viewport_len)` along `axis` in `f32`.
+    pub(crate) fn axis_scalars_f32(self, axis: ScrollAxis) -> (f32, f32, f32) {
         if axis.is_vertical() {
             (
-                f64::from(self.offset.y),
-                f64::from(self.content_size.height),
-                f64::from(self.viewport_size.height),
+                self.offset.y,
+                self.content_size.height,
+                self.viewport_size.height,
             )
         } else {
             (
-                f64::from(self.offset.x),
-                f64::from(self.content_size.width),
-                f64::from(self.viewport_size.width),
+                self.offset.x,
+                self.content_size.width,
+                self.viewport_size.width,
             )
         }
+    }
+
+    /// Extracts `(offset, content_len, viewport_len)` along `axis` in `f64`.
+    pub(crate) fn axis_scalars(self, axis: ScrollAxis) -> (f64, f64, f64) {
+        let (offset, content_len, viewport_len) = self.axis_scalars_f32(axis);
+        (
+            f64::from(offset),
+            f64::from(content_len),
+            f64::from(viewport_len),
+        )
     }
 }
 
@@ -517,18 +527,24 @@ impl ScrollTimeline {
             return None;
         };
         let axis = axis.unwrap_or(self.axis);
-        let (offset, content_len, viewport_len) = metrics.axis_scalars(axis);
-        if !offset.is_finite() || !content_len.is_finite() || !viewport_len.is_finite() {
+        let (offset_f32, content_f32, viewport_f32) = metrics.axis_scalars_f32(axis);
+        if !offset_f32.is_finite() || !content_f32.is_finite() || !viewport_f32.is_finite() {
             return None;
         }
-        if content_len < 0.0 || viewport_len < 0.0 {
+        if content_f32 < 0.0 || viewport_f32 < 0.0 {
             return None;
         }
-        let scroll_range = content_len - viewport_len;
-        if !scroll_range.is_finite() || scroll_range <= 0.0 {
+        // Compute the scroll range in `f32` before widening to `f64` so an
+        // `f32` scroller's exact maximum representable offset
+        // (`content_f32 - viewport_f32`) matches `timeline_end` bit-for-bit
+        // rather than falling short or overshooting into `After` by 0.5 ULP.
+        let scroll_range_f32 = content_f32 - viewport_f32;
+        if !scroll_range_f32.is_finite() || scroll_range_f32 <= 0.0 {
             return None;
         }
 
+        let offset = f64::from(offset_f32);
+        let scroll_range = f64::from(scroll_range_f32);
         let start_px = self.range.start.offset.resolve_wide(scroll_range);
         let end_px = self.range.end.offset.resolve_wide(scroll_range);
         sample_range(offset, start_px, end_px, scroll_range)

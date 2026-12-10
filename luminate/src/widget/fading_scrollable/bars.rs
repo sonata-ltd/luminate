@@ -108,6 +108,22 @@ impl Axis {
         }
     }
 
+    /// This axis' component of a plain [`AbsoluteOffset`].
+    pub(super) fn component_plain(self, offset: AbsoluteOffset) -> f32 {
+        match self {
+            Self::Vertical => offset.y,
+            Self::Horizontal => offset.x,
+        }
+    }
+
+    /// This axis' component of a [`Vector`].
+    pub(super) fn vector(self, vector: Vector) -> f32 {
+        match self {
+            Self::Vertical => vector.y,
+            Self::Horizontal => vector.x,
+        }
+    }
+
     /// Asks `offset` to take this axis to `to`.
     pub(super) fn aim_at(self, offset: &mut AbsoluteOffset<Option<f32>>, to: f32) {
         match self {
@@ -186,7 +202,7 @@ pub(super) fn relay<Message>(from: &Shell<'_, Message>, to: &mut Shell<'_, Messa
 /// Whether two offsets are the same to within what the scrollable rounds
 /// its translation to.
 pub(super) fn same_offset(a: AbsoluteOffset, b: AbsoluteOffset) -> bool {
-    (a.x - b.x).abs() < 0.5 && (a.y - b.y).abs() < 0.5
+    (a.x - b.x).abs() <= 0.5 && (a.y - b.y).abs() <= 0.5
 }
 
 /// Where in the pill a press landed, 0 at its leading edge and 1 at its

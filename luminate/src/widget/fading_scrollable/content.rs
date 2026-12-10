@@ -10,12 +10,18 @@ use std::{cell::Cell, rc::Rc};
 pub(super) fn view<'a, M: 'a, Theme: 'a, Renderer: iced::advanced::Renderer + 'a>(
     content: Element<'a, M, Theme, Renderer>,
     offset: Rc<Cell<Vector>>,
+    child_captured: Rc<Cell<bool>>,
 ) -> Element<'a, M, Theme, Renderer> {
-    Element::new(Shift { content, offset })
+    Element::new(Shift {
+        content,
+        offset,
+        child_captured,
+    })
 }
 struct Shift<'a, M, Theme, Renderer> {
     content: Element<'a, M, Theme, Renderer>,
     offset: Rc<Cell<Vector>>,
+    child_captured: Rc<Cell<bool>>,
 }
 impl<M, Theme, Renderer> Shift<'_, M, Theme, Renderer> {
     fn correction(&self) -> Vector {
@@ -74,6 +80,7 @@ impl<M, Theme, Renderer: iced::advanced::Renderer> Widget<M, Theme, Renderer>
             shell,
             &(*viewport + correction),
         );
+        self.child_captured.set(shell.is_event_captured());
     }
 
     fn draw(

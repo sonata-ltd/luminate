@@ -1190,6 +1190,88 @@ fn member_layer_backdrop_filter_and_perspective_invalidate_parent_surface() {
     }
 }
 
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn fractional_scroll_ranges_render_100_percent_keyframe_with_fill_none() {
+    use iced_animate::TimingFunction;
+
+    let bg = Color::WHITE;
+    let red = Color::from_rgb8(240, 20, 40);
+    let green = Color::from_rgb8(0, 200, 0);
+    let blue = Color::from_rgb8(0, 0, 255);
+    let size = Size::new(120.0, 60.0);
+
+    let cases = [
+        (500.3_f32, 200.0_f32, "500.3 - 200.0"),
+        (500.7_f32, 200.0_f32, "500.7 - 200.0"),
+        (1000.3_f32, 200.1_f32, "1000.3 - 200.1 (f32 round-down)"),
+        (1000.0_f32, 0.1_f32, "1000.0 - 0.1 (f32 round-up)"),
+    ];
+
+    for (content, viewport, label) in cases {
+        let max_scroll = content - viewport;
+        let scroll = ScrollTimeline::new(ScrollAxis::Y);
+        scroll.update(ScrollMetrics::vertical(0.0, content, viewport));
+
+        // CSS default `Fill::None` (`TimelineOptions::default()`) with distinct
+        // `base = 0.35`: any `After`-phase overshoot reverts opacity to 0.35.
+        let opacity = Anim::from_timeline_with(
+            &scroll,
+            Keyframes::between(0.0_f32, 1.0),
+            0.35_f32,
+            TimelineOptions::default(),
+        );
+        let opacity_box: El<'static> = layer(solid(red, 40.0, 40.0)).opacity(opacity).into();
+
+        // `STEP_END` + `Fill::None` with distinct `base = blue`: any `< 1.0`
+        // shortfall renders red, and any `After` overshoot renders blue.
+        let step_fill = Anim::from_timeline_with(
+            &scroll,
+            Keyframes::between(red, green),
+            blue,
+            TimelineOptions::default().with_timing(TimingFunction::STEP_END),
+        );
+        let step_box: El<'static> = layer(shape().width(40.0).height(40.0).fill(step_fill))
+            .auto_invalidate(true)
+            .into();
+
+        let root: El<'static> = at(row![opacity_box, space().width(10.0), step_box], 15.0, 10.0);
+        let mut win = Window::new(luminate_testkit::gpu::tiny_skia(), size, bg, root);
+        let space = win.space();
+
+        // At 0%: opacity box is invisible (white bg), STEP_END box is red.
+        let shot0 = win.settle(&format!("{label} at 0%"));
+        assert_pixel_close(
+            pixel(&shot0, 120, 35, 30),
+            expected_over(space, red, 0.0, bg),
+            1,
+            &format!("{label} 0% opacity"),
+        );
+        assert_pixel_close(
+            pixel(&shot0, 120, 85, 30),
+            [240, 20, 40, 255],
+            1,
+            &format!("{label} 0% STEP_END red"),
+        );
+
+        // At exact `max_scroll`: both reach 100% keyframe and settle to `Wait`.
+        scroll.update(ScrollMetrics::vertical(max_scroll, content, viewport));
+        let shot100 = win.settle(&format!("{label} at 100%"));
+        assert_pixel_close(
+            pixel(&shot100, 120, 35, 30),
+            expected_over(space, red, 1.0, bg),
+            1,
+            &format!("{label} 100% opacity must be full red, not base 0.35"),
+        );
+        assert_pixel_close(
+            pixel(&shot100, 120, 85, 30),
+            [0, 200, 0, 255],
+            1,
+            &format!("{label} 100% STEP_END must be green, not red or base blue"),
+        );
+    }
+}
+
 #[cfg(feature = "wgpu")]
 mod gpu {
     use super::*;

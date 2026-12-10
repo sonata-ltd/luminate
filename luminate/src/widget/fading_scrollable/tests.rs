@@ -2350,3 +2350,464 @@ fn scroll_timeline_reports_subpixel_offsets_during_smooth_travel() {
         "subpixel_scroll(true) must publish fractional offsets to ScrollTimeline during travel"
     );
 }
+
+const FRACTIONAL_VP: Size = Size::new(200.0, 200.0);
+
+struct FractionalRig {
+    widget: Page<'static>,
+    tree: Tree,
+    renderer: crate::Renderer,
+    node: Node,
+    motion: Motion,
+    tl: ScrollTimeline,
+    id: iced::widget::Id,
+    now: Instant,
+}
+
+impl FractionalRig {
+    fn vertical(height: f32, subpixel: bool, smooth: bool) -> Self {
+        use iced_animate::timeline::ScrollAxis;
+
+        let renderer = headless();
+        let limits = layout::Limits::new(Size::ZERO, FRACTIONAL_VP);
+        let id = iced::widget::Id::new("fractional-v");
+        let tl = ScrollTimeline::new(ScrollAxis::Block);
+        let motion = Motion::new();
+        let mut widget: Page<'static> = fading_scrollable(
+            iced::widget::container(iced::widget::Space::new().width(200.0).height(height))
+                .height(height),
+        )
+        .id(id.clone())
+        .motion(motion.clone())
+        .scroll_acceleration(1.0)
+        .subpixel_scroll(subpixel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .scroll_timeline(tl.clone());
+        if !smooth {
+            widget = widget.no_smooth_scroll();
+        }
+        let mut tree = Tree::new(&widget as &dyn Widget<Scrolled, crate::Theme, crate::Renderer>);
+        let node = widget.layout(&mut tree, &renderer, &limits);
+        Self {
+            widget,
+            tree,
+            renderer,
+            node,
+            motion,
+            tl,
+            id,
+            now: Instant::now(),
+        }
+    }
+
+    fn horizontal(
+        width: f32,
+        axis: iced_animate::timeline::ScrollAxis,
+        subpixel: bool,
+        smooth: bool,
+    ) -> Self {
+        let renderer = headless();
+        let limits = layout::Limits::new(Size::ZERO, FRACTIONAL_VP);
+        let id = iced::widget::Id::new("fractional-h");
+        let tl = ScrollTimeline::new(axis);
+        let motion = Motion::new();
+        let mut widget: Page<'static> = fading_scrollable(
+            iced::widget::container(iced::widget::Space::new().width(width).height(200.0))
+                .width(width),
+        )
+        .id(id.clone())
+        .horizontal()
+        .no_vertical()
+        .motion(motion.clone())
+        .subpixel_scroll(subpixel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .scroll_timeline(tl.clone());
+        if !smooth {
+            widget = widget.no_smooth_scroll();
+        }
+        let mut tree = Tree::new(&widget as &dyn Widget<Scrolled, crate::Theme, crate::Renderer>);
+        let node = widget.layout(&mut tree, &renderer, &limits);
+        Self {
+            widget,
+            tree,
+            renderer,
+            node,
+            motion,
+            tl,
+            id,
+            now: Instant::now(),
+        }
+    }
+
+    fn deliver(&mut self, event: &Event, cursor: mouse::Cursor) -> Delivered {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        self.widget.update(
+            &mut self.tree,
+            event,
+            Layout::new(&self.node),
+            cursor,
+            &self.renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(FRACTIONAL_VP),
+        );
+        Delivered {
+            asked_for_a_frame: shell.redraw_request() != iced::window::RedrawRequest::Wait,
+            request: shell.redraw_request(),
+            messages,
+        }
+    }
+
+    fn run_frames(&mut self, count: usize, cursor: mouse::Cursor) {
+        for _ in 0..count {
+            self.now += Duration::from_millis(16);
+            iced_animate::testing::declare_at(&self.motion, Some(self.now));
+            let _ = self.motion.tick(self.now);
+            let _ = self.deliver(
+                &Event::Window(window::Event::RedrawRequested(self.now)),
+                cursor,
+            );
+        }
+        iced_animate::testing::declare_at(&self.motion, None);
+    }
+
+    fn operate(&mut self, op: &mut dyn Operation) {
+        self.widget
+            .operate(&mut self.tree, Layout::new(&self.node), &self.renderer, op);
+    }
+
+    fn assert_at_100(&mut self, label: &str) {
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{TimelineOptions, TimelinePhase};
+
+        let sample = self
+            .tl
+            .sample()
+            .unwrap_or_else(|| panic!("{label}: expected active sample"));
+        assert_eq!(
+            sample.phase,
+            TimelinePhase::Active,
+            "{label}: phase must be Active, not After"
+        );
+        assert_eq!(
+            sample.progress, 1.0,
+            "{label}: progress must reach exact 1.0"
+        );
+        let fill_none = Anim::from_timeline_with(
+            &self.tl,
+            Keyframes::between(0.0_f32, 100.0),
+            -1.0_f32,
+            TimelineOptions::default(),
+        );
+        assert_eq!(
+            fill_none.get(),
+            100.0,
+            "{label}: CSS default Fill::None must evaluate 100% keyframe"
+        );
+
+        let version_before = self.tl.version();
+        let limits = layout::Limits::new(Size::ZERO, FRACTIONAL_VP);
+        let _ = self.widget.layout(&mut self.tree, &self.renderer, &limits);
+        assert_eq!(
+            self.tl.version(),
+            version_before,
+            "{label}: subsequent layout() must not bump timeline version"
+        );
+    }
+}
+
+#[test]
+fn scroll_timeline_reaches_100_percent_on_fractional_ranges_via_wheel_and_drag() {
+    let over = at(Point::new(50.0, 50.0));
+    let away = mouse::Cursor::Unavailable;
+
+    for subpixel in [false, true] {
+        for height in [500.3_f32, 201.4, 200.4, 500.5, 500.7] {
+            let limit = height - FRACTIONAL_VP.height;
+
+            // Smooth wheel (`Lines`), single large scroll.
+            let mut r = FractionalRig::vertical(height, subpixel, true);
+            r.run_frames(1, away);
+            let _ = r.deliver(&wheel(0.0, -10.0), over);
+            r.run_frames(90, away);
+            r.assert_at_100(&format!("smooth wheel h={height} subpixel={subpixel}"));
+
+            // Incremental smooth wheel (`5 notches then 1 more` on H=500.3: 300.0 -> 300.3).
+            if (height - 500.3).abs() < 1e-4 {
+                let mut r = FractionalRig::vertical(height, subpixel, true);
+                r.run_frames(1, away);
+                let _ = r.deliver(&wheel(0.0, -5.0), over);
+                r.run_frames(90, away);
+                let _ = r.deliver(&wheel(0.0, -1.0), over);
+                r.run_frames(90, away);
+                r.assert_at_100(&format!("incremental 5+1 h={height} subpixel={subpixel}"));
+            }
+
+            // `no_smooth_scroll()` with `Lines`.
+            let mut r = FractionalRig::vertical(height, subpixel, false);
+            let _ = r.deliver(&wheel(0.0, -10.0), over);
+            r.assert_at_100(&format!("no_smooth_scroll h={height} subpixel={subpixel}"));
+
+            // `ScrollDelta::Pixels`.
+            let mut r = FractionalRig::vertical(height, subpixel, true);
+            let _ = r.deliver(&pixels(0.0, -(limit + 50.0)), over);
+            r.assert_at_100(&format!("pixels h={height} subpixel={subpixel}"));
+
+            // Scrollbar drag to the bottom of the gutter.
+            let mut r = FractionalRig::vertical(height, subpixel, true);
+            let gutter = gutters(
+                r.widget.bar,
+                r.widget.axes,
+                Layout::new(&r.node).bounds(),
+                Layout::new(&r.node).children().next().unwrap().bounds(),
+            )
+            .vertical
+            .expect("vertical gutter");
+            let inside = at(gutter.center());
+            r.run_frames(30, inside);
+            let _ = r.deliver(&press(), inside);
+            let bottom = Point::new(gutter.center_x(), gutter.y + gutter.height + 20.0);
+            let _ = r.deliver(&moved(bottom), at(bottom));
+            r.assert_at_100(&format!("drag h={height} subpixel={subpixel}"));
+        }
+    }
+}
+
+#[test]
+fn scroll_timeline_reaches_100_percent_on_fractional_ranges_via_operations() {
+    use iced::advanced::widget::operation::scrollable as scroll_op;
+
+    let away = mouse::Cursor::Unavailable;
+
+    for subpixel in [false, true] {
+        for height in [500.3_f32, 201.4, 200.4, 500.5, 500.7] {
+            let limit = height - FRACTIONAL_VP.height;
+
+            // `glide_to` (requested smooth glide).
+            let mut r = FractionalRig::vertical(height, subpixel, true);
+            r.run_frames(1, away);
+            r.tree
+                .state
+                .downcast_mut::<State>()
+                .requested
+                .to(AbsoluteOffset {
+                    x: None,
+                    y: Some(limit),
+                });
+            r.run_frames(90, away);
+            r.assert_at_100(&format!("glide_to h={height} subpixel={subpixel}"));
+
+            // `scrollable::snap_to(id, RelativeOffset::END)`.
+            let mut r = FractionalRig::vertical(height, subpixel, true);
+            let mut op = scroll_op::snap_to::<()>(r.id.clone(), RelativeOffset::END.into());
+            r.operate(&mut op);
+            r.assert_at_100(&format!("snap_to immediate h={height} subpixel={subpixel}"));
+            r.run_frames(4, away);
+            r.assert_at_100(&format!("snap_to settled h={height} subpixel={subpixel}"));
+
+            // `scrollable::scroll_to`.
+            let mut r = FractionalRig::vertical(height, subpixel, true);
+            let mut op = scroll_op::scroll_to::<()>(
+                r.id.clone(),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(limit),
+                },
+            );
+            r.operate(&mut op);
+            r.assert_at_100(&format!("scroll_to h={height} subpixel={subpixel}"));
+
+            // `scrollable::scroll_by` (including incremental sub-pixel steps).
+            let mut r = FractionalRig::vertical(height, subpixel, true);
+            let first_step = limit.floor();
+            let mut op1 = scroll_op::scroll_by::<()>(
+                r.id.clone(),
+                AbsoluteOffset {
+                    x: 0.0,
+                    y: first_step,
+                },
+            );
+            r.operate(&mut op1);
+            let mut op2 = scroll_op::scroll_by::<()>(
+                r.id.clone(),
+                AbsoluteOffset {
+                    x: 0.0,
+                    y: limit - first_step + 1.0,
+                },
+            );
+            r.operate(&mut op2);
+            r.assert_at_100(&format!("scroll_by h={height} subpixel={subpixel}"));
+        }
+    }
+}
+
+#[test]
+fn scroll_timeline_reaches_100_percent_on_fractional_horizontal_range() {
+    use iced::advanced::widget::operation::scrollable as scroll_op;
+    use iced_animate::timeline::ScrollAxis;
+
+    let over = at(Point::new(50.0, 50.0));
+    let away = mouse::Cursor::Unavailable;
+
+    for subpixel in [false, true] {
+        for width in [500.3_f32, 500.7] {
+            // Smooth horizontal wheel (`x` delta).
+            let mut r = FractionalRig::horizontal(width, ScrollAxis::Inline, subpixel, true);
+            let _ = r.deliver(&wheel(-10.0, 0.0), over);
+            r.run_frames(90, away);
+            r.assert_at_100(&format!("horizontal wheel w={width} subpixel={subpixel}"));
+
+            // Shift+Wheel and `snap_to(RelativeOffset::END)` on `ScrollAxis::X`.
+            let mut r = FractionalRig::horizontal(width, ScrollAxis::X, subpixel, false);
+            let _ = r.deliver(
+                &Event::Keyboard(iced::keyboard::Event::ModifiersChanged(
+                    iced::keyboard::Modifiers::SHIFT,
+                )),
+                over,
+            );
+            let shift_wheel = if cfg!(target_os = "macos") {
+                wheel(-10.0, 0.0)
+            } else {
+                wheel(0.0, -10.0)
+            };
+            let _ = r.deliver(&shift_wheel, over);
+            r.assert_at_100(&format!("shift+wheel w={width} subpixel={subpixel}"));
+
+            let mut to_start = scroll_op::snap_to::<()>(r.id.clone(), RelativeOffset::START.into());
+            r.operate(&mut to_start);
+            assert_eq!(r.tl.progress(), Some(0.0));
+
+            let mut to_end = scroll_op::snap_to::<()>(r.id.clone(), RelativeOffset::END.into());
+            r.operate(&mut to_end);
+            r.assert_at_100(&format!("horizontal snap_to w={width} subpixel={subpixel}"));
+        }
+    }
+}
+
+#[test]
+fn nested_scrollable_consumes_wheel_without_moving_outer_timeline() {
+    use iced::advanced::widget::operation::scrollable as scroll_op;
+    use iced_animate::timeline::{ScrollAxis, ScrollTimeline};
+
+    const VP: Size = Size::new(200.0, 200.0);
+    let renderer = headless();
+    let limits = layout::Limits::new(Size::ZERO, VP);
+    let over = at(Point::new(50.0, 50.0));
+    let inner_id = iced::widget::Id::new("nested-inner");
+
+    let outer_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let motion = Motion::new();
+    let mut widget: Page<'static> = fading_scrollable(
+        iced::widget::container(
+            iced::widget::scrollable(
+                iced::widget::container(iced::widget::Space::new().width(200.0).height(400.3))
+                    .height(400.3),
+            )
+            .id(inner_id.clone())
+            .height(200.0),
+        )
+        .height(500.3),
+    )
+    .id(iced::widget::Id::new("nested-outer"))
+    .motion(motion.clone())
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .scroll_timeline(outer_tl.clone());
+
+    let mut tree = Tree::new(&widget as &dyn Widget<Scrolled, crate::Theme, crate::Renderer>);
+    let node = widget.layout(&mut tree, &renderer, &limits);
+
+    let initial_version = outer_tl.version();
+    assert_eq!(outer_tl.progress(), Some(0.0));
+
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    widget.update(
+        &mut tree,
+        &wheel(0.0, -3.0),
+        Layout::new(&node),
+        over,
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &Rectangle::with_size(VP),
+    );
+    assert!(
+        shell.is_event_captured(),
+        "nested scrollable should capture the wheel turn"
+    );
+
+    let mut t = Instant::now();
+    for _ in 0..60 {
+        t += Duration::from_millis(16);
+        let _ = motion.tick(t);
+        let mut msgs = Vec::new();
+        let mut s = Shell::new(&mut msgs);
+        widget.update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(t)),
+            Layout::new(&node),
+            over,
+            &renderer,
+            &mut clipboard::Null,
+            &mut s,
+            &Rectangle::with_size(VP),
+        );
+    }
+
+    assert_eq!(
+        outer_tl.progress(),
+        Some(0.0),
+        "outer scroll timeline must stay at 0% while inner scrollable consumes the wheel"
+    );
+    assert_eq!(
+        outer_tl.version(),
+        initial_version,
+        "outer scroll timeline version must not change when child captures the wheel"
+    );
+
+    // An operation targeting only the nested scrollable must not affect the outer timeline.
+    let mut inner_snap = scroll_op::snap_to::<()>(inner_id, RelativeOffset::END.into());
+    widget.operate(&mut tree, Layout::new(&node), &renderer, &mut inner_snap);
+    assert_eq!(
+        outer_tl.progress(),
+        Some(0.0),
+        "snap_to targeting nested scrollable must not move outer timeline"
+    );
+    assert_eq!(outer_tl.version(), initial_version);
+}
+
+#[test]
+fn nan_wheel_and_glide_targets_do_not_poison_scroll_timeline() {
+    let over = at(Point::new(50.0, 50.0));
+    let away = mouse::Cursor::Unavailable;
+
+    let mut r = FractionalRig::vertical(500.3, false, true);
+    r.run_frames(1, away);
+    let initial_version = r.tl.version();
+
+    let _ = r.deliver(&wheel(f32::NAN, f32::NAN), over);
+    let _ = r.deliver(&pixels(f32::NAN, f32::NAN), over);
+    r.tree
+        .state
+        .downcast_mut::<State>()
+        .requested
+        .to(AbsoluteOffset {
+            x: Some(f32::NAN),
+            y: Some(f32::NAN),
+        });
+    r.run_frames(4, away);
+
+    assert_eq!(r.tl.progress(), Some(0.0));
+    assert_eq!(r.tl.version(), initial_version);
+    assert!(
+        r.tree
+            .state
+            .downcast_ref::<State>()
+            .offset(Axis::Vertical)
+            .is_finite()
+    );
+}

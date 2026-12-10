@@ -1214,3 +1214,172 @@ fn t3_from_scroller_set_subject_preserves_explicit_inset() {
         "from_scroller clear_subject resets to builder inset",
     );
 }
+
+#[test]
+fn scroll_timeline_fractional_scroll_ranges_reach_exact_100_percent() {
+    let pairs: [(f32, f32, &str); 10] = [
+        (500.3, 200.0, "frac < 0.5 (500.3 - 200.0)"),
+        (500.5, 200.0, "frac == 0.5 (500.5 - 200.0)"),
+        (500.7, 200.0, "frac > 0.5 (500.7 - 200.0)"),
+        (200.25, 200.0, "sub-pixel 0.25"),
+        (200.4, 200.0, "sub-pixel 0.4"),
+        (500.99, 200.0, "near-integer 0.99"),
+        // f32 subtraction rounds down relative to exact f64 difference.
+        (1000.3, 200.1, "f32 round-down (1000.3 - 200.1)"),
+        // f32 subtraction rounds up relative to exact f64 difference.
+        (1000.0, 0.1, "f32 round-up (1000.0 - 0.1)"),
+        (1000.1, 100.3, "f32 round-up (1000.1 - 100.3)"),
+        (250.3, 100.1, "f32 round-up (250.3 - 100.1)"),
+    ];
+
+    let axes = [
+        ScrollAxis::Block,
+        ScrollAxis::Y,
+        ScrollAxis::Inline,
+        ScrollAxis::X,
+    ];
+    let ranges = [
+        ("normal 0%..=100%", AnimationRange::normal()),
+        (
+            "custom 20%..=100%",
+            AnimationRange::offsets(
+                LengthPercentage::fraction(0.2),
+                LengthPercentage::fraction(1.0),
+            ),
+        ),
+    ];
+
+    let kf = Keyframes::between(10.0_f32, 110.0);
+    let base = -99.0_f32;
+
+    for (content, viewport, label) in pairs {
+        let max_scroll = content - viewport;
+        assert!(max_scroll > 0.0, "{label}: expected positive scroll range");
+
+        for axis in axes {
+            let metrics = if axis.is_vertical() {
+                ScrollMetrics::vertical(max_scroll, content, viewport)
+            } else {
+                ScrollMetrics::horizontal(max_scroll, content, viewport)
+            };
+
+            for (range_label, range) in &ranges {
+                let tl = ScrollTimeline::new(axis).with_range(range.clone());
+                tl.update(metrics);
+
+                let sample = tl.sample().unwrap_or_else(|| {
+                    panic!("{label} [{axis:?} {range_label}]: expected active sample")
+                });
+                assert_eq!(
+                    sample.phase,
+                    TimelinePhase::Active,
+                    "{label} [{axis:?} {range_label}]: max_scroll must remain Active, not overshoot to After"
+                );
+                assert_eq!(
+                    sample.progress, 1.0,
+                    "{label} [{axis:?} {range_label}]: progress must reach exact 1.0"
+                );
+                assert_eq!(
+                    sample.raw_progress, 1.0,
+                    "{label} [{axis:?} {range_label}]: raw_progress must reach exact 1.0"
+                );
+
+                // Default `Anim::from_timeline` (`Fill::Both`) reaches 100%.
+                let fill_both = Anim::from_timeline(&tl, kf.clone());
+                assert_eq!(
+                    fill_both.get(),
+                    110.0,
+                    "{label} [{axis:?} {range_label}]: Fill::Both must reach end"
+                );
+
+                // CSS default `Fill::None` must evaluate the 100% keyframe, not revert to `base`.
+                let fill_none =
+                    Anim::from_timeline_with(&tl, kf.clone(), base, TimelineOptions::default());
+                assert_eq!(
+                    fill_none.get(),
+                    110.0,
+                    "{label} [{axis:?} {range_label}]: Fill::None must evaluate 100% keyframe, not base"
+                );
+
+                // `STEP_END` only flips to the end value at exact `progress == 1.0`.
+                let step_end = Anim::from_timeline_with(
+                    &tl,
+                    kf.clone(),
+                    base,
+                    TimelineOptions::default().with_timing(TimingFunction::STEP_END),
+                );
+                assert_eq!(
+                    step_end.get(),
+                    110.0,
+                    "{label} [{axis:?} {range_label}]: STEP_END must jump to end at 100%"
+                );
+
+                // Multi-iteration `Repeat` with `STEP_END` and `Fill::None` requires exact `1.0`.
+                let multi_repeat = Anim::from_timeline_with(
+                    &tl,
+                    kf.clone(),
+                    base,
+                    TimelineOptions::default()
+                        .with_repeat(Repeat::iterations(3.0))
+                        .with_timing(TimingFunction::STEP_END),
+                );
+                assert_eq!(
+                    multi_repeat.get(),
+                    110.0,
+                    "{label} [{axis:?} {range_label}]: multi-iteration STEP_END must reach end"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn view_timeline_fractional_scroll_ranges_standalone_and_from_scroller() {
+    let kf = Keyframes::between(10.0_f32, 110.0);
+    let base = -99.0_f32;
+
+    // Standalone view timeline on a fractional scroll range (500.3 - 200.0 = 300.3).
+    // Place the 100 px subject so its trailing edge sits at `max_scroll` (`cover_end == max_scroll`).
+    let content = 500.3_f32;
+    let viewport = 200.0_f32;
+    let max_scroll = content - viewport;
+    let subj_h = 100.0_f32;
+    let subject = Rectangle::new(
+        Point::new(0.0, max_scroll - subj_h),
+        Size::new(100.0, subj_h),
+    );
+
+    let standalone = ViewTimeline::new(ScrollAxis::Block);
+    standalone.update(ViewMetrics::new(
+        ScrollMetrics::vertical(max_scroll, content, viewport),
+        subject,
+    ));
+    let sample = standalone.sample().expect("standalone active");
+    assert_eq!(sample.phase, TimelinePhase::Active);
+    assert_eq!(sample.progress, 1.0);
+    let anim = Anim::from_timeline_with(&standalone, kf.clone(), base, TimelineOptions::default());
+    assert_eq!(anim.get(), 110.0);
+
+    // Attached `ViewTimeline::from_scroller` sharing fractional-range scrollers.
+    for (c, v) in [(500.3_f32, 200.0_f32), (1000.0_f32, 0.1_f32)] {
+        let max_s = c - v;
+        let scroller = ScrollTimeline::new(ScrollAxis::Block);
+        let attached = ViewTimeline::from_scroller(&scroller, ScrollAxis::Block);
+        attached.set_subject(Rectangle::new(
+            Point::new(0.0, max_s - subj_h),
+            Size::new(100.0, subj_h),
+        ));
+        scroller.update(ScrollMetrics::vertical(max_s, c, v));
+
+        let s_sample = scroller.sample().expect("scroller active");
+        assert_eq!(s_sample.phase, TimelinePhase::Active);
+        assert_eq!(s_sample.progress, 1.0);
+
+        let v_sample = attached.sample().expect("attached view active");
+        assert_eq!(v_sample.phase, TimelinePhase::Active);
+        assert_eq!(v_sample.progress, 1.0);
+        let attached_anim =
+            Anim::from_timeline_with(&attached, kf.clone(), base, TimelineOptions::default());
+        assert_eq!(attached_anim.get(), 110.0);
+    }
+}

@@ -16,12 +16,14 @@ use iced_texture_cache::{TextureCache, TextureRenderer};
 use std::cell::Cell;
 use std::rc::Rc;
 
-use iced::advanced::widget::{Operation, Tree, tree};
+use iced::advanced::widget::{Operation, Tree, operation, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer, text};
 use iced::border::Radius;
 use iced::time::{Duration, Instant};
 use iced::widget::container;
-use iced::widget::scrollable::{self, AbsoluteOffset, Direction, Scrollable, Scrollbar};
+use iced::widget::scrollable::{
+    self, AbsoluteOffset, Direction, RelativeOffset, Scrollable, Scrollbar,
+};
 use iced::{
     Background, Border, Color, Element, Event, Length, Padding, Rectangle, Size, Vector, window,
 };
@@ -130,6 +132,10 @@ where
     smooth: bool,
     subpixel: bool,
     content_offset: Rc<Cell<Vector>>,
+    /// Whether the content subtree captured the current event before the inner
+    /// scrollable could act on it (for example, a nested scrollable consuming
+    /// a wheel turn).
+    child_captured: Rc<Cell<bool>>,
     edge_fade: Option<fade::EdgeFade<Renderer>>,
     follow: Option<iced::widget::Id>,
     follow_margin: f32,
@@ -240,10 +246,12 @@ where
         };
 
         let content_offset = Rc::new(Cell::new(Vector::ZERO));
+        let child_captured = Rc::new(Cell::new(false));
         let mut scrollable = Self {
             inner: Some(blank(Scrollable::new(content::view(
                 content.into(),
                 Rc::clone(&content_offset),
+                Rc::clone(&child_captured),
             )))),
             class: <Theme as Catalog>::default(),
             motion: None,
@@ -256,6 +264,7 @@ where
             smooth: true,
             subpixel: false,
             content_offset,
+            child_captured,
             edge_fade: None,
             follow: None,
             follow_margin: 8.0,
@@ -750,6 +759,9 @@ struct State {
     withheld: Option<scrollable::Viewport>,
     /// A scroll an operation asked for, taken on the next event.
     requested: Glide,
+    /// Current keyboard modifiers, matching `iced_widget::Scrollable` for
+    /// Shift+wheel axis swapping.
+    modifiers: iced::keyboard::Modifiers,
     follow_id: Option<iced::widget::Id>,
     following: bool,
     /// The edge fade's per-frame scratch targets (see `draw`).
@@ -807,6 +819,7 @@ impl State {
                 horizontal: 1.0,
             },
             requested: Glide::default(),
+            modifiers: iced::keyboard::Modifiers::default(),
             follow_id: None,
             following: true,
             fade_cache: TextureCache::new(),
@@ -832,6 +845,21 @@ impl State {
     /// Where the content is drawn on `axis` this frame.
     fn offset(&self, axis: Axis) -> f32 {
         self.scroll.of(axis).get()
+    }
+
+    /// The exact clamped offset published to scroll timelines along `axis`.
+    fn timeline_offset(&self, axis: Axis, content_extent: f32, viewport_extent: f32) -> f32 {
+        self.offset(axis)
+            .clamp(0.0, (content_extent - viewport_extent).max(0.0))
+    }
+
+    /// Exact clamped scroll offsets for both axes, shared by `layout`,
+    /// `update` and `operate` so all three publish identical bit patterns.
+    fn timeline_vector(&self, content: Size, viewport: Size) -> Vector {
+        Vector::new(
+            self.timeline_offset(Axis::Horizontal, content.width, viewport.width),
+            self.timeline_offset(Axis::Vertical, content.height, viewport.height),
+        )
     }
 
     /// Where the content on `axis` is headed.
@@ -886,6 +914,78 @@ where
     Theme: Catalog + scrollable::Catalog,
     Renderer: text::Renderer + TextureRenderer,
 {
+    fn record_bar_cues(
+        &self,
+        state: &mut State,
+        event: &Event,
+        layout: Layout<'_>,
+        bar_cursor: mouse::Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) -> Axes<Cue> {
+        let cues = cues(
+            self.bar,
+            self.axes,
+            state.dragging,
+            event,
+            layout,
+            bar_cursor,
+        );
+
+        for axis in Axis::BOTH {
+            *state.scrolled.of_mut(axis) |= cues.of(axis).scrolled;
+        }
+
+        // Nothing moves without a frame, and nothing else on the page need
+        // be producing them: the cursor arriving at a gutter, or a pill
+        // being let go, changes what the bar should be doing and so has to
+        // ask for the frame that will do it. Without this the bar waits for
+        // an unrelated redraw — a scroll, someone else's animation — and so
+        // lights up and settles only sometimes.
+        let moved = Axis::BOTH
+            .into_iter()
+            .any(|axis| cues.of(axis).pose() != *state.pose.of(axis));
+
+        if moved {
+            for axis in Axis::BOTH {
+                *state.pose.of_mut(axis) = cues.of(axis).pose();
+            }
+
+            shell.request_redraw();
+        }
+
+        cues
+    }
+
+    fn update_content_offset(&self, state: &State, reach: Axes<Reach>) {
+        let residual = |axis| {
+            let reach = *reach.of(axis);
+            state
+                .offset(axis)
+                .clamp(0.0, (reach.content - reach.viewport).max(0.0))
+                - reach.offset
+        };
+        self.content_offset.set(if self.subpixel {
+            Vector::new(residual(Axis::Horizontal), residual(Axis::Vertical))
+        } else {
+            Vector::ZERO
+        });
+    }
+
+    fn uncaptured_wheel_delta(
+        &self,
+        state: &State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+        blocked: bool,
+    ) -> Option<Vector> {
+        if blocked || self.child_captured.get() {
+            None
+        } else {
+            self.content_wheel_delta(state, event, bounds, cursor)
+        }
+    }
+
     fn sync_timelines(&self, offset: Vector, content: Size, viewport: Size) -> bool {
         if self.scroll_timelines.is_empty() {
             return false;
@@ -907,19 +1007,9 @@ where
         if self.scroll_timelines.is_empty() {
             return;
         }
-        let axis_offset = |axis: Axis| {
-            let r = *reach.of(axis);
-            if self.subpixel {
-                state
-                    .offset(axis)
-                    .clamp(0.0, (r.content - r.viewport).max(0.0))
-            } else {
-                r.offset
-            }
-        };
-        let offset = Vector::new(axis_offset(Axis::Horizontal), axis_offset(Axis::Vertical));
         let content = Size::new(reach.horizontal.content, reach.vertical.content);
         let viewport = Size::new(reach.horizontal.viewport, reach.vertical.viewport);
+        let offset = state.timeline_vector(content, viewport);
         if self.sync_timelines(offset, content, viewport) {
             shell.request_redraw();
         }
@@ -1083,15 +1173,14 @@ where
     }
 
     /// Wheel input on an outset rail cannot reach Iced's content-sized viewport.
-    /// Write its raw offset through the same operation used by dragging; `aim`
-    /// then supplies the normal smooth wheel travel and acceleration.
-    fn outset_wheel_offset(
+    /// Returns the exact scroll delta along the hovered rail's axis so `aim`
+    /// supplies normal smooth wheel travel, acceleration and fractional precision.
+    fn outset_wheel_delta(
         &self,
-        state: &State,
         event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
-    ) -> Option<AbsoluteOffset<Option<f32>>> {
+    ) -> Option<Vector> {
         if cursor.is_over(layout.bounds()) {
             return None;
         }
@@ -1104,22 +1193,65 @@ where
             .into_iter()
             .find(|axis| zones.of(*axis).is_some_and(|zone| zone.contains(point)))?;
         let delta = match *delta {
-            mouse::ScrollDelta::Lines { x, y } => Vector::new(x, y) * 60.0,
-            mouse::ScrollDelta::Pixels { x, y } => Vector::new(x, y),
+            mouse::ScrollDelta::Lines { x, y } => -Vector::new(x, y) * 60.0,
+            mouse::ScrollDelta::Pixels { x, y } => -Vector::new(x, y),
         };
-        let amount = match axis {
-            Axis::Vertical => delta.y,
-            Axis::Horizontal => {
-                if delta.x == 0.0 {
-                    delta.y
+        let x = if delta.x.is_nan() { 0.0 } else { delta.x };
+        let y = if delta.y.is_nan() { 0.0 } else { delta.y };
+        Some(match axis {
+            Axis::Vertical => Vector::new(0.0, y),
+            Axis::Horizontal => Vector::new(if x == 0.0 { y } else { x }, 0.0),
+        })
+    }
+
+    /// Computes the exact scroll delta for a wheel event over the content
+    /// viewport, matching `iced_widget::Scrollable::update` (including Shift
+    /// axis-swapping and macOS inversion) and masked to enabled axes.
+    fn content_wheel_delta(
+        &self,
+        state: &State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Vector> {
+        if !cursor.is_over(bounds) {
+            return None;
+        }
+        let Event::Mouse(mouse::Event::WheelScrolled { delta }) = event else {
+            return None;
+        };
+        let raw = match *delta {
+            mouse::ScrollDelta::Lines { x, y } => {
+                let is_shift_pressed = state.modifiers.shift();
+
+                // macOS automatically inverts the axes when Shift is pressed.
+                let (x, y) = if cfg!(target_os = "macos") && is_shift_pressed {
+                    (y, x)
                 } else {
-                    delta.x
-                }
+                    (x, y)
+                };
+
+                let movement = if is_shift_pressed {
+                    Vector::new(y, x)
+                } else {
+                    Vector::new(x, y)
+                };
+
+                -movement * 60.0
             }
+            mouse::ScrollDelta::Pixels { x, y } => -Vector::new(x, y),
         };
-        let mut offset = AbsoluteOffset { x: None, y: None };
-        axis.aim_at(&mut offset, state.reach.of(axis).offset - amount);
-        Some(offset)
+        let x = if self.axes.horizontal && !raw.x.is_nan() {
+            raw.x
+        } else {
+            0.0
+        };
+        let y = if self.axes.vertical && !raw.y.is_nan() {
+            raw.y
+        } else {
+            0.0
+        };
+        Some(Vector::new(x, y))
     }
 
     /// The engine the scroll travel runs on: the bound motion (its host
@@ -1360,6 +1492,7 @@ where
 
         let child = tree.children.first_mut()?;
         self.heard.set(None);
+        self.child_captured.set(false);
         self.inner_mut().update(
             child,
             event,
@@ -1432,19 +1565,18 @@ where
     /// the content should be drawn at now — `None` when that is where the
     /// scrollable already is.
     ///
-    /// The scrollable below has spent the event by the time this runs, so
-    /// the offset it sits at *is* the request: whatever moved it — the wheel
-    /// it has just spent, a finger, an application's own `scroll_to`, a
-    /// nested scrollable declining the wheel and leaving it to this one —
-    /// arrives here as a distance from wherever this widget last left it.
-    /// Reading it back rather than taking the wheel away from the widgets
-    /// below is what keeps a scrollable inside this one scrolling.
+    /// Exact wheel deltas are supplied directly once the content subtree has
+    /// declined the event, preserving fractional travel even when the inner
+    /// scrollable's rounded translation does not change.
+    #[allow(clippy::too_many_arguments)]
     fn aim(
         &self,
         state: &mut State,
         seen: Axes<Reach>,
         dragged: Option<AbsoluteOffset<Option<f32>>>,
         requested: Option<AbsoluteOffset<Option<f32>>>,
+        wheel_delta: Option<Vector>,
+        heard_offset: Option<AbsoluteOffset>,
         event: &Event,
         shell: &mut Shell<'_, Message>,
     ) -> Option<AbsoluteOffset<Option<f32>>> {
@@ -1462,46 +1594,69 @@ where
             // A drag is the pill under the cursor and nothing else. A turn of
             // the wheel is a distance to add to wherever the last one was
             // headed. Anything else is already where it belongs.
-            let aim = match dragged.and_then(|dragged| axis.component(dragged)) {
-                Some(to) => Some((to, false)),
-                None if let Some(to) = requested.and_then(|r| axis.component(r)) => {
-                    Some((to, self.smooth))
-                }
-                None if moved == 0.0 => None,
-                None if travelling => {
+            let aim = if let Some(to) = dragged.and_then(|dragged| axis.component(dragged)) {
+                Some((to, false))
+            } else if let Some(to) = requested.and_then(|r| axis.component(r)) {
+                Some((to, self.smooth))
+            } else if let Some(vector) = wheel_delta {
+                let delta = axis.vector(vector);
+                if delta == 0.0 || limit <= 0.0 {
+                    None
+                } else if travelling {
                     // Adding to the target is what makes a flurry of notches
                     // add up rather than each one losing what the last had
                     // left to travel. That only holds while the two agree on
                     // a direction: a turn back the other way has to answer
                     // from where the content is, not spend the rest of a
                     // travel going the wrong way first.
-                    let reversed = (*state.target.of(axis) - at) * moved < 0.0;
+                    let reversed = (*state.target.of(axis) - at) * delta < 0.0;
                     let from = if reversed { at } else { *state.target.of(axis) };
 
-                    // A turn that came in on the heels of the last one is the
-                    // same gesture, and worth a little more than it was. One
-                    // after a pause, or one the other way, starts again.
-                    let series =
-                        !reversed
+                    if (delta > 0.0 && from < limit) || (delta < 0.0 && from > 0.0) {
+                        // A turn that came in on the heels of the last one is
+                        // the same gesture, and worth a little more than it
+                        // was. One after a pause, or one the other way, starts
+                        // again.
+                        let series = !reversed
                             && state.clock.zip(*state.turned_at.of(axis)).is_some_and(
                                 |(now, last)| now.saturating_duration_since(last) <= SERIES,
                             );
 
-                    let gain = if series {
-                        (*state.gain.of(axis) * GROWTH).min(self.fastest)
+                        let gain = if series {
+                            (*state.gain.of(axis) * GROWTH).min(self.fastest)
+                        } else {
+                            1.0
+                        };
+
+                        *state.gain.of_mut(axis) = gain;
+                        *state.turned_at.of_mut(axis) = state.clock;
+
+                        Some((from + delta * gain, true))
                     } else {
-                        1.0
-                    };
-
-                    *state.gain.of_mut(axis) = gain;
-                    *state.turned_at.of_mut(axis) = state.clock;
-
-                    Some((from + moved * gain, true))
+                        None
+                    }
+                } else {
+                    Some((at + delta, false))
                 }
-                None => Some((reach.offset, false)),
+            } else if moved != 0.0 {
+                let exact = heard_offset.map_or_else(
+                    || {
+                        if at > limit && reach.offset == limit.round() {
+                            limit
+                        } else {
+                            reach.offset
+                        }
+                    },
+                    |offset| axis.component_plain(offset),
+                );
+                Some((exact, false))
+            } else {
+                None
             };
 
-            if let Some((target, travel)) = aim {
+            if let Some((target, travel)) = aim
+                && !target.is_nan()
+            {
                 let target = target.clamp(0.0, limit);
 
                 if travel {
@@ -1597,18 +1752,7 @@ where
             let viewport = node.size();
             let content = node.children().first().map_or(viewport, layout::Node::size);
             let state = tree.state.downcast_ref::<State>();
-            let axis_offset = |axis: Axis, content_extent: f32, viewport_extent: f32| {
-                let raw = if self.subpixel {
-                    state.offset(axis)
-                } else {
-                    state.reach.of(axis).offset
-                };
-                raw.clamp(0.0, (content_extent - viewport_extent).max(0.0))
-            };
-            let offset = Vector::new(
-                axis_offset(Axis::Horizontal, content.width, viewport.width),
-                axis_offset(Axis::Vertical, content.height, viewport.height),
-            );
+            let offset = state.timeline_vector(content, viewport);
             let _ = self.sync_timelines(offset, content, viewport);
         }
         node
@@ -1724,8 +1868,14 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let already_captured = shell.is_event_captured();
         {
             let state = tree.state.downcast_mut::<State>();
+            if !already_captured
+                && let Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) = event
+            {
+                state.modifiers = *modifiers;
+            }
             if state.follow_id != self.follow {
                 state.follow_id.clone_from(&self.follow);
                 state.following = true;
@@ -1735,51 +1885,19 @@ where
         let state = tree.state.downcast_mut::<State>();
         let bar_cursor = self.bar_cursor(layout, cursor, viewport, state.dragging.is_some());
         let (mut swallowed, take_to) = self.drag_input(state, event, layout, bar_cursor, shell);
-
-        let cues = cues(
-            self.bar,
-            self.axes,
-            state.dragging,
-            event,
-            layout,
-            bar_cursor,
-        );
-
-        for axis in Axis::BOTH {
-            *state.scrolled.of_mut(axis) |= cues.of(axis).scrolled;
-        }
-
-        // Nothing moves without a frame, and nothing else on the page need
-        // be producing them: the cursor arriving at a gutter, or a pill
-        // being let go, changes what the bar should be doing and so has to
-        // ask for the frame that will do it. Without this the bar waits for
-        // an unrelated redraw — a scroll, someone else's animation — and so
-        // lights up and settles only sometimes.
-        let moved = Axis::BOTH
-            .into_iter()
-            .any(|axis| cues.of(axis).pose() != *state.pose.of(axis));
-
-        if moved {
-            for axis in Axis::BOTH {
-                *state.pose.of_mut(axis) = cues.of(axis).pose();
-            }
-
-            shell.request_redraw();
-        }
+        let cues = self.record_bar_cues(state, event, layout, bar_cursor, shell);
 
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             self.spend(tree.state.downcast_mut::<State>(), cues, *now, shell);
         }
 
         let wheel_cursor = self.bar_cursor(layout, cursor, viewport, false);
-        let wheel_offset = self.outset_wheel_offset(
-            tree.state.downcast_ref::<State>(),
-            event,
-            layout,
-            wheel_cursor,
-        );
-        if let Some(offset) = wheel_offset {
-            self.reach(tree, layout, renderer, Some(offset));
+        let outset_delta = if !swallowed && !already_captured {
+            self.outset_wheel_delta(event, layout, wheel_cursor)
+        } else {
+            None
+        };
+        if outset_delta.is_some() {
             swallowed = true;
             shell.capture_event();
         }
@@ -1792,24 +1910,38 @@ where
             )
         };
 
+        let wheel_delta = outset_delta.or_else(|| {
+            self.uncaptured_wheel_delta(
+                tree.state.downcast_ref::<State>(),
+                event,
+                layout.bounds(),
+                cursor,
+                swallowed || already_captured,
+            )
+        });
+
         // Last, so it sees whatever this event did to the offset — the
         // wheel the scrollable just spent, or the drag taken above.
         let seen = self.reach(tree, layout, renderer, None);
         let state = tree.state.downcast_mut::<State>();
         let manual = !matches!(event, Event::Window(window::Event::RedrawRequested(_)))
             && (take_to.is_some()
-                || (matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
-                    && cursor.is_over(layout.bounds()))
-                || (seen.vertical.offset - state.left_at.vertical).abs() > 0.5);
+                || wheel_delta.map_or_else(
+                    || (seen.vertical.offset - state.left_at.vertical).abs() > 0.5,
+                    |delta| delta.y != 0.0,
+                ));
         if manual {
             state.following = false;
         }
         let requested = state.requested.to.take();
+        let heard_offset = heard.as_ref().map(|(vp, _)| vp.absolute_offset());
         let to = self.aim(
             tree.state.downcast_mut::<State>(),
             seen,
             take_to,
             requested,
+            wheel_delta,
+            heard_offset,
             event,
             shell,
         );
@@ -1823,21 +1955,8 @@ where
         state.reach = reach;
 
         self.sync_timelines_for_reach(state, reach, shell);
-
         self.report(state, heard, reach, shell);
-
-        let residual = |axis| {
-            let reach = *reach.of(axis);
-            state
-                .offset(axis)
-                .clamp(0.0, (reach.content - reach.viewport).max(0.0))
-                - reach.offset
-        };
-        self.content_offset.set(if self.subpixel {
-            Vector::new(residual(Axis::Horizontal), residual(Axis::Vertical))
-        } else {
-            Vector::ZERO
-        });
+        self.update_content_offset(state, reach);
 
         for axis in Axis::BOTH {
             *state.left_at.of_mut(axis) = reach.of(axis).offset;
@@ -1859,12 +1978,78 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        let state = tree.state.downcast_mut::<State>();
+        let current = {
+            let state = tree.state.downcast_mut::<State>();
 
-        operation.custom(self.id.as_ref(), layout.bounds(), &mut state.requested);
+            operation.custom(self.id.as_ref(), layout.bounds(), &mut state.requested);
 
-        if let Some(child) = tree.children.first_mut() {
-            self.inner_mut().operate(child, layout, renderer, operation);
+            AbsoluteOffset {
+                x: state.offset(Axis::Horizontal),
+                y: state.offset(Axis::Vertical),
+            }
+        };
+
+        let Some(child) = tree.children.first_mut() else {
+            return;
+        };
+
+        let mut spy = SpyOperation {
+            inner: operation,
+            axes: self.axes,
+            current,
+            geometry: None,
+            written: AbsoluteOffset { x: None, y: None },
+        };
+        self.inner_mut().operate(child, layout, renderer, &mut spy);
+
+        if let Some((bounds, content_bounds, translation)) = spy.geometry
+            && (spy.written.x.is_some() || spy.written.y.is_some())
+        {
+            let state = tree.state.downcast_mut::<State>();
+            let engine = self.scroll_engine(state);
+            for axis in Axis::BOTH {
+                let (viewport_extent, content_extent, fallback_offset) = match axis {
+                    Axis::Vertical => (bounds.height, content_bounds.height, translation.y),
+                    Axis::Horizontal => (bounds.width, content_bounds.width, translation.x),
+                };
+                if let Some(target) = axis.component(spy.written) {
+                    let limit = (content_extent - viewport_extent).max(0.0);
+                    let target = target.clamp(0.0, limit);
+                    let key = state.keys.of(axis).with("scroll");
+                    jump(
+                        Some(&engine),
+                        key,
+                        &self.curves.scroll,
+                        target,
+                        state.scroll.of_mut(axis),
+                    );
+                    *state.target.of_mut(axis) = target;
+                    let rounded = target.round();
+                    *state.left_at.of_mut(axis) = rounded;
+                    *state.reach.of_mut(axis) = Reach {
+                        viewport: viewport_extent,
+                        content: content_extent,
+                        offset: rounded,
+                    };
+                } else {
+                    *state.reach.of_mut(axis) = Reach {
+                        viewport: viewport_extent,
+                        content: content_extent,
+                        offset: fallback_offset,
+                    };
+                }
+            }
+
+            let content = content_bounds.size();
+            let viewport = bounds.size();
+            let offset = state.timeline_vector(content, viewport);
+            if self.subpixel {
+                self.content_offset.set(Vector::new(
+                    offset.x - state.reach.horizontal.offset,
+                    offset.y - state.reach.vertical.offset,
+                ));
+            }
+            let _ = self.sync_timelines(offset, content, viewport);
         }
     }
 
@@ -1929,6 +2114,171 @@ where
     Renderer: text::Renderer + TextureRenderer + 'a,
 {
     FadingScrollable::new(content)
+}
+
+/// Intercepts [`Operation::scrollable`] writes targeting this
+/// [`FadingScrollable`]'s own inner scrollable so exact fractional offsets from
+/// `snap_to`, `scroll_to` and `scroll_by` are synchronised without rounding
+/// through `translation`.
+struct SpyOperation<'a> {
+    inner: &'a mut dyn Operation,
+    axes: Axes<bool>,
+    current: AbsoluteOffset,
+    geometry: Option<(Rectangle, Rectangle, Vector)>,
+    written: AbsoluteOffset<Option<f32>>,
+}
+
+struct SpyScrollable<'a> {
+    inner: &'a mut dyn operation::Scrollable,
+    axes: Axes<bool>,
+    bounds: Rectangle,
+    content_bounds: Rectangle,
+    current: &'a mut AbsoluteOffset,
+    written: &'a mut AbsoluteOffset<Option<f32>>,
+}
+
+fn clamp_finite(value: f32, max: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, max)
+    }
+}
+
+impl operation::Scrollable for SpyScrollable<'_> {
+    fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
+        self.inner.snap_to(offset);
+        if self.axes.horizontal
+            && let Some(x) = offset.x
+        {
+            let limit = (self.content_bounds.width - self.bounds.width).max(0.0);
+            let value = (limit * clamp_finite(x, 1.0)).max(0.0);
+            self.current.x = value;
+            self.written.x = Some(value);
+        }
+        if self.axes.vertical
+            && let Some(y) = offset.y
+        {
+            let limit = (self.content_bounds.height - self.bounds.height).max(0.0);
+            let value = (limit * clamp_finite(y, 1.0)).max(0.0);
+            self.current.y = value;
+            self.written.y = Some(value);
+        }
+    }
+
+    fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
+        self.inner.scroll_to(offset);
+        if self.axes.horizontal
+            && let Some(x) = offset.x
+        {
+            let limit = (self.content_bounds.width - self.bounds.width).max(0.0);
+            let value = clamp_finite(x, limit);
+            self.current.x = value;
+            self.written.x = Some(value);
+        }
+        if self.axes.vertical
+            && let Some(y) = offset.y
+        {
+            let limit = (self.content_bounds.height - self.bounds.height).max(0.0);
+            let value = clamp_finite(y, limit);
+            self.current.y = value;
+            self.written.y = Some(value);
+        }
+    }
+
+    fn scroll_by(&mut self, offset: AbsoluteOffset, bounds: Rectangle, content_bounds: Rectangle) {
+        self.inner.scroll_by(offset, bounds, content_bounds);
+        let mut exact = AbsoluteOffset { x: None, y: None };
+        if self.axes.horizontal && bounds.width < content_bounds.width && offset.x != 0.0 {
+            let limit = content_bounds.width - bounds.width;
+            let value = clamp_finite(self.current.x + offset.x, limit);
+            self.current.x = value;
+            self.written.x = Some(value);
+            exact.x = Some(value);
+        }
+        if self.axes.vertical && bounds.height < content_bounds.height && offset.y != 0.0 {
+            let limit = content_bounds.height - bounds.height;
+            let value = clamp_finite(self.current.y + offset.y, limit);
+            self.current.y = value;
+            self.written.y = Some(value);
+            exact.y = Some(value);
+        }
+        if exact.x.is_some() || exact.y.is_some() {
+            self.inner.scroll_to(exact);
+        }
+    }
+}
+
+impl Operation for SpyOperation<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        // Forward directly to `self.inner` so nested scrollables receive the
+        // original operation and are never spied on as this widget's own inner.
+        self.inner.traverse(operate);
+    }
+
+    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: Rectangle) {
+        self.inner.container(id, bounds);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.geometry = Some((bounds, content_bounds, translation));
+        let max_x = (content_bounds.width - bounds.width).max(0.0);
+        let max_y = (content_bounds.height - bounds.height).max(0.0);
+        self.current.x = self.current.x.clamp(0.0, max_x);
+        self.current.y = self.current.y.clamp(0.0, max_y);
+        let mut spy = SpyScrollable {
+            inner: state,
+            axes: self.axes,
+            bounds,
+            content_bounds,
+            current: &mut self.current,
+            written: &mut self.written,
+        };
+        self.inner
+            .scrollable(id, bounds, content_bounds, translation, &mut spy);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        self.inner.focusable(id, bounds, state);
+    }
+
+    fn text_input(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: Rectangle,
+        state: &mut dyn operation::TextInput,
+    ) {
+        self.inner.text_input(id, bounds, state);
+    }
+
+    fn text(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: Rectangle, text: &str) {
+        self.inner.text(id, bounds, text);
+    }
+
+    fn custom(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        bounds: Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        self.inner.custom(id, bounds, state);
+    }
+
+    fn finish(&self) -> operation::Outcome<()> {
+        self.inner.finish()
+    }
 }
 
 /// Glides the [`FadingScrollable`] whose [`id`](FadingScrollable::id) is
