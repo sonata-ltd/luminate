@@ -78,6 +78,67 @@ impl Target for FilterList {
     }
 }
 
+impl crate::Playable for FilterList {
+    type Output = FilterList;
+
+    fn play(
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        from: Self,
+        to: Self,
+    ) -> Anim<FilterList> {
+        motion.play_structured(key, curve, |existing: Option<&Animated>| {
+            let options = existing
+                .map(|existing| existing.options.clone())
+                .unwrap_or_default();
+            (
+                Animated {
+                    list: from,
+                    options: options.clone(),
+                },
+                Animated { list: to, options },
+            )
+        })
+    }
+
+    fn enter(
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        from: Self,
+        to: Self,
+    ) -> Anim<FilterList> {
+        motion.enter_structured(
+            key,
+            curve,
+            &Animated {
+                list: from,
+                options: FilterAnimation::default(),
+            },
+            |existing: Option<&Animated>| Animated {
+                list: to,
+                options: existing
+                    .map(|existing| existing.options.clone())
+                    .unwrap_or_default(),
+            },
+        )
+    }
+
+    fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: Self) -> Anim<FilterList> {
+        motion.retire_structured(key, curve, |existing: Option<&Animated>| Animated {
+            list: to,
+            options: existing
+                .map(|existing| existing.options.clone())
+                .unwrap_or_default(),
+        })
+    }
+
+    fn get(motion: &Motion, key: MotionKey) -> Option<Anim<FilterList>> {
+        motion.get_structured::<Animated>(key)
+    }
+}
+
 /// A list and how it animates: what the structured engine holds as the
 /// target.
 #[derive(Debug, Clone, PartialEq)]
@@ -530,6 +591,12 @@ impl Structure for Animated {
     fn rest(&self, leaves: &mut Leaves<'_>) -> ListState {
         ListState {
             body: Body::Live(Live::rest(&self.list, &self.options, leaves)),
+        }
+    }
+
+    fn rest_from_output(&self, output: &FilterList, leaves: &mut Leaves<'_>) -> ListState {
+        ListState {
+            body: Body::Live(Live::rest(output, &self.options, leaves)),
         }
     }
 

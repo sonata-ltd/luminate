@@ -64,14 +64,53 @@ impl Pending {
 pub(crate) struct TransformEnds {
     pub(crate) from: Start,
     pub(crate) to: TransformList,
+    /// The pose shown outside a one-shot's active/filled interval (the value
+    /// the key showed before `play`).
+    pub(crate) base: Start,
     pub(crate) run: u64,
     /// The progress this run comes to rest at: `1`, or the progress where
     /// an even alternating cycle began. Published with the ends so that a
     /// target read never pairs these ends with another run's progress.
     pub(crate) rest: f32,
+    /// Whether this run comes to rest on `base` (a finite one-shot without
+    /// forwards fill).
+    pub(crate) rest_is_base: bool,
+    /// Reference box last supplied via [`Motion::to_with`], preserved across
+    /// [`Motion::retire`] / [`Motion::enter`] calls that carry no options.
+    pub(crate) reference: Option<Size>,
 }
 
 impl TransformEnds {
+    /// Captures the pose currently shown at progress `at` (or `self.base` when
+    /// `was_outside` is `true`), resolving against `reference` if given or
+    /// deferring to a shared [`Start::Pending`] cell otherwise.
+    pub(crate) fn snapshot(&self, at: f32, was_outside: bool, reference: Option<Size>) -> Start {
+        if was_outside {
+            return self.base.clone();
+        }
+        if at == 1.0 {
+            return Start::Resolved(self.to.clone());
+        }
+        if at == 0.0 {
+            return self.from.clone();
+        }
+        let start = match (&self.from, reference) {
+            (Start::Resolved(from), _) => Some(from.clone()),
+            (Start::Pending(pending), _) if pending.snapshot.get().is_some() => {
+                pending.snapshot.get().cloned()
+            }
+            (Start::Pending(pending), Some(reference)) => Some(pending.resolve(reference)),
+            (Start::Pending(_), None) => None,
+        };
+        match start {
+            Some(from) => match from.try_interpolate(&self.to, at, reference) {
+                Some(snapshot) => Start::Resolved(snapshot),
+                None => Start::Pending(Pending::new(from, self.to.clone(), at)),
+            },
+            None => self.from.clone(),
+        }
+    }
+
     /// The ends a new run starts from when the transition at `self` is
     /// interrupted at progress `at` and retargeted to `target`, with the
     /// reference box if the caller knows it.
@@ -90,41 +129,33 @@ impl TransformEnds {
     pub(crate) fn interrupted(
         &self,
         at: f32,
+        was_outside: bool,
         target: TransformList,
         run: u64,
         rest: f32,
         reference: Option<Size>,
     ) -> Self {
-        let from = if at == 1.0 {
-            Start::Resolved(self.to.clone())
-        } else {
-            let start = match (&self.from, reference) {
-                (Start::Resolved(from), _) => Some(from.clone()),
-                (Start::Pending(pending), _) if pending.snapshot.get().is_some() => {
-                    pending.snapshot.get().cloned()
-                }
-                (Start::Pending(pending), Some(reference)) => Some(pending.resolve(reference)),
-                (Start::Pending(_), None) => None,
-            };
-            match start {
-                Some(from) => match from.try_interpolate(&self.to, at, reference) {
-                    Some(snapshot) => Start::Resolved(snapshot),
-                    None => Start::Pending(Pending::new(from, self.to.clone(), at)),
-                },
-                None => self.from.clone(),
-            }
-        };
+        let from = self.snapshot(at, was_outside, reference);
         Self {
+            base: from.clone(),
             from,
             to: target,
             run,
             rest,
+            rest_is_base: false,
+            reference,
         }
     }
 
-    /// The concrete list this run rests on when settled at `progress`, if
-    /// known without a reference box.
-    pub(crate) fn settled_value(&self, progress: f32) -> Option<TransformList> {
+    /// The concrete list this run rests on when settled at `progress` (or on
+    /// `self.base` when `was_outside`), if known without a reference box.
+    pub(crate) fn settled_value(&self, progress: f32, was_outside: bool) -> Option<TransformList> {
+        if was_outside {
+            return match &self.base {
+                Start::Resolved(base) => Some(base.clone()),
+                Start::Pending(pending) => pending.snapshot.get().cloned(),
+            };
+        }
         if progress == 1.0 {
             Some(self.to.clone())
         } else if progress == 0.0 {
@@ -175,6 +206,7 @@ enum LayerSnapshot {
 #[derive(Clone)]
 enum Repr {
     List(TransformList),
+    Start(Start),
     Blend {
         ends: Arc<TransformEnds>,
         t: f32,
@@ -199,6 +231,7 @@ impl std::fmt::Debug for TransformPose {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.repr {
             Repr::List(list) => f.debug_tuple("TransformPose").field(list).finish(),
+            Repr::Start(start) => f.debug_tuple("TransformPose").field(start).finish(),
             Repr::Blend { ends, t, .. } => f
                 .debug_struct("TransformPose")
                 .field("ends", ends)
@@ -270,10 +303,53 @@ impl crate::Target for TransformList {
     }
 }
 
+impl crate::Playable for TransformList {
+    type Output = TransformPose;
+
+    fn play(
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: &crate::Curve,
+        from: Self,
+        to: Self,
+    ) -> crate::Anim<TransformPose> {
+        motion.play_transform(key, curve, from, to)
+    }
+
+    fn enter(
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: &crate::Curve,
+        from: Self,
+        to: Self,
+    ) -> crate::Anim<TransformPose> {
+        motion.enter_transform(key, curve, from, to)
+    }
+
+    fn retire(
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: &crate::Curve,
+        to: Self,
+    ) -> crate::Anim<TransformPose> {
+        motion.retire_transform(key, curve, to)
+    }
+
+    fn get(motion: &crate::Motion, key: crate::MotionKey) -> Option<crate::Anim<TransformPose>> {
+        motion.get_transform(key)
+    }
+}
+
 impl TransformPose {
     pub(crate) fn blend(ends: Arc<TransformEnds>, t: f32) -> Self {
         Self {
             repr: Repr::Blend { ends, t },
+        }
+    }
+
+    pub(crate) fn start(start: Start) -> Self {
+        Self {
+            repr: Repr::Start(start),
         }
     }
 
@@ -429,6 +505,12 @@ impl TransformPose {
     pub fn resolve(&self, reference: Size) -> TransformList {
         let (ends, t) = match &self.repr {
             Repr::List(list) => return list.clone(),
+            Repr::Start(start) => {
+                return match start {
+                    Start::Resolved(list) => list.clone(),
+                    Start::Pending(pending) => pending.resolve(reference),
+                };
+            }
             Repr::Blend { ends, t } => (ends, *t),
             Repr::Keyframes {
                 sample,
@@ -605,20 +687,27 @@ mod tests {
         );
     }
 
+    fn test_ends(from: Start, to: TransformList, run: u64) -> TransformEnds {
+        TransformEnds {
+            base: from.clone(),
+            from,
+            to,
+            run,
+            rest: 1.0,
+            rest_is_base: false,
+            reference: None,
+        }
+    }
+
     #[test]
     fn an_interruption_without_a_box_waits_for_one_and_resolves_once() {
         use super::super::Offset;
         // A mismatched pair with a percentage: its blend needs the box.
         let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
         let to = TransformList::new().rotate(Degrees(90.0));
-        let running = TransformEnds {
-            from: Start::Resolved(from.clone()),
-            to: to.clone(),
-            run: 1,
-            rest: 1.0,
-        };
+        let running = test_ends(Start::Resolved(from.clone()), to.clone(), 1);
         let target = TransformList::new().scale(2.0, 2.0);
-        let next = running.interrupted(0.5, target.clone(), 2, 1.0, None);
+        let next = running.interrupted(0.5, false, target.clone(), 2, 1.0, None);
         assert!(matches!(next.from, Start::Pending(_)));
 
         let shared = Arc::new(ArcSwap::from_pointee(next));
@@ -642,13 +731,15 @@ mod tests {
         use super::super::Offset;
         let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
         let to = TransformList::new().rotate(Degrees(90.0));
-        let running = TransformEnds {
-            from: Start::Resolved(from),
-            to,
-            run: 1,
-            rest: 1.0,
-        };
-        let next = running.interrupted(0.5, TransformList::new().scale(2.0, 2.0), 2, 1.0, None);
+        let running = test_ends(Start::Resolved(from), to, 1);
+        let next = running.interrupted(
+            0.5,
+            false,
+            TransformList::new().scale(2.0, 2.0),
+            2,
+            1.0,
+            None,
+        );
         let shared = Arc::new(ArcSwap::from_pointee(next));
         let first = TransformPose::blend(shared.load_full(), 0.0);
         let saved = first.clone();
@@ -661,13 +752,15 @@ mod tests {
         use super::super::Offset;
         let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
         let to = TransformList::new().rotate(Degrees(90.0));
-        let running = TransformEnds {
-            from: Start::Resolved(from.clone()),
-            to: to.clone(),
-            run: 1,
-            rest: 1.0,
-        };
-        let next = running.interrupted(0.5, TransformList::new().scale(2.0, 2.0), 2, 1.0, None);
+        let running = test_ends(Start::Resolved(from.clone()), to.clone(), 1);
+        let next = running.interrupted(
+            0.5,
+            false,
+            TransformList::new().scale(2.0, 2.0),
+            2,
+            1.0,
+            None,
+        );
         (next, from, to)
     }
 
@@ -683,6 +776,7 @@ mod tests {
         let current = shared.load_full();
         shared.store(Arc::new(current.interrupted(
             0.3,
+            false,
             TransformList::new().skew_x(Degrees(5.0)),
             3,
             1.0,
@@ -699,7 +793,7 @@ mod tests {
         let (pending, from, to) = percentage_interruption();
         let target = TransformList::new().skew_x(Degrees(5.0));
         let small = Size::new(40.0, 10.0);
-        let next = pending.interrupted(0.25, target.clone(), 3, 1.0, Some(small));
+        let next = pending.interrupted(0.25, false, target.clone(), 3, 1.0, Some(small));
         let shared = Arc::new(ArcSwap::from_pointee(next));
         let pose = TransformPose::blend(shared.load_full(), 0.0);
         let expected = from.interpolate_at(&to, 0.5, small).interpolate_at(
@@ -713,17 +807,16 @@ mod tests {
     #[test]
     fn a_second_interruption_while_pending_keeps_the_pending_start() {
         use super::super::Offset;
-        let pending = TransformEnds {
-            from: Start::Pending(Pending::new(
+        let pending = test_ends(
+            Start::Pending(Pending::new(
                 TransformList::new().translate(Offset::with_fraction(1.0), 0.0),
                 TransformList::new().rotate(Degrees(90.0)),
                 0.3,
             )),
-            to: TransformList::new().scale(2.0, 2.0),
-            run: 2,
-            rest: 1.0,
-        };
-        let next = pending.interrupted(0.1, TransformList::new(), 3, 1.0, None);
+            TransformList::new().scale(2.0, 2.0),
+            2,
+        );
+        let next = pending.interrupted(0.1, false, TransformList::new(), 3, 1.0, None);
         assert_eq!(next.from, pending.from);
         assert_eq!(next.run, 3);
     }
@@ -733,13 +826,12 @@ mod tests {
     /// functions.
     #[test]
     fn an_interruption_that_needs_no_box_resolves_at_once() {
-        let running = TransformEnds {
-            from: Start::Resolved(TransformList::new().rotate(Degrees(0.0))),
-            to: TransformList::new().rotate(Degrees(300.0)),
-            run: 1,
-            rest: 1.0,
-        };
-        let next = running.interrupted(0.5, TransformList::new(), 2, 1.0, None);
+        let running = test_ends(
+            Start::Resolved(TransformList::new().rotate(Degrees(0.0))),
+            TransformList::new().rotate(Degrees(300.0)),
+            1,
+        );
+        let next = running.interrupted(0.5, false, TransformList::new(), 2, 1.0, None);
         assert_eq!(
             next.from,
             Start::Resolved(TransformList::new().rotate(Degrees(150.0)))
@@ -755,14 +847,13 @@ mod tests {
             0.3,
         );
         let settled_to = TransformList::new().scale(2.0, 2.0);
-        let ends = TransformEnds {
-            from: Start::Pending(Arc::clone(&pending_cell)),
-            to: settled_to.clone(),
-            run: 2,
-            rest: 1.0,
-        };
+        let ends = test_ends(
+            Start::Pending(Arc::clone(&pending_cell)),
+            settled_to.clone(),
+            2,
+        );
         let target = TransformList::new().skew_x(Degrees(15.0));
-        let next = ends.interrupted(1.0, target.clone(), 3, 1.0, None);
+        let next = ends.interrupted(1.0, false, target.clone(), 3, 1.0, None);
         assert_eq!(next.from, Start::Resolved(settled_to));
         assert_eq!(next.to, target);
         assert!(

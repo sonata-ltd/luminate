@@ -140,6 +140,10 @@ impl Structure for TransformOrigin {
         }
     }
 
+    fn rest_from_output(&self, output: &Self, leaves: &mut Leaves<'_>) -> OriginState {
+        output.rest(leaves)
+    }
+
     fn retarget(&self, state: &mut OriginState, leaves: &mut Leaves<'_>) {
         self.x.retarget(&mut state.x, leaves);
         self.y.retarget(&mut state.y, leaves);
@@ -172,6 +176,43 @@ impl crate::Target for TransformOrigin {
         (): (),
     ) -> crate::Anim<Self> {
         motion.structured(key, curve, self).0
+    }
+}
+
+impl crate::Playable for TransformOrigin {
+    type Output = Self;
+
+    fn play(
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: &crate::Curve,
+        from: Self,
+        to: Self,
+    ) -> crate::Anim<Self> {
+        motion.play_structured(key, curve, |_| (from, to))
+    }
+
+    fn enter(
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: &crate::Curve,
+        from: Self,
+        to: Self,
+    ) -> crate::Anim<Self> {
+        motion.enter_structured(key, curve, &from, |_| to)
+    }
+
+    fn retire(
+        motion: &crate::Motion,
+        key: crate::MotionKey,
+        curve: &crate::Curve,
+        to: Self,
+    ) -> crate::Anim<Self> {
+        motion.retire_structured(key, curve, |_| to)
+    }
+
+    fn get(motion: &crate::Motion, key: crate::MotionKey) -> Option<crate::Anim<Self>> {
+        motion.get_structured::<Self>(key)
     }
 }
 

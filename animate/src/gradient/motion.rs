@@ -345,6 +345,70 @@ impl Target for Gradient {
     }
 }
 
+impl crate::Playable for Gradient {
+    type Output = GradientMix;
+
+    fn play(
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        from: Self,
+        to: Self,
+    ) -> Anim<GradientMix> {
+        motion.play_structured(key, curve, |existing: Option<&Animated>| {
+            let options = existing
+                .map(|existing| existing.options.clone())
+                .unwrap_or_default();
+            (
+                Animated {
+                    gradient: from,
+                    options: options.clone(),
+                },
+                Animated {
+                    gradient: to,
+                    options,
+                },
+            )
+        })
+    }
+
+    fn enter(
+        motion: &Motion,
+        key: MotionKey,
+        curve: &Curve,
+        from: Self,
+        to: Self,
+    ) -> Anim<GradientMix> {
+        motion.enter_structured(
+            key,
+            curve,
+            &Animated {
+                gradient: from,
+                options: GradientAnimation::default(),
+            },
+            |existing: Option<&Animated>| Animated {
+                gradient: to,
+                options: existing
+                    .map(|existing| existing.options.clone())
+                    .unwrap_or_default(),
+            },
+        )
+    }
+
+    fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: Self) -> Anim<GradientMix> {
+        motion.retire_structured(key, curve, |existing: Option<&Animated>| Animated {
+            gradient: to,
+            options: existing
+                .map(|existing| existing.options.clone())
+                .unwrap_or_default(),
+        })
+    }
+
+    fn get(motion: &Motion, key: MotionKey) -> Option<Anim<GradientMix>> {
+        motion.get_structured::<Animated>(key)
+    }
+}
+
 /// A gradient and how it animates: what the structured engine holds as
 /// the target.
 #[derive(Debug, Clone, PartialEq)]
@@ -1882,6 +1946,30 @@ impl Structure for Animated {
                 weight: leaves.rest(1.0),
                 body: body_of(&form, &self.gradient, self.options.clone(), leaves),
             }],
+        }
+    }
+
+    fn rest_from_output(&self, output: &GradientMix, leaves: &mut Leaves<'_>) -> MixState {
+        if output.terms.is_empty() {
+            return self.rest(leaves);
+        }
+        let terms = output
+            .terms
+            .iter()
+            .map(|(weight, term)| Term {
+                weight: leaves.rest(*weight),
+                body: match term {
+                    MixTerm::Gradient(gradient) => {
+                        let form = explicit(gradient, self.options.reference);
+                        body_of(&form, gradient, self.options.clone(), leaves)
+                    }
+                    MixTerm::Snapshot(snapshot) => Body::Snapshot(snapshot.clone()),
+                },
+            })
+            .collect();
+        MixState {
+            sampling_state: 1,
+            terms,
         }
     }
 

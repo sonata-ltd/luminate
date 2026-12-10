@@ -1682,7 +1682,7 @@ fn a_curve_change_alone_reaches_gradients_and_transitions() {
     assert_eq!(t.get().resolve(0.0), 100.0);
 }
 
-struct Numeric<'a>(&'a crate::structured::Published<MixState>);
+struct Numeric<'a>(&'a crate::structured::Published<MixState, GradientMix>);
 
 impl crate::structured::Reader for Numeric<'_> {
     fn at(&self, leaf: Leaf) -> f32 {
@@ -3367,6 +3367,7 @@ fn prune_never_leaves_terms_empty() {
         free: &mut free,
         salt: &mut salt,
         mutated: false,
+        one_shot: false,
     };
     let anim = Animated {
         gradient: linear(0.0, rgb(1.0, 0.0, 0.0), Color::BLACK),

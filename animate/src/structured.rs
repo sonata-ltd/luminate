@@ -713,10 +713,15 @@ pub(crate) trait Structure: Clone + PartialEq + Send + Sync + 'static {
     /// structures retargeted to and not yet removed.
     type State: Clone + Send + Sync + 'static;
     /// What a handle reads.
-    type Output: Clone + 'static;
+    type Output: Clone + PartialEq + Send + Sync + 'static;
 
     /// A state resting at `self`.
     fn rest(&self, leaves: &mut Leaves<'_>) -> Self::State;
+
+    /// A state resting at `output` (preserving any options on `self`), used
+    /// when a transition takes over from a one-shot currently showing its
+    /// underlying `base`.
+    fn rest_from_output(&self, output: &Self::Output, leaves: &mut Leaves<'_>) -> Self::State;
 
     /// Points `state` at `self`.
     fn retarget(&self, state: &mut Self::State, leaves: &mut Leaves<'_>);
@@ -770,6 +775,11 @@ pub(crate) struct Leaves<'a> {
     pub(crate) salt: &'a mut u64,
     /// Whether any leaf was created or released through this handle.
     pub(crate) mutated: bool,
+    /// Whether leaf retargets inside this operation start a one-shot run
+    /// ([`Motion::play`](crate::Motion::play)): marks leaves as one-shot with
+    /// `hold_before = false` so reversed delays show their backwards-filled
+    /// start, while [`OneShot`] tracks `outside` fill against `base`.
+    pub(crate) one_shot: bool,
 }
 
 impl Leaves<'_> {
@@ -822,8 +832,20 @@ impl Leaves<'_> {
     /// than the value's: a discrete change's timeline.
     pub(crate) fn enter_with(&mut self, curve: &Curve, from: f32, to: f32) -> Leaf {
         let leaf = self.rest(from);
-        self.track(leaf).retarget(curve, &[to], self.clock);
+        if self.one_shot {
+            let leaf_curve = curve.clone().fill(crate::track::Fill::Both);
+            self.track(leaf)
+                .restart(&leaf_curve, &[from], &[to], self.clock);
+        } else {
+            self.track(leaf).retarget(curve, &[to], self.clock);
+        }
         leaf
+    }
+
+    /// Restarts `leaf` from `from` to `to` under `curve` (used for the
+    /// one-shot gate track).
+    pub(crate) fn restart_track(&mut self, leaf: Leaf, curve: &Curve, from: f32, to: f32) {
+        self.track(leaf).restart(curve, &[from], &[to], self.clock);
     }
 
     /// Moves `leaf`, and its target, by `delta`, its motion unchanged.
@@ -833,6 +855,13 @@ impl Leaves<'_> {
 
     /// Points `leaf` at `to`, keeping its position and velocity.
     pub(crate) fn retarget(&mut self, leaf: Leaf, to: f32) {
+        if self.one_shot {
+            let from = self.value(leaf);
+            let leaf_curve = self.curve.clone().fill(crate::track::Fill::Both);
+            self.track(leaf)
+                .restart(&leaf_curve, &[from], &[to], self.clock);
+            return;
+        }
         let curve = self.curve.clone();
         self.track(leaf).retarget(&curve, &[to], self.clock);
     }
@@ -843,6 +872,12 @@ impl Leaves<'_> {
     /// moving part reverses (CSS Transitions §3 applies to the value as a
     /// whole). Springs keep each leaf's motion, as [`retarget`](Self::retarget).
     pub(crate) fn retarget_together(&mut self, targets: &[(Leaf, f32)]) {
+        if self.one_shot {
+            for &(leaf, to) in targets {
+                self.retarget(leaf, to);
+            }
+            return;
+        }
         let curve = self.curve.clone();
         if !matches!(curve.kind(), crate::CurveKind::Ease { .. }) {
             for &(leaf, to) in targets {
@@ -942,22 +977,81 @@ impl Leaves<'_> {
     }
 }
 
-/// What every handle on a structured key reads: the state and the tracks
-/// of its leaves, published together.
-pub(crate) struct Published<S> {
-    pub(crate) state: S,
-    pub(crate) tracks: Arc<[Option<Arc<Track>>]>,
+/// One-shot (`Motion::play`) fill and base state for a structured group.
+///
+/// The group's leaves run `from -> to` with [`Fill::Both`](crate::track::Fill::Both);
+/// `gate` tracks when the run is outside its active/filled interval so reads
+/// show `base` (the value displayed before `play`) during an unfilled delay or
+/// after an unfilled finish.
+#[derive(Clone)]
+pub(crate) struct OneShot<O> {
+    pub(crate) base: O,
+    pub(crate) fill: crate::track::Fill,
+    pub(crate) is_spring: bool,
+    pub(crate) gate: Leaf,
 }
 
-struct Reading<'a, S> {
-    published: &'a Published<S>,
+fn one_shot_outside<O>(one_shot: &OneShot<O>, tracks: &[Option<Arc<Track>>], target: bool) -> bool {
+    let Some(Some(gate)) = tracks.get(one_shot.gate as usize) else {
+        return false;
+    };
+    if !one_shot.is_spring {
+        return if target {
+            gate.is_rest_outside()
+        } else {
+            gate.is_outside()
+        };
+    }
+    if target {
+        return !one_shot.fill.forwards();
+    }
+    if !gate.is_settled() {
+        return gate.is_outside();
+    }
+    if one_shot.fill.forwards() {
+        return false;
+    }
+    tracks
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != one_shot.gate as usize)
+        .filter_map(|(_, track)| track.as_ref())
+        .all(|track| track.is_settled())
+}
+
+fn start_play_gate(leaves: &mut Leaves<'_>, curve: &Curve, same_ends: bool) -> (Leaf, bool) {
+    let is_spring = matches!(curve.kind(), CurveKind::Spring(_));
+    let gate = leaves.rest(0.0);
+    if same_ends {
+        leaves.restart_track(gate, curve, 0.0, 0.0);
+    } else if is_spring {
+        let gate_curve = Curve::ease(TimingFunction::Linear, Duration::ZERO)
+            .with_delay(curve.delay())
+            .fill(curve.fill_mode());
+        leaves.restart_track(gate, &gate_curve, 0.0, 1.0);
+    } else {
+        leaves.restart_track(gate, curve, 0.0, 1.0);
+    }
+    (gate, is_spring)
+}
+
+/// What every handle on a structured key reads: the state and the tracks
+/// of its leaves, published together.
+pub(crate) struct Published<S, O> {
+    pub(crate) state: S,
+    pub(crate) tracks: Arc<[Option<Arc<Track>>]>,
+    pub(crate) one_shot: Option<OneShot<O>>,
+}
+
+struct SliceReader<'a> {
+    tracks: &'a [Option<Arc<Track>>],
     target: bool,
     clock: u64,
 }
 
-impl<S> Reader for Reading<'_, S> {
+impl Reader for SliceReader<'_> {
     fn at(&self, leaf: Leaf) -> f32 {
-        let Some(Some(track)) = self.published.tracks.get(leaf as usize) else {
+        let Some(Some(track)) = self.tracks.get(leaf as usize) else {
             return 0.0;
         };
         let mut out = [0.0];
@@ -970,7 +1064,7 @@ impl<S> Reader for Reading<'_, S> {
     }
 
     fn at_declaration(&self, leaf: Leaf) -> bool {
-        let Some(Some(track)) = self.published.tracks.get(leaf as usize) else {
+        let Some(Some(track)) = self.tracks.get(leaf as usize) else {
             return true;
         };
         track.ends_at_declaration() && (self.target || track.is_settled())
@@ -987,7 +1081,7 @@ pub(crate) struct Shared<T: Structure> {
     pub(crate) key: MotionKey,
     pub(crate) group: u64,
     pub(crate) working: Mutex<Working<T>>,
-    pub(crate) published: ArcSwap<Published<T::State>>,
+    pub(crate) published: ArcSwap<Published<T::State, T::Output>>,
     pub(crate) anchor: Arc<Track>,
     pub(crate) clock: Arc<std::sync::atomic::AtomicU64>,
 }
@@ -1003,6 +1097,8 @@ pub(crate) struct Working<T: Structure> {
     /// Vacant indices in `tracks`, reusable in constant time.
     pub(crate) free: Vec<Leaf>,
     pub(crate) salt: u64,
+    /// Active one-shot state when driven by [`Motion::play`](crate::Motion::play).
+    pub(crate) one_shot: Option<OneShot<T::Output>>,
 }
 
 impl<T: Structure> Shared<T> {
@@ -1037,6 +1133,7 @@ impl<T: Structure> Shared<T> {
             free: &mut free,
             salt: &mut salt,
             mutated: false,
+            one_shot: false,
         };
         let state = target.rest(&mut leaves);
         let working = Working {
@@ -1047,6 +1144,7 @@ impl<T: Structure> Shared<T> {
             ordinals,
             free,
             salt,
+            one_shot: None,
         };
         Arc::new(Self {
             key,
@@ -1054,6 +1152,7 @@ impl<T: Structure> Shared<T> {
             published: ArcSwap::from_pointee(Published {
                 state: working.state.clone(),
                 tracks: working.tracks.clone().into(),
+                one_shot: None,
             }),
             working: Mutex::new(working),
             anchor,
@@ -1061,19 +1160,174 @@ impl<T: Structure> Shared<T> {
         })
     }
 
-    /// Prunes, recurves and retargets an existing structured group in place,
-    /// publishing if anything changed.
-    /// Returns whether the target or curve changed.
-    pub(crate) fn update(
+    /// Creates a new structured group entering from `from` toward `to` under
+    /// `curve` (which should already be single-run via `curve.once()`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_entering(
+        key: MotionKey,
+        group: u64,
+        curve: &Curve,
+        from: &T,
+        to: T,
+        anchor: Arc<Track>,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+        now: Nanos,
+        cx: &track::Context,
+        map: &mut HashMap<TrackKey, Arc<Track>>,
+    ) -> Arc<Self> {
+        let mut tracks = Vec::new();
+        let mut ordinals = Vec::new();
+        let mut free = Vec::new();
+        let mut salt = 0;
+        let mut leaves = Leaves {
+            key,
+            group,
+            curve: curve.clone(),
+            tier: None,
+            clock: now,
+            cx,
+            map,
+            tracks: &mut tracks,
+            ordinals: &mut ordinals,
+            free: &mut free,
+            salt: &mut salt,
+            mutated: false,
+            one_shot: false,
+        };
+        let mut state = from.rest(&mut leaves);
+        if *from != to {
+            to.retarget(&mut state, &mut leaves);
+            if leaves
+                .tracks
+                .iter()
+                .flatten()
+                .all(|track| track.is_settled())
+            {
+                T::prune(&mut state, &mut leaves);
+            }
+        }
+        let working = Working {
+            state,
+            target: to,
+            curve: curve.clone(),
+            tracks,
+            ordinals,
+            free,
+            salt,
+            one_shot: None,
+        };
+        Arc::new(Self {
+            key,
+            group,
+            published: ArcSwap::from_pointee(Published {
+                state: working.state.clone(),
+                tracks: working.tracks.clone().into(),
+                one_shot: None,
+            }),
+            working: Mutex::new(working),
+            anchor,
+            clock,
+        })
+    }
+
+    /// Creates a new structured group playing `from -> to` as a one-shot under
+    /// `curve` (honouring `repeat`, `delay` and `fill`, with `base` set to
+    /// `from`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_play(
+        key: MotionKey,
+        group: u64,
+        curve: &Curve,
+        from: &T,
+        to: T,
+        anchor: Arc<Track>,
+        clock: Arc<std::sync::atomic::AtomicU64>,
+        now: Nanos,
+        cx: &track::Context,
+        map: &mut HashMap<TrackKey, Arc<Track>>,
+    ) -> Arc<Self> {
+        let mut tracks = Vec::new();
+        let mut ordinals = Vec::new();
+        let mut free = Vec::new();
+        let mut salt = 0;
+        let same_ends = *from == to;
+        let mut leaves = Leaves {
+            key,
+            group,
+            curve: curve.clone(),
+            tier: None,
+            clock: now,
+            cx,
+            map,
+            tracks: &mut tracks,
+            ordinals: &mut ordinals,
+            free: &mut free,
+            salt: &mut salt,
+            mutated: false,
+            one_shot: true,
+        };
+        let mut state = from.rest(&mut leaves);
+        let base = T::read(
+            &state,
+            &SliceReader {
+                tracks: leaves.tracks,
+                target: false,
+                clock: now,
+            },
+        );
+        if !same_ends {
+            to.retarget(&mut state, &mut leaves);
+        }
+        let (gate, is_spring) = start_play_gate(&mut leaves, curve, same_ends);
+        let one_shot = Some(OneShot {
+            base,
+            fill: curve.fill_mode(),
+            is_spring,
+            gate,
+        });
+        let working = Working {
+            state,
+            target: to,
+            curve: curve.clone(),
+            tracks,
+            ordinals,
+            free,
+            salt,
+            one_shot: one_shot.clone(),
+        };
+        Arc::new(Self {
+            key,
+            group,
+            published: ArcSwap::from_pointee(Published {
+                state: working.state.clone(),
+                tracks: working.tracks.clone().into(),
+                one_shot,
+            }),
+            working: Mutex::new(working),
+            anchor,
+            clock,
+        })
+    }
+
+    /// Restarts an existing structured group in place as a one-shot
+    /// `from -> to` under `curve`, keeping the same `Arc<Shared<T>>` so all
+    /// existing handles follow the new run.
+    ///
+    /// Returns whether the immediately displayed value changed from what was
+    /// shown before `play`.
+    pub(crate) fn play_in_place(
         &self,
         curve: &Curve,
-        target: T,
+        make_ends: impl FnOnce(Option<&T>) -> (T, T),
         now: Nanos,
         cx: &track::Context,
         map: &mut HashMap<TrackKey, Arc<Track>>,
     ) -> bool {
         let mut working = lock(self);
         let working = &mut *working;
+        let prev_shown = self.read(false);
+        let (from, to) = make_ends(Some(&working.target));
+        let same_ends = from == to;
         let mut leaves = Leaves {
             key: self.key,
             group: self.group,
@@ -1087,6 +1341,109 @@ impl<T: Structure> Shared<T> {
             free: &mut working.free,
             salt: &mut working.salt,
             mutated: false,
+            one_shot: true,
+        };
+        for idx in 0..leaves.tracks.len() {
+            if leaves.tracks[idx].is_some() {
+                leaves.release(idx as Leaf);
+            }
+        }
+        let mut state = from.rest(&mut leaves);
+        if !same_ends {
+            to.retarget(&mut state, &mut leaves);
+        }
+        let (gate, is_spring) = start_play_gate(&mut leaves, curve, same_ends);
+        working.state = state;
+        working.target = to;
+        working.curve = curve.clone();
+        working.one_shot = Some(OneShot {
+            base: prev_shown.clone(),
+            fill: curve.fill_mode(),
+            is_spring,
+            gate,
+        });
+        self.publish(working);
+        self.read(false) != prev_shown
+    }
+
+    /// Prunes, recurves and retargets an existing structured group in place,
+    /// publishing if anything changed.
+    /// Returns whether the target or curve changed.
+    pub(crate) fn update(
+        &self,
+        curve: &Curve,
+        target: T,
+        now: Nanos,
+        cx: &track::Context,
+        map: &mut HashMap<TrackKey, Arc<Track>>,
+    ) -> bool {
+        self.update_with(curve, |_| target, now, cx, map)
+    }
+
+    /// Like [`update`](Self::update), allowing the caller to build the target
+    /// from the existing target (e.g. to preserve options on `retire`).
+    pub(crate) fn update_with(
+        &self,
+        curve: &Curve,
+        make_target: impl FnOnce(Option<&T>) -> T,
+        now: Nanos,
+        cx: &track::Context,
+        map: &mut HashMap<TrackKey, Arc<Track>>,
+    ) -> bool {
+        let mut working = lock(self);
+        let working = &mut *working;
+        let target = make_target(Some(&working.target));
+
+        if let Some(one_shot) = working.one_shot.take() {
+            let was_outside = one_shot_outside(&one_shot, &working.tracks, false);
+            let mut leaves = Leaves {
+                key: self.key,
+                group: self.group,
+                curve: curve.clone(),
+                tier: self.anchor.tier(),
+                clock: now,
+                cx,
+                map,
+                tracks: &mut working.tracks,
+                ordinals: &mut working.ordinals,
+                free: &mut working.free,
+                salt: &mut working.salt,
+                mutated: false,
+                one_shot: false,
+            };
+            if was_outside {
+                for idx in 0..leaves.tracks.len() {
+                    if leaves.tracks[idx].is_some() {
+                        leaves.release(idx as Leaf);
+                    }
+                }
+                working.state = target.rest_from_output(&one_shot.base, &mut leaves);
+                target.retarget(&mut working.state, &mut leaves);
+            } else {
+                leaves.release(one_shot.gate);
+                T::prune(&mut working.state, &mut leaves);
+                target.retarget(&mut working.state, &mut leaves);
+            }
+            working.target = target;
+            working.curve = curve.clone();
+            self.publish(working);
+            return true;
+        }
+
+        let mut leaves = Leaves {
+            key: self.key,
+            group: self.group,
+            curve: curve.clone(),
+            tier: self.anchor.tier(),
+            clock: now,
+            cx,
+            map,
+            tracks: &mut working.tracks,
+            ordinals: &mut working.ordinals,
+            free: &mut working.free,
+            salt: &mut working.salt,
+            mutated: false,
+            one_shot: false,
         };
         T::prune(&mut working.state, &mut leaves);
         let mut dirty = leaves.mutated;
@@ -1116,16 +1473,22 @@ impl<T: Structure> Shared<T> {
         self.published.store(Arc::new(Published {
             state: working.state.clone(),
             tracks: working.tracks.clone().into(),
+            one_shot: working.one_shot.clone(),
         }));
     }
 
     /// The value, or the target, every leaf at its own.
     pub(crate) fn read(&self, target: bool) -> T::Output {
         let published = self.published.load();
+        if let Some(one_shot) = &published.one_shot
+            && one_shot_outside(one_shot, &published.tracks, target)
+        {
+            return one_shot.base.clone();
+        }
         T::read(
             &published.state,
-            &Reading {
-                published: &published,
+            &SliceReader {
+                tracks: &published.tracks,
                 target,
                 clock: self.clock.load(std::sync::atomic::Ordering::Relaxed),
             },
@@ -1168,6 +1531,8 @@ pub(crate) trait Source: std::any::Any + Send + Sync {
     ) -> bool;
     /// Every leaf track (not the anchor).
     fn for_each_leaf(&self, f: &mut dyn FnMut(Arc<Track>));
+    /// The group's anchor track (holds public `Phase`, `Tier`, and order).
+    fn anchor(&self) -> &Track;
     /// Monotonic order of the group's anchor track, for chronological event
     /// tie-breaking.
     fn anchor_order(&self) -> u64;
@@ -1219,6 +1584,10 @@ impl<T: Structure> Source for Shared<T> {
         }
     }
 
+    fn anchor(&self) -> &Track {
+        &self.anchor
+    }
+
     fn anchor_order(&self) -> u64 {
         self.anchor.order()
     }
@@ -1244,6 +1613,7 @@ impl<T: Structure> Source for Shared<T> {
             free: &mut working.free,
             salt: &mut working.salt,
             mutated: false,
+            one_shot: false,
         };
         T::prune(&mut working.state, &mut leaves);
         let mutated = leaves.mutated;
@@ -1254,10 +1624,18 @@ impl<T: Structure> Source for Shared<T> {
     }
 }
 
-/// Every leaf of a group settled.
+/// Every leaf of a group not actively moving (settled or paused).
 pub(crate) fn settled(source: &dyn Source) -> bool {
     let mut settled = true;
     source.for_each(&mut |track| settled &= !track.is_moving());
+    settled
+}
+
+/// Every leaf of a group truly settled (`false` while any leaf is running or
+/// paused).
+pub(crate) fn is_settled(source: &dyn Source) -> bool {
+    let mut settled = true;
+    source.for_each(&mut |track| settled &= track.is_settled());
     settled
 }
 
@@ -1307,6 +1685,7 @@ mod tests {
             free: &mut free,
             salt: &mut salt,
             mutated: false,
+            one_shot: false,
         };
 
         let a = leaves.enter(0.0, 100.0);

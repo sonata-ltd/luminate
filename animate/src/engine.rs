@@ -256,6 +256,13 @@ struct Reversal<V> {
 }
 
 impl<V: PartialEq> Reversal<V> {
+    /// Resets reversal state to `start` under `curve` with no shortening.
+    fn reset(&mut self, start: Option<V>, curve: &Curve) {
+        self.start = start;
+        self.factor = 1.0;
+        self.curve = curve.clone();
+    }
+
     /// Updates reversal state for a new target and returns the curve to run
     /// (shortened when reversing a running single-iteration ease).
     ///
@@ -302,6 +309,31 @@ enum SegmentState {
         reversal: Box<dyn Any + Send + Sync>,
     },
     Structured(Arc<dyn Source>),
+}
+
+/// How an ended-track declaration updates the track's [`Phase`].
+#[derive(Clone, Copy)]
+enum PhaseMode {
+    /// Sets [`Phase::Present`] unconditionally (`to`, `to_with`, `transition`).
+    Present,
+    /// Keeps [`Phase::Entering`] while unsettled; otherwise sets [`Phase::Present`] (`enter`).
+    KeepEntering,
+    /// Sets [`Phase::Exiting`] (`retire`).
+    Exiting,
+}
+
+impl PhaseMode {
+    fn apply(self, track: &Track, keep_entering: bool) {
+        match self {
+            Self::Present => track.set_phase(Phase::Present),
+            Self::KeepEntering => {
+                if !keep_entering || track.is_settled() {
+                    track.set_phase(Phase::Present);
+                }
+            }
+            Self::Exiting => track.set_phase(Phase::Exiting),
+        }
+    }
 }
 
 impl SegmentState {
@@ -789,6 +821,25 @@ impl Motion {
         Anim::live(track)
     }
 
+    /// Maximum active elapsed time across any moving leaves of `group`.
+    fn max_active_elapsed(group: &dyn Source, now: Nanos) -> f64 {
+        let mut max_elapsed = 0.0_f64;
+        group.for_each(&mut |track| {
+            if track.is_moving() {
+                max_elapsed = max_elapsed.max(track.active_elapsed(now));
+            }
+        });
+        max_elapsed
+    }
+
+    /// A handle reading a structured group through its shared state.
+    fn read_structured<T: Structure>(shared: Arc<Shared<T>>) -> Anim<T::Output> {
+        let read = Arc::clone(&shared);
+        Anim::group(shared as Arc<dyn Source>, move |reading| {
+            read.read(reading == Reading::Target)
+        })
+    }
+
     /// Animates a structured value toward `target` leaf by leaf: see
     /// [`crate::structured`]. Idempotent like [`to`](Self::to).
     pub(crate) fn structured<T: Structure>(
@@ -813,15 +864,8 @@ impl Motion {
             .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
         let (shared, changed) = if let Some(shared) = existing {
             let now = self.now();
-            let cancel_elapsed = (!crate::structured::settled(&*shared)).then(|| {
-                let mut max_elapsed = 0.0_f64;
-                shared.for_each(&mut |track| {
-                    if track.is_moving() {
-                        max_elapsed = max_elapsed.max(track.active_elapsed(now));
-                    }
-                });
-                max_elapsed
-            });
+            let cancel_elapsed = (!crate::structured::settled(&*shared))
+                .then(|| Self::max_active_elapsed(&*shared, now));
             let changed = shared.update(curve, target, now, &self.0.cx, &mut tracks);
             if changed && let Some(elapsed) = cancel_elapsed {
                 self.emit(key, EventKind::Cancel, elapsed);
@@ -847,16 +891,242 @@ impl Motion {
         drop(tracks);
 
         anchor.touch();
+        anchor.set_phase(Phase::Present);
         crate::structured::touch(&*shared);
         if changed && !crate::structured::settled(&*shared) {
             self.emit(key, EventKind::Run, 0.0);
             self.note_started();
         }
-        let read = Arc::clone(&shared);
-        let anim = Anim::group(Arc::clone(&shared) as Arc<dyn Source>, move |reading| {
-            read.read(reading == Reading::Target)
-        });
+        let anim = Self::read_structured(Arc::clone(&shared));
         (anim, shared)
+    }
+
+    /// [`enter`](Self::enter) for a structured value.
+    pub(crate) fn enter_structured<T: Structure>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: &T,
+        make_to: impl FnOnce(Option<&T>) -> T,
+    ) -> Anim<T::Output> {
+        let ignored_repeat = !curve.repetition().is_once();
+        let curve = curve.clone().once();
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (anchor, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            &curve,
+            &[0.0],
+            Some(std::any::TypeId::of::<Shared<T>>()),
+        );
+        if ignored_repeat {
+            anchor.warn_ignored_repeat();
+        }
+        let existing = (!created)
+            .then(|| segments.get(&key))
+            .flatten()
+            .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
+        let (shared, changed, cancel_elapsed) = if let Some(shared) = existing {
+            let now = self.now();
+            let was_settled = crate::structured::is_settled(&*shared);
+            let keep_entering = anchor.phase() == Phase::Entering && !was_settled;
+            let cancel_elapsed = (!crate::structured::settled(&*shared))
+                .then(|| Self::max_active_elapsed(&*shared, now));
+            let changed = shared.update_with(&curve, make_to, now, &self.0.cx, &mut tracks);
+            if !keep_entering || crate::structured::is_settled(&*shared) {
+                anchor.set_phase(Phase::Present);
+            }
+            (Arc::clone(&shared), changed, cancel_elapsed)
+        } else {
+            let now = self.now();
+            let group = self.0.next_group.fetch_add(1, Ordering::Relaxed);
+            let to = make_to(None);
+            let shared = Shared::create_entering(
+                key,
+                group,
+                &curve,
+                from,
+                to,
+                Arc::clone(&anchor),
+                Arc::clone(&self.0.time),
+                now,
+                &self.0.cx,
+                &mut tracks,
+            );
+            let _ = segments.insert(key, SegmentState::Structured(shared.clone()));
+            let settled_now = crate::structured::is_settled(&*shared);
+            anchor.set_phase(if settled_now {
+                Phase::Present
+            } else {
+                Phase::Entering
+            });
+            (shared, true, None)
+        };
+        drop(segments);
+        drop(tracks);
+
+        anchor.touch();
+        crate::structured::touch(&*shared);
+        if changed {
+            if let Some(elapsed) = cancel_elapsed {
+                self.emit(key, EventKind::Cancel, elapsed);
+            }
+            if !crate::structured::settled(&*shared) {
+                self.emit(key, EventKind::Run, 0.0);
+                self.note_started();
+            }
+        }
+        Self::read_structured(shared)
+    }
+
+    /// [`play`](Self::play) for a structured value.
+    pub(crate) fn play_structured<T: Structure>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        make_ends: impl FnOnce(Option<&T>) -> (T, T),
+    ) -> Anim<T::Output> {
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (anchor, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            curve,
+            &[0.0],
+            Some(std::any::TypeId::of::<Shared<T>>()),
+        );
+        let existing = (!created)
+            .then(|| segments.get(&key))
+            .flatten()
+            .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
+        let (shared, cancel_elapsed, jumped) = if let Some(shared) = existing {
+            let now = self.now();
+            let cancel_elapsed = (!crate::structured::settled(&*shared))
+                .then(|| Self::max_active_elapsed(&*shared, now));
+            let jumped = shared.play_in_place(curve, make_ends, now, &self.0.cx, &mut tracks);
+            (Arc::clone(&shared), cancel_elapsed, jumped)
+        } else {
+            let now = self.now();
+            let group = self.0.next_group.fetch_add(1, Ordering::Relaxed);
+            let (from, to) = make_ends(None);
+            let shared = Shared::create_play(
+                key,
+                group,
+                curve,
+                &from,
+                to,
+                Arc::clone(&anchor),
+                Arc::clone(&self.0.time),
+                now,
+                &self.0.cx,
+                &mut tracks,
+            );
+            let _ = segments.insert(key, SegmentState::Structured(shared.clone()));
+            (shared, None, false)
+        };
+        drop(segments);
+        drop(tracks);
+
+        anchor.touch();
+        anchor.set_phase(Phase::Present);
+        if jumped {
+            anchor.mark_dirty();
+        }
+        crate::structured::touch(&*shared);
+        if let Some(elapsed) = cancel_elapsed {
+            self.emit(key, EventKind::Cancel, elapsed);
+        }
+        if !crate::structured::settled(&*shared) {
+            self.emit(key, EventKind::Run, 0.0);
+            self.note_started();
+        }
+        Self::read_structured(shared)
+    }
+
+    /// [`retire`](Self::retire) for a structured value.
+    pub(crate) fn retire_structured<T: Structure>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        make_target: impl FnOnce(Option<&T>) -> T,
+    ) -> Anim<T::Output> {
+        let ignored_repeat = !curve.repetition().is_once();
+        let curve = curve.clone().once();
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (anchor, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            &curve,
+            &[0.0],
+            Some(std::any::TypeId::of::<Shared<T>>()),
+        );
+        if ignored_repeat {
+            anchor.warn_ignored_repeat();
+        }
+        let existing = (!created)
+            .then(|| segments.get(&key))
+            .flatten()
+            .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
+        let (shared, changed, cancel_elapsed) = if let Some(shared) = existing {
+            let now = self.now();
+            let cancel_elapsed = (!crate::structured::settled(&*shared))
+                .then(|| Self::max_active_elapsed(&*shared, now));
+            let changed = shared.update_with(&curve, make_target, now, &self.0.cx, &mut tracks);
+            (Arc::clone(&shared), changed, cancel_elapsed)
+        } else {
+            let group = self.0.next_group.fetch_add(1, Ordering::Relaxed);
+            let target = make_target(None);
+            let shared = Shared::create(
+                key,
+                group,
+                &curve,
+                target,
+                Arc::clone(&anchor),
+                Arc::clone(&self.0.time),
+                self.now(),
+                &self.0.cx,
+                &mut tracks,
+            );
+            let _ = segments.insert(key, SegmentState::Structured(shared.clone()));
+            (shared, false, None)
+        };
+        drop(segments);
+        drop(tracks);
+
+        anchor.touch();
+        anchor.set_phase(Phase::Exiting);
+        crate::structured::touch(&*shared);
+        if changed {
+            if let Some(elapsed) = cancel_elapsed {
+                self.emit(key, EventKind::Cancel, elapsed);
+            }
+            if !crate::structured::settled(&*shared) {
+                self.emit(key, EventKind::Run, 0.0);
+                self.note_started();
+            }
+        }
+        Self::read_structured(shared)
+    }
+
+    /// [`get`](Self::get) for a structured value.
+    pub(crate) fn get_structured<T: Structure>(&self, key: MotionKey) -> Option<Anim<T::Output>> {
+        let anchor = self.public(key)?;
+        if anchor.ends() != Some(std::any::TypeId::of::<Shared<T>>()) {
+            log::debug!("{key:?}: `get` of another type or meaning finds nothing");
+            return None;
+        }
+        let segments = locked(&self.0.segments);
+        let state = segments.get(&key)?;
+        let shared = state.erased().downcast::<Shared<T>>().ok()?;
+        drop(segments);
+        anchor.touch();
+        crate::structured::touch(&*shared);
+        Some(Self::read_structured(shared))
     }
 
     /// Animates a whole named property set toward `target`.
@@ -882,9 +1152,9 @@ impl Motion {
     /// This is the one-shot form, the equivalent of a web
     /// `animate(el, { opacity: [0, 1] })`. Combine with [`Curve::delayed`] to
     /// stagger a sequence, and [`Curve::fill`] for what it shows outside its
-    /// run. Any [`Playable`] value works: a plain value runs on its own
-    /// track; any other value ([`Interpolate`]) blends its two ends by a
-    /// progress.
+    /// run. Any [`Playable`] value works, using the same underlying engine
+    /// representation as [`to`] so mixing `play`, [`enter`], [`retire`],
+    /// [`get`] and [`to`] on one key is always seamless.
     ///
     /// Unlike [`to`] it is **not** idempotent: every call restarts the
     /// sequence. Call it in response to the event that should trigger it,
@@ -893,6 +1163,8 @@ impl Motion {
     /// [`get`].
     ///
     /// [`to`]: Self::to
+    /// [`enter`]: Self::enter
+    /// [`retire`]: Self::retire
     /// [`get`]: Self::get
     pub fn play<T: Playable>(
         &self,
@@ -978,8 +1250,8 @@ impl Motion {
             key,
             curve.borrow(),
             target,
-            InterpolateContext::DEFAULT,
-            false,
+            Some(InterpolateContext::DEFAULT),
+            PhaseMode::Present,
         )
     }
 
@@ -992,7 +1264,7 @@ impl Motion {
         target: T,
         cx: InterpolateContext,
     ) -> Anim<T> {
-        self.transition_inner(key, curve, target, cx, false)
+        self.transition_inner(key, curve, target, Some(cx), PhaseMode::Present)
     }
 
     fn transition_inner<T: Interpolate + PartialEq>(
@@ -1000,22 +1272,23 @@ impl Motion {
         key: MotionKey,
         curve: &Curve,
         target: T,
-        cx: InterpolateContext,
-        preserve_entering: bool,
+        cx: Option<InterpolateContext>,
+        phase: PhaseMode,
     ) -> Anim<T> {
         let fresh = target.clone();
+        let default_cx = cx.unwrap_or(InterpolateContext::DEFAULT);
         let (track, segment) = self.ended_track(
             key,
             curve,
             target.clone(),
-            preserve_entering,
+            phase,
             |run| Segment {
                 from: fresh.clone(),
                 rest: fresh.clone(),
                 base: fresh.clone(),
                 to: fresh,
                 run,
-                cx,
+                cx: default_cx,
             },
             |ends: &Segment<T>, target: &T| ends.to == *target,
             |ends: &Segment<T>| ends.to.clone(),
@@ -1026,15 +1299,19 @@ impl Motion {
                     ends.rest.clone()
                 })
             },
-            |ends, rest| Segment {
-                from: ends.from.clone(),
-                to: ends.to.clone(),
-                run: ends.run,
-                rest: ends.from.interpolate(&ends.to, rest, &cx),
-                base: ends.base.clone(),
-                cx,
+            |ends, rest| {
+                let cx = cx.unwrap_or(ends.cx);
+                Segment {
+                    from: ends.from.clone(),
+                    to: ends.to.clone(),
+                    run: ends.run,
+                    rest: ends.from.interpolate(&ends.to, rest, &cx),
+                    base: ends.base.clone(),
+                    cx,
+                }
             },
             |ends, progress, was_outside, run, end| {
+                let cx = cx.unwrap_or(ends.cx);
                 let from = if was_outside {
                     ends.base.clone()
                 } else {
@@ -1103,14 +1380,20 @@ impl Motion {
         to: T,
         transition: bool,
     ) -> Anim<T> {
-        let cx = InterpolateContext::DEFAULT;
         let (track, segment) = self.blend_track::<T>(key, curve, &from, transition);
+        let cx = segment.load().cx;
         let base = Self::read_segment(Arc::clone(&track), Arc::clone(&segment)).get();
         let now = self.now();
         let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
         let rest_is_base = !(transition
             || curve.fill_mode().forwards()
             || (curve.repetition().is_forever() && matches!(curve.kind(), CurveKind::Ease { .. })));
+        let same_ends = from == to;
+        let (start, goal) = if same_ends {
+            ([1.0], [1.0])
+        } else {
+            ([0.0], [1.0])
+        };
         track.touch();
         let store_segment = |run, rest: &[f32]| {
             let rest = if rest_is_base {
@@ -1128,15 +1411,15 @@ impl Motion {
             }));
         };
         if transition {
-            track.restart_transition_with(curve, &[0.0], &[1.0], now, |_, _, run, rest| {
+            track.restart_transition_with(curve, &start, &goal, now, |_, _, run, rest| {
                 store_segment(run, rest);
             });
         } else {
-            track.restart_with(curve, &[0.0], &[1.0], now, |_, run, rest| {
+            track.restart_with(curve, &start, &goal, now, |_, run, rest| {
                 store_segment(run, rest);
             });
         }
-        track.set_phase(if transition {
+        track.set_phase(if transition && !track.is_settled() {
             Phase::Entering
         } else {
             Phase::Present
@@ -1625,52 +1908,282 @@ impl Motion {
         target: TransformList,
         reference: Option<Size>,
     ) -> Anim<TransformPose> {
+        self.transform_inner(key, curve, target, reference, PhaseMode::Present, false)
+    }
+
+    fn transform_inner(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        target: TransformList,
+        reference: Option<Size>,
+        phase: PhaseMode,
+        preserve_reference: bool,
+    ) -> Anim<TransformPose> {
         let fresh = target.clone();
         let (track, ends) = self.ended_track(
             key,
             curve,
             target.clone(),
-            false,
+            phase,
             |run| TransformEnds {
+                base: Start::Resolved(fresh.clone()),
                 from: Start::Resolved(fresh.clone()),
                 to: fresh,
                 run,
                 rest: 1.0,
+                rest_is_base: false,
+                reference,
             },
             |ends: &TransformEnds, target: &TransformList| ends.to == *target,
             |ends: &TransformEnds| ends.to.clone(),
-            |ends: &TransformEnds, progress, was_outside| {
-                (!was_outside)
-                    .then(|| ends.settled_value(progress))
-                    .flatten()
-            },
+            |ends: &TransformEnds, progress, was_outside| ends.settled_value(progress, was_outside),
             |ends, rest| TransformEnds {
                 rest,
+                rest_is_base: false,
+                reference: if preserve_reference {
+                    reference.or(ends.reference)
+                } else {
+                    reference
+                },
                 ..ends.clone()
             },
-            |ends, progress, _was_outside, run, rest| {
-                ends.interrupted(progress, target, run, rest, reference)
+            |ends, progress, was_outside, run, rest| {
+                let effective_reference = if preserve_reference {
+                    reference.or(ends.reference)
+                } else {
+                    reference
+                };
+                ends.interrupted(
+                    progress,
+                    was_outside,
+                    target,
+                    run,
+                    rest,
+                    effective_reference,
+                )
             },
         );
+        Self::read_transform(track, ends)
+    }
 
+    /// A handle reading a transform transition through its progress track.
+    fn read_transform(track: Arc<Track>, ends: Arc<ArcSwap<TransformEnds>>) -> Anim<TransformPose> {
         Anim::derived(track, move |track, reading| match reading {
             // Where the run comes to rest is stored with its ends: a target
             // read needs no progress at all, so it can never pair new ends
             // with another run's.
             Reading::Target => {
                 let loaded = ends.load_full();
-                let rest = loaded.rest;
-                TransformPose::blend(loaded, rest)
+                if loaded.rest_is_base {
+                    TransformPose::start(loaded.base.clone())
+                } else {
+                    let rest = loaded.rest;
+                    TransformPose::blend(loaded, rest)
+                }
             }
-            // As `transition`: the run, the progress, then the ends.
+            // As `transition`: the run, `outside`, the progress, then the ends.
             Reading::Value => {
                 let run = track.run();
+                let outside = track.is_outside();
                 let progress = track.value()[0];
                 let loaded = ends.load_full();
-                let t = if loaded.run > run { 0.0 } else { progress };
-                TransformPose::blend(loaded, t)
+                if loaded.run > run {
+                    TransformPose::blend(loaded, 0.0)
+                } else if outside {
+                    TransformPose::start(loaded.base.clone())
+                } else {
+                    TransformPose::blend(loaded, progress)
+                }
             }
         })
+    }
+
+    /// [`play`](Self::play) for [`TransformList`].
+    pub(crate) fn play_transform(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: TransformList,
+        to: TransformList,
+    ) -> Anim<TransformPose> {
+        self.play_transform_inner(key, curve, from, to, false)
+    }
+
+    fn play_transform_inner(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: TransformList,
+        to: TransformList,
+        transition: bool,
+    ) -> Anim<TransformPose> {
+        let (track, ends, created) = self.transform_track(key, curve, &from, transition);
+        let prev = ends.load_full();
+        let reference = prev.reference;
+        let base = if created {
+            Start::Resolved(from.clone())
+        } else {
+            prev.snapshot(track.value()[0], track.is_outside(), reference)
+        };
+        let now = self.now();
+        let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+        let rest_is_base = !(transition
+            || curve.fill_mode().forwards()
+            || (curve.repetition().is_forever() && matches!(curve.kind(), CurveKind::Ease { .. })));
+        let same_ends = from == to;
+        let (start, goal) = if same_ends {
+            ([1.0], [1.0])
+        } else {
+            ([0.0], [1.0])
+        };
+        track.touch();
+        let store_ends = |run, rest: &[f32]| {
+            ends.store(Arc::new(TransformEnds {
+                from: Start::Resolved(from),
+                to,
+                base,
+                run,
+                rest: rest[0],
+                rest_is_base,
+                reference,
+            }));
+        };
+        if transition {
+            track.restart_transition_with(curve, &start, &goal, now, |_, _, run, rest| {
+                store_ends(run, rest);
+            });
+        } else {
+            track.restart_with(curve, &start, &goal, now, |_, run, rest| {
+                store_ends(run, rest);
+            });
+        }
+        track.set_phase(if transition && !track.is_settled() {
+            Phase::Entering
+        } else {
+            Phase::Present
+        });
+        self.declared(key, cancel_elapsed, &track);
+        Self::read_transform(track, ends)
+    }
+
+    /// The progress track and ends of a transform key, made at `initial` if
+    /// absent.
+    fn transform_track(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        initial: &TransformList,
+        entering: bool,
+    ) -> (Arc<Track>, Arc<ArcSwap<TransformEnds>>, bool) {
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (track, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            curve,
+            &[1.0],
+            Some(std::any::TypeId::of::<TransformEnds>()),
+        );
+        drop(tracks);
+        let start = entering.then(|| initial.clone());
+        let existing = (!created)
+            .then(|| segments.get_mut(&key))
+            .flatten()
+            .and_then(|state| match state {
+                SegmentState::Ends { ends, reversal } => {
+                    let segment = Arc::clone(ends).downcast::<ArcSwap<TransformEnds>>().ok()?;
+                    if let Some(rev) = reversal.downcast_mut::<Reversal<TransformList>>() {
+                        rev.start.clone_from(&start);
+                        rev.factor = 1.0;
+                        rev.curve = curve.clone();
+                    }
+                    Some(segment)
+                }
+                SegmentState::Structured(_) => None,
+            });
+        let ends = existing.unwrap_or_else(|| {
+            let segment = Arc::new(ArcSwap::from_pointee(TransformEnds {
+                base: Start::Resolved(initial.clone()),
+                from: Start::Resolved(initial.clone()),
+                to: initial.clone(),
+                run: track.run(),
+                rest: 1.0,
+                rest_is_base: false,
+                reference: None,
+            }));
+            let _ = segments.insert(
+                key,
+                SegmentState::Ends {
+                    ends: segment.clone(),
+                    reversal: Box::new(Reversal::<TransformList> {
+                        start,
+                        factor: 1.0,
+                        curve: curve.clone(),
+                    }),
+                },
+            );
+            segment
+        });
+        (track, ends, created)
+    }
+
+    /// [`enter`](Self::enter) for [`TransformList`].
+    pub(crate) fn enter_transform(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        from: TransformList,
+        to: TransformList,
+    ) -> Anim<TransformPose> {
+        let ignored_repeat = !curve.repetition().is_once();
+        let curve = curve.clone().once();
+        let existing_same = self
+            .public(key)
+            .is_some_and(|track| track.ends() == Some(std::any::TypeId::of::<TransformEnds>()));
+        let anim = if existing_same {
+            self.transform_inner(key, &curve, to, None, PhaseMode::KeepEntering, true)
+        } else {
+            self.play_transform_inner(key, &curve, from, to, true)
+        };
+        if ignored_repeat && let Some(track) = self.public(key) {
+            track.warn_ignored_repeat();
+        }
+        anim
+    }
+
+    /// [`retire`](Self::retire) for [`TransformList`].
+    pub(crate) fn retire_transform(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        to: TransformList,
+    ) -> Anim<TransformPose> {
+        let ignored_repeat = !curve.repetition().is_once();
+        let curve = curve.clone().once();
+        let anim = self.transform_inner(key, &curve, to, None, PhaseMode::Exiting, true);
+        if ignored_repeat && let Some(track) = self.public(key) {
+            track.warn_ignored_repeat();
+        }
+        anim
+    }
+
+    /// [`get`](Self::get) for [`TransformList`].
+    pub(crate) fn get_transform(&self, key: MotionKey) -> Option<Anim<TransformPose>> {
+        let track = self.public(key)?;
+        if track.ends() != Some(std::any::TypeId::of::<TransformEnds>()) {
+            log::debug!("{key:?}: `get` of another type or meaning finds nothing");
+            return None;
+        }
+        let segments = locked(&self.0.segments);
+        let SegmentState::Ends { ends, .. } = segments.get(&key)? else {
+            return None;
+        };
+        let ends = Arc::clone(ends).downcast::<ArcSwap<TransformEnds>>().ok()?;
+        drop(segments);
+        track.touch();
+        Some(Self::read_transform(track, ends))
     }
 
     /// A one-component progress track for `key` and the two ends it blends,
@@ -1692,7 +2205,7 @@ impl Motion {
         key: MotionKey,
         curve: &Curve,
         target: V,
-        preserve_entering: bool,
+        phase: PhaseMode,
         fresh: impl FnOnce(u64) -> S,
         is_target: impl Fn(&S, &V) -> bool,
         target_of: impl Fn(&S) -> V,
@@ -1719,7 +2232,7 @@ impl Motion {
         );
         drop(tracks);
 
-        let keep_entering = preserve_entering
+        let keep_entering = matches!(phase, PhaseMode::KeepEntering)
             && !created
             && track.phase() == Phase::Entering
             && !track.is_settled();
@@ -1746,30 +2259,35 @@ impl Motion {
             Some((Ok(segment), Some(reversal))) => {
                 let ends = segment.load_full();
                 if !is_target(&ends, &target) || track.is_outside() {
-                    let old = target_of(&ends);
                     let now = self.now();
                     let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
-                    let running = !track.is_settled();
-                    let progress = track.value()[0];
-                    let was_outside = track.is_outside();
-                    let settled_start = (!running)
+                    let (running, progress, was_outside) =
+                        (!track.is_settled(), track.value()[0], track.is_outside());
+                    let current = (!running || was_outside)
                         .then(|| settled_of(&ends, progress, was_outside))
                         .flatten();
-                    let run_curve =
-                        reversal.advance(curve, old, settled_start, &target, running, progress);
+                    let (start, run_curve) = if current.as_ref() == Some(&target) {
+                        reversal.reset(Some(target.clone()), curve);
+                        ([1.0], curve.clone())
+                    } else {
+                        let settled_start = (!running).then_some(current).flatten();
+                        let run_curve = reversal.advance(
+                            curve,
+                            target_of(&ends),
+                            settled_start,
+                            &target,
+                            running,
+                            progress,
+                        );
+                        ([0.0], run_curve)
+                    };
                     track.restart_transition_with(
                         &run_curve,
-                        &[0.0],
+                        &start,
                         &declared,
                         now,
-                        |progress, was_outside, run, end| {
-                            segment.store(Arc::new(restart(
-                                &ends,
-                                progress[0],
-                                was_outside,
-                                run,
-                                end[0],
-                            )));
+                        |p, outside, run, end| {
+                            segment.store(Arc::new(restart(&ends, p[0], outside, run, end[0])));
                         },
                     );
                     self.declared(key, cancel_elapsed, &track);
@@ -1807,9 +2325,7 @@ impl Motion {
         drop(segments);
 
         track.touch();
-        if !keep_entering {
-            track.set_phase(Phase::Present);
-        }
+        phase.apply(&track, keep_entering);
         (track, segment)
     }
 
@@ -1884,13 +2400,20 @@ impl Motion {
         from: T,
         to: T,
     ) -> Anim<T> {
+        let ignored_repeat = !curve.repetition().is_once();
         let curve = curve.clone().once();
-        let known = locked(&self.0.tracks).contains_key(&TrackKey::Public(key));
-        if known {
-            self.transition_inner(key, &curve, to, InterpolateContext::DEFAULT, true)
+        let existing_same = self
+            .public(key)
+            .is_some_and(|track| track.ends() == Some(std::any::TypeId::of::<Segment<T>>()));
+        let anim = if existing_same {
+            self.transition_inner(key, &curve, to, None, PhaseMode::KeepEntering)
         } else {
             self.play_blend_inner(key, &curve, from, to, true)
+        };
+        if ignored_repeat && let Some(track) = self.public(key) {
+            track.warn_ignored_repeat();
         }
+        anim
     }
 
     /// Marks `key` as leaving and animates it toward `to`.
@@ -1949,9 +2472,11 @@ impl Motion {
         curve: &Curve,
         to: T,
     ) -> Anim<T> {
-        let anim = self.transition(key, curve.clone().once(), to);
-        if let Some(track) = self.public(key) {
-            track.set_phase(Phase::Exiting);
+        let ignored_repeat = !curve.repetition().is_once();
+        let curve = curve.clone().once();
+        let anim = self.transition_inner(key, &curve, to, None, PhaseMode::Exiting);
+        if ignored_repeat && let Some(track) = self.public(key) {
+            track.warn_ignored_repeat();
         }
         anim
     }
@@ -2028,7 +2553,15 @@ impl Motion {
 
         track.touch();
 
-        match (track.phase(), track.is_settled()) {
+        let settled =
+            if let Some(SegmentState::Structured(group)) = locked(&self.0.segments).get(&key) {
+                crate::structured::touch(&**group);
+                crate::structured::is_settled(&**group)
+            } else {
+                track.is_settled()
+            };
+
+        match (track.phase(), settled) {
             (Phase::Exiting, true) => Presence::Gone,
             (Phase::Exiting, false) => Presence::Exiting,
             (Phase::Entering, false) => Presence::Entering,
@@ -2104,6 +2637,10 @@ impl Motion {
                 let mut all_settled = !any;
                 group.for_each(&mut |track| all_settled &= track.is_settled());
                 if all_settled {
+                    let anchor = group.anchor();
+                    if anchor.phase() == Phase::Entering {
+                        anchor.set_phase(Phase::Present);
+                    }
                     tick_events.push((
                         engine_time,
                         group.anchor_order(),
@@ -2146,15 +2683,22 @@ impl Motion {
     #[allow(clippy::must_use_candidate)] // the answer is optional information
     pub fn seek(&self, key: MotionKey, time: Duration) -> bool {
         let now = self.now();
-        let mut any = false;
-        for track in self.tracks_of(key) {
-            if track.is_settled() && !track.is_paused() {
+        let tracks = self.tracks_of(key);
+        let any_running = tracks
+            .iter()
+            .any(|track| !track.is_settled() || track.is_paused());
+        if !any_running {
+            return false;
+        }
+        let secs = time.as_secs_f64();
+        let is_structured = tracks.len() > 1;
+        for (i, track) in tracks.iter().enumerate() {
+            if is_structured && i == 0 {
                 continue;
             }
-            track.seek(time.as_secs_f64(), now);
-            any = true;
+            track.seek(secs, now);
         }
-        any
+        true
     }
 
     /// Stops `key`'s animation at once, at the value it would come to rest
@@ -2309,7 +2853,11 @@ impl Motion {
             for (parent, (engine_time, elapsed)) in settled_parents {
                 if let Some(SegmentState::Structured(group)) = segments.get(&parent) {
                     let _ = group.prune(&mut tracks, time, &self.0.cx);
-                    if crate::structured::settled(&**group) {
+                    if crate::structured::is_settled(&**group) {
+                        let anchor = group.anchor();
+                        if anchor.phase() == Phase::Entering {
+                            anchor.set_phase(Phase::Present);
+                        }
                         tick_events.push((
                             engine_time,
                             group.anchor_order(),
@@ -2525,13 +3073,28 @@ impl<T: Animatable> Target for T {
 /// A value the one-shot methods take: [`Motion::play`], [`Motion::enter`],
 /// [`Motion::retire`] and [`Motion::get`].
 ///
-/// Every [`Animatable`] value runs on a track of its own components. The
-/// CSS values that are not ([`LengthPercentage`](crate::values::LengthPercentage),
-/// [`FilterList`](crate::filter::FilterList),
-/// [`BoxShadowList`](crate::shadow::BoxShadowList),
-/// [`TextShadowList`](crate::shadow::TextShadowList), ...) blend their two ends
-/// by a progress ([`Interpolate`]); their handles read through the same key's
-/// [`Motion::transition`].
+/// Every type uses the same underlying animation representation across
+/// [`Target`] (`to`, `to_with`, `set`) and [`Playable`] (`play`, `enter`,
+/// `retire`, `get`), so all operations interoperate seamlessly on a single
+/// [`MotionKey`]:
+///
+/// * [`Animatable`] values run on a single multi-component track.
+/// * Structured CSS values
+///   ([`LengthPercentage`](crate::values::LengthPercentage),
+///   [`TransformOrigin`](crate::transform::TransformOrigin),
+///   [`FilterList`](crate::filter::FilterList),
+///   [`Gradient`](crate::gradient::Gradient)) animate leaf by leaf on
+///   structured tracks, preserving per-leaf spring velocity across retargets.
+/// * [`TransformList`] blends via a box-deferred [`TransformPose`].
+/// * Other [`Interpolate`] CSS values
+///   ([`BoxShadowList`](crate::shadow::BoxShadowList),
+///   [`TextShadowList`](crate::shadow::TextShadowList),
+///   [`ClipPath`](crate::compositing::ClipPath),
+///   [`MaskList`](crate::compositing::MaskList),
+///   [`DashPattern`](crate::path::DashPattern),
+///   [`DecorationLine`](crate::decoration::DecorationLine),
+///   [`Discrete`](crate::Discrete)) blend their two ends by a progress,
+///   sharing the key's [`Motion::transition`].
 pub trait Playable: Interpolate + PartialEq {
     /// What the handle reads.
     type Output: Clone + 'static;
@@ -2604,11 +3167,6 @@ macro_rules! playable_by_blend {
 }
 
 playable_by_blend!(
-    crate::values::LengthPercentage,
-    crate::transform::TransformList,
-    crate::transform::TransformOrigin,
-    crate::filter::FilterList,
-    crate::gradient::Gradient,
     crate::shadow::BoxShadowList,
     crate::shadow::TextShadowList,
     crate::compositing::ClipPath,
@@ -5428,6 +5986,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn ended_track_ignores_fill_and_holds_during_delay() {
         use crate::Fill;
         use crate::repeat::Repeat;
@@ -5490,17 +6049,21 @@ mod tests {
 
             // Blend Motion::retire
             let kr = key!();
-            let _ = m.transition(kr, &curve, LengthPercentage::px(10.0));
-            let hr = m.retire(kr, &curve, LengthPercentage::px(0.0));
+            let _ = m.transition(
+                kr,
+                &curve,
+                crate::path::DashPattern::solid().with_offset(10.0),
+            );
+            let hr = m.retire(
+                kr,
+                &curve,
+                crate::path::DashPattern::solid().with_offset(0.0),
+            );
             let _ = m.tick(epoch + Duration::from_secs(4));
             let _ = m.tick(epoch + Duration::from_secs(6));
+            assert_eq!(hr.get().offset(), 0.0, "blend retire settled with {fill:?}");
             assert_eq!(
-                hr.get().resolve(100.0),
-                0.0,
-                "blend retire settled with {fill:?}"
-            );
-            assert_eq!(
-                hr.target().resolve(100.0),
+                hr.target().offset(),
                 0.0,
                 "blend retire target with {fill:?}"
             );
@@ -5545,8 +6108,11 @@ mod tests {
     #[test]
     fn enter_ignores_fill_and_stays_settled_at_target() {
         use crate::Fill;
+        use crate::path::DashPattern;
         use crate::timing::TimingFunction;
         use crate::values::LengthPercentage;
+
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
 
         for fill in [Fill::None, Fill::Backwards] {
             let curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(1)).fill(fill);
@@ -5557,14 +6123,17 @@ mod tests {
             // Plain (slots) enter
             let ks = key!();
             let hs = m.enter(ks, &curve, 0.0_f32, 10.0_f32);
-            // Blend enter
-            let kb = key!();
-            let hb = m.enter(
-                kb,
+            // Structured enter
+            let kst = key!();
+            let hst = m.enter(
+                kst,
                 &curve,
                 LengthPercentage::px(0.0),
                 LengthPercentage::px(10.0),
             );
+            // Blend enter
+            let kb = key!();
+            let hb = m.enter(kb, &curve, dash(0.0), dash(10.0));
 
             let _ = m.tick(epoch);
             let _ = m.tick(epoch + Duration::from_secs(2));
@@ -5572,27 +6141,39 @@ mod tests {
             assert_eq!(hs.get(), 10.0, "enter_slots settled with {fill:?}");
             assert_eq!(hs.target(), 10.0, "enter_slots target with {fill:?}");
             assert_eq!(
-                hb.get().resolve(100.0),
+                hst.get().resolve(100.0),
                 10.0,
-                "enter_blend settled with {fill:?}"
+                "enter_structured settled with {fill:?}"
             );
             assert_eq!(
-                hb.target().resolve(100.0),
+                hst.target().resolve(100.0),
+                10.0,
+                "enter_structured target with {fill:?}"
+            );
+            assert_eq!(hb.get().offset(), 10.0, "enter_blend settled with {fill:?}");
+            assert_eq!(
+                hb.target().offset(),
                 10.0,
                 "enter_blend target with {fill:?}"
             );
 
             // Re-declare on subsequent build: stays at 10.0.
             let hs2 = m.enter(ks, &curve, 0.0_f32, 10.0_f32);
-            let hb2 = m.enter(
-                kb,
+            let hst2 = m.enter(
+                kst,
                 &curve,
                 LengthPercentage::px(0.0),
                 LengthPercentage::px(10.0),
             );
+            let hb2 = m.enter(kb, &curve, dash(0.0), dash(10.0));
             assert_eq!(hs2.get(), 10.0, "enter_slots re-declared with {fill:?}");
             assert_eq!(
-                hb2.get().resolve(100.0),
+                hst2.get().resolve(100.0),
+                10.0,
+                "enter_structured re-declared with {fill:?}"
+            );
+            assert_eq!(
+                hb2.get().offset(),
                 10.0,
                 "enter_blend re-declared with {fill:?}"
             );
@@ -5602,48 +6183,63 @@ mod tests {
     #[test]
     fn enter_blend_preserves_entering_presence_across_rebuilds() {
         use crate::Presence;
+        use crate::path::DashPattern;
         use crate::timing::TimingFunction;
         use crate::values::LengthPercentage;
 
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
         let curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
         let m = Motion::new();
         let epoch = Instant::now();
         crate::testing::declare_at(&m, Some(epoch));
-        let k = key!();
+        let kb = key!();
+        let ks = key!();
 
+        let _ = m.enter(kb, &curve, dash(0.0), dash(10.0));
         let _ = m.enter(
-            k,
+            ks,
             &curve,
             LengthPercentage::px(0.0),
             LengthPercentage::px(10.0),
         );
-        assert_eq!(m.presence(k), Presence::Entering);
+        assert_eq!(m.presence(kb), Presence::Entering);
+        assert_eq!(m.presence(ks), Presence::Entering);
 
         let _ = m.tick(epoch);
         let _ = m.tick(epoch + Duration::from_millis(300));
-        assert_eq!(m.presence(k), Presence::Entering);
+        assert_eq!(m.presence(kb), Presence::Entering);
+        assert_eq!(m.presence(ks), Presence::Entering);
 
         // Rebuild mid-entrance must preserve `Presence::Entering`.
+        let _ = m.enter(kb, &curve, dash(0.0), dash(10.0));
         let _ = m.enter(
-            k,
+            ks,
             &curve,
             LengthPercentage::px(0.0),
             LengthPercentage::px(10.0),
         );
         assert_eq!(
-            m.presence(k),
+            m.presence(kb),
             Presence::Entering,
-            "re-declaring enter mid-entrance must keep Presence::Entering"
+            "re-declaring blend enter mid-entrance must keep Presence::Entering"
+        );
+        assert_eq!(
+            m.presence(ks),
+            Presence::Entering,
+            "re-declaring structured enter mid-entrance must keep Presence::Entering"
         );
 
         let _ = m.tick(epoch + Duration::from_secs(2));
-        assert_eq!(m.presence(k), Presence::Present);
+        assert_eq!(m.presence(kb), Presence::Present);
+        assert_eq!(m.presence(ks), Presence::Present);
     }
 
     #[test]
     fn play_blend_resets_reversal_for_subsequent_transitions() {
+        use crate::path::DashPattern;
         use crate::timing::TimingFunction;
-        use crate::values::LengthPercentage;
+
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
 
         // 4a-1: play_blend on existing key resets `reversal.curve` so a subsequent
         // transition switching back to the prior curve is NOT silently ignored.
@@ -5654,21 +6250,16 @@ mod tests {
         crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
 
-        let _ = m.transition(k, &fast, LengthPercentage::px(0.0));
-        let _ = m.play(
-            k,
-            &slow,
-            LengthPercentage::px(0.0),
-            LengthPercentage::px(100.0),
-        );
+        let _ = m.transition(k, &fast, dash(0.0));
+        let _ = m.play(k, &slow, dash(0.0), dash(100.0));
         let _ = m.tick(epoch);
         let t_switch = epoch + Duration::from_millis(100);
         let _ = m.tick(t_switch);
         crate::testing::declare_at(&m, Some(t_switch));
-        let h = m.transition(k, &fast, LengthPercentage::px(100.0));
+        let h = m.transition(k, &fast, dash(100.0));
         let _ = m.tick(t_switch + Duration::from_millis(250));
         assert_eq!(
-            h.get().resolve(100.0),
+            h.get().offset(),
             100.0,
             "transition switching curve back to pre-play curve must not be ignored due to stale Reversal"
         );
@@ -5682,35 +6273,32 @@ mod tests {
         crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
 
-        let _ = m.transition(k, &ease_1s, LengthPercentage::px(0.0));
-        let _ = m.play(
-            k,
-            &spring,
-            LengthPercentage::px(50.0),
-            LengthPercentage::px(100.0),
-        );
+        let _ = m.transition(k, &ease_1s, dash(0.0));
+        let _ = m.play(k, &spring, dash(50.0), dash(100.0));
         let _ = m.tick(epoch);
         let t_mid = epoch + Duration::from_millis(100);
         let _ = m.tick(t_mid);
         crate::testing::declare_at(&m, Some(t_mid));
-        let h = m.transition(k, &ease_1s, LengthPercentage::px(0.0));
+        let h = m.transition(k, &ease_1s, dash(0.0));
         let _ = m.tick(t_mid + Duration::from_millis(500));
         assert!(
             h.is_animating(),
             "transition after spring play must not spuriously shorten via stale Reversal"
         );
         assert!(
-            h.get().resolve(100.0) > 10.0,
+            h.get().offset() > 10.0,
             "expected still ~halfway at 500ms, got {}",
-            h.get().resolve(100.0)
+            h.get().offset()
         );
     }
 
     #[test]
     fn play_blend_fill_none_rest_and_outside_handoff_to_transition() {
         use crate::Fill;
+        use crate::path::DashPattern;
         use crate::timing::TimingFunction;
-        use crate::values::LengthPercentage;
+
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
 
         // 4b: play_blend with Fill::None sets rest to base, and subsequent transition respects outside.
         let curve2 = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
@@ -5721,61 +6309,51 @@ mod tests {
         crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
 
-        let _ = m.transition(k, &curve2, LengthPercentage::px(50.0));
-        let h = m.play(
-            k,
-            &fill_none,
-            LengthPercentage::px(0.0),
-            LengthPercentage::px(100.0),
-        );
+        let _ = m.transition(k, &curve2, dash(50.0));
+        let h = m.play(k, &fill_none, dash(0.0), dash(100.0));
         assert_eq!(
-            h.target().resolve(100.0),
+            h.target().offset(),
             50.0,
             "Fill::None play_blend rest must match settled base"
         );
         let _ = m.tick(epoch);
         let _ = m.tick(epoch + Duration::from_secs(2));
-        assert_eq!(h.get().resolve(100.0), 50.0);
-        assert_eq!(h.target().resolve(100.0), 50.0);
+        assert_eq!(h.get().offset(), 50.0);
+        assert_eq!(h.target().offset(), 50.0);
 
         // Transition to a new target must start from settled base (50.0), not teleport to from (0.0).
         let t_handoff = epoch + Duration::from_secs(2);
         crate::testing::declare_at(&m, Some(t_handoff));
-        let h = m.transition(k, &curve2, LengthPercentage::px(200.0));
+        let h = m.transition(k, &curve2, dash(200.0));
         assert_eq!(
-            h.get().resolve(100.0),
+            h.get().offset(),
             50.0,
             "transition after Fill::None play must start from base, not teleport to old from"
         );
         let _ = m.tick(t_handoff + Duration::from_millis(500));
-        assert!((h.get().resolve(100.0) - 125.0).abs() < 1e-3);
+        assert!((h.get().offset() - 125.0).abs() < 1e-3);
         let _ = m.tick(t_handoff + Duration::from_secs(2));
-        assert_eq!(h.get().resolve(100.0), 200.0);
+        assert_eq!(h.get().offset(), 200.0);
 
         // Also: transition targeting the old play's `to` while settled at `base` (outside == true).
         let k2 = key!();
         let t0 = epoch + Duration::from_secs(5);
         crate::testing::declare_at(&m, Some(t0));
-        let _ = m.transition(k2, &curve2, LengthPercentage::px(50.0));
-        let h2 = m.play(
-            k2,
-            &fill_none,
-            LengthPercentage::px(0.0),
-            LengthPercentage::px(100.0),
-        );
+        let _ = m.transition(k2, &curve2, dash(50.0));
+        let h2 = m.play(k2, &fill_none, dash(0.0), dash(100.0));
         let _ = m.tick(t0);
         let _ = m.tick(t0 + Duration::from_secs(2));
-        assert_eq!(h2.get().resolve(100.0), 50.0);
+        assert_eq!(h2.get().offset(), 50.0);
         let t1 = t0 + Duration::from_secs(2);
         crate::testing::declare_at(&m, Some(t1));
-        let h2 = m.transition(k2, &curve2, LengthPercentage::px(100.0));
+        let h2 = m.transition(k2, &curve2, dash(100.0));
         assert_eq!(
-            h2.get().resolve(100.0),
+            h2.get().offset(),
             50.0,
             "transition to play's old `to` while outside must start from base 50.0"
         );
         let _ = m.tick(t1 + Duration::from_secs(2));
-        assert_eq!(h2.get().resolve(100.0), 100.0);
+        assert_eq!(h2.get().offset(), 100.0);
     }
 
     #[test]
@@ -5876,74 +6454,393 @@ mod tests {
     fn transition_and_retire_after_fill_none_or_backwards_play_blend_same_curve_and_target() {
         use crate::Fill;
         use crate::Presence;
+        use crate::path::DashPattern;
         use crate::timing::TimingFunction;
-        use crate::values::LengthPercentage;
+
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
 
         for fill in [Fill::None, Fill::Backwards] {
             let curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(1)).fill(fill);
 
             // 1. Blend track: mid-flight `transition` with same curve and target
-            // must convert one-shot into transition so it settles at 100px.
+            // must convert one-shot into transition so it settles at 100.0.
             let m = Motion::new();
             let epoch = Instant::now();
             crate::testing::declare_at(&m, Some(epoch));
             let kb = key!();
-            let _ = m.transition(kb, &curve, LengthPercentage::px(50.0));
-            let _ = m.play(
-                kb,
-                &curve,
-                LengthPercentage::px(0.0),
-                LengthPercentage::px(100.0),
-            );
+            let _ = m.transition(kb, &curve, dash(50.0));
+            let _ = m.play(kb, &curve, dash(0.0), dash(100.0));
             let _ = m.tick(epoch);
             let t_mid = epoch + Duration::from_millis(500);
             let _ = m.tick(t_mid);
 
             crate::testing::declare_at(&m, Some(t_mid));
-            let hb = m.transition(kb, &curve, LengthPercentage::px(100.0));
+            let hb = m.transition(kb, &curve, dash(100.0));
             assert_eq!(
-                hb.target().resolve(100.0),
+                hb.target().offset(),
                 100.0,
-                "mid-flight transition() over {fill:?} play_blend must update target to 100px"
+                "mid-flight transition() over {fill:?} play_blend must update target to 100"
             );
             let _ = m.tick(t_mid + Duration::from_secs(2));
             assert_eq!(
-                hb.get().resolve(100.0),
+                hb.get().offset(),
                 100.0,
-                "mid-flight transition() over {fill:?} play_blend must settle at 100px, not snap back"
+                "mid-flight transition() over {fill:?} play_blend must settle at 100, not snap back"
             );
 
             // Idempotency: re-declaring after conversion does not restart.
             let t_after = t_mid + Duration::from_secs(2);
             crate::testing::declare_at(&m, Some(t_after));
-            let hb_idem = m.transition(kb, &curve, LengthPercentage::px(100.0));
+            let hb_idem = m.transition(kb, &curve, dash(100.0));
             assert!(!hb_idem.is_animating());
-            assert_eq!(hb_idem.get().resolve(100.0), 100.0);
+            assert_eq!(hb_idem.get().offset(), 100.0);
 
             // 2. Blend track: mid-flight `retire` with same curve and target.
             let m = Motion::new();
             let epoch = Instant::now();
             crate::testing::declare_at(&m, Some(epoch));
             let krb = key!();
-            let _ = m.transition(krb, &curve, LengthPercentage::px(50.0));
-            let _ = m.play(
-                krb,
-                &curve,
-                LengthPercentage::px(0.0),
-                LengthPercentage::px(100.0),
-            );
+            let _ = m.transition(krb, &curve, dash(50.0));
+            let _ = m.play(krb, &curve, dash(0.0), dash(100.0));
             let _ = m.tick(epoch);
             let t_mid = epoch + Duration::from_millis(500);
             let _ = m.tick(t_mid);
 
             crate::testing::declare_at(&m, Some(t_mid));
-            let hrb = m.retire(krb, &curve, LengthPercentage::px(100.0));
-            assert_eq!(hrb.target().resolve(100.0), 100.0);
+            let hrb = m.retire(krb, &curve, dash(100.0));
+            assert_eq!(hrb.target().offset(), 100.0);
             assert_eq!(m.presence(krb), Presence::Exiting);
             let _ = m.tick(t_mid + Duration::from_secs(2));
-            assert_eq!(hrb.get().resolve(100.0), 100.0);
+            assert_eq!(hrb.get().offset(), 100.0);
             assert_eq!(m.presence(krb), Presence::Gone);
         }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ended_track_already_at_target_after_outside_or_alternating_rest() {
+        use crate::Delay;
+        use crate::EventKind;
+        use crate::Fill;
+        use crate::Presence;
+        use crate::Repeat;
+        use crate::path::DashPattern;
+        use crate::timing::TimingFunction;
+        use crate::transform::TransformList;
+        use iced_core::Size;
+
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
+        let size = Size::new(100.0, 100.0);
+        let tf_a = TransformList::new().translate(10.0, 0.0);
+        let tf_b = TransformList::new().translate(110.0, 0.0);
+        let tf_x = TransformList::new().translate(50.0, 0.0);
+
+        let ease_1s = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
+
+        // 1. Settled after Fill::None / Fill::Backwards play A -> B (rests at base == A):
+        //    - to/transition(A) stays settled, no Run
+        //    - enter(X, A) stays settled, no Run
+        //    - retire(A) reports Presence::Gone immediately, no Run
+        //    - to/transition(B) still animates smoothly A -> B
+        for fill in [Fill::None, Fill::Backwards] {
+            let play_curve = ease_1s.clone().fill(fill);
+
+            // Blend-backed type (`DashPattern`)
+            let m = Motion::new();
+            let epoch = Instant::now();
+            let t_end = epoch + Duration::from_secs(2);
+            let k_to = key!();
+            let k_enter = key!();
+            let k_retire = key!();
+            let k_other = key!();
+
+            crate::testing::declare_at(&m, Some(epoch));
+            for k in [k_to, k_enter, k_retire, k_other] {
+                let _ = m.transition(k, &ease_1s, dash(10.0));
+                let _ = m.play(k, &play_curve, dash(10.0), dash(110.0));
+            }
+            let _ = m.tick(epoch);
+            let _ = m.tick(t_end);
+            let _ = m.drain_events();
+
+            crate::testing::declare_at(&m, Some(t_end));
+            let h_to = m.transition(k_to, &play_curve, dash(10.0));
+            assert!(
+                !h_to.is_animating(),
+                "{fill:?} blend to(A) must stay settled"
+            );
+            assert_eq!(h_to.get().offset(), 10.0);
+            assert_eq!(h_to.target().offset(), 10.0);
+
+            let h_enter = m.enter(k_enter, &play_curve, dash(50.0), dash(10.0));
+            assert!(
+                !h_enter.is_animating(),
+                "{fill:?} blend enter(X, A) must stay settled"
+            );
+            assert_eq!(m.presence(k_enter), Presence::Present);
+            assert_eq!(h_enter.get().offset(), 10.0);
+
+            let h_retire = m.retire(k_retire, &play_curve, dash(10.0));
+            assert!(
+                !h_retire.is_animating(),
+                "{fill:?} blend retire(A) must stay settled"
+            );
+            assert_eq!(
+                m.presence(k_retire),
+                Presence::Gone,
+                "{fill:?} blend retire(A) must be Presence::Gone at once"
+            );
+            assert_eq!(h_retire.get().offset(), 10.0);
+            assert!(!m.is_animating());
+            assert!(
+                m.drain_events().is_empty(),
+                "{fill:?} blend targeting resting base must emit no events"
+            );
+
+            // Re-declaring is idempotent.
+            let h_idem = m.transition(k_to, &play_curve, dash(10.0));
+            assert!(!h_idem.is_animating());
+            assert_eq!(m.drain_events(), Vec::new());
+
+            // Targeting B (!= A) must still animate smoothly from A to B.
+            let h_other = m.transition(k_other, &play_curve, dash(110.0));
+            assert!(h_other.is_animating());
+            assert_eq!(h_other.get().offset(), 10.0);
+            assert_eq!(h_other.target().offset(), 110.0);
+            let events = m.drain_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_other && e.kind == EventKind::Run),
+                "{fill:?} blend to(B) must emit Run"
+            );
+            let _ = m.tick(t_end + Duration::from_millis(500));
+            assert!((h_other.get().offset() - 60.0).abs() < 1e-3);
+            let _ = m.tick(t_end + Duration::from_secs(2));
+            assert_eq!(h_other.get().offset(), 110.0);
+            assert!(!h_other.is_animating());
+
+            // `TransformList`
+            let m = Motion::new();
+            let kt_to = key!();
+            let kt_enter = key!();
+            let kt_retire = key!();
+            let kt_other = key!();
+
+            crate::testing::declare_at(&m, Some(epoch));
+            for k in [kt_to, kt_enter, kt_retire, kt_other] {
+                let _ = m.to(k, &ease_1s, tf_a.clone());
+                let _ = m.play(k, &play_curve, tf_a.clone(), tf_b.clone());
+            }
+            let _ = m.tick(epoch);
+            let _ = m.tick(t_end);
+            let _ = m.drain_events();
+
+            crate::testing::declare_at(&m, Some(t_end));
+            let ht_to = m.to(kt_to, &play_curve, tf_a.clone());
+            assert!(
+                !ht_to.is_animating(),
+                "{fill:?} transform to(A) must stay settled"
+            );
+            assert_eq!(ht_to.get().resolve(size), tf_a);
+            assert_eq!(ht_to.target().resolve(size), tf_a);
+
+            let ht_enter = m.enter(kt_enter, &play_curve, tf_x.clone(), tf_a.clone());
+            assert!(
+                !ht_enter.is_animating(),
+                "{fill:?} transform enter(X, A) must stay settled"
+            );
+            assert_eq!(m.presence(kt_enter), Presence::Present);
+            assert_eq!(ht_enter.get().resolve(size), tf_a);
+
+            let ht_retire = m.retire(kt_retire, &play_curve, tf_a.clone());
+            assert!(
+                !ht_retire.is_animating(),
+                "{fill:?} transform retire(A) must stay settled"
+            );
+            assert_eq!(
+                m.presence(kt_retire),
+                Presence::Gone,
+                "{fill:?} transform retire(A) must be Presence::Gone at once"
+            );
+            assert_eq!(ht_retire.get().resolve(size), tf_a);
+            assert!(!m.is_animating());
+            assert!(
+                m.drain_events().is_empty(),
+                "{fill:?} transform targeting resting base must emit no events"
+            );
+
+            // Targeting B (!= A) must still animate smoothly from A to B.
+            let ht_other = m.to(kt_other, &play_curve, tf_b.clone());
+            assert!(ht_other.is_animating());
+            assert_eq!(ht_other.get().resolve(size), tf_a);
+            assert_eq!(ht_other.target().resolve(size), tf_b);
+            let events = m.drain_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == kt_other && e.kind == EventKind::Run),
+                "{fill:?} transform to(B) must emit Run"
+            );
+            let _ = m.tick(t_end + Duration::from_millis(500));
+            assert_eq!(
+                ht_other.get().resolve(size),
+                TransformList::new().translate(60.0, 0.0)
+            );
+            let _ = m.tick(t_end + Duration::from_secs(2));
+            assert_eq!(ht_other.get().resolve(size), tf_b);
+            assert!(!ht_other.is_animating());
+        }
+
+        // 2. Interrupted mid-delay during Fill::None play (running == true, was_outside == true)
+        //    while resting at base == A: Cancel must fire, no spurious Run, retire is Gone;
+        //    targeting B (!= A) mid-delay emits Cancel + Run and animates A -> B.
+        let delayed_none = ease_1s
+            .clone()
+            .with_delay(Delay::after(Duration::from_millis(500)))
+            .fill(Fill::None);
+        let m = Motion::new();
+        let epoch = Instant::now();
+        let t_delay = epoch + Duration::from_millis(200);
+        let kb_to = key!();
+        let kb_retire = key!();
+        let kb_other = key!();
+        let kt_to = key!();
+        let kt_retire = key!();
+        let kt_other = key!();
+
+        crate::testing::declare_at(&m, Some(epoch));
+        for k in [kb_to, kb_retire, kb_other] {
+            let _ = m.transition(k, &ease_1s, dash(10.0));
+            let _ = m.play(k, &delayed_none, dash(50.0), dash(110.0));
+        }
+        for k in [kt_to, kt_retire, kt_other] {
+            let _ = m.to(k, &ease_1s, tf_a.clone());
+            let _ = m.play(k, &delayed_none, tf_x.clone(), tf_b.clone());
+        }
+        let _ = m.tick(epoch);
+        let _ = m.tick(t_delay);
+        let _ = m.drain_events();
+
+        crate::testing::declare_at(&m, Some(t_delay));
+        let hb_to = m.transition(kb_to, &ease_1s, dash(10.0));
+        let hb_retire = m.retire(kb_retire, &ease_1s, dash(10.0));
+        let ht_to = m.to(kt_to, &ease_1s, tf_a.clone());
+        let ht_retire = m.retire(kt_retire, &ease_1s, tf_a.clone());
+
+        assert!(!hb_to.is_animating());
+        assert!(!hb_retire.is_animating());
+        assert!(!ht_to.is_animating());
+        assert!(!ht_retire.is_animating());
+        assert_eq!(m.presence(kb_retire), Presence::Gone);
+        assert_eq!(m.presence(kt_retire), Presence::Gone);
+        assert_eq!(hb_to.get().offset(), 10.0);
+        assert_eq!(ht_to.get().resolve(size), tf_a);
+
+        let events = m.drain_events();
+        for k in [kb_to, kb_retire, kt_to, kt_retire] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k && e.kind == EventKind::Cancel),
+                "mid-delay interruption must emit Cancel"
+            );
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.key == k && e.kind == EventKind::Run),
+                "mid-delay interruption targeting resting base must not emit Run"
+            );
+        }
+
+        let hb_other = m.transition(kb_other, &ease_1s, dash(110.0));
+        let ht_other = m.to(kt_other, &ease_1s, tf_b.clone());
+        assert!(hb_other.is_animating());
+        assert!(ht_other.is_animating());
+        assert_eq!(hb_other.get().offset(), 10.0);
+        assert_eq!(ht_other.get().resolve(size), tf_a);
+        let events = m.drain_events();
+        for k in [kb_other, kt_other] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k && e.kind == EventKind::Cancel)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k && e.kind == EventKind::Run)
+            );
+        }
+        let _ = m.tick(t_delay + Duration::from_millis(500));
+        assert!((hb_other.get().offset() - 60.0).abs() < 1e-3);
+        assert_eq!(
+            ht_other.get().resolve(size),
+            TransformList::new().translate(60.0, 0.0)
+        );
+        let _ = m.tick(t_delay + Duration::from_secs(2));
+        assert_eq!(hb_other.get().offset(), 110.0);
+        assert_eq!(ht_other.get().resolve(size), tf_b);
+
+        // 3. Even alternating repeat settled back at A (was_outside == false, ends.to == B):
+        //    retire(A) is Presence::Gone with no Run.
+        let alt_2 = ease_1s.clone().repeat(Repeat::times(2).alternate());
+        let m = Motion::new();
+        let epoch = Instant::now();
+        let t_end = epoch + Duration::from_secs(3);
+        let kb = key!();
+        let kt = key!();
+
+        crate::testing::declare_at(&m, Some(epoch));
+        let _ = m.transition(kb, &ease_1s, dash(10.0));
+        let _ = m.transition(kb, &alt_2, dash(110.0));
+        let _ = m.to(kt, &ease_1s, tf_a.clone());
+        let _ = m.to(kt, &alt_2, tf_b.clone());
+        let _ = m.tick(epoch);
+        let _ = m.tick(t_end);
+        let _ = m.drain_events();
+
+        crate::testing::declare_at(&m, Some(t_end));
+        let hb = m.retire(kb, &ease_1s, dash(10.0));
+        let ht = m.retire(kt, &ease_1s, tf_a.clone());
+        assert!(!hb.is_animating());
+        assert!(!ht.is_animating());
+        assert!(!m.is_animating());
+        assert_eq!(m.presence(kb), Presence::Gone);
+        assert_eq!(m.presence(kt), Presence::Gone);
+        assert_eq!(m.drain_events(), Vec::new());
+
+        // 4. TransformList with unresolved Start::Pending base (mismatched percentage
+        //    lists interrupted without a box before Fill::None play) must not spuriously
+        //    claim equality with a target before resolution.
+        let m = Motion::new();
+        let epoch = Instant::now();
+        let kp = key!();
+        let pct =
+            TransformList::new().translate(crate::values::LengthPercentage::fraction(0.5), 0.0);
+        let rot = TransformList::new().rotate(1.0);
+        let play_none = ease_1s.clone().fill(Fill::None);
+        crate::testing::declare_at(&m, Some(epoch));
+        let _ = m.to(kp, &ease_1s, pct.clone());
+        let _ = m.to(kp, &ease_1s, rot);
+        let _ = m.tick(epoch);
+        let t_mid = epoch + Duration::from_millis(500);
+        let _ = m.tick(t_mid);
+        crate::testing::declare_at(&m, Some(t_mid));
+        let _ = m.play(kp, &play_none, tf_a.clone(), tf_b.clone());
+        let t_settled = t_mid + Duration::from_secs(2);
+        let _ = m.tick(t_settled);
+        let _ = m.drain_events();
+
+        crate::testing::declare_at(&m, Some(t_settled));
+        let hp = m.to(kp, &ease_1s, pct.clone());
+        assert!(
+            hp.is_animating(),
+            "unresolved Pending base must not falsely treat target as already settled"
+        );
+        let _ = m.tick(t_settled + Duration::from_secs(2));
+        assert_eq!(hp.get().resolve(size), pct);
+        assert!(!hp.is_animating());
     }
 
     #[test]
@@ -5951,68 +6848,65 @@ mod tests {
         use crate::Fill;
         use crate::MotionKey;
         use crate::Repeat;
+        use crate::path::DashPattern;
         use crate::timing::TimingFunction;
-        use crate::values::LengthPercentage;
+
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
 
         let ease_1s = Curve::ease(TimingFunction::Linear, Duration::from_secs(1));
         let fill_none = ease_1s.clone().fill(Fill::None);
         let alt_2 = ease_1s.clone().repeat(Repeat::times(2).alternate());
         let rev_once = ease_1s.clone().repeat(Repeat::ONCE.reverse());
 
-        // Helper: verify that starting a transition from a settled pose at 50px
-        // (with stale ends.to == 100px) to 200px shortens on reversal to 50px
-        // and does NOT spuriously shorten when retargeting to 100px.
+        // Helper: verify that starting a transition from a settled pose at 50
+        // (with stale ends.to == 100) to 200 shortens on reversal to 50
+        // and does NOT spuriously shorten when retargeting to 100.
         let check = |label: &str, setup: &dyn Fn(&Motion, MotionKey, Instant) -> Instant| {
-            // Reverse back to true start (50px) -> MUST shorten to 250ms.
+            // Reverse back to true start (50) -> MUST shorten to 250ms.
             let m = Motion::new();
             let epoch = Instant::now();
             let k = key!();
             let t_start = setup(&m, k, epoch);
 
             crate::testing::declare_at(&m, Some(t_start));
-            let _ = m.transition(k, &ease_1s, LengthPercentage::px(200.0));
+            let _ = m.transition(k, &ease_1s, dash(200.0));
             let t_mid = t_start + Duration::from_millis(250);
             let _ = m.tick(t_mid);
 
             crate::testing::declare_at(&m, Some(t_mid));
-            let h = m.transition(k, &ease_1s, LengthPercentage::px(50.0));
+            let h = m.transition(k, &ease_1s, dash(50.0));
             let _ = m.tick(t_mid + Duration::from_millis(260));
             assert!(
-                !h.is_animating() && h.get().resolve(100.0) == 50.0,
-                "{label}: reversing back to true settled start (50px) must shorten to ~250ms, got {} (animating={})",
-                h.get().resolve(100.0),
+                !h.is_animating() && h.get().offset() == 50.0,
+                "{label}: reversing back to true settled start (50) must shorten to ~250ms, got {} (animating={})",
+                h.get().offset(),
                 h.is_animating(),
             );
 
-            // Retarget to stale ends.to (100px) -> MUST NOT shorten.
+            // Retarget to stale ends.to (100) -> MUST NOT shorten.
             let m = Motion::new();
             let epoch = Instant::now();
             let k = key!();
             let t_start = setup(&m, k, epoch);
 
             crate::testing::declare_at(&m, Some(t_start));
-            let _ = m.transition(k, &ease_1s, LengthPercentage::px(200.0));
+            let _ = m.transition(k, &ease_1s, dash(200.0));
             let t_mid = t_start + Duration::from_millis(250);
             let _ = m.tick(t_mid);
 
             crate::testing::declare_at(&m, Some(t_mid));
-            let h = m.transition(k, &ease_1s, LengthPercentage::px(100.0));
+            let h = m.transition(k, &ease_1s, dash(100.0));
             let _ = m.tick(t_mid + Duration::from_millis(500));
             assert!(
                 h.is_animating(),
-                "{label}: retargeting to stale ends.to (100px) must not spuriously shorten"
+                "{label}: retargeting to stale ends.to (100) must not spuriously shorten"
             );
         };
 
         check("fill_none play_blend", &|m, k, epoch| {
             crate::testing::declare_at(m, Some(epoch));
-            let _ = m.transition(k, &ease_1s, LengthPercentage::px(50.0));
-            let _ = m.play(
-                k,
-                &fill_none,
-                LengthPercentage::px(0.0),
-                LengthPercentage::px(100.0),
-            );
+            let _ = m.transition(k, &ease_1s, dash(50.0));
+            let _ = m.play(k, &fill_none, dash(0.0), dash(100.0));
             let _ = m.tick(epoch);
             let t_end = epoch + Duration::from_secs(2);
             let _ = m.tick(t_end);
@@ -6021,8 +6915,8 @@ mod tests {
 
         check("alternate_2 transition", &|m, k, epoch| {
             crate::testing::declare_at(m, Some(epoch));
-            let _ = m.transition(k, &ease_1s, LengthPercentage::px(50.0));
-            let _ = m.transition(k, &alt_2, LengthPercentage::px(100.0));
+            let _ = m.transition(k, &ease_1s, dash(50.0));
+            let _ = m.transition(k, &alt_2, dash(100.0));
             let _ = m.tick(epoch);
             let t_end = epoch + Duration::from_secs(3);
             let _ = m.tick(t_end);
@@ -6031,8 +6925,8 @@ mod tests {
 
         check("reverse_once transition", &|m, k, epoch| {
             crate::testing::declare_at(m, Some(epoch));
-            let _ = m.transition(k, &ease_1s, LengthPercentage::px(50.0));
-            let _ = m.transition(k, &rev_once, LengthPercentage::px(100.0));
+            let _ = m.transition(k, &ease_1s, dash(50.0));
+            let _ = m.transition(k, &rev_once, dash(100.0));
             let _ = m.tick(epoch);
             let t_end = epoch + Duration::from_secs(2);
             let _ = m.tick(t_end);
@@ -6153,10 +7047,12 @@ mod tests {
     fn play_blend_progress_zero_jump_invalidates_layout() {
         use crate::Fill;
         use crate::Repeat;
+        use crate::path::DashPattern;
         use crate::timing::TimingFunction;
-        use crate::values::LengthPercentage;
 
-        // 1. play_blend with Fill::Backwards + positive delay jumps 50px -> 0px at progress 0.
+        let dash = |x: f32| DashPattern::solid().with_offset(x);
+
+        // 1. play_blend with Fill::Backwards + positive delay jumps 50 -> 0 at progress 0.
         let delayed_backwards = Curve::ease(TimingFunction::Linear, Duration::from_secs(1))
             .delayed(Duration::from_secs(1))
             .fill(Fill::Backwards);
@@ -6164,19 +7060,14 @@ mod tests {
         let epoch = Instant::now();
         crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
-        let h = m.transition(k, &delayed_backwards, LengthPercentage::px(50.0));
+        let h = m.transition(k, &delayed_backwards, dash(50.0));
         h.mark_tier(Tier::Layout);
         let _ = m.tick(epoch);
 
         let t1 = epoch + Duration::from_millis(16);
         crate::testing::declare_at(&m, Some(t1));
-        let h = m.play(
-            k,
-            &delayed_backwards,
-            LengthPercentage::px(0.0),
-            LengthPercentage::px(100.0),
-        );
-        assert_eq!(h.get().resolve(100.0), 0.0);
+        let h = m.play(k, &delayed_backwards, dash(0.0), dash(100.0));
+        assert_eq!(h.get().offset(), 0.0);
         let s1 = m.tick(t1 + Duration::from_millis(16));
         assert!(
             s1.layout_invalid,
@@ -6189,7 +7080,7 @@ mod tests {
         );
 
         // 2. play_blend with zero-duration reversed run and 0-iteration Fill::Both run
-        // both jump 50px -> 0px and settle immediately.
+        // both jump 50 -> 0 and settle immediately.
         let zero_rev =
             Curve::ease(TimingFunction::Linear, Duration::ZERO).repeat(Repeat::ONCE.reverse());
         let zero_iter_both = Curve::ease(TimingFunction::Linear, Duration::from_secs(1))
@@ -6203,19 +7094,14 @@ mod tests {
             let epoch = Instant::now();
             crate::testing::declare_at(&m, Some(epoch));
             let k = key!();
-            let h = m.transition(k, curve, LengthPercentage::px(50.0));
+            let h = m.transition(k, curve, dash(50.0));
             h.mark_tier(Tier::Layout);
             let _ = m.tick(epoch);
 
             let t1 = epoch + Duration::from_millis(16);
             crate::testing::declare_at(&m, Some(t1));
-            let h = m.play(
-                k,
-                curve,
-                LengthPercentage::px(0.0),
-                LengthPercentage::px(100.0),
-            );
-            assert_eq!(h.get().resolve(100.0), 0.0, "{label}: jumped to 0px");
+            let h = m.play(k, curve, dash(0.0), dash(100.0));
+            assert_eq!(h.get().offset(), 0.0, "{label}: jumped to 0");
             let s1 = m.tick(t1 + Duration::from_millis(16));
             assert!(
                 s1.layout_invalid,
@@ -6223,7 +7109,7 @@ mod tests {
             );
         }
 
-        // 3. play_blend with Fill::None + positive delay holds base (50px) without
+        // 3. play_blend with Fill::None + positive delay holds base (50) without
         // invalidating layout during delay, then invalidates on the exact delay-end
         // frame when `outside` flips from true -> false at progress 0.
         let delayed_none = Curve::ease(TimingFunction::Linear, Duration::from_secs(1))
@@ -6233,26 +7119,21 @@ mod tests {
         let epoch = Instant::now();
         crate::testing::declare_at(&m, Some(epoch));
         let k = key!();
-        let h = m.transition(k, &delayed_none, LengthPercentage::px(50.0));
+        let h = m.transition(k, &delayed_none, dash(50.0));
         h.mark_tier(Tier::Layout);
         let _ = m.tick(epoch);
 
         let t1 = epoch + Duration::from_millis(16);
         crate::testing::declare_at(&m, Some(t1));
-        let h = m.play(
-            k,
-            &delayed_none,
-            LengthPercentage::px(0.0),
-            LengthPercentage::px(100.0),
-        );
-        assert_eq!(h.get().resolve(100.0), 50.0);
+        let h = m.play(k, &delayed_none, dash(0.0), dash(100.0));
+        assert_eq!(h.get().offset(), 50.0);
         let s_delay = m.tick(t1 + Duration::from_millis(500));
         assert!(
             !s_delay.layout_invalid,
             "Fill::None play_blend holding base during delay must not spuriously invalidate layout"
         );
         let s_start = m.tick(t1 + Duration::from_secs(1));
-        assert_eq!(h.get().resolve(100.0), 0.0);
+        assert_eq!(h.get().offset(), 0.0);
         assert!(
             s_start.layout_invalid,
             "Fill::None play_blend entering active phase at progress 0 must invalidate layout"
@@ -6298,6 +7179,1134 @@ mod tests {
                 s1.layout_invalid,
                 "Motion::animate ({label}) jump at progress 0 must invalidate layout"
             );
+        }
+    }
+
+    mod unified_target_playable {
+        use std::time::Duration;
+
+        use iced::time::Instant;
+        use iced_core::{Color, Degrees, Size, Vector};
+
+        use crate::color::{HueMethod, Interpolation, PolarSpace};
+        use crate::compositing::{ClipPath, ClipShape, Inset, MaskLayer, MaskList, MaskSource};
+        use crate::decoration::DecorationLine;
+        use crate::filter::{DropShadow, Filter, FilterAnimation, FilterList};
+        use crate::gradient::{
+            Direction, Gradient, GradientAnimation, GradientMix, RadialShape, Shape,
+        };
+        use crate::path::DashPattern;
+        use crate::repeat::Repeat;
+        use crate::shadow::{BoxShadow, BoxShadowList, TextShadow, TextShadowList};
+        use crate::timing::TimingFunction;
+        use crate::transform::{
+            Offset, TransformFunction, TransformList, TransformOrigin, TransformPose,
+        };
+        use crate::values::{Length, LengthPercentage, Position};
+        use crate::{
+            ColorAnimation, Curve, Discrete, EventKind, Fill, Motion, PlayState, Presence,
+            SpringParams, Target, Tier, key,
+        };
+
+        fn linear_1s() -> Curve {
+            Curve::ease(TimingFunction::Linear, Duration::from_secs(1))
+        }
+
+        fn spring_300ms() -> Curve {
+            Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)))
+        }
+
+        fn grad_linear(angle: f32, a: Color, b: Color) -> Gradient {
+            Gradient::linear(Degrees(angle)).stop(a).stop(b)
+        }
+
+        fn filter_blur(px: f32) -> FilterList {
+            FilterList::none().blur(px)
+        }
+
+        fn blur_px(list: &FilterList) -> f32 {
+            match list.filters() {
+                [Filter::Blur(len)] => len.to_px(),
+                [] => 0.0,
+                other => panic!("expected single blur filter, got {other:?}"),
+            }
+        }
+
+        fn linear_angle(gradient: &Gradient) -> f32 {
+            match gradient.shape() {
+                Shape::Linear(Direction::Angle(deg)) => deg.0,
+                other => panic!("expected linear angle gradient, got {other:?}"),
+            }
+        }
+
+        fn grad_angle(mix: &GradientMix) -> f32 {
+            linear_angle(mix.as_single().expect("single gradient"))
+        }
+
+        fn tf_translate_x(pose: &TransformPose, size: Size) -> f32 {
+            let list = pose.resolve(size);
+            match list.functions() {
+                [TransformFunction::Translate(x, _)] => x.resolve(size.width),
+                [] => 0.0,
+                other => panic!("expected single translate, got {other:?}"),
+            }
+        }
+
+        /// Exercises the full lifecycle matrix for any type implementing both
+        /// `Target` and `Playable` with a scalar extractor `measure`.
+        #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+        fn check_full_matrix<T>(
+            label: &str,
+            v0: &T,
+            v1: &T,
+            v2: &T,
+            v_exit: &T,
+            measure: impl Fn(&<T as Target>::Output) -> f32,
+        ) where
+            T: Target + crate::Playable<Output = <T as Target>::Output> + Clone,
+        {
+            let curve = linear_1s();
+
+            // 1. enter -> mid-flight -> to (C0 continuity, Presence::Entering -> Present)
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let h_enter = m.enter(k, &curve, v0.clone(), v1.clone());
+            assert_eq!(m.presence(k), Presence::Entering, "{label}: entering");
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(400);
+            let _ = m.tick(t_mid);
+            let before = measure(&h_enter.get());
+            assert!(
+                h_enter.is_animating(),
+                "{label}: enter mid-flight animating"
+            );
+
+            crate::testing::declare_at(&m, Some(t_mid));
+            let h_to = m.to(k, &curve, v2.clone());
+            assert_eq!(
+                m.presence(k),
+                Presence::Present,
+                "{label}: to ends Entering"
+            );
+            assert!(h_to.is_animating(), "{label}: to after enter must animate");
+            assert!(
+                (measure(&h_to.get()) - before).abs() < 1e-4,
+                "{label}: C0 continuity broken on enter -> to ({before} vs {})",
+                measure(&h_to.get())
+            );
+            assert!(
+                (measure(&h_enter.get()) - before).abs() < 1e-4,
+                "{label}: old handle must follow enter -> to"
+            );
+            let _ = m.tick(t_mid + Duration::from_millis(500));
+            let mid2 = measure(&h_to.get());
+            assert!(
+                mid2 > before,
+                "{label}: must progress smoothly ({before} -> {mid2})"
+            );
+            let _ = m.tick(t_mid + Duration::from_secs(2));
+            assert!(!h_to.is_animating(), "{label}: settled after enter -> to");
+            assert!(
+                (measure(&h_to.get()) - measure(&h_to.target())).abs() < 1e-3,
+                "{label}: reached v2"
+            );
+
+            // 2. enter -> settled -> to
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let h = m.enter(k, &curve, v0.clone(), v1.clone());
+            let _ = m.tick(epoch);
+            let t_settled = epoch + Duration::from_secs(2);
+            let _ = m.tick(t_settled);
+            assert_eq!(m.presence(k), Presence::Present);
+            let settled_val = measure(&h.get());
+
+            crate::testing::declare_at(&m, Some(t_settled));
+            let h2 = m.to(k, &curve, v2.clone());
+            assert!(
+                h2.is_animating(),
+                "{label}: enter -> settled -> to animates"
+            );
+            assert!(
+                (measure(&h2.get()) - settled_val).abs() < 1e-4,
+                "{label}: no jump on settled enter -> to"
+            );
+            let _ = m.tick(t_settled + Duration::from_secs(2));
+            assert!(!h2.is_animating());
+
+            // 3. to -> mid-flight -> retire (Presence::Present -> Exiting -> Gone, C0 continuity)
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let _ = m.to(k, &curve, v0.clone());
+            let h_to = m.to(k, &curve, v2.clone());
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(400);
+            let _ = m.tick(t_mid);
+            let before = measure(&h_to.get());
+
+            crate::testing::declare_at(&m, Some(t_mid));
+            let h_retire = m.retire(k, &curve, v_exit.clone());
+            assert_eq!(
+                m.presence(k),
+                Presence::Exiting,
+                "{label}: to -> retire must be Exiting"
+            );
+            assert!(
+                (measure(&h_retire.get()) - before).abs() < 1e-4,
+                "{label}: C0 continuity on to -> retire"
+            );
+            assert!(
+                (measure(&h_to.get()) - measure(&h_retire.get())).abs() < 1e-4,
+                "{label}: old to handle must follow retire"
+            );
+            let _ = m.tick(t_mid + Duration::from_secs(2));
+            assert_eq!(
+                m.presence(k),
+                Presence::Gone,
+                "{label}: settled retire must be Gone"
+            );
+
+            // 4. enter -> mid-flight -> retire
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let _ = m.enter(k, &curve, v0.clone(), v2.clone());
+            assert_eq!(m.presence(k), Presence::Entering);
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(300);
+            let _ = m.tick(t_mid);
+            crate::testing::declare_at(&m, Some(t_mid));
+            let _ = m.retire(k, &curve, v_exit.clone());
+            assert_eq!(m.presence(k), Presence::Exiting);
+            let _ = m.tick(t_mid + Duration::from_secs(2));
+            assert_eq!(m.presence(k), Presence::Gone);
+
+            // 5. to -> mid-flight -> play (existing handle follows)
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let _ = m.to(k, &curve, v0.clone());
+            let h_to = m.to(k, &curve, v1.clone());
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(300);
+            let _ = m.tick(t_mid);
+            crate::testing::declare_at(&m, Some(t_mid));
+            let h_play = m.play(k, &curve, v0.clone(), v2.clone());
+            assert!(
+                (measure(&h_to.get()) - measure(&h_play.get())).abs() < 1e-4,
+                "{label}: existing to handle follows play"
+            );
+            let _ = m.tick(t_mid + Duration::from_secs(2));
+            assert!((measure(&h_to.get()) - measure(&h_play.get())).abs() < 1e-4);
+
+            // 6. to -> mid-flight -> enter (continuous retarget, does not jump to `from`)
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let _ = m.to(k, &curve, v0.clone());
+            let h_to = m.to(k, &curve, v1.clone());
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(500);
+            let _ = m.tick(t_mid);
+            let before = measure(&h_to.get());
+            crate::testing::declare_at(&m, Some(t_mid));
+            let h_enter = m.enter(k, &curve, v0.clone(), v2.clone());
+            assert!(
+                (measure(&h_enter.get()) - before).abs() < 1e-4,
+                "{label}: to -> enter must not jump back to `from`"
+            );
+            assert_eq!(m.presence(k), Presence::Present);
+
+            // 7. enter -> get, to -> get, unseen get, wrong-type get
+            let m = Motion::new();
+            let k_enter = key!();
+            let h_e = m.enter(k_enter, &curve, v0.clone(), v1.clone());
+            let g_e = m
+                .get::<T>(k_enter)
+                .expect("get after enter must return Some");
+            assert!(
+                (measure(&g_e.get()) - measure(&h_e.get())).abs() < 1e-4,
+                "{label}: enter -> get matches"
+            );
+            assert!(
+                m.get::<f32>(k_enter).is_none(),
+                "{label}: wrong-type get returns None"
+            );
+
+            let k_to = key!();
+            let h_t = m.to(k_to, &curve, v1.clone());
+            let g_t = m.get::<T>(k_to).expect("get after to must return Some");
+            assert!(
+                (measure(&g_t.get()) - measure(&h_t.get())).abs() < 1e-4,
+                "{label}: to -> get matches"
+            );
+            assert!(
+                m.get::<T>(key!()).is_none(),
+                "{label}: unseen get returns None"
+            );
+
+            // 8. set -> retire, enter -> set, unseen retire
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k_sr = key!();
+            let _ = m.set(k_sr, v1.clone());
+            let _ = m.retire(k_sr, &curve, v_exit.clone());
+            assert_eq!(m.presence(k_sr), Presence::Exiting);
+            let _ = m.tick(epoch);
+            let _ = m.tick(epoch + Duration::from_secs(2));
+            assert_eq!(m.presence(k_sr), Presence::Gone);
+
+            let k_es = key!();
+            let h_es = m.enter(k_es, &curve, v0.clone(), v1.clone());
+            assert_eq!(m.presence(k_es), Presence::Entering);
+            let h_set = m.set(k_es, v2.clone());
+            assert_eq!(m.presence(k_es), Presence::Present);
+            assert!(!h_set.is_animating());
+            assert!((measure(&h_es.get()) - measure(&h_set.get())).abs() < 1e-4);
+
+            let k_unseen = key!();
+            let _ = m.retire(k_unseen, &curve, v_exit.clone());
+            assert_eq!(
+                m.presence(k_unseen),
+                Presence::Gone,
+                "{label}: unseen retire is immediately Gone"
+            );
+        }
+
+        #[test]
+        fn enter_to_retire_play_get_unified_for_all_five_previously_split_types() {
+            // 1. LengthPercentage
+            check_full_matrix(
+                "LengthPercentage",
+                &LengthPercentage::px(0.0),
+                &LengthPercentage::px(100.0),
+                &LengthPercentage::px(200.0),
+                &LengthPercentage::px(0.0),
+                |lp| lp.resolve(100.0),
+            );
+
+            // 2. TransformOrigin
+            check_full_matrix(
+                "TransformOrigin",
+                &TransformOrigin::new(LengthPercentage::px(0.0), LengthPercentage::px(0.0)),
+                &TransformOrigin {
+                    x: LengthPercentage::px(100.0),
+                    y: LengthPercentage::px(50.0),
+                    z: Length::px(10.0),
+                },
+                &TransformOrigin {
+                    x: LengthPercentage::px(200.0),
+                    y: LengthPercentage::px(100.0),
+                    z: Length::px(20.0),
+                },
+                &TransformOrigin::new(LengthPercentage::px(0.0), LengthPercentage::px(0.0)),
+                |origin| origin.x.resolve(100.0),
+            );
+
+            // 3. FilterList
+            check_full_matrix(
+                "FilterList",
+                &filter_blur(0.0),
+                &filter_blur(10.0),
+                &filter_blur(20.0),
+                &filter_blur(0.0),
+                blur_px,
+            );
+
+            // 4. Gradient (Output = GradientMix)
+            check_full_matrix(
+                "Gradient",
+                &grad_linear(0.0, Color::BLACK, Color::WHITE),
+                &grad_linear(90.0, Color::BLACK, Color::WHITE),
+                &grad_linear(180.0, Color::BLACK, Color::WHITE),
+                &grad_linear(0.0, Color::BLACK, Color::WHITE),
+                grad_angle,
+            );
+
+            // 5. TransformList (Output = TransformPose)
+            let size = Size::new(100.0, 100.0);
+            check_full_matrix(
+                "TransformList",
+                &TransformList::new().translate(0.0, 0.0),
+                &TransformList::new().translate(100.0, 0.0),
+                &TransformList::new().translate(200.0, 0.0),
+                &TransformList::new().translate(0.0, 0.0),
+                |pose| tf_translate_x(pose, size),
+            );
+
+            // Bonus: cross-fading Gradient (`enter -> to` across incompatible geometries)
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let g_lin = grad_linear(0.0, Color::from_rgb(1.0, 0.0, 0.0), Color::BLACK);
+            let g_rad = Gradient::radial(RadialShape::default())
+                .stop(Color::from_rgb(0.0, 0.0, 1.0))
+                .stop(Color::WHITE);
+            let g_conic = Gradient::conic(Degrees(45.0), Position::center())
+                .stop(Color::from_rgb(0.0, 1.0, 0.0))
+                .stop(Color::BLACK);
+            let h = m.enter(k, linear_1s(), g_lin, g_rad);
+            assert_eq!(m.presence(k), Presence::Entering);
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(500);
+            let _ = m.tick(t_mid);
+            assert!(h.get().terms().len() >= 2, "mid-flight cross-fade");
+            crate::testing::declare_at(&m, Some(t_mid));
+            let h2 = m.to(k, linear_1s(), g_conic.clone());
+            assert_eq!(m.presence(k), Presence::Present);
+            let _ = m.tick(t_mid + Duration::from_secs(2));
+            assert_eq!(h2.get().as_single(), Some(&g_conic));
+        }
+
+        #[test]
+        fn structured_spring_velocity_preserved_across_enter_to_and_to_retire() {
+            let spring = spring_300ms();
+
+            // Helper: start spring `0 -> 100`, tick 80ms so velocity is strongly positive,
+            // then retarget to the exact current position via `to` or `retire`:
+            // C1 velocity preservation MUST cause overshoot past `current`.
+            // LengthPercentage: enter -> to & to -> retire
+            for is_retire in [false, true] {
+                let m = Motion::new();
+                let epoch = Instant::now();
+                crate::testing::declare_at(&m, Some(epoch));
+                let k = key!();
+                let h = if is_retire {
+                    let _ = m.to(k, &spring, LengthPercentage::px(0.0));
+                    m.to(k, &spring, LengthPercentage::px(100.0))
+                } else {
+                    m.enter(
+                        k,
+                        &spring,
+                        LengthPercentage::px(0.0),
+                        LengthPercentage::px(100.0),
+                    )
+                };
+                let _ = m.tick(epoch);
+                let t1 = epoch + Duration::from_millis(80);
+                let _ = m.tick(t1);
+                let cur = h.get().resolve(100.0);
+                assert!(cur > 10.0 && cur < 90.0, "mid-flight: {cur}");
+
+                crate::testing::declare_at(&m, Some(t1));
+                let h2 = if is_retire {
+                    m.retire(k, &spring, LengthPercentage::px(cur))
+                } else {
+                    m.to(k, &spring, LengthPercentage::px(cur))
+                };
+                assert!(h2.is_animating(), "velocity must keep spring moving");
+                if is_retire {
+                    assert_eq!(m.presence(k), Presence::Exiting);
+                }
+                let _ = m.tick(t1 + Duration::from_millis(40));
+                assert!(
+                    h2.get().resolve(100.0) > cur + 1.0,
+                    "LengthPercentage C1 velocity must overshoot {cur}, got {}",
+                    h2.get().resolve(100.0)
+                );
+                let _ = m.tick(t1 + Duration::from_secs(3));
+                assert!(!h2.is_animating());
+                if is_retire {
+                    assert_eq!(m.presence(k), Presence::Gone);
+                }
+            }
+
+            // FilterList: enter -> to preserves spring velocity
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let h = m.enter(k, &spring, filter_blur(0.0), filter_blur(100.0));
+            let _ = m.tick(epoch);
+            let t1 = epoch + Duration::from_millis(80);
+            let _ = m.tick(t1);
+            let cur = blur_px(&h.get());
+            crate::testing::declare_at(&m, Some(t1));
+            let h2 = m.to(k, &spring, filter_blur(cur));
+            let _ = m.tick(t1 + Duration::from_millis(40));
+            assert!(
+                blur_px(&h2.get()) > cur + 1.0,
+                "FilterList C1 velocity must overshoot {cur}, got {}",
+                blur_px(&h2.get())
+            );
+
+            // Gradient: enter -> to preserves spring velocity
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let h = m.enter(
+                k,
+                &spring,
+                grad_linear(0.0, Color::BLACK, Color::WHITE),
+                grad_linear(100.0, Color::BLACK, Color::WHITE),
+            );
+            let _ = m.tick(epoch);
+            let t1 = epoch + Duration::from_millis(80);
+            let _ = m.tick(t1);
+            let cur = grad_angle(&h.get());
+            crate::testing::declare_at(&m, Some(t1));
+            let h2 = m.to(k, &spring, grad_linear(cur, Color::BLACK, Color::WHITE));
+            let _ = m.tick(t1 + Duration::from_millis(40));
+            assert!(
+                grad_angle(&h2.get()) > cur + 1.0,
+                "Gradient C1 velocity must overshoot {cur}, got {}",
+                grad_angle(&h2.get())
+            );
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn structured_and_transform_play_fill_modes_repeat_delay_and_handoff() {
+            let size = Size::new(100.0, 100.0);
+
+            // 1. All 4 Fill modes with positive delay on LengthPercentage (structured) and TransformList
+            let base_curve = Curve::ease(TimingFunction::Linear, Duration::from_secs(1))
+                .delayed(Duration::from_secs(1));
+            for (fill, during_delay, after_end) in [
+                (Fill::None, 50.0, 50.0),
+                (Fill::Forwards, 50.0, 100.0),
+                (Fill::Backwards, 0.0, 50.0),
+                (Fill::Both, 0.0, 100.0),
+            ] {
+                let curve = base_curve.clone().fill(fill);
+                let m = Motion::new();
+                let epoch = Instant::now();
+                crate::testing::declare_at(&m, Some(epoch));
+
+                let kl = key!();
+                let _ = m.to(kl, &curve, LengthPercentage::px(50.0));
+                let hl = m.play(
+                    kl,
+                    &curve,
+                    LengthPercentage::px(0.0),
+                    LengthPercentage::px(100.0),
+                );
+
+                let kt = key!();
+                let _ = m.to(kt, &curve, TransformList::new().translate(50.0, 0.0));
+                let ht = m.play(
+                    kt,
+                    &curve,
+                    TransformList::new().translate(0.0, 0.0),
+                    TransformList::new().translate(100.0, 0.0),
+                );
+
+                assert_eq!(hl.get().resolve(100.0), during_delay, "lp {fill:?} delay");
+                assert_eq!(hl.target().resolve(100.0), after_end, "lp {fill:?} target");
+                assert_eq!(
+                    tf_translate_x(&ht.get(), size),
+                    during_delay,
+                    "tf {fill:?} delay"
+                );
+                assert_eq!(
+                    tf_translate_x(&ht.target(), size),
+                    after_end,
+                    "tf {fill:?} target"
+                );
+
+                let _ = m.tick(epoch);
+                let _ = m.tick(epoch + Duration::from_millis(1500));
+                assert!(
+                    (hl.get().resolve(100.0) - 50.0).abs() < 1e-3,
+                    "lp {fill:?} mid-active"
+                );
+                assert!(
+                    (tf_translate_x(&ht.get(), size) - 50.0).abs() < 1e-3,
+                    "tf {fill:?} mid-active"
+                );
+
+                let _ = m.tick(epoch + Duration::from_secs(3));
+                assert_eq!(hl.get().resolve(100.0), after_end, "lp {fill:?} settled");
+                assert_eq!(
+                    tf_translate_x(&ht.get(), size),
+                    after_end,
+                    "tf {fill:?} settled"
+                );
+            }
+
+            // 2. Spring play with Fill::None + large amplitude (0 -> 1000px) must NOT snap
+            // back to base before the spring leaf finishes settling.
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let spring_none = Curve::spring(SpringParams::new(0.0, Duration::from_millis(300)))
+                .delayed(Duration::from_millis(200))
+                .fill(Fill::None);
+            let _ = m.to(k, &spring_none, LengthPercentage::px(50.0));
+            let h = m.play(
+                k,
+                &spring_none,
+                LengthPercentage::px(0.0),
+                LengthPercentage::px(1000.0),
+            );
+            assert_eq!(h.get().resolve(100.0), 50.0, "spring Fill::None delay");
+            assert_eq!(h.target().resolve(100.0), 50.0, "spring Fill::None target");
+            let _ = m.tick(epoch);
+            let _ = m.tick(epoch + Duration::from_millis(500));
+            assert!(
+                h.get().resolve(100.0) > 200.0,
+                "spring Fill::None active must show spring, got {}",
+                h.get().resolve(100.0)
+            );
+            let _ = m.tick(epoch + Duration::from_secs(5));
+            assert!(!h.is_animating());
+            assert_eq!(
+                h.get().resolve(100.0),
+                50.0,
+                "spring Fill::None snaps back to base once settled"
+            );
+
+            // 3. Repeat::times(2).alternate() on LengthPercentage & TransformList
+            let alt2 = linear_1s().repeat(Repeat::times(2).alternate());
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let kl = key!();
+            let hl = m.play(
+                kl,
+                &alt2,
+                LengthPercentage::px(10.0),
+                LengthPercentage::px(90.0),
+            );
+            let kt = key!();
+            let ht = m.play(
+                kt,
+                &alt2,
+                TransformList::new().translate(10.0, 0.0),
+                TransformList::new().translate(90.0, 0.0),
+            );
+            let _ = m.tick(epoch);
+            let _ = m.tick(epoch + Duration::from_secs(1));
+            assert!((hl.get().resolve(100.0) - 90.0).abs() < 1e-3);
+            assert!((tf_translate_x(&ht.get(), size) - 90.0).abs() < 1e-3);
+            let _ = m.tick(epoch + Duration::from_secs(2));
+            assert!(!hl.is_animating());
+            assert!(!ht.is_animating());
+            assert_eq!(hl.get().resolve(100.0), 10.0);
+            assert_eq!(tf_translate_x(&ht.get(), size), 10.0);
+
+            // 4. Fill::None / Backwards play -> mid-flight or settled -> to(same curve & target)
+            for fill in [Fill::None, Fill::Backwards] {
+                let curve = linear_1s().fill(fill);
+                let m = Motion::new();
+                let epoch = Instant::now();
+                crate::testing::declare_at(&m, Some(epoch));
+
+                // Mid-flight handoff
+                let kl = key!();
+                let _ = m.to(kl, &curve, LengthPercentage::px(50.0));
+                let _ = m.play(
+                    kl,
+                    &curve,
+                    LengthPercentage::px(0.0),
+                    LengthPercentage::px(100.0),
+                );
+                let kt = key!();
+                let _ = m.to(kt, &curve, TransformList::new().translate(50.0, 0.0));
+                let _ = m.play(
+                    kt,
+                    &curve,
+                    TransformList::new().translate(0.0, 0.0),
+                    TransformList::new().translate(100.0, 0.0),
+                );
+                let _ = m.tick(epoch);
+                let t_mid = epoch + Duration::from_millis(500);
+                let _ = m.tick(t_mid);
+
+                crate::testing::declare_at(&m, Some(t_mid));
+                let hl = m.to(kl, &curve, LengthPercentage::px(100.0));
+                let ht = m.to(kt, &curve, TransformList::new().translate(100.0, 0.0));
+                assert_eq!(hl.target().resolve(100.0), 100.0);
+                assert_eq!(tf_translate_x(&ht.target(), size), 100.0);
+                let _ = m.tick(t_mid + Duration::from_secs(2));
+                assert_eq!(hl.get().resolve(100.0), 100.0);
+                assert_eq!(tf_translate_x(&ht.get(), size), 100.0);
+
+                // Settled-at-base handoff
+                let kl2 = key!();
+                let kt2 = key!();
+                let t0 = t_mid + Duration::from_secs(3);
+                crate::testing::declare_at(&m, Some(t0));
+                let _ = m.to(kl2, &curve, LengthPercentage::px(50.0));
+                let _ = m.play(
+                    kl2,
+                    &curve,
+                    LengthPercentage::px(0.0),
+                    LengthPercentage::px(100.0),
+                );
+                let _ = m.to(kt2, &curve, TransformList::new().translate(50.0, 0.0));
+                let _ = m.play(
+                    kt2,
+                    &curve,
+                    TransformList::new().translate(0.0, 0.0),
+                    TransformList::new().translate(100.0, 0.0),
+                );
+                let _ = m.tick(t0);
+                let t_end = t0 + Duration::from_secs(2);
+                let _ = m.tick(t_end);
+                crate::testing::declare_at(&m, Some(t_end));
+                let hl2 = m.to(kl2, &curve, LengthPercentage::px(100.0));
+                let ht2 = m.to(kt2, &curve, TransformList::new().translate(100.0, 0.0));
+                assert_eq!(
+                    hl2.get().resolve(100.0),
+                    50.0,
+                    "lp settled-at-base handoff starts at base 50"
+                );
+                assert_eq!(
+                    tf_translate_x(&ht2.get(), size),
+                    50.0,
+                    "tf settled-at-base handoff starts at base 50"
+                );
+                let _ = m.tick(t_end + Duration::from_secs(2));
+                assert_eq!(hl2.get().resolve(100.0), 100.0);
+                assert_eq!(tf_translate_x(&ht2.get(), size), 100.0);
+            }
+
+            // 5. play(from == to) -> to(to) produces zero spurious animation
+            let m = Motion::new();
+            let k_lp = key!();
+            let h_lp = m.play(
+                k_lp,
+                linear_1s(),
+                LengthPercentage::px(40.0),
+                LengthPercentage::px(40.0),
+            );
+            assert!(!h_lp.is_animating());
+            let h_lp2 = m.to(k_lp, linear_1s(), LengthPercentage::px(40.0));
+            assert!(!h_lp2.is_animating());
+
+            let k_tf = key!();
+            let tf_40 = TransformList::new().translate(40.0, 0.0);
+            let h_tf = m.play(k_tf, linear_1s(), tf_40.clone(), tf_40.clone());
+            assert!(!h_tf.is_animating());
+            let h_tf2 = m.to(k_tf, linear_1s(), tf_40);
+            assert!(!h_tf2.is_animating());
+
+            // 6. Tier::Layout progress-0 jump invalidation for structured LengthPercentage
+            let delayed_backwards = linear_1s()
+                .delayed(Duration::from_secs(1))
+                .fill(Fill::Backwards);
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let h = m.to(k, &delayed_backwards, LengthPercentage::px(50.0));
+            h.mark_tier(Tier::Layout);
+            let _ = m.tick(epoch);
+            let t1 = epoch + Duration::from_millis(16);
+            crate::testing::declare_at(&m, Some(t1));
+            let h = m.play(
+                k,
+                &delayed_backwards,
+                LengthPercentage::px(0.0),
+                LengthPercentage::px(100.0),
+            );
+            assert_eq!(h.get().resolve(100.0), 0.0);
+            let s1 = m.tick(t1 + Duration::from_millis(16));
+            assert!(
+                s1.layout_invalid,
+                "structured Fill::Backwards jump at progress 0 must invalidate layout"
+            );
+            let s2 = m.tick(t1 + Duration::from_millis(32));
+            assert!(
+                !s2.layout_invalid,
+                "holding during delay after initial jump must not re-invalidate layout"
+            );
+
+            // Fill::None holds base during delay without layout invalidation, then invalidates at delay end.
+            let delayed_none = linear_1s().delayed(Duration::from_secs(1)).fill(Fill::None);
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let h = m.to(k, &delayed_none, LengthPercentage::px(50.0));
+            h.mark_tier(Tier::Layout);
+            let _ = m.tick(epoch);
+            let t1 = epoch + Duration::from_millis(16);
+            crate::testing::declare_at(&m, Some(t1));
+            let h = m.play(
+                k,
+                &delayed_none,
+                LengthPercentage::px(0.0),
+                LengthPercentage::px(100.0),
+            );
+            assert_eq!(h.get().resolve(100.0), 50.0);
+            let s_delay = m.tick(t1 + Duration::from_millis(500));
+            assert!(!s_delay.layout_invalid);
+            let s_start = m.tick(t1 + Duration::from_secs(1));
+            assert_eq!(h.get().resolve(100.0), 0.0);
+            assert!(s_start.layout_invalid);
+        }
+
+        #[test]
+        fn to_with_options_preserved_across_retire() {
+            let polar_longer =
+                ColorAnimation::In(Interpolation::Polar(PolarSpace::Oklch, HueMethod::Longer));
+            let curve = linear_1s();
+            let red = Color::from_rgb(1.0, 0.0, 0.0);
+            let green = Color::from_rgb(0.0, 1.0, 0.0);
+
+            // 1. FilterList preserves FilterAnimation::shadow_colors across retire
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k_polar = key!();
+            let k_default = key!();
+            let f_red = FilterList::none().drop_shadow(DropShadow::new(Vector::new(2.0, 2.0), red));
+            let f_green =
+                FilterList::none().drop_shadow(DropShadow::new(Vector::new(2.0, 2.0), green));
+            let _ = m.to_with(
+                k_polar,
+                &curve,
+                f_red.clone(),
+                FilterAnimation {
+                    shadow_colors: polar_longer,
+                },
+            );
+            let _ = m.to(k_default, &curve, f_red);
+            let h_polar = m.retire(k_polar, &curve, f_green.clone());
+            let h_default = m.retire(k_default, &curve, f_green);
+            let _ = m.tick(epoch);
+            let _ = m.tick(epoch + Duration::from_millis(500));
+            assert_ne!(
+                h_polar.get(),
+                h_default.get(),
+                "FilterList::retire must preserve FilterAnimation from to_with"
+            );
+
+            // 2. Gradient preserves GradientAnimation across retire
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k_polar = key!();
+            let k_default = key!();
+            let g_red = grad_linear(0.0, red, Color::BLACK);
+            let g_green = grad_linear(0.0, green, Color::BLACK);
+            let _ = m.to_with(
+                k_polar,
+                &curve,
+                g_red.clone(),
+                GradientAnimation {
+                    reference: None,
+                    stops: polar_longer,
+                },
+            );
+            let _ = m.to(k_default, &curve, g_red);
+            let h_polar = m.retire(k_polar, &curve, g_green.clone());
+            let h_default = m.retire(k_default, &curve, g_green);
+            let _ = m.tick(epoch);
+            let _ = m.tick(epoch + Duration::from_millis(500));
+            assert_ne!(
+                h_polar.get(),
+                h_default.get(),
+                "Gradient::retire must preserve GradientAnimation from to_with"
+            );
+
+            // 3. TransformList preserves reference Option<Size> across retire
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let small = Size::new(40.0, 10.0);
+            let large = Size::new(400.0, 10.0);
+            let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
+            let mid_target = TransformList::new().rotate(Degrees(90.0));
+            let exit_target = TransformList::new().scale(2.0, 2.0);
+            let k = key!();
+            let _ = m.to_with(k, &curve, from.clone(), Some(small));
+            let _ = m.to_with(k, &curve, mid_target.clone(), Some(small));
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(500);
+            let _ = m.tick(t_mid);
+            crate::testing::declare_at(&m, Some(t_mid));
+            let h = m.retire(k, &curve, exit_target);
+            // At progress 0 of retire, the snapshot must have resolved against `small`, not `large`.
+            assert_eq!(
+                h.get().resolve(large),
+                from.interpolate_at(&mid_target, 0.5, small),
+                "TransformList::retire must preserve reference Size from to_with"
+            );
+
+            // 4. BoxShadowList (blend-backed) preserves ColorAnimation across retire
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let s_red = BoxShadowList::from(BoxShadow::new(Vector::new(0.0, 2.0), red));
+            let s_green = BoxShadowList::from(BoxShadow::new(Vector::new(0.0, 2.0), green));
+            let k_polar = key!();
+            let k_default = key!();
+            let _ = m.to_with(k_polar, &curve, s_red.clone(), polar_longer);
+            let _ = m.to(k_default, &curve, s_red);
+            let h_polar = m.retire(k_polar, &curve, s_green.clone());
+            let h_default = m.retire(k_default, &curve, s_green);
+            let _ = m.tick(epoch);
+            let _ = m.tick(epoch + Duration::from_millis(500));
+            assert_ne!(
+                h_polar.get(),
+                h_default.get(),
+                "BoxShadowList::retire must preserve ColorAnimation from to_with"
+            );
+        }
+
+        #[test]
+        #[allow(clippy::too_many_lines)]
+        fn control_and_events_across_unified_operations() {
+            let curve = linear_1s();
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+
+            let k_lp = key!();
+            let h_lp = m.enter(
+                k_lp,
+                &curve,
+                LengthPercentage::px(0.0),
+                LengthPercentage::px(100.0),
+            );
+            let k_tf = key!();
+            let h_tf = m.enter(
+                k_tf,
+                &curve,
+                TransformList::new().translate(0.0, 0.0),
+                TransformList::new().translate(100.0, 0.0),
+            );
+
+            let events = m.drain_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_lp && e.kind == EventKind::Run)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_tf && e.kind == EventKind::Run)
+            );
+
+            let _ = m.tick(epoch);
+            let t1 = epoch + Duration::from_millis(300);
+            let _ = m.tick(t1);
+            let _ = m.drain_events();
+
+            // Pause mid-enter: Presence MUST stay Entering, PlayState::Paused
+            crate::testing::declare_at(&m, Some(t1));
+            assert!(m.pause(k_lp));
+            assert!(m.pause(k_tf));
+            assert_eq!(m.play_state(k_lp), Some(PlayState::Paused));
+            assert_eq!(m.play_state(k_tf), Some(PlayState::Paused));
+            assert_eq!(m.presence(k_lp), Presence::Entering);
+            assert_eq!(m.presence(k_tf), Presence::Entering);
+
+            // Seek while paused
+            assert!(m.seek(k_lp, Duration::from_millis(500)));
+            assert!(m.seek(k_tf, Duration::from_millis(500)));
+            assert!((h_lp.get().resolve(100.0) - 50.0).abs() < 1e-3);
+            assert!((tf_translate_x(&h_tf.get(), Size::new(100.0, 100.0)) - 50.0).abs() < 1e-3);
+
+            // Resume then retire mid-flight -> emits Cancel + Run
+            assert!(m.resume(k_lp));
+            assert!(m.resume(k_tf));
+            let _ = m.retire(k_lp, &curve, LengthPercentage::px(0.0));
+            let _ = m.retire(k_tf, &curve, TransformList::new().translate(0.0, 0.0));
+            let events = m.drain_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_lp && e.kind == EventKind::Cancel)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_lp && e.kind == EventKind::Run)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_tf && e.kind == EventKind::Cancel)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_tf && e.kind == EventKind::Run)
+            );
+
+            // Pause mid-exit: Presence MUST stay Exiting (NOT Gone!)
+            let t2 = t1 + Duration::from_millis(200);
+            let _ = m.tick(t2);
+            crate::testing::declare_at(&m, Some(t2));
+            assert!(m.pause(k_lp));
+            assert!(m.pause(k_tf));
+            assert_eq!(
+                m.presence(k_lp),
+                Presence::Exiting,
+                "paused exiting structured key must stay Exiting, not Gone"
+            );
+            assert_eq!(m.presence(k_tf), Presence::Exiting);
+
+            // Cancel ends exit immediately -> Presence::Gone + EventKind::Cancel
+            let _ = m.drain_events();
+            assert!(m.cancel(k_lp));
+            assert!(m.cancel(k_tf));
+            assert_eq!(m.presence(k_lp), Presence::Gone);
+            assert_eq!(m.presence(k_tf), Presence::Gone);
+            let events = m.drain_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_lp && e.kind == EventKind::Cancel)
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_tf && e.kind == EventKind::Cancel)
+            );
+
+            // End event on normal enter -> to completion
+            let k_end = key!();
+            let t3 = t2 + Duration::from_secs(1);
+            crate::testing::declare_at(&m, Some(t3));
+            let _ = m.enter(
+                k_end,
+                &curve,
+                LengthPercentage::px(0.0),
+                LengthPercentage::px(50.0),
+            );
+            let _ = m.to(k_end, &curve, LengthPercentage::px(100.0));
+            let _ = m.drain_events();
+            let _ = m.tick(t3);
+            let _ = m.tick(t3 + Duration::from_secs(2));
+            let events = m.drain_events();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.key == k_end && e.kind == EventKind::End),
+                "structured enter -> to must emit EventKind::End on settle"
+            );
+        }
+
+        #[test]
+        fn blend_backed_css_types_interoperate_across_all_operations() {
+            // 1. BoxShadowList
+            check_full_matrix(
+                "BoxShadowList",
+                &BoxShadowList::from(BoxShadow::new(Vector::new(0.0, 0.0), Color::BLACK)),
+                &BoxShadowList::from(BoxShadow::new(Vector::new(10.0, 0.0), Color::BLACK)),
+                &BoxShadowList::from(BoxShadow::new(Vector::new(20.0, 0.0), Color::BLACK)),
+                &BoxShadowList::from(BoxShadow::new(Vector::new(0.0, 0.0), Color::BLACK)),
+                |list| list.shadows().first().map_or(0.0, |s| s.offset().x),
+            );
+
+            // 2. TextShadowList
+            check_full_matrix(
+                "TextShadowList",
+                &TextShadowList::from(TextShadow::new(Vector::new(0.0, 0.0), Color::BLACK)),
+                &TextShadowList::from(TextShadow::new(Vector::new(10.0, 0.0), Color::BLACK)),
+                &TextShadowList::from(TextShadow::new(Vector::new(20.0, 0.0), Color::BLACK)),
+                &TextShadowList::from(TextShadow::new(Vector::new(0.0, 0.0), Color::BLACK)),
+                |list| list.shadows().first().map_or(0.0, |s| s.offset().x),
+            );
+
+            // 3. ClipPath
+            check_full_matrix(
+                "ClipPath",
+                &ClipPath::inset(Inset::uniform(LengthPercentage::px(0.0))),
+                &ClipPath::inset(Inset::uniform(LengthPercentage::px(10.0))),
+                &ClipPath::inset(Inset::uniform(LengthPercentage::px(20.0))),
+                &ClipPath::inset(Inset::uniform(LengthPercentage::px(0.0))),
+                |clip| match clip.shape() {
+                    Some(ClipShape::Inset(inset)) => inset.top().resolve(100.0),
+                    other => panic!("expected inset, got {other:?}"),
+                },
+            );
+
+            // 4. MaskList
+            check_full_matrix(
+                "MaskList",
+                &MaskList::from(MaskLayer::gradient(grad_linear(
+                    0.0,
+                    Color::BLACK,
+                    Color::WHITE,
+                ))),
+                &MaskList::from(MaskLayer::gradient(grad_linear(
+                    90.0,
+                    Color::BLACK,
+                    Color::WHITE,
+                ))),
+                &MaskList::from(MaskLayer::gradient(grad_linear(
+                    180.0,
+                    Color::BLACK,
+                    Color::WHITE,
+                ))),
+                &MaskList::from(MaskLayer::gradient(grad_linear(
+                    0.0,
+                    Color::BLACK,
+                    Color::WHITE,
+                ))),
+                |masks| match masks.layers()[0].source() {
+                    MaskSource::Gradient(g) => linear_angle(g),
+                    other => panic!("expected linear gradient mask, got {other:?}"),
+                },
+            );
+
+            // 5. DashPattern
+            check_full_matrix(
+                "DashPattern",
+                &DashPattern::solid().with_offset(0.0),
+                &DashPattern::solid().with_offset(10.0),
+                &DashPattern::solid().with_offset(20.0),
+                &DashPattern::solid().with_offset(0.0),
+                DashPattern::offset,
+            );
+
+            // 6. DecorationLine
+            check_full_matrix(
+                "DecorationLine",
+                &DecorationLine::solid(1.0, Color::BLACK),
+                &DecorationLine::solid(5.0, Color::BLACK),
+                &DecorationLine::solid(10.0, Color::BLACK),
+                &DecorationLine::solid(1.0, Color::BLACK),
+                DecorationLine::thickness,
+            );
+
+            // 7. Discrete<u32>
+            let curve = linear_1s();
+            let m = Motion::new();
+            let epoch = Instant::now();
+            crate::testing::declare_at(&m, Some(epoch));
+            let k = key!();
+            let h = m.enter(k, &curve, Discrete(0_u32), Discrete(1_u32));
+            assert_eq!(m.presence(k), Presence::Entering);
+            assert_eq!(
+                m.get::<Discrete<u32>>(k).map(|g| g.get()),
+                Some(Discrete(0))
+            );
+            let _ = m.tick(epoch);
+            let t_mid = epoch + Duration::from_millis(300);
+            let _ = m.tick(t_mid);
+            crate::testing::declare_at(&m, Some(t_mid));
+            let h2 = m.to(k, &curve, Discrete(2_u32));
+            assert_eq!(m.presence(k), Presence::Present);
+            let _ = m.tick(t_mid + Duration::from_secs(2));
+            assert_eq!(h2.get(), Discrete(2));
+            assert_eq!(h.get(), Discrete(2));
+            let t_ret = t_mid + Duration::from_secs(2);
+            crate::testing::declare_at(&m, Some(t_ret));
+            let _ = m.retire(k, &curve, Discrete(0_u32));
+            assert_eq!(m.presence(k), Presence::Exiting);
+            let _ = m.tick(t_ret + Duration::from_secs(2));
+            assert_eq!(m.presence(k), Presence::Gone);
         }
     }
 }

@@ -738,6 +738,10 @@ impl Structure for LengthPercentage {
         }
     }
 
+    fn rest_from_output(&self, output: &Self, leaves: &mut Leaves<'_>) -> State {
+        output.rest(leaves)
+    }
+
     fn retarget(&self, state: &mut State, leaves: &mut Leaves<'_>) {
         let (affine, terms) = self.split();
         let mut entering: Vec<_> = terms.iter().map(Some).collect();
@@ -879,6 +883,26 @@ impl Target for LengthPercentage {
 
     fn animate(self, motion: &Motion, key: MotionKey, curve: &Curve, (): ()) -> Anim<Self> {
         motion.structured(key, curve, self).0
+    }
+}
+
+impl crate::Playable for LengthPercentage {
+    type Output = Self;
+
+    fn play(motion: &Motion, key: MotionKey, curve: &Curve, from: Self, to: Self) -> Anim<Self> {
+        motion.play_structured(key, curve, |_| (from, to))
+    }
+
+    fn enter(motion: &Motion, key: MotionKey, curve: &Curve, from: Self, to: Self) -> Anim<Self> {
+        motion.enter_structured(key, curve, &from, |_| to)
+    }
+
+    fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: Self) -> Anim<Self> {
+        motion.retire_structured(key, curve, |_| to)
+    }
+
+    fn get(motion: &Motion, key: MotionKey) -> Option<Anim<Self>> {
+        motion.get_structured::<Self>(key)
     }
 }
 
