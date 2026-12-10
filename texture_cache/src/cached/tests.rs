@@ -1314,3 +1314,98 @@ fn layer_widget_keeps_a_compact_stack_footprint() {
         "Layer stack size regressed to {size} bytes; cold/effect sub-configs must stay boxed"
     );
 }
+
+#[test]
+fn perspective_setters_mark_composite_tier_and_effects_hash_invalidates_ancestors() {
+    use iced_animate::Keyframes;
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+    use iced_animate::transform::TransformOrigin;
+    use iced_animate::values::Length as AnimLength;
+    use iced_core::{Event, Layout, Shell, clipboard, mouse, window};
+
+    let persp_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let origin_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let backdrop_tl = ScrollTimeline::new(ScrollAxis::Block);
+    persp_tl.update(ScrollMetrics::vertical(0.0, 400.0, 100.0));
+    origin_tl.update(ScrollMetrics::vertical(0.0, 400.0, 100.0));
+    backdrop_tl.update(ScrollMetrics::vertical(0.0, 400.0, 100.0));
+
+    let perspective = Anim::from_timeline(&persp_tl, Keyframes::between(400.0_f32, 1200.0));
+    let origin = Anim::from_timeline(
+        &origin_tl,
+        Keyframes::between(TransformOrigin::TOP_LEFT, TransformOrigin::CENTER),
+    );
+    let backdrop_filter = Anim::from_timeline(
+        &backdrop_tl,
+        Keyframes::between(
+            FilterList::new([Filter::Blur(AnimLength::px(2.0))]),
+            FilterList::new([Filter::Blur(AnimLength::px(10.0))]),
+        ),
+    );
+
+    let mut member: Layer<'_, ()> = layer(square::<()>(Color::BLACK))
+        .perspective(perspective.clone())
+        .perspective_origin(origin.clone())
+        .backdrop_filter(backdrop_filter);
+
+    assert_eq!(perspective.tier(), Some(Tier::Composite));
+    assert_eq!(origin.tier(), Some(Tier::Composite));
+
+    let renderer = crate::testing::headless_tiny_skia();
+    let viewport = Rectangle::with_size(Size::new(100.0, 100.0));
+    let mut tree = Tree::new(&member as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+    let node = Widget::layout(
+        &mut member,
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+
+    let outer_cache = TextureCache::new();
+    let outer_surface = TextureCache::new();
+    let outer_node = Rc::new(scene_node::Node::new(outer_cache.clone()));
+
+    let redraw = |member: &mut Layer<'_, ()>, tree: &mut Tree| {
+        let _ = outer_surface.take_invalidated();
+        let event = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let mut messages: Vec<()> = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut null = clipboard::Null;
+        crate::ancestors::with_layer(&outer_cache, &outer_surface, &outer_node, || {
+            Widget::update(
+                member,
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut null,
+                &mut shell,
+                &viewport,
+            );
+        });
+        outer_surface.take_invalidated()
+    };
+
+    // First frame seeds `last_effects_hash` without ancestor invalidation.
+    let _ = redraw(&mut member, &mut tree);
+    // Stationary frame triggers no ancestor invalidation.
+    assert!(!redraw(&mut member, &mut tree));
+
+    // Changing backdrop_filter via timeline invalidates the enclosing ancestor surface.
+    assert!(backdrop_tl.update(ScrollMetrics::vertical(150.0, 400.0, 100.0)));
+    assert!(
+        redraw(&mut member, &mut tree),
+        "backdrop_filter change must invalidate enclosing ancestor"
+    );
+    assert!(!redraw(&mut member, &mut tree));
+
+    // Changing perspective via timeline invalidates the enclosing ancestor surface.
+    assert!(persp_tl.update(ScrollMetrics::vertical(150.0, 400.0, 100.0)));
+    assert!(
+        redraw(&mut member, &mut tree),
+        "perspective change must invalidate enclosing ancestor"
+    );
+    assert!(!redraw(&mut member, &mut tree));
+}

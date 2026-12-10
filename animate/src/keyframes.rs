@@ -123,8 +123,9 @@ impl<T: Interpolate> Keyframes<T> {
         }
         let progress = if progress.is_nan() { 0.0 } else { progress };
         // The interval: the last keyframe at or before `progress` that has
-        // a keyframe after it (the first interval below 0).
-        let start = if progress < 0.0 {
+        // a keyframe after it (the first interval below 0, or at 0 with the
+        // `before` flag set so duplicate 0.0 keyframes return the first).
+        let start = if progress < 0.0 || (progress == 0.0 && before) {
             0
         } else {
             frames[..frames.len() - 1]
@@ -133,12 +134,13 @@ impl<T: Interpolate> Keyframes<T> {
                 .unwrap_or(0)
         };
         let (a, b) = (&frames[start], &frames[start + 1]);
-        if progress >= 1.0 && progress == b.offset {
-            return b.value.clone();
-        }
         let span = b.offset - a.offset;
         if span <= 0.0 {
-            return b.value.clone();
+            return if progress < a.offset || (progress == 0.0 && a.offset == 0.0 && before) {
+                a.value.clone()
+            } else {
+                b.value.clone()
+            };
         }
         let local = (progress - a.offset) / span;
         let eased = a.timing.value(local, before);
@@ -179,5 +181,90 @@ mod tests {
         assert_eq!(frames.at(0.1), 0.0);
         assert_eq!(frames.at(0.5), 0.5);
         assert_eq!(frames.at(0.9), 1.0);
+    }
+
+    #[test]
+    fn endpoint_at_one_respects_before_flag_and_piecewise_linear_output() {
+        use crate::InterpolateContext;
+
+        let step = Keyframes::new([
+            Keyframe::new(0.0, 0.0_f32).eased(TimingFunction::STEP_END),
+            Keyframe::new(1.0, 100.0),
+        ]);
+        assert_eq!(step.sample(1.0, false, &InterpolateContext::DEFAULT), 100.0);
+        assert_eq!(
+            step.sample(1.0, true, &InterpolateContext::DEFAULT),
+            0.0,
+            "before flag takes the left-hand limit at the step boundary t = 1.0"
+        );
+
+        let linear_half = TimingFunction::linear([(Some(0.0), 0.0), (Some(1.0), 0.5)])
+            .expect("valid piecewise linear");
+        let frames = Keyframes::new([
+            Keyframe::new(0.0, 0.0_f32).eased(linear_half),
+            Keyframe::new(1.0, 100.0),
+        ]);
+        assert_eq!(
+            frames.sample(1.0, false, &InterpolateContext::DEFAULT),
+            50.0,
+            "piecewise linear with y(1) = 0.5 must not snap to the end keyframe"
+        );
+    }
+
+    #[test]
+    fn t4_duplicate_zero_keyframes_follow_web_animations_boundary_rules() {
+        use crate::InterpolateContext;
+
+        let cx = InterpolateContext::DEFAULT;
+
+        // Two duplicates at 0.0:
+        let two = Keyframes::new([
+            Keyframe::new(0.0, 10.0_f32),
+            Keyframe::new(0.0, 20.0),
+            Keyframe::new(1.0, 100.0),
+        ]);
+        assert_eq!(
+            two.sample(-0.25, false, &cx),
+            10.0,
+            "progress < 0.0 with duplicate 0.0 keyframes must return the first keyframe"
+        );
+        assert_eq!(two.sample(-0.25, true, &cx), 10.0);
+        assert_eq!(
+            two.sample(0.0, true, &cx),
+            10.0,
+            "progress == 0.0 with before == true must return the first keyframe at 0.0"
+        );
+        assert_eq!(
+            two.sample(0.0, false, &cx),
+            20.0,
+            "progress == 0.0 with before == false must return the last keyframe at 0.0"
+        );
+
+        // Three duplicates at 0.0:
+        let three = Keyframes::new([
+            Keyframe::new(0.0, 10.0_f32),
+            Keyframe::new(0.0, 20.0),
+            Keyframe::new(0.0, 30.0),
+            Keyframe::new(1.0, 100.0),
+        ]);
+        assert_eq!(three.sample(-0.25, false, &cx), 10.0);
+        assert_eq!(three.sample(0.0, true, &cx), 10.0);
+        assert_eq!(three.sample(0.0, false, &cx), 30.0);
+
+        // Three duplicates at 1.0:
+        let end_dups = Keyframes::new([
+            Keyframe::new(0.0, 0.0_f32),
+            Keyframe::new(1.0, 80.0),
+            Keyframe::new(1.0, 90.0),
+            Keyframe::new(1.0, 100.0),
+        ]);
+        assert_eq!(end_dups.sample(1.0, false, &cx), 100.0);
+        assert_eq!(
+            end_dups.sample(1.0, true, &cx),
+            100.0,
+            "progress == 1.0 with duplicate 1.0 keyframes must return the last keyframe even with before == true"
+        );
+        assert_eq!(end_dups.sample(1.25, false, &cx), 100.0);
+        assert_eq!(end_dups.sample(1.25, true, &cx), 100.0);
     }
 }

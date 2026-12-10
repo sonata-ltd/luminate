@@ -577,6 +577,32 @@ its own region of an enclosing `Layer` when animated or dropped. Custom widgets
 clips without wrapping each span in a widget. See
 `docs/design/decorative-strokes.md`.
 
+### Scroll-driven animations
+
+`iced_animate::timeline` (`ScrollTimeline`, `ViewTimeline`, `TimelineRegistry`,
+`AnimationRange`, `RangeOffset`, `ViewRangeName`, `ViewInset`, `ScrollAxis`,
+`ScrollMetrics`, `ViewMetrics`, `TimelineOptions`, `TimelinePhase`,
+`TimelineSample`) is re-exported directly from this crate. Any `Anim<T>` setter
+on `Layer` (`opacity`, `transform` via `TransformPose::from_timeline`,
+`perspective`, `perspective_origin`, `filter`, `backdrop_filter`, `clip_path`,
+`mask`, `box_shadow`, `text_shadow`, `border_radius`, `mix_blend_mode`,
+`translate`, `scale`, `genie`, `morph`) and on `GradientLayer`,
+`DecorationLayer`, and `Frosted` accepts timeline-driven handles:
+
+- Composite properties on `Layer` update rendered pixels as scroll metrics
+  advance without `Motion::tick`, without rebuilding views, and without
+  re-recording `own_cache`, settling cleanly to `RedrawRequest::Wait` at rest
+  (including under `live_at_rest(true)` and `supersample_in_motion(true)`).
+- Member `Layer`s invalidate their enclosing parent surface automatically when
+  any scroll-driven composite or effect property (including `backdrop_filter`
+  and `perspective`) changes.
+- Paint-tier widgets (`GradientLayer`, `DecorationLayer`, `Frosted`, and
+  `iced_animate::widget::Shape`) selectively invalidate enclosing cached
+  `Layer`s only when their driven version or paint changes, remaining 100% idle
+  while stationary.
+
+See `docs/design/scroll-timeline.md`.
+
 ### Z-order and isolation
 
 A member layer is drawn over its parent's whole plane. Anything else drawn

@@ -2176,3 +2176,177 @@ fn the_hide_fade_does_not_depend_on_the_frame_rate() {
         "at hide + 140 ms: {fast} at 60 Hz, {slow} at 10 Hz"
     );
 }
+
+#[test]
+fn scroll_timeline_syncs_layout_wheel_and_stays_idle_at_rest() {
+    use iced::window::RedrawRequest;
+    use iced_animate::timeline::{ScrollAxis, ScrollTimeline, TimelinePhase};
+
+    let renderer = headless();
+    let limits = layout::Limits::new(Size::ZERO, FRAME);
+
+    // Non-overflowing scrollable marks its timeline inactive immediately on layout.
+    let short_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let mut short: Page<'static> =
+        fading_scrollable(iced::widget::container(iced::widget::text("short")).height(40.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .scroll_timeline(short_tl.clone());
+    let mut short_tree = Tree::new(&short as &dyn Widget<Scrolled, crate::Theme, crate::Renderer>);
+    let _ = short.layout(&mut short_tree, &renderer, &limits);
+    assert_eq!(short_tl.sample(), None);
+
+    // Overflowing scrollable (900 px in 100 px viewport) reports metrics on initial layout,
+    // stays idle when stationary, updates on wheel scroll, and returns to idle.
+    let v_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let h_tl = ScrollTimeline::new(ScrollAxis::Inline);
+    let mut widget: Page<'static> = fading_scrollable(
+        iced::widget::container(iced::widget::text("wide and tall"))
+            .width(500.0)
+            .height(900.0),
+    )
+    .horizontal()
+    .no_smooth_scroll()
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .scroll_timeline(v_tl.clone())
+    .scroll_timeline(h_tl.clone());
+
+    let mut tree = Tree::new(&widget as &dyn Widget<Scrolled, crate::Theme, crate::Renderer>);
+    let node = widget.layout(&mut tree, &renderer, &limits);
+
+    let sample_v = v_tl
+        .sample()
+        .expect("vertical timeline active after layout");
+    assert_eq!(sample_v.phase, TimelinePhase::Active);
+    assert_eq!(sample_v.progress, 0.0);
+    let sample_h = h_tl
+        .sample()
+        .expect("horizontal timeline active after layout");
+    assert_eq!(sample_h.phase, TimelinePhase::Active);
+    assert_eq!(sample_h.progress, 0.0);
+
+    let now = Instant::now();
+    let away = mouse::Cursor::Unavailable;
+    let idle = deliver(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        &node,
+        &Event::Window(window::Event::RedrawRequested(now)),
+        away,
+    );
+    assert_eq!(idle.request, RedrawRequest::Wait);
+
+    // Wheel scroll down by 2 lines (120 px out of 800 px max scroll -> progress 0.15).
+    let over = at(Point::new(50.0, 50.0));
+    let version_before = v_tl.version();
+    let scrolled = deliver(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        &node,
+        &wheel(0.0, -2.0),
+        over,
+    );
+    assert_eq!(scrolled.request, RedrawRequest::NextFrame);
+    assert!(v_tl.version() > version_before);
+    let after_wheel = v_tl.sample().expect("active after wheel");
+    assert!((after_wheel.progress - 120.0 / 800.0).abs() < 1e-4);
+
+    // Advance past the bar hold so the scrollable is completely stationary, then verify Wait.
+    let mut t = now + Duration::from_millis(16);
+    for step in [
+        Duration::ZERO,
+        Duration::from_secs(2),
+        Duration::from_secs(1),
+    ] {
+        t += step;
+        let _ = deliver(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            &node,
+            &Event::Window(window::Event::RedrawRequested(t)),
+            away,
+        );
+    }
+    let settled = deliver(
+        &mut widget,
+        &mut tree,
+        &renderer,
+        &node,
+        &Event::Window(window::Event::RedrawRequested(
+            t + Duration::from_millis(16),
+        )),
+        away,
+    );
+    assert_eq!(settled.request, RedrawRequest::Wait);
+}
+
+#[test]
+fn scroll_timeline_reports_subpixel_offsets_during_smooth_travel() {
+    use iced_animate::timeline::{ScrollAxis, ScrollTimeline};
+
+    let renderer = headless();
+    let limits = layout::Limits::new(Size::ZERO, FRAME);
+    let away = mouse::Cursor::Unavailable;
+    let over = at(Point::new(50.0, 50.0));
+
+    let sub_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let motion = Motion::new();
+    let mut sub_widget: Page<'static> =
+        fading_scrollable(iced::widget::container(iced::widget::text("subpixel")).height(900.0))
+            .motion(motion.clone())
+            .subpixel_scroll(true)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .scroll_timeline(sub_tl.clone());
+    let mut sub_tree =
+        Tree::new(&sub_widget as &dyn Widget<Scrolled, crate::Theme, crate::Renderer>);
+    let sub_node = sub_widget.layout(&mut sub_tree, &renderer, &limits);
+    let t0 = Instant::now();
+    iced_animate::testing::declare_at(&motion, Some(t0));
+    frame(
+        &mut sub_widget,
+        &mut sub_tree,
+        &renderer,
+        &sub_node,
+        &motion,
+        t0,
+        away,
+    );
+
+    let _ = deliver(
+        &mut sub_widget,
+        &mut sub_tree,
+        &renderer,
+        &sub_node,
+        &wheel(0.0, -1.0),
+        over,
+    );
+    let mut saw_fractional = false;
+    for step in 1..=30 {
+        let now = t0 + Duration::from_millis(8 * step);
+        iced_animate::testing::declare_at(&motion, Some(now));
+        frame(
+            &mut sub_widget,
+            &mut sub_tree,
+            &renderer,
+            &sub_node,
+            &motion,
+            now,
+            away,
+        );
+        let offset = sub_tl.progress().expect("active") * 800.0;
+        if (offset - offset.round()).abs() > 1e-3 {
+            saw_fractional = true;
+            break;
+        }
+    }
+    iced_animate::testing::declare_at(&motion, None);
+    assert!(
+        saw_fractional,
+        "subpixel_scroll(true) must publish fractional offsets to ScrollTimeline during travel"
+    );
+}

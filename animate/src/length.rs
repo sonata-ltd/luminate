@@ -124,6 +124,17 @@ impl AnimLength {
             value.mark_tier(Tier::Layout);
         }
     }
+
+    /// The monotonic version of an external driver (a [`Progress`](crate::Progress)
+    /// or [`Timeline`](crate::timeline::Timeline)) backing a [`Fixed`](Self::Fixed)
+    /// length, or `None` for relative lengths, constants, and clock-driven tracks.
+    #[must_use]
+    pub fn driven_version(&self) -> Option<u64> {
+        match self {
+            AnimLength::Fixed(value) => value.driven_version(),
+            _ => None,
+        }
+    }
 }
 
 impl From<Length> for AnimLength {

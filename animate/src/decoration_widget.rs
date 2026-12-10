@@ -7,11 +7,13 @@ use std::cell::RefCell;
 
 use iced_core::widget::{Tree, tree};
 use iced_core::{
-    Element, Layout, Length, Point, Rectangle, Size, Vector, Widget, layout, mouse, renderer,
+    Clipboard, Element, Event, Layout, Length, Point, Rectangle, Shell, Size, Vector, Widget,
+    layout, mouse, renderer,
 };
 use iced_graphics::geometry;
 
 use crate::decoration::DecorationLine;
+use crate::value::{DrivenTracker, combine_driven_versions};
 use crate::{Anim, AnimLength, Tier};
 
 /// Default line axis of a [`Decoration`] widget when explicit
@@ -45,8 +47,9 @@ pub fn decoration(line: impl Into<Anim<DecorationLine>>) -> Decoration {
     Decoration::new(line.into())
 }
 
-/// A widget that renders an animated [`DecorationLine`] with `Tier::Paint`
-/// cached geometry.
+/// A widget that renders an animated [`DecorationLine`] with cached geometry
+/// (`Tier::Paint` when explicitly sized or given endpoints; `Tier::Layout`
+/// when the cross axis defaults to the line's extent).
 #[derive(Debug)]
 pub struct Decoration {
     line: Anim<DecorationLine>,
@@ -108,6 +111,16 @@ impl Decoration {
             || self.height.as_ref().is_some_and(AnimLength::is_animating)
     }
 
+    const fn uses_default_cross_extent(&self) -> bool {
+        if self.endpoints.is_some() {
+            return false;
+        }
+        match self.orientation {
+            DecorationOrientation::Horizontal => self.height.is_none(),
+            DecorationOrientation::Vertical => self.width.is_none(),
+        }
+    }
+
     fn default_cross_extent(&self) -> f32 {
         (2.0 * self.line.target().perpendicular_extent())
             .ceil()
@@ -115,35 +128,47 @@ impl Decoration {
     }
 
     fn resolve_lengths(&self) -> (Length, Length) {
-        let default_w = match (self.endpoints, self.orientation) {
-            (None, DecorationOrientation::Vertical) => Length::Fixed(self.default_cross_extent()),
-            _ => Length::Fill,
-        };
-        let default_h = match (self.endpoints, self.orientation) {
-            (None, DecorationOrientation::Horizontal) => Length::Fixed(self.default_cross_extent()),
-            _ => Length::Fill,
-        };
-        (
-            self.width.as_ref().map_or(default_w, AnimLength::resolve),
-            self.height.as_ref().map_or(default_h, AnimLength::resolve),
-        )
+        let width = self.width.as_ref().map_or_else(
+            || match (self.endpoints, self.orientation) {
+                (None, DecorationOrientation::Vertical) => {
+                    Length::Fixed(self.default_cross_extent())
+                }
+                _ => Length::Fill,
+            },
+            AnimLength::resolve,
+        );
+        let height = self.height.as_ref().map_or_else(
+            || match (self.endpoints, self.orientation) {
+                (None, DecorationOrientation::Horizontal) => {
+                    Length::Fixed(self.default_cross_extent())
+                }
+                _ => Length::Fill,
+            },
+            AnimLength::resolve,
+        );
+        (width, height)
     }
 
     fn hint_lengths(&self) -> (Length, Length) {
-        let default_w = match (self.endpoints, self.orientation) {
-            (None, DecorationOrientation::Vertical) => Length::Fixed(self.default_cross_extent()),
-            _ => Length::Fill,
-        };
-        let default_h = match (self.endpoints, self.orientation) {
-            (None, DecorationOrientation::Horizontal) => Length::Fixed(self.default_cross_extent()),
-            _ => Length::Fill,
-        };
-        (
-            self.width.as_ref().map_or(default_w, AnimLength::size_hint),
-            self.height
-                .as_ref()
-                .map_or(default_h, AnimLength::size_hint),
-        )
+        let width = self.width.as_ref().map_or_else(
+            || match (self.endpoints, self.orientation) {
+                (None, DecorationOrientation::Vertical) => {
+                    Length::Fixed(self.default_cross_extent())
+                }
+                _ => Length::Fill,
+            },
+            AnimLength::size_hint,
+        );
+        let height = self.height.as_ref().map_or_else(
+            || match (self.endpoints, self.orientation) {
+                (None, DecorationOrientation::Horizontal) => {
+                    Length::Fixed(self.default_cross_extent())
+                }
+                _ => Length::Fill,
+            },
+            AnimLength::size_hint,
+        );
+        (width, height)
     }
 
     fn mark_tiers(&self) {
@@ -153,7 +178,24 @@ impl Decoration {
         if let Some(height) = &self.height {
             height.mark_layout_tier();
         }
-        self.line.mark_tier(Tier::Paint);
+        let line_tier = if self.uses_default_cross_extent() {
+            Tier::Layout
+        } else {
+            Tier::Paint
+        };
+        self.line.mark_tier(line_tier);
+    }
+
+    fn driven_versions(&self) -> (Option<u64>, Option<u64>) {
+        let line_version = self.line.driven_version();
+        let line_in_layout = self.uses_default_cross_extent();
+        let layout = combine_driven_versions(&[
+            self.width.as_ref().and_then(AnimLength::driven_version),
+            self.height.as_ref().and_then(AnimLength::driven_version),
+            line_in_layout.then_some(line_version).flatten(),
+        ]);
+        let paint = (!line_in_layout).then_some(line_version).flatten();
+        (layout, paint)
     }
 
     fn resolve_endpoints(&self, size: Size) -> (Point, Point) {
@@ -195,6 +237,7 @@ impl Eq for CacheKey {}
 struct State<Renderer: geometry::Renderer> {
     cache: geometry::Cache<Renderer>,
     key: RefCell<Option<CacheKey>>,
+    driven: DrivenTracker,
 }
 
 impl<Renderer: geometry::Renderer> State<Renderer> {
@@ -202,6 +245,7 @@ impl<Renderer: geometry::Renderer> State<Renderer> {
         Self {
             cache: geometry::Cache::new(),
             key: RefCell::new(None),
+            driven: DrivenTracker::default(),
         }
     }
 }
@@ -230,13 +274,37 @@ where
 
     fn layout(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         self.mark_tiers();
+        let (driven_layout, driven_paint) = self.driven_versions();
+        tree.state
+            .downcast_mut::<State<Renderer>>()
+            .driven
+            .seed_if_unseeded(driven_layout, driven_paint);
         let (w, h) = self.resolve_lengths();
         layout::atomic(limits, w, h)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        _event: &Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let (driven_layout, driven_paint) = self.driven_versions();
+        tree.state.downcast_mut::<State<Renderer>>().driven.check(
+            driven_layout,
+            driven_paint,
+            shell,
+        );
     }
 
     fn draw(
@@ -315,5 +383,99 @@ where
 {
     fn from(widget: Decoration) -> Self {
         Element::new(widget)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced_core::{Color, Point};
+
+    use super::*;
+    use crate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+    use crate::{Keyframes, Progress};
+
+    fn timeline_line() -> (ScrollTimeline, Anim<DecorationLine>) {
+        let tl = ScrollTimeline::new(ScrollAxis::Block);
+        let anim = Anim::from_timeline(
+            &tl,
+            Keyframes::between(
+                DecorationLine::solid(2.0, Color::BLACK),
+                DecorationLine::solid(20.0, Color::BLACK),
+            ),
+        );
+        (tl, anim)
+    }
+
+    #[test]
+    fn t6_default_cross_extent_marks_layout_tier_and_tracks_layout_driven_version() {
+        // Horizontal with defaulted height -> cross extent depends on `self.line`.
+        let (tl_h, anim_h) = timeline_line();
+        let deco_h = decoration(&anim_h).width(120.0);
+        deco_h.mark_tiers();
+        assert_eq!(
+            tl_h.tier(),
+            Some(Tier::Layout),
+            "defaulted horizontal cross axis must mark line as Tier::Layout"
+        );
+        let (layout_h, paint_h) = deco_h.driven_versions();
+        assert!(layout_h.is_some());
+        assert_eq!(paint_h, None);
+
+        // Vertical with defaulted width -> cross extent depends on `self.line`.
+        let (tl_v, anim_v) = timeline_line();
+        let deco_v = decoration(&anim_v)
+            .orientation(DecorationOrientation::Vertical)
+            .height(120.0);
+        deco_v.mark_tiers();
+        assert_eq!(
+            tl_v.tier(),
+            Some(Tier::Layout),
+            "defaulted vertical cross axis must mark line as Tier::Layout"
+        );
+        let (layout_v, paint_v) = deco_v.driven_versions();
+        assert!(layout_v.is_some());
+        assert_eq!(paint_v, None);
+
+        // Driven via `Progress` with defaulted height also tracks layout version.
+        let progress = Progress::new(0.0);
+        let driven_line = Anim::driven(&progress, |t| {
+            DecorationLine::solid(2.0 + 18.0 * t, Color::BLACK)
+        });
+        let deco_driven = decoration(&driven_line);
+        deco_driven.mark_tiers();
+        assert_eq!(progress.tier(), Some(Tier::Layout));
+        let (layout_d0, paint_d0) = deco_driven.driven_versions();
+        assert!(layout_d0.is_some());
+        assert_eq!(paint_d0, None);
+        progress.set(0.5);
+        assert_ne!(deco_driven.driven_versions().0, layout_d0);
+
+        // Explicit cross axis (horizontal + height) stays Tier::Paint.
+        let (tl_eh, anim_eh) = timeline_line();
+        let deco_eh = decoration(&anim_eh).height(40.0);
+        deco_eh.mark_tiers();
+        assert_eq!(tl_eh.tier(), Some(Tier::Paint));
+        assert_eq!(deco_eh.driven_versions(), (None, Some(tl_eh.version())));
+
+        // Explicit cross axis (vertical + width) stays Tier::Paint.
+        let (tl_ev, anim_ev) = timeline_line();
+        let deco_ev = decoration(&anim_ev)
+            .orientation(DecorationOrientation::Vertical)
+            .width(40.0);
+        deco_ev.mark_tiers();
+        assert_eq!(tl_ev.tier(), Some(Tier::Paint));
+        assert_eq!(deco_ev.driven_versions(), (None, Some(tl_ev.version())));
+
+        // Explicit endpoints never use `default_cross_extent` -> stays Tier::Paint.
+        let (tl_ep, anim_ep) = timeline_line();
+        let deco_ep = decoration(&anim_ep).endpoints(Point::ORIGIN, Point::new(50.0, 50.0));
+        deco_ep.mark_tiers();
+        assert_eq!(tl_ep.tier(), Some(Tier::Paint));
+        assert_eq!(deco_ep.driven_versions(), (None, Some(tl_ep.version())));
+
+        // Timeline update advances the layout driven version when cross axis is defaulted.
+        let v0 = deco_h.driven_versions().0;
+        assert!(tl_h.update(ScrollMetrics::vertical(250.0, 1000.0, 500.0)));
+        assert_ne!(deco_h.driven_versions().0, v0);
     }
 }

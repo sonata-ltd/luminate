@@ -94,6 +94,7 @@ makes exit animations possible.
 | `animate(key, curve, keyframes)` | Play a `Keyframes` list (CSS `@keyframes`) under the curve's duration, delay, repeat and fill. |
 | `pause`, `resume`, `seek`, `cancel`, `play_state` | Control a key's animation (CSS `animation-play-state`, `currentTime`, cancelling). |
 | `drain_events()` | What happened since the last call, in order: `MotionEvent`s of kind `Run`, `Start`, `Iteration`, `End` and `Cancel`. |
+| `timelines()` | Access the `TimelineRegistry` for named CSS scroll/view timelines, automatically dirtying `Host` layout on `Tier::Layout` changes with zero idle frames. |
 | `host(content)` | Wrap the root of the view; ticks the engine on every redraw. |
 
 `Motion::end_build()` and `Motion::collect()` are for hosts that are not the
@@ -168,22 +169,30 @@ do.
 
 Every animatable value implements `Interpolate`: a pure blend
 `interpolate(&to, t, &InterpolateContext)` with no engine behind it. It is
-what transitions, keyframes and an externally driven progress evaluate.
-`Progress` is a progress the host sets itself (a scroll position, say), and
-`Anim::driven(&progress, f)` is a handle whose value is `f` of it, computed on
-every read:
+what transitions, keyframes and externally driven timelines evaluate.
+`timeline` implements CSS Scroll-Driven Animations Level 1 (`ScrollTimeline`,
+`ViewTimeline` across all six `ViewRangeName`s with `ViewInset`,
+`AnimationRange` / `RangeOffset`, and `TimelineRegistry` with forward
+references and O(1) `attach_view`), evaluated in `f64` and bound through
+`Anim::from_timeline`, `Anim::from_timeline_with`, `Anim::on_timeline`, or
+`TransformPose::from_timeline` (for percentage-bearing transform lists).
+`Progress` + `Anim::driven(&progress, f)` remain available for custom manual
+progress handles. Driven handles expose an O(1) `Anim::driven_version()` so
+widgets invalidate only when the driver changes and stay completely idle while
+stationary (see `docs/design/scroll-timeline.md`):
 
 ```rust
-use iced_animate::{Anim, Keyframe, Keyframes, Progress};
+use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+use iced_animate::{Anim, Keyframe, Keyframes};
 
-let scroll = Progress::new(0.0);
+let scroll = ScrollTimeline::new(ScrollAxis::Y);
 let fade = Keyframes::new([
     Keyframe::new(0.0, 0.0_f32),
     Keyframe::new(0.5, 1.0),
     Keyframe::new(1.0, 1.0),
 ]);
-let opacity = Anim::driven(&scroll, move |p| fade.at(p));
-scroll.set(0.25);
+let opacity = Anim::from_timeline(&scroll, fade);
+scroll.update(ScrollMetrics::vertical(50.0, 300.0, 100.0));
 assert_eq!(opacity.get(), 0.5);
 ```
 
@@ -324,8 +333,8 @@ backend-free geometry, `to_path` / `ink_bounds`, structured animation (`Interpol
 clip-paths, masks, and analytic decorative strokes on both its wgpu and software
 backends, with shared evaluators. `docs/design/gradient.md`,
 `docs/design/filter.md`, `docs/design/shadows.md`, `docs/design/compositing.md`,
-and `docs/design/decorative-strokes.md` pin the CSS drafts the semantics follow
-and list every extension and departure.
+`docs/design/decorative-strokes.md`, and `docs/design/scroll-timeline.md` pin
+the CSS drafts the semantics follow and list every extension and departure.
 
 `color` (CSS Color 4 colour spaces, interpolation and Ray Trace gamut mapping)
 and `TimingFunction` / `StepPosition` (CSS Easing Functions Levels 1 & 2) are

@@ -1,11 +1,15 @@
 //! What the engine can interpolate, and how a widget reads it back.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use iced_core::{Color, Padding, Pixels, Point, Radians, Rectangle, Size, Vector, border::Radius};
 
+use crate::interpolate::Interpolate;
+use crate::keyframes::Keyframes;
 use crate::structured::Source;
-use crate::track::{Tier, Track};
+use crate::timeline::{Timeline, TimelineOptions, TimelineSample};
+use crate::track::{Fill, Tier, Track, UNMARKED};
 
 /// How many scalar components an engine track stores inline.
 ///
@@ -308,6 +312,10 @@ enum Inner<T> {
     /// A value computed from a progress someone else drives (a scroll
     /// timeline): see [`Anim::driven`].
     Driven(Progress, Arc<dyn Fn(f32) -> T + Send + Sync>),
+    /// A value computed from a scroll, view, or progress [`Timeline`]: see
+    /// [`Anim::from_timeline`], [`Anim::from_timeline_with`], and
+    /// [`Anim::on_timeline`].
+    Timeline(Arc<Timeline>, Arc<dyn Fn() -> T + Send + Sync>),
 }
 
 /// A projection from a group of tracks.
@@ -329,6 +337,10 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Inner<T> {
             Self::Driven(progress, _) => f
                 .debug_tuple("Driven")
                 .field(&progress.get())
+                .finish_non_exhaustive(),
+            Self::Timeline(timeline, _) => f
+                .debug_tuple("Timeline")
+                .field(timeline)
                 .finish_non_exhaustive(),
         }
     }
@@ -372,6 +384,9 @@ impl<T: Animatable> Anim<T> {
             },
             Inner::Driven(progress, project) => Anim {
                 inner: Inner::Driven(progress, Arc::new(move |p| cast(project(p)))),
+            },
+            Inner::Timeline(timeline, project) => Anim {
+                inner: Inner::Timeline(timeline, Arc::new(move || cast(project()))),
             },
         }
     }
@@ -470,6 +485,12 @@ impl<T: Clone + 'static> Anim<T> {
                     inner: Inner::Driven(progress.clone(), Arc::new(move |p| f(project(p)))),
                 }
             }
+            Inner::Timeline(timeline, project) => {
+                let project = Arc::clone(project);
+                Anim {
+                    inner: Inner::Timeline(Arc::clone(timeline), Arc::new(move || f(project()))),
+                }
+            }
         }
     }
 
@@ -502,6 +523,7 @@ impl<T: Clone + 'static> Anim<T> {
                 project(Reading::Value)
             }
             Inner::Driven(progress, project) => project(progress.get()),
+            Inner::Timeline(_, project) => project(),
         }
     }
 
@@ -532,6 +554,7 @@ impl<T: Clone + 'static> Anim<T> {
                 project(Reading::Target)
             }
             Inner::Driven(progress, project) => project(progress.get()),
+            Inner::Timeline(_, project) => project(),
         }
     }
 
@@ -539,47 +562,77 @@ impl<T: Clone + 'static> Anim<T> {
     #[must_use]
     pub fn is_animating(&self) -> bool {
         match &self.inner {
-            Inner::Const(_) | Inner::Driven(..) => false,
+            Inner::Const(_) | Inner::Driven(..) | Inner::Timeline(..) => false,
             Inner::Live(track, _) | Inner::Derived(track, _) => track.is_moving(),
             Inner::Group(source, _) => !crate::structured::settled(&**source),
         }
     }
 
-    /// Returns `true` if this value is bound to an engine track (whether or
-    /// not it is moving right now).
+    /// Returns `true` if this value is bound to an engine track or external
+    /// driver (whether or not it is moving right now).
     #[must_use]
     pub fn is_live(&self) -> bool {
         matches!(
             self.inner,
-            Inner::Live(..) | Inner::Derived(..) | Inner::Group(..) | Inner::Driven(..)
+            Inner::Live(..)
+                | Inner::Derived(..)
+                | Inner::Group(..)
+                | Inner::Driven(..)
+                | Inner::Timeline(..)
         )
     }
 
-    /// Raises the presentation cost of the underlying track to at least
-    /// `tier`. A no-op for a constant.
+    /// Raises the presentation cost of the underlying track or timeline to at
+    /// least `tier`. A no-op for a constant.
     ///
     /// Called by the widget that binds the value, since only the consumer
     /// knows whether it reads the value in `layout`, in `draw`, or hands it
     /// to the compositor.
     pub fn mark_tier(&self, tier: Tier) {
         match &self.inner {
-            Inner::Const(_) | Inner::Driven(..) => {}
+            Inner::Const(_) => {}
             Inner::Live(track, _) | Inner::Derived(track, _) => track.mark_tier(tier),
             Inner::Group(source, _) => source.mark_tier(tier),
+            Inner::Driven(progress, _) => progress.mark_tier(tier),
+            Inner::Timeline(timeline, _) => timeline.mark_tier(tier),
         }
     }
 
-    /// The presentation tier of the underlying track: `None` for a constant
-    /// and for a live value no widget has marked yet (the engine then treats
-    /// it as [`Tier::Paint`]).
+    /// The presentation tier of the underlying track or timeline: `None` for a
+    /// constant and for a live value no widget has marked yet (the engine then
+    /// treats it as [`Tier::Paint`]).
     #[must_use]
     pub fn tier(&self) -> Option<Tier> {
         match &self.inner {
-            Inner::Const(_) | Inner::Driven(..) => None,
+            Inner::Const(_) => None,
             Inner::Live(track, _) | Inner::Derived(track, _) => track.tier(),
             Inner::Group(source, _) => source.tier(),
+            Inner::Driven(progress, _) => progress.tier(),
+            Inner::Timeline(timeline, _) => timeline.tier(),
         }
     }
+
+    /// The monotonic version of the external driver ([`Progress`] or
+    /// [`Timeline`]) backing this handle, or `None` for constants and
+    /// clock-driven engine tracks.
+    ///
+    /// Widgets poll this in `update` to detect scroll- or progress-driven
+    /// changes and invalidate layout or request a redraw only when the driver
+    /// actually changed.
+    #[must_use]
+    pub fn driven_version(&self) -> Option<u64> {
+        match &self.inner {
+            Inner::Driven(progress, _) => Some(progress.version()),
+            Inner::Timeline(timeline, _) => Some(timeline.version()),
+            Inner::Const(_) | Inner::Live(..) | Inner::Derived(..) | Inner::Group(..) => None,
+        }
+    }
+}
+
+struct ProgressInner {
+    value: AtomicU32,
+    version: AtomicU64,
+    tier: AtomicU8,
 }
 
 /// A progress someone other than the engine drives: a scroll timeline's
@@ -600,34 +653,78 @@ impl<T: Clone + 'static> Anim<T> {
 /// scroll.set(0.25);
 /// assert_eq!(opacity.get(), 0.25);
 /// ```
-#[derive(Debug, Clone)]
-pub struct Progress(Arc<std::sync::atomic::AtomicU32>);
+#[derive(Clone)]
+pub struct Progress(Arc<ProgressInner>);
+
+impl std::fmt::Debug for Progress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Progress")
+            .field("value", &self.get())
+            .field("version", &self.version())
+            .field("tier", &self.tier())
+            .finish()
+    }
+}
 
 impl Progress {
     /// A progress starting at `value`.
     #[must_use]
     pub fn new(value: f32) -> Self {
-        Self(Arc::new(std::sync::atomic::AtomicU32::new(
-            Self::sanitise(value).to_bits(),
-        )))
+        Self(Arc::new(ProgressInner {
+            value: AtomicU32::new(Self::sanitise(value).to_bits()),
+            version: AtomicU64::new(0),
+            tier: AtomicU8::new(UNMARKED),
+        }))
     }
 
     fn sanitise(value: f32) -> f32 {
         if value.is_finite() { value } else { 0.0 }
     }
 
-    /// Moves the progress to `value` (a non-finite one counts as `0`).
+    /// Moves the progress to `value` (a non-finite one counts as `0`),
+    /// advancing [`version`](Self::version) when the sanitised bit pattern
+    /// changes.
     pub fn set(&self, value: f32) {
-        self.0.store(
-            Self::sanitise(value).to_bits(),
-            std::sync::atomic::Ordering::Release,
-        );
+        let _ = self.set_checked(value);
+    }
+
+    /// Moves the progress to `value` (a non-finite one counts as `0`) and
+    /// returns `true` if and only if the stored value bitwise-changed.
+    #[allow(clippy::must_use_candidate)]
+    pub fn set_checked(&self, value: f32) -> bool {
+        let next = Self::sanitise(value).to_bits();
+        let prev = self.0.value.swap(next, Ordering::AcqRel);
+        if prev == next {
+            false
+        } else {
+            let _ = self.0.version.fetch_add(1, Ordering::Release);
+            true
+        }
     }
 
     /// The progress now.
     #[must_use]
     pub fn get(&self) -> f32 {
-        f32::from_bits(self.0.load(std::sync::atomic::Ordering::Acquire))
+        f32::from_bits(self.0.value.load(Ordering::Acquire))
+    }
+
+    /// Monotonic counter incremented whenever [`set`](Self::set) or
+    /// [`set_checked`](Self::set_checked) changes the stored value.
+    #[must_use]
+    pub fn version(&self) -> u64 {
+        self.0.version.load(Ordering::Acquire)
+    }
+
+    /// Highest presentation [`Tier`] marked by any widget bound to this
+    /// progress, or `None` if unmarked.
+    #[must_use]
+    pub fn tier(&self) -> Option<Tier> {
+        Tier::from_mark(self.0.tier.load(Ordering::Relaxed))
+    }
+
+    /// Raises the presentation tier of this progress to at least `tier`.
+    pub fn mark_tier(&self, tier: Tier) {
+        let _ = self.0.tier.fetch_max(tier.mark(), Ordering::Relaxed);
     }
 }
 
@@ -637,15 +734,138 @@ impl Default for Progress {
     }
 }
 
+impl<T: Interpolate> Anim<T> {
+    /// A handle that samples `keyframes` along `timeline` with
+    /// [`Fill::Both`] and linear timing.
+    ///
+    /// Because no separate underlying value is supplied, the base value (used
+    /// while `timeline` is inactive) defaults to `keyframes.at(0.0)`, and
+    /// [`Fill::Both`] holds the first keyframe before the active range and the
+    /// last keyframe after it. Use [`from_timeline_with`](Self::from_timeline_with)
+    /// when you need an explicit underlying value or CSS's default
+    /// [`Fill::None`].
+    #[must_use]
+    pub fn from_timeline(timeline: impl Into<Timeline>, keyframes: Keyframes<T>) -> Self {
+        let base = keyframes.at(0.0);
+        let options = TimelineOptions::default().with_fill(Fill::Both);
+        Self::from_timeline_with(timeline, keyframes, base, options)
+    }
+
+    /// A handle that samples `keyframes` along `timeline` with an explicit
+    /// underlying `base` value and [`TimelineOptions`].
+    ///
+    /// While `timeline` is inactive, or outside its active range where
+    /// `options.fill` does not cover the phase, [`get`](Self::get) returns
+    /// `base`.
+    #[must_use]
+    pub fn from_timeline_with(
+        timeline: impl Into<Timeline>,
+        keyframes: Keyframes<T>,
+        base: T,
+        options: TimelineOptions,
+    ) -> Self {
+        let timeline = Arc::new(timeline.into());
+        let read = Arc::clone(&timeline);
+        Self {
+            inner: Inner::Timeline(
+                timeline,
+                Arc::new(move || read.evaluate(&keyframes, &base, &options)),
+            ),
+        }
+    }
+}
+
 impl<T: Clone + 'static> Anim<T> {
     /// A handle whose value is `f` of `progress`, computed on every read:
     /// how a value follows a progress the host drives (CSS scroll-driven
-    /// animations, item 8). Sample a [`Keyframes`](crate::Keyframes) list,
-    /// or [`Interpolate`](crate::Interpolate) two ends, in `f`.
+    /// animations). Sample a [`Keyframes`](crate::Keyframes) list, or
+    /// [`Interpolate`](crate::Interpolate) two ends, in `f`.
     #[must_use]
     pub fn driven(progress: &Progress, f: impl Fn(f32) -> T + Send + Sync + 'static) -> Self {
         Self {
             inner: Inner::Driven(progress.clone(), Arc::new(f)),
+        }
+    }
+
+    /// A handle whose value is `f` of `timeline.sample()`, computed on every
+    /// read.
+    ///
+    /// `f` receives `None` while `timeline` is inactive and `Some(sample)`
+    /// while active.
+    #[must_use]
+    pub fn on_timeline(
+        timeline: impl Into<Timeline>,
+        f: impl Fn(Option<TimelineSample>) -> T + Send + Sync + 'static,
+    ) -> Self {
+        let timeline = Arc::new(timeline.into());
+        let read = Arc::clone(&timeline);
+        Self {
+            inner: Inner::Timeline(timeline, Arc::new(move || f(read.sample()))),
+        }
+    }
+}
+
+/// Combines the optional driven versions of a widget's handles into a single
+/// digest, or `None` when none of the handles is externally driven.
+pub(crate) fn combine_driven_versions(versions: &[Option<u64>]) -> Option<u64> {
+    let mut acc: Option<u64> = None;
+    for (idx, version) in versions.iter().enumerate() {
+        if let Some(v) = version {
+            let state = acc.unwrap_or(0x9E37_79B9_7F4A_7C15);
+            let mixed = (state ^ v.wrapping_add(idx as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
+            acc = Some(mixed ^ (mixed >> 32));
+        }
+    }
+    acc
+}
+
+/// Tracks the last-seen versions of externally driven ([`Progress`] /
+/// [`Timeline`]) handles on a widget so `Widget::update` invalidates layout or
+/// requests a redraw only when a driver actually changed.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DrivenTracker {
+    seeded: bool,
+    layout: Option<u64>,
+    paint: Option<u64>,
+}
+
+impl DrivenTracker {
+    /// Seeds initial versions during the first `layout` pass (if not yet
+    /// seeded) so a driver update occurring before the first `update` is not
+    /// missed.
+    pub(crate) fn seed_if_unseeded(&mut self, layout: Option<u64>, paint: Option<u64>) {
+        if !self.seeded {
+            self.seeded = true;
+            self.layout = layout;
+            self.paint = paint;
+        }
+    }
+
+    /// Compares current `layout` and `paint` driven versions against the last
+    /// seen values, invalidating `shell` only on an actual change.
+    ///
+    /// On the first call (if not already seeded by `layout`), stores the
+    /// current versions without requesting a spurious redraw or relayout.
+    pub(crate) fn check<Message>(
+        &mut self,
+        layout: Option<u64>,
+        paint: Option<u64>,
+        shell: &mut iced_core::Shell<'_, Message>,
+    ) {
+        if !self.seeded {
+            self.seeded = true;
+            self.layout = layout;
+            self.paint = paint;
+            return;
+        }
+        if layout != self.layout {
+            self.layout = layout;
+            self.paint = paint;
+            shell.invalidate_layout();
+            shell.request_redraw();
+        } else if paint != self.paint {
+            self.paint = paint;
+            shell.request_redraw();
         }
     }
 }

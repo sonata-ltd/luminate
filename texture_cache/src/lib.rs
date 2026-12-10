@@ -127,6 +127,15 @@ pub use iced_animate::path::DashPattern;
 /// host styling [`Layer::box_shadow`] and [`Layer::text_shadow`] names the
 /// same types.
 pub use iced_animate::shadow;
+/// Scroll- and view-progress timelines: `iced_animate::timeline`, re-exported
+/// so a host driving [`Layer`], [`Frosted`], [`DecorationLayer`], or
+/// [`GradientLayer`] from scroll progress names the same types.
+pub use iced_animate::timeline;
+pub use iced_animate::timeline::{
+    AnimationRange, RangeOffset, ScrollAxis, ScrollMetrics, ScrollTimeline, Timeline, TimelineName,
+    TimelineOptions, TimelinePhase, TimelineRegistry, TimelineSample, ViewInset, ViewMetrics,
+    ViewRangeName, ViewTimeline,
+};
 /// 2D transforms: `iced_animate::transform`, re-exported, so a host
 /// compositing through this crate names the same types it places and
 /// hit-tests with.

@@ -25,6 +25,7 @@ use iced::widget::scrollable::{self, AbsoluteOffset, Direction, Scrollable, Scro
 use iced::{
     Background, Border, Color, Element, Event, Length, Padding, Rectangle, Size, Vector, window,
 };
+use iced_animate::timeline::{ScrollMetrics, ScrollTimeline};
 use iced_animate::{Anim, Curve, Motion, MotionKey, SpringParams, curves};
 
 use crate::widget::sanitize::padding as non_negative;
@@ -144,6 +145,8 @@ where
     /// `update`, if it reported one. Its message is the last one it
     /// published: `notify_viewport` is the final step of every path.
     heard: Rc<Cell<Option<scrollable::Viewport>>>,
+    /// Scroll timelines driven by this scrollable's offset and geometry.
+    scroll_timelines: Vec<ScrollTimeline>,
 }
 
 /// Default narrowest grab zone across a bar.
@@ -260,6 +263,7 @@ where
             fastest: FASTEST,
             on_scroll: None,
             heard: Rc::new(Cell::new(None)),
+            scroll_timelines: Vec::new(),
         };
         scrollable.reapply_direction();
 
@@ -439,6 +443,19 @@ where
     #[must_use]
     pub fn motion(mut self, motion: Motion) -> Self {
         self.motion = Some(motion);
+        self
+    }
+
+    /// Drives `timeline` from this scrollable's offset, content size, and
+    /// viewport size.
+    ///
+    /// May be called multiple times (for example, once for a vertical timeline
+    /// and once for a horizontal timeline). Metrics are synchronised during
+    /// layout and on scroll updates, requesting a redraw only when a timeline's
+    /// state changes.
+    #[must_use]
+    pub fn scroll_timeline(mut self, timeline: ScrollTimeline) -> Self {
+        self.scroll_timelines.push(timeline);
         self
     }
 
@@ -869,6 +886,45 @@ where
     Theme: Catalog + scrollable::Catalog,
     Renderer: text::Renderer + TextureRenderer,
 {
+    fn sync_timelines(&self, offset: Vector, content: Size, viewport: Size) -> bool {
+        if self.scroll_timelines.is_empty() {
+            return false;
+        }
+        let metrics = ScrollMetrics::new(offset, content, viewport);
+        let mut changed = false;
+        for timeline in &self.scroll_timelines {
+            changed |= timeline.update(metrics);
+        }
+        changed
+    }
+
+    fn sync_timelines_for_reach(
+        &self,
+        state: &State,
+        reach: Axes<Reach>,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        if self.scroll_timelines.is_empty() {
+            return;
+        }
+        let axis_offset = |axis: Axis| {
+            let r = *reach.of(axis);
+            if self.subpixel {
+                state
+                    .offset(axis)
+                    .clamp(0.0, (r.content - r.viewport).max(0.0))
+            } else {
+                r.offset
+            }
+        };
+        let offset = Vector::new(axis_offset(Axis::Horizontal), axis_offset(Axis::Vertical));
+        let content = Size::new(reach.horizontal.content, reach.vertical.content);
+        let viewport = Size::new(reach.horizontal.viewport, reach.vertical.viewport);
+        if self.sync_timelines(offset, content, viewport) {
+            shell.request_redraw();
+        }
+    }
+
     fn visible_fade_lengths(
         &self,
         state: &State,
@@ -1536,7 +1592,26 @@ where
         let Some(child) = tree.children.first_mut() else {
             return layout::Node::new(Size::ZERO);
         };
-        self.inner_mut().layout(child, renderer, limits)
+        let node = self.inner_mut().layout(child, renderer, limits);
+        if !self.scroll_timelines.is_empty() {
+            let viewport = node.size();
+            let content = node.children().first().map_or(viewport, layout::Node::size);
+            let state = tree.state.downcast_ref::<State>();
+            let axis_offset = |axis: Axis, content_extent: f32, viewport_extent: f32| {
+                let raw = if self.subpixel {
+                    state.offset(axis)
+                } else {
+                    state.reach.of(axis).offset
+                };
+                raw.clamp(0.0, (content_extent - viewport_extent).max(0.0))
+            };
+            let offset = Vector::new(
+                axis_offset(Axis::Horizontal, content.width, viewport.width),
+                axis_offset(Axis::Vertical, content.height, viewport.height),
+            );
+            let _ = self.sync_timelines(offset, content, viewport);
+        }
+        node
     }
 
     fn draw(
@@ -1746,6 +1821,8 @@ where
 
         let state = tree.state.downcast_mut::<State>();
         state.reach = reach;
+
+        self.sync_timelines_for_reach(state, reach, shell);
 
         self.report(state, heard, reach, shell);
 

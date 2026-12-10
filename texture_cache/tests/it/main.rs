@@ -28,5 +28,6 @@ mod sampling;
 mod scene;
 mod shadows;
 mod tiling;
+mod timeline;
 mod transform2d;
 mod transform3d;

@@ -301,6 +301,14 @@ pub mod compositing {
     /// CSS box and text shadows for [`Layer::box_shadow`] and
     /// [`Layer::text_shadow`].
     pub use iced_animate::shadow::{BoxShadow, BoxShadowList, TextShadow, TextShadowList};
+    /// Scroll- and view-progress timelines for driving animated layers and
+    /// widgets from scroll position.
+    pub use iced_animate::timeline;
+    pub use iced_animate::timeline::{
+        AnimationRange, RangeOffset, ScrollAxis, ScrollMetrics, ScrollTimeline, Timeline,
+        TimelineName, TimelineOptions, TimelinePhase, TimelineRegistry, TimelineSample, ViewInset,
+        ViewMetrics, ViewRangeName, ViewTimeline,
+    };
     /// 2D and 3D transforms for [`Layer::transform`], [`Layer::perspective`],
     /// and [`Layer::transform_style`].
     pub use iced_animate::transform::scene::{BackfaceVisibility, TransformStyle};
@@ -366,11 +374,14 @@ mod tests {
     #[test]
     fn compositing_reexports_are_accessible() {
         use super::compositing::{
-            BlendMode, ClipPath, ClipShape, DashPattern, DecorationCache, DecorationLayer,
-            DecorationLine, DecorationPaint, DecorationRenderer, DecorationStyle, FillRule, Inset,
-            Isolation, Length, MaskClip, MaskComposite, MaskDimension, MaskLayer, MaskList,
-            MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize, MaskSource, Position, ShapeRadius,
-            StrokeCap, Wave, decoration,
+            AnimationRange, BlendMode, ClipPath, ClipShape, DashPattern, DecorationCache,
+            DecorationLayer, DecorationLine, DecorationPaint, DecorationRenderer, DecorationStyle,
+            FillRule, Inset, Isolation, Length, MaskClip, MaskComposite, MaskDimension, MaskLayer,
+            MaskList, MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize, MaskSource, Position,
+            RangeOffset, ScrollAxis, ScrollMetrics, ScrollTimeline, ShapeRadius, StrokeCap,
+            Timeline, TimelineName, TimelineOptions, TimelinePhase, TimelineRegistry,
+            TimelineSample, ViewInset, ViewMetrics, ViewRangeName, ViewTimeline, Wave, decoration,
+            timeline,
         };
         fn assert_renderer<R: DecorationRenderer>() {}
 
@@ -391,6 +402,33 @@ mod tests {
         let _ = MaskRepeatAxis::Repeat;
         let _ = MaskSize::Auto;
         let _ = MaskDimension::Auto;
+
+        let scroll_tl = ScrollTimeline::new(ScrollAxis::Block);
+        let view_tl = ViewTimeline::new(ScrollAxis::Block);
+        let registry = TimelineRegistry::new();
+        let _ = (
+            Timeline::from(&scroll_tl),
+            Timeline::from(&view_tl),
+            TimelineName::from("page"),
+            TimelineOptions::default(),
+            TimelinePhase::Active,
+            TimelineSample {
+                phase: TimelinePhase::Active,
+                progress: 0.5,
+                raw_progress: 0.5,
+            },
+            ScrollMetrics::vertical(0.0, 500.0, 200.0),
+            ViewMetrics::new(
+                ScrollMetrics::vertical(0.0, 500.0, 200.0),
+                iced::Rectangle::with_size(iced::Size::new(100.0, 50.0)),
+            ),
+            ViewInset::ZERO,
+            ViewRangeName::Cover,
+            RangeOffset::entry(Length::px(0.0)),
+            AnimationRange::cover(),
+            registry.scroll("page", ScrollAxis::Block),
+            std::any::type_name::<timeline::ScrollTimeline>(),
+        );
 
         let line = DecorationLine::wavy(2.0, iced::Color::BLACK)
             .with_cap(StrokeCap::Round)

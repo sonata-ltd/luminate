@@ -119,8 +119,8 @@ pub(crate) use glass::{
     snapshot_sources as snapshot_glass_sources,
 };
 pub(crate) use id::{
-    NodeId, fresh_generation, hash_corners, hash_f32, hash_f64, hash_homography, hash_opt_rect,
-    hash_point, hash_rect,
+    NodeId, fresh_generation, hash_corners, hash_effects, hash_f32, hash_f64, hash_homography,
+    hash_matrix3d, hash_opt_rect, hash_point, hash_rect,
 };
 pub(crate) use picture::{
     Attachment, GroupOp, InkOutset, MAX_INK_OVERFLOW, Picture, Strategy, VisualEffects,

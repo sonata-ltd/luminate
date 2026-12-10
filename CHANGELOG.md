@@ -14,13 +14,15 @@ that applications could depend on through git was `2b25b50`, "document header
 and button customization"). Each crate's README describes what it provides as a
 whole.
 
-The headline features are the first seven items of the CSS work: general 2D
+The headline features are the first eight items of the CSS work: general 2D
 transforms, 3D transforms with preserve-3d contexts, CSS gradients, CSS filters
 with `backdrop-filter`, CSS `box-shadow` / `text-shadow` with host
-`ink_overflow`, CSS `mix-blend-mode` / `isolation` / `clip-path` / `mask`, and
+`ink_overflow`, CSS `mix-blend-mode` / `isolation` / `clip-path` / `mask`,
 decorative strokes (`solid`, `double`, `dotted`, `dashed`, and $G^2$ `wavy`
-lines plus pure-Rust cubic Bézier dashing), all on both the wgpu and the
-tiny-skia backends, all animatable.
+lines plus pure-Rust cubic Bézier dashing), and CSS scroll-driven animations
+(`ScrollTimeline`, `ViewTimeline`, `TimelineRegistry`, `AnimationRange`,
+`ViewInset`, and `FadingScrollable::scroll_timeline`), all on both the wgpu and
+the tiny-skia backends, all animatable.
 
 ### Added
 
@@ -122,8 +124,27 @@ tiny-skia backends, all animatable.
   play_state, is_animating}` with `PlayState`; `Motion::drain_events()`
   returns `MotionEvent`s (`EventKind::{Run, Start, Iteration, End, Cancel}`)
   in order. CSS transitions shorten when reversed.
+- **Scroll-driven animations** (`timeline`, item 8): CSS Scroll-Driven
+  Animations Level 1 §3–§5 and Web Animations Level 2 §4.8.1 / §4.8.3 in `f64`
+  precision: `ScrollTimeline` (`ScrollAxis::{Block, Inline, X, Y}`,
+  `ScrollMetrics`), `ViewTimeline` (`ViewMetrics`, `ViewInset`, all six
+  `ViewRangeName`s `Cover` / `Contain` / `Entry` / `Exit` / `EntryCrossing` /
+  `ExitCrossing` covering `S <= V`, `S > V`, `S == 0`, and `V == 0`,
+  `RangeOffset`, `AnimationRange`, inclusive upper endpoint at `100%`, and O(1)
+  shared-scroller attachment via `from_scroller` / `set_subject`), lock-free
+  `ArcSwap`-backed `TimelineRegistry` (`TimelineName` with `Borrow<str>`,
+  forward references, weak/strong GC, cycle-guarded `attach_view`,
+  `deactivate`, `remove`, `prune`, exposed on `Motion::timelines()` for
+  zero-spin `Tier::Layout` invalidation), `Timeline`, `TimelinePhase`,
+  `TimelineSample`, `TimelineOptions`, `evaluate_keyframes` (inactive timeline
+  returning `base` regardless of `Fill`), `Anim::{from_timeline,
+  from_timeline_with, on_timeline, driven_version}`,
+  `TransformPose::{from_timeline, from_timeline_with}` (deferring percentage
+  transform resolution to the widget's real layout box), `Progress::version` /
+  `set_checked` / `tier` / `mark_tier`, and O(1) `driven_version` invalidation
+  across `Sizer`, `Shape`, `PathShape`, and `Decoration`.
 - **Progress not driven by time**: `Progress` and `Anim::driven(&progress,
-  f)`, a value driven by an external progress, the base for scroll timelines.
+  f)`, a manual value driven by an external progress alongside `timeline`.
 - **CSS easing**: `TimingFunction` (keywords, `cubic-bezier`, `steps` with
   every `StepPosition`, `linear()` built with `TimingFunction::linear(stops)`
   and its CSS fix-ups, `LinearStops`).
@@ -191,6 +212,18 @@ tiny-skia backends, all animatable.
   `iced/web-colors` parity, `DisplayList` capture/replay, `Isolation::Isolate`
   preservation, and `Tier::Paint` selective `Layer` region invalidation on
   animation and `Drop`.
+- **Scroll-driven animations** (item 8): re-exports `iced_animate::timeline`
+  and its types at the crate root; `Layer` updates scroll- and view-driven
+  composite and effect properties (`opacity`, `TransformPose::from_timeline`,
+  `perspective`, `perspective_origin`, `filter`, `backdrop_filter`,
+  `clip_path`, `mask`, `box_shadow`, `text_shadow`, `border_radius`,
+  `mix_blend_mode`) without `Motion::tick` or view rebuild, invalidates
+  enclosing parent surfaces when member `Layer` `backdrop_filter` or
+  `perspective` changes, marks `perspective` / `perspective_origin` at
+  `Tier::Composite`, and settles cleanly to `RedrawRequest::Wait` (including
+  under `live_at_rest(true)` and `supersample_in_motion(true)`); `Frosted`
+  tracks `driven_version()` for `opacity` and `border_radius` to selectively
+  invalidate enclosing `Layer`s only on change.
 - `Stack` / `stack`: `iced::widget::Stack` whose layers only stack, so nested
   layers keep their overflow.
 - Cross-window publication: `publishing`, `Publishing`, `PublicationScope`,
@@ -239,6 +272,16 @@ tiny-skia backends, all animatable.
   rows are sorted or filtered; `any_pending(bool)`.
 - `fading_scrollable::glide_to(id, offset)`: a task that glides a
   `FadingScrollable` to an offset.
+- **Scroll-driven animations** (item 8): `FadingScrollable::scroll_timeline`
+  (repeatable for vertical and horizontal axes) synchronises layout, wheel, and
+  smooth-scroll subpixel offsets into `ScrollTimeline`s with zero idle redraws;
+  `AnimatedText` splits `driven_version()` by tier — layout (`SizeLayout::Live`
+  / `Composited` `size`, `WeightLayout::Live` or `Composited` `weight`) and
+  paint (`SizeLayout::Scaled` `size`, `WeightLayout::Snapped` `weight` outside
+  `Composited`, and `opacity`), scaling from the recorded `shaped_size` and
+  keeping driven snapped weights on the shaped path so paint-tier timelines
+  update glyphs without relayout; and `widget::compositing` re-exports
+  `timeline` and all scroll-/view-timeline types.
 - Collapsible bars: `axis_spacing(column, row)`.
 - `PaneGrid`/`pane_grid` work with Luminate's `Theme`.
 

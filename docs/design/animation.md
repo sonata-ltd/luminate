@@ -40,8 +40,15 @@ Transitions, keyframes and externally driven progress all evaluate it:
   through a 0→1 progress; a retarget starts from the current pose.
 - `Motion::animate(key, curve, Keyframes<T>)`: CSS `@keyframes`
   (`Keyframe<T>`, per-keyframe timing functions).
-- `Anim::driven(&progress, f)`: a value driven by an external `Progress`
-  (a scroll timeline), not by the clock.
+- `Anim::driven(&progress, f)` and `Anim::from_timeline` /
+  `Anim::from_timeline_with` / `Anim::on_timeline` (plus
+  `TransformPose::from_timeline` for `%`-bearing transform lists): values driven
+  by an external `Progress`, `ScrollTimeline`, or `ViewTimeline` (CSS
+  Scroll-Driven Animations Level 1), not by the clock. Widgets observe changes
+  in O(1) via `Anim::driven_version()` and stay completely idle when
+  stationary; `Motion::timelines()` exposes a `TimelineRegistry` wired into
+  `Motion::tick` for zero-spin `Tier::Layout` invalidation. See
+  `docs/design/scroll-timeline.md`.
 
 ## Timing
 

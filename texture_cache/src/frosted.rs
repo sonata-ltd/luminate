@@ -115,6 +115,8 @@ struct State {
     )>,
     pane_to_window: std::cell::Cell<Option<iced_animate::transform::Homography>>,
     uncovered_demand: Option<crate::node::DemandRegion>,
+    driven: Option<(Option<u64>, Option<u64>)>,
+    drawn: std::cell::Cell<Option<(iced_core::Transformation, Rectangle)>>,
 }
 
 impl State {
@@ -125,6 +127,8 @@ impl State {
             bootstrap: None,
             pane_to_window: std::cell::Cell::new(None),
             uncovered_demand: None,
+            driven: None,
+            drawn: std::cell::Cell::new(None),
         }
     }
 }
@@ -170,6 +174,10 @@ impl<Message, Theme, Renderer> Frosted<Message, Theme, Renderer> {
             height: Length::Fill,
             marker: PhantomData,
         }
+    }
+
+    fn driven_versions(&self) -> (Option<u64>, Option<u64>) {
+        (self.opacity.driven_version(), self.corners.driven_version())
     }
 
     fn effective_radius(&self) -> f32 {
@@ -336,10 +344,16 @@ where
 
     fn layout(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        if tree.tag == <Self as Widget<Message, Theme, Renderer>>::tag(self) {
+            let state = tree.state.downcast_mut::<State>();
+            if state.driven.is_none() {
+                state.driven = Some(self.driven_versions());
+            }
+        }
         // Laid out before anything is drawn: the layer drawing the source,
         // and every layer inside it, draws its content in full from now on,
         // for the blur reads past what is in view (`crate::discovery`).
@@ -367,6 +381,24 @@ where
         shell: &mut iced_core::Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let versions = self.driven_versions();
+        {
+            let state = tree.state.downcast_mut::<State>();
+            if state
+                .driven
+                .replace(versions)
+                .is_some_and(|prev| prev != versions)
+            {
+                let bounds = layout.bounds();
+                match state.drawn.get() {
+                    Some((map, old)) => {
+                        crate::ancestors::invalidate_ancestors_region(old.union(&(bounds * map)));
+                    }
+                    None => crate::ancestors::invalidate_ancestors_whole(),
+                }
+                shell.request_redraw();
+            }
+        }
         if matches!(
             event,
             iced_core::Event::Window(iced_core::window::Event::RedrawRequested(_))
@@ -438,11 +470,15 @@ where
     ) {
         let opacity = self.opacity.get();
         let bounds = layout.bounds();
-        let Some(clip) = self.visible_clip(bounds, viewport, opacity) else {
+        let state = tree.state.downcast_ref::<State>();
+        if !self.has_effect() || opacity <= 0.0 || opacity.is_nan() {
+            state.drawn.set(None);
+            return;
+        }
+        let Some(clip) = bounds.intersection(viewport) else {
             return;
         };
 
-        let state = tree.state.downcast_ref::<State>();
         let identity = state.identity.id();
         let pane_to_window =
             crate::node::to_window(renderer, iced_animate::transform::Homography::IDENTITY);
@@ -472,6 +508,9 @@ where
             opacity.min(1.0),
             self.frost(),
         );
+        state
+            .drawn
+            .set(crate::layer_context::to_layer(renderer).map(|map| (map, bounds * map)));
     }
 }
 
@@ -782,5 +821,390 @@ mod tests {
             r > 200 && g < 40 && b < 40 && a == 255,
             "got [{r},{g},{b},{a}]"
         );
+    }
+
+    #[test]
+    fn driven_opacity_and_corners_invalidate_ancestors_only_on_change() {
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+        use iced_core::window::RedrawRequest;
+        use iced_core::{Event, Shell, clipboard, window};
+
+        let renderer = crate::testing::headless_tiny_skia();
+        let viewport = Rectangle::with_size(Size::new(80.0, 80.0));
+        let outer_cache = TextureCache::new();
+        let outer_surface = TextureCache::new();
+        let outer_node = std::rc::Rc::new(crate::node::Node::new(outer_cache.clone()));
+
+        let opacity_tl = ScrollTimeline::new(ScrollAxis::Block);
+        let corners_tl = ScrollTimeline::new(ScrollAxis::Block);
+        let mut pane: Frosted<()> = frosted(TextureCache::new())
+            .opacity(Anim::from_timeline(
+                &opacity_tl,
+                Keyframes::between(0.2_f32, 1.0),
+            ))
+            .border_radius(Anim::from_timeline(
+                &corners_tl,
+                Keyframes::between(
+                    iced_animate::Corners::uniform(0.0, 0.0),
+                    iced_animate::Corners::uniform(16.0, 16.0),
+                ),
+            ))
+            .width(40.0)
+            .height(40.0);
+
+        let mut tree = Tree::new(&pane as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+        let node = Widget::layout(
+            &mut pane,
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let bounds = Layout::new(&node).bounds();
+
+        let run_update = |pane: &mut Frosted<()>, tree: &mut Tree| {
+            let _ = outer_cache.take_damage();
+            let event = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            let mut messages: Vec<()> = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            let mut null = clipboard::Null;
+            crate::ancestors::with_layer(&outer_cache, &outer_surface, &outer_node, || {
+                Widget::update(
+                    pane,
+                    tree,
+                    &event,
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut null,
+                    &mut shell,
+                    &viewport,
+                );
+            });
+            (shell.redraw_request(), outer_cache.take_damage())
+        };
+
+        // Initial update after layout seeding: no spurious redraw or ancestor invalidation.
+        let (req, damage) = run_update(&mut pane, &mut tree);
+        assert_eq!(req, RedrawRequest::Wait);
+        assert_eq!(damage, None);
+
+        // Advance opacity timeline before first draw (`state.drawn == None`):
+        // without a known layer-space transform, invalidates the whole enclosing layer.
+        assert!(opacity_tl.update(ScrollMetrics::vertical(100.0, 500.0, 100.0)));
+        let (req, damage) = run_update(&mut pane, &mut tree);
+        assert_eq!(req, RedrawRequest::NextFrame);
+        assert_eq!(damage, Some(None));
+
+        // Stationary follow-up stays completely idle.
+        let (req, damage) = run_update(&mut pane, &mut tree);
+        assert_eq!(req, RedrawRequest::Wait);
+        assert_eq!(damage, None);
+
+        // Once drawn into a layer, subsequent changes invalidate only the mapped region.
+        let map = iced_core::Transformation::translate(10.0, 200.0);
+        let drawn_rect = bounds * map;
+        tree.state
+            .downcast_ref::<State>()
+            .drawn
+            .set(Some((map, drawn_rect)));
+
+        // Advance border_radius timeline: invalidates enclosing ancestor region and requests redraw.
+        assert!(corners_tl.update(ScrollMetrics::vertical(200.0, 500.0, 100.0)));
+        let (req, damage) = run_update(&mut pane, &mut tree);
+        assert_eq!(req, RedrawRequest::NextFrame);
+        assert_eq!(damage, Some(Some(vec![drawn_rect])));
+
+        // Stationary again: stays completely idle.
+        let (req, damage) = run_update(&mut pane, &mut tree);
+        assert_eq!(req, RedrawRequest::Wait);
+        assert_eq!(damage, None);
+    }
+
+    #[test]
+    fn driven_frosted_fade_in_scrolled_tiled_layer_becomes_visible() {
+        use iced::widget::{column, container, scrollable, space};
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+        use iced_core::widget::operation;
+
+        struct ForceTilesGuard(bool);
+        impl Drop for ForceTilesGuard {
+            fn drop(&mut self) {
+                crate::testing::force_tiles(self.0);
+            }
+        }
+        let _force_tiles = ForceTilesGuard(crate::testing::force_tiles_setting());
+        crate::testing::force_tiles(true);
+
+        let source = TextureCache::new();
+        let outer = TextureCache::new();
+        let scroll_id = iced_core::widget::Id::unique();
+        let opacity_tl = ScrollTimeline::new(ScrollAxis::Block);
+        opacity_tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+
+        let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+        // The tiled Layer (height 1600 > TILE_TEXELS = 1024) wraps a scrollable
+        // in tile row 0 (y = 0..60). Inside the scrollable, the frosted pane sits
+        // at content y = 1200..1240, so when scrolled to y = 1200 it is visible
+        // at y = 0..40 in Layer space (tile row 0), whereas its untransformed
+        // `layout.bounds()` has y = 1200..1240 (tile row 1 — completely missing
+        // tile row 0 if `invalidate_ancestors_region(bounds)` is used!).
+        let inner_scroller = scrollable(
+            column![
+                space().height(1200.0),
+                frosted(source.clone())
+                    .radius(4.0)
+                    .opacity(Anim::from_timeline(
+                        &opacity_tl,
+                        Keyframes::between(0.0_f32, 1.0),
+                    ))
+                    .width(40.0)
+                    .height(40.0),
+            ]
+            .width(60.0),
+        )
+        .id(scroll_id.clone())
+        .direction(scrollable::Direction::Vertical(hidden()))
+        .width(60.0)
+        .height(60.0);
+
+        let tall_layer_content = column![inner_scroller, space().height(1540.0)].width(60.0);
+
+        let tree: crate::Element<'_, ()> = stack![
+            container(layer(shape().width(60.0).height(60.0).fill(RED)).cache(source.clone()))
+                .width(60.0)
+                .height(60.0),
+            // Opaque white barrier: only what the frosted pane samples shows red.
+            container(space())
+                .width(60.0)
+                .height(60.0)
+                .style(|_| container::Style::default().background(Color::WHITE)),
+            scrollable(
+                crate::Layer::with_cache(outer.clone(), tall_layer_content).auto_invalidate(false),
+            )
+            .direction(scrollable::Direction::Vertical(hidden()))
+            .width(60.0)
+            .height(60.0),
+        ]
+        .into();
+
+        let mut harness = Harness::new(Size::new(60.0, 60.0), tree);
+        let now = Instant::now();
+        let dt = std::time::Duration::from_millis(16);
+
+        // Scroll down to tile row 1 while opacity is still 0.0 so tile row 1 is
+        // recorded without the pane having ever drawn (`state.drawn == None`).
+        let mut scroll_op = operation::scrollable::scroll_to::<()>(
+            scroll_id,
+            operation::scrollable::AbsoluteOffset {
+                x: Some(0.0),
+                y: Some(1200.0),
+            },
+        );
+        harness.operate(&mut scroll_op);
+        harness.frame(now);
+        let _ = harness.screenshot(1.0);
+        harness.frame(now + dt);
+        let before = harness.screenshot(1.0);
+        assert_eq!(
+            before.pixel(20, 20),
+            [255, 255, 255, 255],
+            "at opacity 0.0 the pane must be invisible"
+        );
+
+        // Fade opacity from 0.0 -> 1.0 without rebuilding or resizing.
+        // Because the pane never drew at opacity 0.0 (`state.drawn == None`),
+        // its untransformed `layout.bounds()` sits at y = 1200 (tile row 1)
+        // while the pane is actually visible at y = 0..40 (tile row 0); the
+        // update must therefore invalidate the whole enclosing layer (`None`),
+        // not a region at y = 1200 that misses tile row 0.
+        assert!(opacity_tl.update(ScrollMetrics::vertical(400.0, 500.0, 100.0)));
+        harness.redraw(now + dt * 2);
+        assert!(outer.is_invalidated());
+        assert_eq!(
+            outer.damage_regions(),
+            None,
+            "before first draw, driven change must invalidate whole enclosing layer \
+             rather than untransformed bounds that miss the visible tile"
+        );
+        harness.draw();
+        let _ = harness.screenshot(1.0);
+        harness.frame(now + dt * 3);
+        let after = harness.screenshot(1.0);
+        let [r, g, b, a] = after.pixel(20, 20);
+        assert!(
+            r > 200 && g < 60 && b < 60 && a == 255,
+            "faded-in frosted pane in scrolled tiled layer must become visible, got [{r},{g},{b},{a}]"
+        );
+    }
+
+    #[test]
+    fn driven_frosted_fade_out_scroll_and_fade_in_invalidates_new_tile_row() {
+        use iced::widget::{column, container, scrollable, space};
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+        use iced_core::widget::operation;
+
+        struct ForceTilesGuard(bool);
+        impl Drop for ForceTilesGuard {
+            fn drop(&mut self) {
+                crate::testing::force_tiles(self.0);
+            }
+        }
+        let _force_tiles = ForceTilesGuard(crate::testing::force_tiles_setting());
+        crate::testing::force_tiles(true);
+
+        let source = TextureCache::new();
+        let outer = TextureCache::new();
+        let inner_scroll_id = iced_core::widget::Id::unique();
+        let outer_scroll_id = iced_core::widget::Id::unique();
+        let opacity_tl = ScrollTimeline::new(ScrollAxis::Block);
+        opacity_tl.update(ScrollMetrics::vertical(400.0, 500.0, 100.0));
+
+        let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+        // Tiled Layer (height 1600 > TILE_TEXELS = 1024) wraps an inner scrollable
+        // spanning tile rows 0 and 1: at inner scroll y = 0 the pane draws in tile
+        // row 1 (y = 1200..1240); at inner scroll y = 1200 it sits in tile row 0 (y = 0..40).
+        let inner_scroller = scrollable(
+            column![
+                space().height(1200.0),
+                frosted(source.clone())
+                    .radius(4.0)
+                    .opacity(Anim::from_timeline(
+                        &opacity_tl,
+                        Keyframes::between(0.0_f32, 1.0),
+                    ))
+                    .width(40.0)
+                    .height(40.0),
+                space().height(1600.0),
+            ]
+            .width(60.0),
+        )
+        .id(inner_scroll_id.clone())
+        .direction(scrollable::Direction::Vertical(hidden()))
+        .width(60.0)
+        .height(1600.0);
+
+        let tree: crate::Element<'_, ()> = stack![
+            container(layer(shape().width(60.0).height(60.0).fill(RED)).cache(source.clone()))
+                .width(60.0)
+                .height(60.0),
+            container(space())
+                .width(60.0)
+                .height(60.0)
+                .style(|_| container::Style::default().background(Color::WHITE)),
+            scrollable(
+                crate::Layer::with_cache(outer.clone(), inner_scroller).auto_invalidate(false),
+            )
+            .id(outer_scroll_id.clone())
+            .direction(scrollable::Direction::Vertical(hidden()))
+            .width(60.0)
+            .height(60.0),
+        ]
+        .into();
+
+        let scroll_y = |harness: &mut Harness<()>, id: iced_core::widget::Id, y: f32| {
+            let mut op = operation::scrollable::scroll_to::<()>(
+                id,
+                operation::scrollable::AbsoluteOffset {
+                    x: Some(0.0),
+                    y: Some(y),
+                },
+            );
+            harness.operate(&mut op);
+        };
+
+        let mut harness = Harness::new(Size::new(60.0, 60.0), tree);
+        let now = Instant::now();
+        let dt = std::time::Duration::from_millis(16);
+
+        // 1. Render visible in tile row 1 (opacity = 1.0) so `state.drawn` records tile row 1.
+        scroll_y(&mut harness, outer_scroll_id.clone(), 1200.0);
+        harness.frame(now);
+        let _ = harness.screenshot(1.0);
+        harness.frame(now + dt);
+        let [r, g, b, a] = harness.screenshot(1.0).pixel(20, 20);
+        assert!(
+            r > 200 && g < 60 && b < 60 && a == 255,
+            "pane must initially be visible in tile row 1, got [{r},{g},{b},{a}]"
+        );
+
+        // 2. Fade out to opacity = 0.0 in tile row 1 (must clear `state.drawn`).
+        assert!(opacity_tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0)));
+        harness.frame(now + dt * 2);
+        assert_eq!(harness.screenshot(1.0).pixel(20, 20), [255, 255, 255, 255]);
+
+        // 3. While invisible, scroll pane and viewport into tile row 0.
+        scroll_y(&mut harness, inner_scroll_id, 1200.0);
+        scroll_y(&mut harness, outer_scroll_id, 0.0);
+        harness.frame(now + dt * 3);
+        assert_eq!(harness.screenshot(1.0).pixel(20, 20), [255, 255, 255, 255]);
+
+        // 4. Fade back in to opacity = 1.0: must invalidate whole layer, not stale tile row 1.
+        assert!(opacity_tl.update(ScrollMetrics::vertical(400.0, 500.0, 100.0)));
+        harness.redraw(now + dt * 4);
+        assert!(outer.is_invalidated());
+        assert_eq!(outer.damage_regions(), None);
+        harness.draw();
+        let _ = harness.screenshot(1.0);
+        harness.frame(now + dt * 5);
+        let [r, g, b, a] = harness.screenshot(1.0).pixel(20, 20);
+        assert!(
+            r > 200 && g < 60 && b < 60 && a == 255,
+            "faded-in frosted pane in tile row 0 must become visible, got [{r},{g},{b},{a}]"
+        );
+    }
+
+    #[test]
+    fn viewport_culling_preserves_drawn_state_while_zero_opacity_clears_it() {
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let mut pane: Frosted<()> = frosted(TextureCache::new())
+            .radius(4.0)
+            .width(40.0)
+            .height(40.0);
+        let mut tree = Tree::new(&pane as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+        let node = Widget::layout(
+            &mut pane,
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(80.0, 80.0)),
+        );
+        let bounds = Layout::new(&node).bounds();
+        let map = iced_core::Transformation::translate(0.0, 1200.0);
+        let drawn = Some((map, bounds * map));
+        tree.state.downcast_ref::<State>().drawn.set(drawn);
+
+        // Culled by another tile's disjoint viewport: must preserve `state.drawn`.
+        let disjoint = Rectangle::new(iced_core::Point::new(0.0, 500.0), Size::new(40.0, 40.0));
+        Widget::draw(
+            &pane,
+            &tree,
+            &mut renderer,
+            &iced_core::Theme::Light,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &disjoint,
+        );
+        assert_eq!(tree.state.downcast_ref::<State>().drawn.get(), drawn);
+
+        // Zero opacity: must clear `state.drawn`.
+        let zero_pane: Frosted<()> = frosted(TextureCache::new())
+            .radius(4.0)
+            .opacity(0.0)
+            .width(40.0)
+            .height(40.0);
+        Widget::draw(
+            &zero_pane,
+            &tree,
+            &mut renderer,
+            &iced_core::Theme::Light,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &bounds,
+        );
+        assert_eq!(tree.state.downcast_ref::<State>().drawn.get(), None);
     }
 }

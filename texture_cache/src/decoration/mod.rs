@@ -643,6 +643,42 @@ impl DecorationLayer {
             .max(1.0)
     }
 
+    fn shrink_intrinsic(&self) -> Option<[u32; 2]> {
+        let size = self.resolved_lengths();
+        if let Some((start, end)) = self.endpoints {
+            if size.width != Length::Shrink && size.height != Length::Shrink {
+                return None;
+            }
+            let b = self.line.target().ink_bounds(start, end);
+            let w = if size.width == Length::Shrink {
+                (b.x + b.width).max(0.0).ceil().max(1.0)
+            } else {
+                0.0
+            };
+            let h = if size.height == Length::Shrink {
+                (b.y + b.height).max(0.0).ceil().max(1.0)
+            } else {
+                0.0
+            };
+            Some([w.to_bits(), h.to_bits()])
+        } else {
+            let cross_shrink = if self.vertical {
+                size.width == Length::Shrink
+            } else {
+                size.height == Length::Shrink
+            };
+            if !cross_shrink {
+                return None;
+            }
+            let cross = self.default_cross_extent().to_bits();
+            Some(if self.vertical {
+                [cross, 0]
+            } else {
+                [0, cross]
+            })
+        }
+    }
+
     fn resolved_lengths(&self) -> Size<Length> {
         let default_w = if self.endpoints.is_none() && self.vertical {
             Length::Shrink
@@ -702,6 +738,8 @@ struct State {
     drawn: std::cell::Cell<Option<(iced_core::Transformation, Rectangle)>>,
     #[allow(clippy::option_option)]
     paint: Option<Option<DecorationPaint>>,
+    #[allow(clippy::option_option)]
+    shrink_extent: Option<Option<[u32; 2]>>,
     cache: DecorationCache,
 }
 
@@ -731,7 +769,10 @@ impl<Message, Theme, Renderer: DecorationRenderer> Widget<Message, Theme, Render
         self.resolved_lengths()
     }
 
-    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+    fn layout(&mut self, tree: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        if tree.tag == <Self as Widget<Message, Theme, Renderer>>::tag(self) {
+            tree.state.downcast_mut::<State>().shrink_extent = Some(self.shrink_intrinsic());
+        }
         let size = self.resolved_lengths();
         let intrinsic = if let Some((start, end)) = self.endpoints {
             let b = self.line.target().ink_bounds(start, end);
@@ -769,17 +810,29 @@ impl<Message, Theme, Renderer: DecorationRenderer> Widget<Message, Theme, Render
             (Some(None), None) => false,
             _ => true,
         };
-        if changed {
-            let new_region = paint
-                .as_ref()
-                .map_or(bounds, |p| bounds.union(&p.bounds().expand(1.0)));
-            match state.drawn.get() {
-                Some((map, old)) => {
-                    crate::ancestors::invalidate_ancestors_region(old.union(&(new_region * map)));
+        let shrink_extent = self.shrink_intrinsic();
+        let layout_changed = state
+            .shrink_extent
+            .is_some_and(|previous| previous != shrink_extent);
+        state.shrink_extent = Some(shrink_extent);
+        if changed || layout_changed {
+            if changed {
+                let new_region = paint
+                    .as_ref()
+                    .map_or(bounds, |p| bounds.union(&p.bounds().expand(1.0)));
+                match state.drawn.get() {
+                    Some((map, old)) => {
+                        crate::ancestors::invalidate_ancestors_region(
+                            old.union(&(new_region * map)),
+                        );
+                    }
+                    None => crate::ancestors::invalidate_ancestors_whole(),
                 }
-                None => crate::ancestors::invalidate_ancestors_whole(),
+                state.paint = Some(paint);
             }
-            state.paint = Some(paint);
+            if layout_changed {
+                shell.invalidate_layout();
+            }
             shell.request_redraw();
         }
         state.painted = if matches!(state.paint, Some(Some(_))) {
@@ -1117,6 +1170,118 @@ mod tests {
         assert!(!h.is_animating());
         let _el: crate::Element<'_, ()> =
             decoration(wavy).opacity(0.5).width(120).height(12).into();
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn driven_shrink_cross_extent_invalidates_layout_only_on_change() {
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+        use iced_core::window::RedrawRequest;
+        use iced_core::{clipboard, window};
+
+        let renderer = crate::testing::headless_tiny_skia();
+        let viewport = Rectangle::with_size(Size::new(200.0, 100.0));
+        let limits = layout::Limits::new(Size::ZERO, viewport.size());
+        let outer_cache = crate::TextureCache::new();
+        let outer_surface = crate::TextureCache::new();
+        let outer_node = std::rc::Rc::new(crate::node::Node::new(outer_cache.clone()));
+
+        let timeline = ScrollTimeline::new(ScrollAxis::Block);
+        timeline.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+        let line = Anim::from_timeline(
+            &timeline,
+            Keyframes::between(
+                DecorationLine::solid(2.0, Color::BLACK),
+                DecorationLine::solid(10.0, Color::BLACK),
+            ),
+        );
+
+        let mut widget = decoration(line.clone());
+        let mut tree = Tree::new(&widget as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+        let mut node = <DecorationLayer as Widget<(), iced_core::Theme, crate::Renderer>>::layout(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            &limits,
+        );
+        assert_eq!(node.size(), Size::new(200.0, 2.0));
+
+        let run_update = |widget: &mut DecorationLayer, tree: &mut Tree, node: &layout::Node| {
+            let _ = outer_cache.take_damage();
+            let event = Event::Window(window::Event::RedrawRequested(
+                iced_core::time::Instant::now(),
+            ));
+            let mut messages: Vec<()> = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            let mut null = clipboard::Null;
+            crate::ancestors::with_layer(&outer_cache, &outer_surface, &outer_node, || {
+                <DecorationLayer as Widget<(), iced_core::Theme, crate::Renderer>>::update(
+                    widget,
+                    tree,
+                    &event,
+                    layout::Layout::new(node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut null,
+                    &mut shell,
+                    &viewport,
+                );
+            });
+            (
+                shell.redraw_request(),
+                shell.is_layout_invalid(),
+                outer_cache.take_damage(),
+            )
+        };
+
+        // First update records initial paint without a spurious layout invalidation.
+        let (_, layout_invalid, _) = run_update(&mut widget, &mut tree, &node);
+        assert!(!layout_invalid);
+        // Stationary second update is completely idle.
+        let (req, layout_invalid, damage) = run_update(&mut widget, &mut tree, &node);
+        assert_eq!(req, RedrawRequest::Wait);
+        assert!(!layout_invalid);
+        assert_eq!(damage, None);
+
+        // Scroll timeline grows line thickness (2 -> 10 px): layout + redraw + ancestor invalidation.
+        assert!(timeline.update(ScrollMetrics::vertical(400.0, 500.0, 100.0)));
+        let (req, layout_invalid, damage) = run_update(&mut widget, &mut tree, &node);
+        assert_eq!(req, RedrawRequest::NextFrame);
+        assert!(layout_invalid);
+        assert!(damage.is_some());
+
+        // Relayout adopts the new Shrink cross-axis extent (10 px) and settles idle.
+        node = <DecorationLayer as Widget<(), iced_core::Theme, crate::Renderer>>::layout(
+            &mut widget,
+            &mut tree,
+            &renderer,
+            &limits,
+        );
+        assert_eq!(node.size(), Size::new(200.0, 10.0));
+        let (_, layout_invalid, _) = run_update(&mut widget, &mut tree, &node);
+        assert!(!layout_invalid);
+        let (req, layout_invalid, damage) = run_update(&mut widget, &mut tree, &node);
+        assert_eq!(req, RedrawRequest::Wait);
+        assert!(!layout_invalid);
+        assert_eq!(damage, None);
+
+        // Fixed cross-axis height must NOT invalidate layout when thickness changes.
+        let mut fixed = decoration(line).height(24.0);
+        let mut fixed_tree =
+            Tree::new(&fixed as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+        let fixed_node = <DecorationLayer as Widget<(), iced_core::Theme, crate::Renderer>>::layout(
+            &mut fixed,
+            &mut fixed_tree,
+            &renderer,
+            &limits,
+        );
+        assert_eq!(fixed_node.size(), Size::new(200.0, 24.0));
+        let _ = run_update(&mut fixed, &mut fixed_tree, &fixed_node);
+        assert!(timeline.update(ScrollMetrics::vertical(0.0, 500.0, 100.0)));
+        let (req, layout_invalid, _) = run_update(&mut fixed, &mut fixed_tree, &fixed_node);
+        assert_eq!(req, RedrawRequest::NextFrame);
+        assert!(!layout_invalid);
     }
 
     #[cfg(feature = "tiny-skia")]

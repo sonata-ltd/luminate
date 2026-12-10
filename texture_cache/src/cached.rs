@@ -601,7 +601,9 @@ where
     /// layer's own plane: give the layer around it a perspective for that.
     #[must_use]
     pub fn perspective(mut self, distance: impl Into<Anim<f32>>) -> Self {
-        self.space_3d_mut().perspective = distance.into();
+        let distance = distance.into();
+        distance.mark_tier(Tier::Composite);
+        self.space_3d_mut().perspective = distance;
         self
     }
 
@@ -610,7 +612,9 @@ where
     /// the origin's depth is ignored.
     #[must_use]
     pub fn perspective_origin(mut self, origin: impl Into<Anim<TransformOrigin>>) -> Self {
-        self.space_3d_mut().perspective_origin = origin.into();
+        let origin = origin.into();
+        origin.mark_tier(Tier::Composite);
+        self.space_3d_mut().perspective_origin = origin;
         self
     }
 
@@ -2699,15 +2703,16 @@ where
                 use std::hash::{Hash as _, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 let effects = self.visual_effects();
-                effects.filter.hash_exact(&mut hasher);
+                scene_node::hash_effects(&effects, &mut hasher);
                 scene_node::hash_corners(effects.corners, &mut hasher);
-                effects.box_shadow.hash_exact(&mut hasher);
-                effects.text_shadow.hash_exact(&mut hasher);
                 effects.blend.hash(&mut hasher);
-                effects.isolation.hash(&mut hasher);
-                effects.clip_path.hash_exact(&mut hasher);
-                effects.mask.hash_exact(&mut hasher);
-                effects.ink_overflow.hash_exact(&mut hasher);
+                match self.perspective_matrix(bounds) {
+                    Some(matrix) => {
+                        hasher.write_u8(1);
+                        scene_node::hash_matrix3d(matrix, &mut hasher);
+                    }
+                    None => hasher.write_u8(0),
+                }
                 hasher.finish()
             };
             if state.last_composite.is_some_and(|last| last != composite)

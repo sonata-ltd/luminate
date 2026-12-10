@@ -36,6 +36,7 @@ use iced_core::widget::{Tree, tree};
 use iced_core::{Background, Border, Color, Element, Length, Rectangle, Shadow, Size};
 use iced_core::{Clipboard, Event, Layout, Shell, Widget, layout, mouse, renderer, window};
 
+use crate::value::{DrivenTracker, combine_driven_versions};
 use crate::{Anim, AnimLength, Tier, settle};
 
 /// A bouncy spring may push a channel outside `0.0..=1.0`; the renderer's
@@ -190,6 +191,18 @@ impl Shape {
         self.radius.mark_tier(Tier::Paint);
         self.border_width.mark_tier(Tier::Paint);
     }
+
+    fn driven_versions(&self) -> (Option<u64>, Option<u64>) {
+        let layout =
+            combine_driven_versions(&[self.width.driven_version(), self.height.driven_version()]);
+        let paint = combine_driven_versions(&[
+            self.fill.driven_version(),
+            self.radius.driven_version(),
+            self.border_color.driven_version(),
+            self.border_width.driven_version(),
+        ]);
+        (layout, paint)
+    }
 }
 
 /// What the previous frame drew.
@@ -205,6 +218,7 @@ struct State {
     /// promotes to `last_bounds` on the next `RedrawRequested` at those bounds
     /// so a later draw snaps crisp immediately.
     asked_bounds: Cell<Option<Rectangle>>,
+    driven: DrivenTracker,
 }
 
 /// When a [`Shape`] rounds its quad to the device pixel grid.
@@ -318,7 +332,10 @@ where
         // at one if a parent skips `draw`, and promoting it to `last_bounds`
         // on the next `RedrawRequested` at the same bounds ensures a later
         // draw snaps crisp immediately.
-        let state = tree.state.downcast_ref::<State>();
+        let state = tree.state.downcast_mut::<State>();
+        let (driven_layout, driven_paint) = self.driven_versions();
+        state.driven.check(driven_layout, driven_paint, shell);
+
         let bounds = layout.bounds();
         if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
             && bounds.intersection(viewport).is_some()
@@ -346,11 +363,16 @@ where
 
     fn layout(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         self.mark_tiers();
+        let (driven_layout, driven_paint) = self.driven_versions();
+        tree.state
+            .downcast_mut::<State>()
+            .driven
+            .seed_if_unseeded(driven_layout, driven_paint);
 
         layout::atomic(limits, self.width.resolve(), self.height.resolve())
     }
@@ -818,6 +840,108 @@ mod tests {
         assert!(
             hidden.snaps(state, pos_a),
             "first draw at settled bounds must snap instead of staying permanently unsnapped"
+        );
+    }
+
+    #[test]
+    fn driven_version_invalidates_layout_and_paint_only_on_change() {
+        use iced_core::widget::Tree;
+        use iced_core::window::RedrawRequest;
+        use iced_core::{Event, Layout, Shell, clipboard, layout, mouse, time::Instant, window};
+
+        use crate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+        use crate::{Anim, Keyframes};
+
+        let run_update = |widget: &mut Shape,
+                          tree: &mut Tree,
+                          bounds: Rectangle,
+                          viewport: &Rectangle|
+         -> (RedrawRequest, bool) {
+            let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            let node = layout::Node::new(bounds.size()).move_to(Point::new(bounds.x, bounds.y));
+            let layout = Layout::new(&node);
+            let mut messages: Vec<()> = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            let mut null = clipboard::Null;
+            Widget::<(), (), ()>::update(
+                widget,
+                tree,
+                &redraw,
+                layout,
+                mouse::Cursor::Unavailable,
+                &(),
+                &mut null,
+                &mut shell,
+                viewport,
+            );
+            (shell.redraw_request(), shell.is_layout_invalid())
+        };
+
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::new(10.0, 10.0), Size::new(40.0, 40.0));
+
+        // 1. Layout-driven width invalidates layout + requests redraw only when scrolled.
+        let layout_tl = ScrollTimeline::new(ScrollAxis::Block);
+        let mut layout_shape = shape()
+            .width(Anim::from_timeline(
+                &layout_tl,
+                Keyframes::between(40.0_f32, 120.0),
+            ))
+            .height(40.0);
+        let mut tree = Tree::new(&layout_shape as &dyn Widget<(), (), ()>);
+        let _ = Widget::<(), (), ()>::layout(
+            &mut layout_shape,
+            &mut tree,
+            &(),
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+
+        // Stationary: 100% idle, no spurious redraw or relayout.
+        assert_eq!(
+            run_update(&mut layout_shape, &mut tree, bounds, &viewport),
+            (RedrawRequest::Wait, false)
+        );
+        // Scroll change: invalidates layout AND requests redraw.
+        layout_tl.update(ScrollMetrics::vertical(100.0, 1000.0, 400.0));
+        assert_eq!(
+            run_update(&mut layout_shape, &mut tree, bounds, &viewport),
+            (RedrawRequest::NextFrame, true)
+        );
+        // Stationary again: completely idle.
+        assert_eq!(
+            run_update(&mut layout_shape, &mut tree, bounds, &viewport),
+            (RedrawRequest::Wait, false)
+        );
+
+        // 2. Paint-only driven fill requests redraw WITHOUT invalidating layout.
+        let paint_tl = ScrollTimeline::new(ScrollAxis::Block);
+        let mut paint_shape = shape()
+            .width(40.0)
+            .height(40.0)
+            .pixel_snap(super::PixelSnap::Never)
+            .fill(Anim::from_timeline(
+                &paint_tl,
+                Keyframes::between(Color::BLACK, Color::WHITE),
+            ));
+        let mut paint_tree = Tree::new(&paint_shape as &dyn Widget<(), (), ()>);
+        let _ = Widget::<(), (), ()>::layout(
+            &mut paint_shape,
+            &mut paint_tree,
+            &(),
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        assert_eq!(
+            run_update(&mut paint_shape, &mut paint_tree, bounds, &viewport),
+            (RedrawRequest::Wait, false)
+        );
+        paint_tl.update(ScrollMetrics::vertical(100.0, 1000.0, 400.0));
+        assert_eq!(
+            run_update(&mut paint_shape, &mut paint_tree, bounds, &viewport),
+            (RedrawRequest::NextFrame, false)
+        );
+        assert_eq!(
+            run_update(&mut paint_shape, &mut paint_tree, bounds, &viewport),
+            (RedrawRequest::Wait, false)
         );
     }
 }

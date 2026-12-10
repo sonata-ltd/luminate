@@ -108,7 +108,7 @@ pub(crate) fn hash_homography(map: Homography, hasher: &mut impl Hasher) {
     }
 }
 
-pub(super) fn hash_matrix3d(map: Matrix3d, hasher: &mut impl Hasher) {
+pub(crate) fn hash_matrix3d(map: Matrix3d, hasher: &mut impl Hasher) {
     for v in map.to_array() {
         hash_f32(v, hasher);
     }
@@ -282,7 +282,7 @@ pub(super) fn hash_picture(picture: &Picture, hasher: &mut impl Hasher) {
 }
 
 /// Hashes the effects a picture's composite does not already carry.
-pub(super) fn hash_effects(effects: &VisualEffects, hasher: &mut impl Hasher) {
+pub(crate) fn hash_effects(effects: &VisualEffects, hasher: &mut impl Hasher) {
     let VisualEffects {
         filter,
         backdrop,

@@ -177,6 +177,46 @@ pub fn decorated<'a>() -> Element<'a, Message> {
     typed.into()
 }
 
+/// Scroll- and view-progress timelines driving compositing layers and a
+/// [`widget::FadingScrollable`].
+#[must_use]
+pub fn scroll_driven<'a>() -> Element<'a, Message> {
+    use lum::animate::transform::TransformPose;
+    use lum::animate::{Anim, Keyframes};
+    use lum::iced::Degrees;
+    use widget::compositing::{
+        AnimationRange, ScrollAxis, ScrollTimeline, TimelineRegistry, TransformList, ViewTimeline,
+        layer,
+    };
+
+    let registry = TimelineRegistry::new();
+    let named = registry.scroll("article", ScrollAxis::Block);
+    let scroll_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let view_tl = ViewTimeline::new(ScrollAxis::Block).with_range(AnimationRange::entry());
+
+    let fade = Anim::from_timeline(&scroll_tl, Keyframes::between(0.2_f32, 1.0));
+    let pose = TransformPose::from_timeline(
+        &view_tl,
+        Keyframes::between(
+            TransformList::new(),
+            TransformList::new().rotate(Degrees(12.0)),
+        ),
+    );
+    let named_opacity = Anim::from_timeline(&named, Keyframes::between(0.0_f32, 1.0));
+
+    let content = column![
+        layer(text("scroll-driven fade")).opacity(fade),
+        layer(text("view-driven pose"))
+            .transform(pose)
+            .opacity(named_opacity),
+    ];
+
+    widget::fading_scrollable(content)
+        .scroll_timeline(scroll_tl)
+        .height(160)
+        .into()
+}
+
 /// Iced's style types and Catalogs, through the namespace's module paths.
 #[must_use]
 pub fn styled<'a>() -> Element<'a, Message> {
@@ -300,6 +340,7 @@ mod tests {
         let _ = inferred();
         let _ = filtered();
         let _ = decorated();
+        let _ = scroll_driven();
         let _ = styled();
         let _ = custom_theme();
     }

@@ -666,6 +666,32 @@ where
         }
     }
 
+    /// Driven versions split by layout-affecting vs paint-only handles.
+    fn driven_versions(&self) -> (DrivenLayoutVersions, DrivenPaintVersions) {
+        let size_ver = self.size.driven_version();
+        let weight_ver = self.weight.driven_version();
+        let opacity_ver = self.opacity.driven_version();
+
+        let layout = (
+            (self.size_layout.tier() == Tier::Layout)
+                .then_some(size_ver)
+                .flatten(),
+            (self.weight_tier() == Tier::Layout)
+                .then_some(weight_ver)
+                .flatten(),
+        );
+        let paint = (
+            (self.size_layout.tier() != Tier::Layout)
+                .then_some(size_ver)
+                .flatten(),
+            (self.weight_tier() != Tier::Layout)
+                .then_some(weight_ver)
+                .flatten(),
+            opacity_ver,
+        );
+        (layout, paint)
+    }
+
     /// Lays out a composited transition: starts one if the targets changed,
     /// shapes its two ends (a no-op once they stand) and reports the line
     /// box of the moment, interpolated between theirs.
@@ -676,6 +702,7 @@ where
         scale: f32,
     ) -> layout::Node {
         state.path = Path::Composited;
+        state.shaped_size = None;
 
         let to = (
             self.size.target().max(MIN_SIZE),
@@ -748,9 +775,15 @@ where
     /// Resting means settled, not constant: a handle from
     /// [`Motion::to`](iced_animate::Motion::to) stays bound to its track long
     /// after the track has arrived, and a label that is not moving must not
-    /// be drawn as one that is.
+    /// be drawn as one that is. An externally driven weight (`Timeline` /
+    /// `Progress`) under [`WeightLayout::Snapped`] (`Tier::Paint`) stays on
+    /// the shaped path instead, because `update` requests a redraw without
+    /// relayout and the paragraph would otherwise remain frozen at its
+    /// initial weight.
     fn resting_weight(&self) -> Option<iced::font::Weight> {
-        if self.weight.is_animating() {
+        if self.weight.is_animating()
+            || (self.weight.driven_version().is_some() && self.weight_tier() == Tier::Paint)
+        {
             return None;
         }
 
@@ -901,12 +934,18 @@ where
     fn draw_scaled(
         &self,
         step: f32,
+        shaped_size: Option<f32>,
         renderer: &mut Renderer,
         bounds: Rectangle,
         viewport: &Rectangle,
         draw: impl FnOnce(&mut Renderer, &Rectangle),
     ) {
-        let scale = self.drawn_size(step) / self.shaped_size(step);
+        let base_size = shaped_size.unwrap_or_else(|| self.shaped_size(step));
+        let scale = if base_size > 0.0 {
+            self.drawn_size(step) / base_size
+        } else {
+            1.0
+        };
 
         // Exactly `1.0` whenever the line is `Live` or has settled, which is
         // every frame but the moving ones of a `Scaled` line.
@@ -980,6 +1019,16 @@ fn weight_of(style: TextStyle) -> f32 {
     })
 }
 
+type DrivenLayoutVersions = (Option<u64>, Option<u64>);
+type DrivenPaintVersions = (Option<u64>, Option<u64>, Option<u64>);
+
+#[derive(Debug, Default, Clone, Copy)]
+struct DrivenVersions {
+    seeded: bool,
+    layout: DrivenLayoutVersions,
+    paint: DrivenPaintVersions,
+}
+
 /// Widget state: the stock paragraph, the shaped buffers, and which of the
 /// two the last `layout` chose.
 #[derive(Debug, Default)]
@@ -1011,6 +1060,15 @@ struct State<P: Paragraph> {
     /// The height of the line box the text last rested in: where a snapped
     /// line box leaves from.
     rest_height: Option<f32>,
+    /// The font size the last `layout` shaped the line at, so
+    /// [`SizeLayout::Scaled`] scales relative to the laid-out glyphs even for
+    /// externally driven (`Timeline` / `Progress`) handles where
+    /// `target() == get()`.
+    shaped_size: Option<f32>,
+    /// Last-seen versions of externally driven (`Timeline` / `Progress`)
+    /// handles so `update` invalidates layout or requests redraw only on
+    /// actual changes.
+    driven: DrivenVersions,
 }
 
 /// Which way the text reaches the renderer.
@@ -1072,6 +1130,13 @@ where
         self.weight.mark_tier(self.weight_tier());
         self.size.mark_tier(self.size_layout.tier());
 
+        if !state.driven.seeded {
+            let (driven_layout, driven_paint) = self.driven_versions();
+            state.driven.seeded = true;
+            state.driven.layout = driven_layout;
+            state.driven.paint = driven_paint;
+        }
+
         let moving = self.size.is_animating() || self.weight.is_animating();
         // The renderer's own factor where it has one: the process-wide one
         // is whichever window presented last.
@@ -1102,6 +1167,7 @@ where
         state.weight_step = weight_step;
 
         let style = self.shaped_style(step, state.rest.map(|(size, _)| size));
+        state.shaped_size = Some(style.size);
 
         if let Some(weight) = self.resting_weight() {
             state.path = Path::Paragraph;
@@ -1154,6 +1220,39 @@ where
         }
 
         self.settle(state, node, style, moving, scale)
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        _event: &iced::Event,
+        _layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let (driven_layout, driven_paint) = self.driven_versions();
+        let driven = &mut tree
+            .state
+            .downcast_mut::<State<Renderer::Paragraph>>()
+            .driven;
+        if !driven.seeded {
+            driven.seeded = true;
+            driven.layout = driven_layout;
+            driven.paint = driven_paint;
+            return;
+        }
+        if driven_layout != driven.layout {
+            driven.layout = driven_layout;
+            driven.paint = driven_paint;
+            shell.invalidate_layout();
+            shell.request_redraw();
+        } else if driven_paint != driven.paint {
+            driven.paint = driven_paint;
+            shell.request_redraw();
+        }
     }
 
     fn operate(
@@ -1216,16 +1315,23 @@ where
         }
 
         if state.path == Path::Paragraph {
-            self.draw_scaled(step, renderer, bounds, viewport, |renderer, viewport| {
-                stock::draw(
-                    renderer,
-                    defaults,
-                    bounds,
-                    state.paragraph.raw(),
-                    appearance,
-                    viewport,
-                );
-            });
+            self.draw_scaled(
+                step,
+                state.shaped_size,
+                renderer,
+                bounds,
+                viewport,
+                |renderer, viewport| {
+                    stock::draw(
+                        renderer,
+                        defaults,
+                        bounds,
+                        state.paragraph.raw(),
+                        appearance,
+                        viewport,
+                    );
+                },
+            );
 
             return;
         }
@@ -1234,29 +1340,44 @@ where
         let inner = &mut *state.inner.borrow_mut();
 
         // The same bounds `layout` shaped inside, so that a `Live` line is
-        // shaped once a frame rather than once here and once there.
+        // shaped once a frame rather than once here and once there. Under
+        // `SizeLayout::Scaled`, keep the size `layout` shaped at so driven
+        // sizes do not reshape here and then scale a second time below.
         let shaped_bounds = inner.bounds;
+        let style = if self.size_layout == SizeLayout::Scaled {
+            let base_size = state.shaped_size.unwrap_or_else(|| self.shaped_size(step));
+            self.style.resized(base_size)
+        } else {
+            self.shaped_style(step, state.rest.map(|(size, _)| size))
+        };
         let min_bounds = inner.paint.update(
             &self.content,
-            self.shaped_style(step, state.rest.map(|(size, _)| size)),
+            style,
             weight,
             shaped_bounds,
             self.align_x,
             self.wrapping,
         );
 
-        self.draw_scaled(step, renderer, bounds, viewport, |renderer, viewport| {
-            let Some(clip_bounds) = bounds.intersection(viewport) else {
-                return;
-            };
+        self.draw_scaled(
+            step,
+            state.shaped_size,
+            renderer,
+            bounds,
+            viewport,
+            |renderer, viewport| {
+                let Some(clip_bounds) = bounds.intersection(viewport) else {
+                    return;
+                };
 
-            renderer.fill_raw(raw_text::Raw {
-                buffer: Arc::downgrade(inner.paint.buffer()),
-                position: bounds.anchor(min_bounds, self.align_x, self.align_y),
-                color: faded,
-                clip_bounds,
-            });
-        });
+                renderer.fill_raw(raw_text::Raw {
+                    buffer: Arc::downgrade(inner.paint.buffer()),
+                    position: bounds.anchor(min_bounds, self.align_x, self.align_y),
+                    color: faded,
+                    clip_bounds,
+                });
+            },
+        );
     }
 }
 
@@ -1577,6 +1698,358 @@ mod tests {
         assert_eq!(
             origin(Alignment::Right, alignment::Vertical::Bottom),
             Point::new(110.0, 60.0)
+        );
+    }
+
+    fn update_label(
+        label: &mut Label,
+        tree: &mut Tree,
+        node: &layout::Node,
+        renderer: &crate::Renderer,
+    ) -> (iced::window::RedrawRequest, bool) {
+        use iced::advanced::{Shell, clipboard};
+        use iced::{Event, time::Instant, window};
+
+        let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
+        let event = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let mut messages: Vec<()> = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut null = clipboard::Null;
+        Widget::<(), crate::Theme, crate::Renderer>::update(
+            label,
+            tree,
+            &event,
+            Layout::new(node),
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut null,
+            &mut shell,
+            &viewport,
+        );
+        (shell.redraw_request(), shell.is_layout_invalid())
+    }
+
+    #[test]
+    fn driven_layout_tier_invalidates_layout_and_redraw_only_on_change() {
+        use iced::window::RedrawRequest;
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+
+        let renderer = renderer_at(1.0);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0));
+
+        // 1. Live size (Tier::Layout).
+        let size_tl = ScrollTimeline::new(ScrollAxis::Block);
+        size_tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+        let mut live_size: Label = animated_text("Heading", STYLE)
+            .size(Anim::from_timeline(
+                &size_tl,
+                Keyframes::between(14.0_f32, 24.0),
+            ))
+            .size_layout(SizeLayout::Live);
+        let mut tree = Tree::new(&live_size as &dyn Widget<(), crate::Theme, crate::Renderer>);
+        let node = Widget::<(), crate::Theme, crate::Renderer>::layout(
+            &mut live_size,
+            &mut tree,
+            &renderer,
+            &limits,
+        );
+        assert_eq!(
+            update_label(&mut live_size, &mut tree, &node, &renderer),
+            (RedrawRequest::Wait, false)
+        );
+        assert!(size_tl.update(ScrollMetrics::vertical(200.0, 500.0, 100.0)));
+        assert_eq!(
+            update_label(&mut live_size, &mut tree, &node, &renderer),
+            (RedrawRequest::NextFrame, true)
+        );
+        assert_eq!(
+            update_label(&mut live_size, &mut tree, &node, &renderer),
+            (RedrawRequest::Wait, false)
+        );
+
+        // 2. Live weight (Tier::Layout).
+        let weight_tl = ScrollTimeline::new(ScrollAxis::Block);
+        weight_tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+        let mut live_weight: Label = animated_text("Label", STYLE)
+            .weight(Anim::from_timeline(
+                &weight_tl,
+                Keyframes::between(400.0_f32, 700.0),
+            ))
+            .weight_layout(WeightLayout::Live);
+        let mut tree = Tree::new(&live_weight as &dyn Widget<(), crate::Theme, crate::Renderer>);
+        let node = Widget::<(), crate::Theme, crate::Renderer>::layout(
+            &mut live_weight,
+            &mut tree,
+            &renderer,
+            &limits,
+        );
+        assert_eq!(
+            update_label(&mut live_weight, &mut tree, &node, &renderer),
+            (RedrawRequest::Wait, false)
+        );
+        assert!(weight_tl.update(ScrollMetrics::vertical(100.0, 500.0, 100.0)));
+        assert_eq!(
+            update_label(&mut live_weight, &mut tree, &node, &renderer),
+            (RedrawRequest::NextFrame, true)
+        );
+        assert_eq!(
+            update_label(&mut live_weight, &mut tree, &node, &renderer),
+            (RedrawRequest::Wait, false)
+        );
+    }
+
+    #[test]
+    fn driven_paint_tier_requests_redraw_without_relayout_only_on_change() {
+        use iced::window::RedrawRequest;
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+
+        let renderer = renderer_at(1.0);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, 200.0));
+
+        let paint_tl = ScrollTimeline::new(ScrollAxis::Block);
+        paint_tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+        let mut paint_only: Label = animated_text("Caption", STYLE)
+            .size(Anim::from_timeline(
+                &paint_tl,
+                Keyframes::between(14.0_f32, 20.0),
+            ))
+            .size_layout(SizeLayout::Scaled)
+            .weight(Anim::from_timeline(
+                &paint_tl,
+                Keyframes::between(400.0_f32, 600.0),
+            ))
+            .weight_layout(WeightLayout::Snapped)
+            .opacity(Anim::from_timeline(
+                &paint_tl,
+                Keyframes::between(0.2_f32, 1.0),
+            ));
+        let mut tree = Tree::new(&paint_only as &dyn Widget<(), crate::Theme, crate::Renderer>);
+        let node = Widget::<(), crate::Theme, crate::Renderer>::layout(
+            &mut paint_only,
+            &mut tree,
+            &renderer,
+            &limits,
+        );
+        assert_eq!(
+            update_label(&mut paint_only, &mut tree, &node, &renderer),
+            (RedrawRequest::Wait, false)
+        );
+        assert!(paint_tl.update(ScrollMetrics::vertical(250.0, 500.0, 100.0)));
+        assert_eq!(
+            update_label(&mut paint_only, &mut tree, &node, &renderer),
+            (RedrawRequest::NextFrame, false)
+        );
+        assert_eq!(
+            update_label(&mut paint_only, &mut tree, &node, &renderer),
+            (RedrawRequest::Wait, false)
+        );
+    }
+
+    fn draw_ink_and_bbox(
+        label: &Label,
+        tree: &Tree,
+        node: &layout::Node,
+        renderer: &mut crate::Renderer,
+        canvas: Size,
+    ) -> (usize, Option<Rectangle>) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::renderer::Headless as _;
+
+        let viewport = Rectangle::with_size(canvas);
+        renderer.reset(viewport);
+        Widget::<(), crate::Theme, crate::Renderer>::draw(
+            label,
+            tree,
+            renderer,
+            &<crate::Theme as Default>::default(),
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            Layout::new(node),
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+        let width = canvas.width as u32;
+        let height = canvas.height as u32;
+        let rgba = renderer.screenshot(Size::new(width, height), 1.0, Color::WHITE);
+
+        let mut ink = 0usize;
+        let mut min_x = width;
+        let mut min_y = height;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let px = &rgba[idx..idx + 4];
+                if px[..3].iter().any(|&c| c < 128) {
+                    ink += 1;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+
+        let bbox = (ink > 0).then(|| {
+            Rectangle::new(
+                Point::new(min_x as f32, min_y as f32),
+                Size::new((max_x - min_x + 1) as f32, (max_y - min_y + 1) as f32),
+            )
+        });
+        (ink, bbox)
+    }
+
+    #[test]
+    fn driven_scaled_size_scales_rendered_glyphs_without_relayout() {
+        use iced::window::RedrawRequest;
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+
+        let mut renderer = renderer_at(1.0);
+        let canvas = Size::new(320.0, 120.0);
+        let limits = layout::Limits::new(Size::ZERO, canvas);
+
+        let tl = ScrollTimeline::new(ScrollAxis::Block);
+        tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+        let mut label: Label = animated_text("Heading", STYLE)
+            .size(Anim::from_timeline(&tl, Keyframes::between(14.0_f32, 28.0)))
+            .size_layout(SizeLayout::Scaled)
+            .color(Color::BLACK);
+
+        let mut tree = Tree::new(&label as &dyn Widget<(), crate::Theme, crate::Renderer>);
+        let node = Widget::<(), crate::Theme, crate::Renderer>::layout(
+            &mut label, &mut tree, &renderer, &limits,
+        );
+
+        let (ink_small, bbox_small) =
+            draw_ink_and_bbox(&label, &tree, &node, &mut renderer, canvas);
+        let bbox_small = bbox_small.expect("small text draws ink");
+
+        assert!(tl.update(ScrollMetrics::vertical(400.0, 500.0, 100.0)));
+        assert_eq!(
+            update_label(&mut label, &mut tree, &node, &renderer),
+            (RedrawRequest::NextFrame, false),
+            "SizeLayout::Scaled must redraw without invalidating layout"
+        );
+
+        // Draw without re-running `layout()`.
+        let (ink_large, bbox_large) =
+            draw_ink_and_bbox(&label, &tree, &node, &mut renderer, canvas);
+        let bbox_large = bbox_large.expect("scaled text draws ink");
+
+        assert!(
+            ink_large > ink_small * 2,
+            "28px scaled text must draw strictly more ink than 14px: {ink_small} -> {ink_large}"
+        );
+        assert!(
+            bbox_large.width > bbox_small.width * 1.5
+                && bbox_large.height > bbox_small.height * 1.5,
+            "28px scaled bbox must grow significantly from 14px: {bbox_small:?} -> {bbox_large:?}"
+        );
+    }
+
+    #[test]
+    fn driven_snapped_weight_updates_rendered_ink_without_relayout() {
+        use iced::window::RedrawRequest;
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+
+        let mut renderer = renderer_at(1.0);
+        let canvas = Size::new(320.0, 120.0);
+        let limits = layout::Limits::new(Size::ZERO, canvas);
+
+        let tl = ScrollTimeline::new(ScrollAxis::Block);
+        tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+        let mut label: Label =
+            animated_text("Heading", TextStyle::text(TextSize::Lg, Weight::Normal))
+                .weight(Anim::from_timeline(
+                    &tl,
+                    Keyframes::between(400.0_f32, 700.0),
+                ))
+                .weight_layout(WeightLayout::Snapped)
+                .color(Color::BLACK);
+
+        let mut tree = Tree::new(&label as &dyn Widget<(), crate::Theme, crate::Renderer>);
+        let node = Widget::<(), crate::Theme, crate::Renderer>::layout(
+            &mut label, &mut tree, &renderer, &limits,
+        );
+
+        let (ink_400, _) = draw_ink_and_bbox(&label, &tree, &node, &mut renderer, canvas);
+        assert!(ink_400 > 0, "400 weight text draws ink");
+
+        assert!(tl.update(ScrollMetrics::vertical(200.0, 500.0, 100.0)));
+        assert_eq!(
+            update_label(&mut label, &mut tree, &node, &renderer),
+            (RedrawRequest::NextFrame, false),
+            "WeightLayout::Snapped must redraw without invalidating layout"
+        );
+        let (ink_550, _) = draw_ink_and_bbox(&label, &tree, &node, &mut renderer, canvas);
+
+        assert!(tl.update(ScrollMetrics::vertical(400.0, 500.0, 100.0)));
+        assert_eq!(
+            update_label(&mut label, &mut tree, &node, &renderer),
+            (RedrawRequest::NextFrame, false),
+            "WeightLayout::Snapped must redraw without invalidating layout"
+        );
+        let (ink_700, _) = draw_ink_and_bbox(&label, &tree, &node, &mut renderer, canvas);
+
+        assert!(
+            ink_550 > ink_400 && ink_700 > ink_550,
+            "snapped driven weight must get progressively bolder without relayout: \
+             400={ink_400}, 550={ink_550}, 700={ink_700}"
+        );
+    }
+
+    #[test]
+    fn driven_scaled_size_and_snapped_weight_combined_do_not_double_scale() {
+        use iced::window::RedrawRequest;
+        use iced_animate::Keyframes;
+        use iced_animate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+
+        let mut renderer = renderer_at(1.0);
+        let canvas = Size::new(400.0, 160.0);
+        let limits = layout::Limits::new(Size::ZERO, canvas);
+
+        let tl = ScrollTimeline::new(ScrollAxis::Block);
+        tl.update(ScrollMetrics::vertical(0.0, 500.0, 100.0));
+        let mut label: Label = animated_text("Heading", STYLE)
+            .size(Anim::from_timeline(&tl, Keyframes::between(14.0_f32, 28.0)))
+            .size_layout(SizeLayout::Scaled)
+            .weight(Anim::from_timeline(
+                &tl,
+                Keyframes::between(400.0_f32, 700.0),
+            ))
+            .weight_layout(WeightLayout::Snapped)
+            .color(Color::BLACK);
+
+        let mut tree = Tree::new(&label as &dyn Widget<(), crate::Theme, crate::Renderer>);
+        let node = Widget::<(), crate::Theme, crate::Renderer>::layout(
+            &mut label, &mut tree, &renderer, &limits,
+        );
+
+        let (_, bbox_small) = draw_ink_and_bbox(&label, &tree, &node, &mut renderer, canvas);
+        let bbox_small = bbox_small.expect("small text draws ink");
+
+        assert!(tl.update(ScrollMetrics::vertical(400.0, 500.0, 100.0)));
+        assert_eq!(
+            update_label(&mut label, &mut tree, &node, &renderer),
+            (RedrawRequest::NextFrame, false)
+        );
+        let (_, bbox_large) = draw_ink_and_bbox(&label, &tree, &node, &mut renderer, canvas);
+        let bbox_large = bbox_large.expect("scaled+bold text draws ink");
+
+        // Expect ~2x growth, NOT ~4x (which would happen if `Path::Shaped`
+        // reshaped at 28px and `draw_scaled` also scaled by 2.0).
+        let height_ratio = bbox_large.height / bbox_small.height;
+        assert!(
+            (1.6..=2.5).contains(&height_ratio),
+            "combined Scaled+Snapped height ratio should be ~2.0, got {height_ratio:.2} \
+             ({bbox_small:?} -> {bbox_large:?})"
         );
     }
 }

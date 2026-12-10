@@ -18,6 +18,7 @@ use crate::keyframes::Keyframes;
 use crate::set::MotionSet;
 use crate::slots::Slots;
 use crate::structured::{Shared, Source, Structure};
+use crate::timeline::TimelineRegistry;
 use crate::track::{self, Curve, CurveKind, Nanos, Phase, Tier, Track};
 use crate::transform::pose::{Start, TransformEnds};
 use crate::transform::{TransformList, TransformPose};
@@ -346,6 +347,7 @@ struct Engine {
     warned_two_hosts: AtomicBool,
     events: Mutex<VecDeque<MotionEvent>>,
     warned_events: AtomicBool,
+    timelines: TimelineRegistry,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -434,7 +436,19 @@ impl Motion {
             warned_two_hosts: AtomicBool::new(false),
             events: Mutex::new(VecDeque::new()),
             warned_events: AtomicBool::new(false),
+            timelines: TimelineRegistry::new(),
         }))
+    }
+
+    /// The registry of named scroll and view timelines associated with this
+    /// engine.
+    ///
+    /// Updating a [`Tier::Layout`]-marked timeline in this registry sets
+    /// [`TickStatus::layout_invalid`] on the next [`tick`](Self::tick) without
+    /// requesting continuous frames.
+    #[must_use]
+    pub fn timelines(&self) -> &TimelineRegistry {
+        &self.0.timelines
     }
 
     fn build(&self) -> u64 {
@@ -1787,7 +1801,8 @@ impl Motion {
                 // can legitimately share an instant; it is not a diagnostic.
                 (Some(previous), _, _) if now <= previous => {
                     drop(clock);
-                    let status = self.pending_status();
+                    let mut status = self.pending_status();
+                    status.layout_invalid |= self.0.timelines.take_layout_dirty();
                     locked(&self.0.clock).moving = status.animating;
                     return status;
                 }
@@ -1862,6 +1877,7 @@ impl Motion {
         }
         drop(tracks);
 
+        status.layout_invalid |= self.0.timelines.take_layout_dirty();
         locked(&self.0.clock).moving = status.animating;
         status
     }

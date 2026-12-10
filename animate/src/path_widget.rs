@@ -24,6 +24,7 @@ use crate::path::{
 };
 use crate::path_render::{self, MeshSupport, Op, Pen};
 use crate::shape::clamped_color;
+use crate::value::{DrivenTracker, combine_driven_versions};
 use crate::{Anim, AnimLength, Tier};
 
 /// Creates a widget that draws `source`, a [`PathData`], or a prepared
@@ -388,6 +389,27 @@ impl PathShape {
         if let Source::Morph { progress, .. } = &self.source {
             progress.mark_tier(Tier::Paint);
         }
+    }
+
+    fn driven_versions(&self) -> (Option<u64>, Option<u64>) {
+        let layout =
+            combine_driven_versions(&[self.width.driven_version(), self.height.driven_version()]);
+        let morph_progress = match &self.source {
+            Source::Morph { progress, .. } => progress.driven_version(),
+            Source::Static(_) => None,
+        };
+        let paint = combine_driven_versions(&[
+            self.draw.driven_version(),
+            self.fill.as_ref().and_then(Anim::driven_version),
+            self.stroke.as_ref().and_then(|(c, _)| c.driven_version()),
+            self.stroke.as_ref().and_then(|(_, w)| w.driven_version()),
+            self.line_dash.as_ref().and_then(Anim::driven_version),
+            self.dash_offset.as_ref().and_then(Anim::driven_version),
+            self.pose.as_ref().and_then(Anim::driven_version),
+            self.perspective.as_ref().and_then(Anim::driven_version),
+            morph_progress,
+        ]);
+        (layout, paint)
     }
 
     /// Every animated value, read once for this frame. `driver` is the
@@ -870,6 +892,7 @@ struct State<Renderer: geometry::Renderer> {
     /// The mesh path's cache, on a renderer that draws meshes.
     #[cfg(feature = "wgpu")]
     mesh: RefCell<Option<MeshCache>>,
+    driven: DrivenTracker,
 }
 
 impl<Renderer: geometry::Renderer> State<Renderer> {
@@ -883,6 +906,7 @@ impl<Renderer: geometry::Renderer> State<Renderer> {
             last_frame: Cell::new(None),
             #[cfg(feature = "wgpu")]
             mesh: RefCell::new(None),
+            driven: DrivenTracker::default(),
         }
     }
 
@@ -949,11 +973,16 @@ where
 
     fn layout(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         _renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
         self.mark_tiers();
+        let (driven_layout, driven_paint) = self.driven_versions();
+        tree.state
+            .downcast_mut::<State<Renderer>>()
+            .driven
+            .seed_if_unseeded(driven_layout, driven_paint);
 
         layout::atomic(limits, self.width.resolve(), self.height.resolve())
     }
@@ -969,10 +998,13 @@ where
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        let (driven_layout, driven_paint) = self.driven_versions();
+        let state = tree.state.downcast_mut::<State<Renderer>>();
+        state.driven.check(driven_layout, driven_paint, shell);
+
         let Event::Window(window::Event::RedrawRequested(now)) = event else {
             return;
         };
-        let state = tree.state.downcast_mut::<State<Renderer>>();
         let Some(driver) = state.driver.get_mut() else {
             return;
         };

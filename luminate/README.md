@@ -169,7 +169,11 @@ CSS compositing, clipping, and masking (`BlendMode`, `Isolation`, `ClipPath`,
 `ClipShape`, `Inset`, `ShapeRadius`, `FillRule`, `MaskList`, `MaskLayer`,
 `MaskSource`, `MaskMode`, `MaskComposite`, `MaskClip`, `MaskRepeat`,
 `MaskSize`), decorative strokes (`DecorationLine`, `DecorationStyle`,
-`StrokeCap`, `Wave`, `DashPattern`), 2D/3D transforms, CSS gradients, and
+`StrokeCap`, `Wave`, and `DashPattern`), CSS scroll- and view-progress
+timelines (`timeline`, `ScrollTimeline`, `ViewTimeline`, `TimelineRegistry`,
+`AnimationRange`, `RangeOffset`, `ViewRangeName`, `ViewInset`, `ScrollAxis`,
+`ScrollMetrics`, `ViewMetrics`, `Timeline`, `TimelineName`, `TimelineOptions`,
+`TimelinePhase`, `TimelineSample`), 2D/3D transforms, CSS gradients, and
 cross-window publication) lives under
 `iced_luminate::widget::compositing`, with widget
 type aliases defaulting to `iced_luminate::Theme` and
@@ -181,9 +185,12 @@ slide happens in the composite is `pager(pages).fixed_layout(true)`.
 The kit widgets are re-exported at the root of `iced_luminate::widget`, as
 iced puts its own: `Tabs`/`tabs`, `Dropdown`/`dropdown`, `Table`/`table`,
 `VirtualList`/`virtual_list`, `ProgressBar`/`progress_bar`,
-`FadingScrollable`/`fading_scrollable`, `ErrorBubble`/`error_bubble`,
+`FadingScrollable`/`fading_scrollable` (with `.scroll_timeline(ScrollTimeline)`
+to drive scroll- and view-progress timelines directly from scroll layout and
+smooth-scroll travel), `ErrorBubble`/`error_bubble`,
 `MultiBorder`/`multi_border`, `PickIndicator`/`pick_indicator`,
-`InteractionOverride`/`interaction_override`, `AnimatedText`/`animated_text`,
+`InteractionOverride`/`interaction_override`, `AnimatedText`/`animated_text`
+(with `driven_version` layout/paint invalidation),
 `Header`/`header` and `Sidebar`/`sidebar`. Their `Style`, `Status`,
 `Catalog` and `StyleFn` live in their modules (`widget::tabs::Style`, …).
 Sidebar and Header share their implementation in `widget::collapsible_bar`

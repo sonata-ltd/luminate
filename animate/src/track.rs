@@ -150,7 +150,7 @@ pub enum Fill {
 }
 
 impl Fill {
-    const fn backwards(self) -> bool {
+    pub(crate) const fn backwards(self) -> bool {
         matches!(self, Self::Backwards | Self::Both)
     }
 
@@ -322,17 +322,17 @@ pub enum Tier {
 }
 
 /// Stored tier byte for "no widget has marked this track yet".
-const UNMARKED: u8 = 0;
+pub(crate) const UNMARKED: u8 = 0;
 
 impl Tier {
     /// The byte stored for a marked tier; one above the discriminant so that
     /// `0` can mean unmarked.
-    const fn mark(self) -> u8 {
+    pub(crate) const fn mark(self) -> u8 {
         self as u8 + 1
     }
 
     /// Decodes a stored byte; `None` for [`UNMARKED`].
-    fn from_mark(raw: u8) -> Option<Self> {
+    pub(crate) fn from_mark(raw: u8) -> Option<Self> {
         match raw {
             UNMARKED => None,
             1 => Some(Tier::Composite),

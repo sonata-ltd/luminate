@@ -52,6 +52,7 @@ use iced_core::widget::{Tree, tree};
 use iced_core::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced_core::{Element, Event, Length, Padding, Rectangle, Size, Vector};
 
+use crate::value::{DrivenTracker, combine_driven_versions};
 use crate::{Anim, AnimLength, DeviceGrid, Tier, snap_between};
 
 /// A bouncy spring may overshoot below zero; padding cannot.
@@ -73,6 +74,12 @@ struct Rest {
     height: Option<f32>,
     padding: Option<Padding>,
     collapsed: Option<f32>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct State {
+    rest: Rest,
+    driven: DrivenTracker,
 }
 
 /// The length a box takes around content that asks for `length`: a fill,
@@ -480,6 +487,20 @@ where
         self.collapse.mark_tier(Tier::Layout);
     }
 
+    fn driven_versions(&self) -> (Option<u64>, Option<u64>) {
+        let layout = combine_driven_versions(&[
+            self.width.driven_version(),
+            self.height.driven_version(),
+            self.padding.driven_version(),
+            self.collapse.driven_version(),
+        ]);
+        let paint = combine_driven_versions(&[
+            self.offset.x.driven_version(),
+            self.offset.y.driven_version(),
+        ]);
+        (layout, paint)
+    }
+
     /// The cursor as the content is allowed to see it.
     ///
     /// A collapsed box is smaller than the content laid out inside it, and
@@ -507,11 +528,11 @@ where
     Renderer: renderer::Renderer + DeviceGrid,
 {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Rest>()
+        tree::Tag::of::<State>()
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Rest::default())
+        tree::State::new(State::default())
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -549,8 +570,11 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         self.mark_tiers();
+        let (driven_layout, driven_paint) = self.driven_versions();
+        let state = tree.state.downcast_mut::<State>();
+        state.driven.seed_if_unseeded(driven_layout, driven_paint);
 
-        let mut rest = *tree.state.downcast_ref::<Rest>();
+        let mut rest = state.rest;
         let scale = renderer
             .device_scale()
             .filter(|scale| scale.is_finite() && *scale > 0.0)
@@ -585,7 +609,7 @@ where
             self.collapsed(size.height, factor, &mut rest.collapsed, scale),
         );
 
-        *tree.state.downcast_mut::<Rest>() = rest;
+        tree.state.downcast_mut::<State>().rest = rest;
 
         layout::Node::with_children(size, vec![content.move_to((padding.left, padding.top))])
     }
@@ -601,6 +625,12 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let (driven_layout, driven_paint) = self.driven_versions();
+        tree.state
+            .downcast_mut::<State>()
+            .driven
+            .check(driven_layout, driven_paint, shell);
+
         let Some(content_layout) = layout.children().next() else {
             return;
         };
@@ -1311,6 +1341,102 @@ mod tests {
 
         let _ = clock.run_until_settled();
         assert_eq!(widget.offset.get_vector(), Vector::new(0.0, -40.0));
+    }
+
+    #[test]
+    fn driven_version_invalidates_layout_and_offset_paint_only_on_change() {
+        use iced_core::window::RedrawRequest;
+        use iced_core::{Event, Layout, Shell, clipboard, mouse, time::Instant, window};
+
+        use crate::Keyframes;
+        use crate::timeline::{ScrollAxis, ScrollMetrics, ScrollTimeline};
+
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let renderer = GridRenderer(1.0);
+        let run_update = |widget: &mut Boxed<'_>, tree: &mut Tree, node: &layout::Node| {
+            let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            let mut messages: Vec<()> = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            let mut null = clipboard::Null;
+            Widget::update(
+                widget,
+                tree,
+                &redraw,
+                Layout::new(node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut null,
+                &mut shell,
+                &viewport,
+            );
+            (shell.redraw_request(), shell.is_layout_invalid())
+        };
+
+        // 1. Layout-driven width invalidates layout + requests redraw on scroll, idle otherwise.
+        let layout_tl = ScrollTimeline::new(ScrollAxis::Block);
+        let mut layout_sizer: Boxed<'_> = sized(
+            shape()
+                .width(20.0)
+                .height(20.0)
+                .pixel_snap(crate::widget::PixelSnap::Never),
+        )
+        .width(Anim::from_timeline(
+            &layout_tl,
+            Keyframes::between(40.0_f32, 160.0),
+        ));
+        let mut tree = Tree::new(&layout_sizer as &dyn Widget<(), (), GridRenderer>);
+        let node = Widget::layout(
+            &mut layout_sizer,
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        assert_eq!(
+            run_update(&mut layout_sizer, &mut tree, &node),
+            (RedrawRequest::Wait, false)
+        );
+        layout_tl.update(ScrollMetrics::vertical(100.0, 1000.0, 400.0));
+        assert_eq!(
+            run_update(&mut layout_sizer, &mut tree, &node),
+            (RedrawRequest::NextFrame, true)
+        );
+        assert_eq!(
+            run_update(&mut layout_sizer, &mut tree, &node),
+            (RedrawRequest::Wait, false)
+        );
+
+        // 2. Paint-only driven offset requests redraw without invalidating layout.
+        let offset_tl = ScrollTimeline::new(ScrollAxis::Block);
+        let mut offset_sizer: Boxed<'_> = sized(
+            shape()
+                .width(20.0)
+                .height(20.0)
+                .pixel_snap(crate::widget::PixelSnap::Never),
+        )
+        .offset_y(Anim::from_timeline(
+            &offset_tl,
+            Keyframes::between(0.0_f32, 50.0),
+        ));
+        let mut off_tree = Tree::new(&offset_sizer as &dyn Widget<(), (), GridRenderer>);
+        let off_node = Widget::layout(
+            &mut offset_sizer,
+            &mut off_tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        assert_eq!(
+            run_update(&mut offset_sizer, &mut off_tree, &off_node),
+            (RedrawRequest::Wait, false)
+        );
+        offset_tl.update(ScrollMetrics::vertical(100.0, 1000.0, 400.0));
+        assert_eq!(
+            run_update(&mut offset_sizer, &mut off_tree, &off_node),
+            (RedrawRequest::NextFrame, false)
+        );
+        assert_eq!(
+            run_update(&mut offset_sizer, &mut off_tree, &off_node),
+            (RedrawRequest::Wait, false)
+        );
     }
 }
 

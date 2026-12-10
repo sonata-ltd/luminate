@@ -148,7 +148,16 @@ pub struct TransformPose {
 #[derive(Clone)]
 enum Repr {
     List(TransformList),
-    Blend { ends: Arc<TransformEnds>, t: f32 },
+    Blend {
+        ends: Arc<TransformEnds>,
+        t: f32,
+    },
+    Keyframes {
+        sample: Option<crate::timeline::TimelineSample>,
+        keyframes: crate::Keyframes<TransformList>,
+        base: Option<TransformList>,
+        options: crate::timeline::TimelineOptions,
+    },
 }
 
 impl std::fmt::Debug for TransformPose {
@@ -159,6 +168,18 @@ impl std::fmt::Debug for TransformPose {
                 .debug_struct("TransformPose")
                 .field("ends", ends)
                 .field("t", t)
+                .finish(),
+            Repr::Keyframes {
+                sample,
+                keyframes,
+                base,
+                options,
+            } => f
+                .debug_struct("TransformPose")
+                .field("sample", sample)
+                .field("keyframes", keyframes)
+                .field("base", base)
+                .field("options", options)
                 .finish(),
         }
     }
@@ -184,6 +205,12 @@ impl From<TransformList> for crate::Anim<TransformPose> {
     }
 }
 
+impl From<crate::Anim<TransformList>> for crate::Anim<TransformPose> {
+    fn from(list: crate::Anim<TransformList>) -> Self {
+        list.map(TransformPose::from)
+    }
+}
+
 impl crate::Target for TransformList {
     type Output = TransformPose;
     type Options = Option<Size>;
@@ -206,6 +233,50 @@ impl TransformPose {
         }
     }
 
+    /// Drives a [`TransformPose`] handle from `timeline` and `keyframes` with
+    /// [`Fill::Both`](crate::Fill::Both) and linear timing, deferring keyframe
+    /// interpolation until [`resolve`](Self::resolve) supplies the widget's
+    /// reference box.
+    ///
+    /// Prefer this over `Anim::from_timeline(timeline, keyframes).into()` when
+    /// the keyframes contain mismatched transform lists with percentage
+    /// translations, because [`resolve`](Self::resolve) evaluates them against
+    /// the widget's real layout size rather than `reference: None`.
+    #[must_use]
+    pub fn from_timeline(
+        timeline: impl Into<crate::timeline::Timeline>,
+        keyframes: crate::Keyframes<TransformList>,
+    ) -> crate::Anim<Self> {
+        let options = crate::timeline::TimelineOptions::default().with_fill(crate::Fill::Both);
+        crate::Anim::on_timeline(timeline, move |sample| Self {
+            repr: Repr::Keyframes {
+                sample,
+                keyframes: keyframes.clone(),
+                base: None,
+                options: options.clone(),
+            },
+        })
+    }
+
+    /// Like [`from_timeline`](Self::from_timeline), with an explicit underlying
+    /// `base` transform list and [`TimelineOptions`](crate::timeline::TimelineOptions).
+    #[must_use]
+    pub fn from_timeline_with(
+        timeline: impl Into<crate::timeline::Timeline>,
+        keyframes: crate::Keyframes<TransformList>,
+        base: TransformList,
+        options: crate::timeline::TimelineOptions,
+    ) -> crate::Anim<Self> {
+        crate::Anim::on_timeline(timeline, move |sample| Self {
+            repr: Repr::Keyframes {
+                sample,
+                keyframes: keyframes.clone(),
+                base: Some(base.clone()),
+                options: options.clone(),
+            },
+        })
+    }
+
     /// The transform list at this instant, resolved against a box of
     /// `reference` size: the authored list itself at rest, the CSS blend
     /// ([`TransformList::interpolate_at`]) in between.
@@ -223,6 +294,27 @@ impl TransformPose {
         let (ends, t) = match &self.repr {
             Repr::List(list) => return list.clone(),
             Repr::Blend { ends, t } => (ends, *t),
+            Repr::Keyframes {
+                sample,
+                keyframes,
+                base,
+                options,
+            } => {
+                let mut resolved_options = options.clone();
+                if resolved_options.context.reference.is_none() {
+                    resolved_options.context = resolved_options.context.with_reference(reference);
+                }
+                return crate::timeline::evaluate_keyframes_lazy(
+                    *sample,
+                    keyframes,
+                    || {
+                        base.clone().unwrap_or_else(|| {
+                            keyframes.sample(0.0, false, &resolved_options.context)
+                        })
+                    },
+                    &resolved_options,
+                );
+            }
         };
         if t == 1.0 {
             return ends.to.clone();
@@ -518,5 +610,47 @@ mod tests {
         // Run 3 starts from Run 2's settled `run2_to`, not Run 1's pending pose.
         let anim = motion.to(k, &curve, run3_to);
         assert_eq!(anim.get().resolve(Size::new(200.0, 100.0)), run2_to);
+    }
+
+    #[test]
+    fn t5_from_timeline_resolves_inactive_base_against_reference_box() {
+        use super::super::Offset;
+        use crate::timeline::{ScrollAxis, ScrollTimeline};
+        use crate::{Keyframe, Keyframes, StepPosition, TimingFunction};
+
+        let tl = ScrollTimeline::new(ScrollAxis::Block); // inactive (`sample() == None`)
+        let from = TransformList::new().translate(Offset::with_fraction(1.0), 0.0);
+        let to = TransformList::new().rotate(Degrees(90.0));
+        let reference = Size::new(200.0, 100.0);
+        let expected = from.interpolate_at(&to, 0.5, reference);
+
+        // Case 1: first keyframe eased with `steps(2, jump-start)` (output 0.5 at t = 0).
+        let step_frames = Keyframes::new([
+            Keyframe::new(0.0, from.clone()).eased(TimingFunction::Steps {
+                count: 2,
+                position: StepPosition::JumpStart,
+            }),
+            Keyframe::new(1.0, to.clone()),
+        ]);
+        let step_pose = TransformPose::from_timeline(&tl, step_frames);
+        assert_eq!(
+            step_pose.get().resolve(reference),
+            expected,
+            "inactive timeline base must resolve percentage translation against layout reference box"
+        );
+
+        // Case 2: first keyframe eased with piecewise linear starting at y(0) = 0.5.
+        let linear_half = TimingFunction::linear([(Some(0.0), 0.5), (Some(1.0), 1.0)])
+            .expect("valid piecewise linear");
+        let linear_frames = Keyframes::new([
+            Keyframe::new(0.0, from).eased(linear_half),
+            Keyframe::new(1.0, to),
+        ]);
+        let linear_pose = TransformPose::from_timeline(&tl, linear_frames);
+        assert_eq!(
+            linear_pose.get().resolve(reference),
+            expected,
+            "inactive timeline base with non-zero linear(0) must resolve against layout reference box"
+        );
     }
 }

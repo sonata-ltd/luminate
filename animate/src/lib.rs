@@ -9,6 +9,7 @@ pub mod gradient;
 pub mod path;
 pub mod shadow;
 pub mod structured;
+pub mod timeline;
 pub mod transform;
 pub mod values;
 pub mod widget;
