@@ -269,9 +269,11 @@ impl Animatable for Radians {
 /// next `to` for that key then creates a fresh track sitting at its target.
 /// So either store the handle (a widget's `tree::State`, for instance) or
 /// re-declare the key on every rebuild, both are fine, holding nothing is
-/// not. A read ([`get`]) touches the track, so a track whose last handle is
-/// dropped still gets a grace period of a few builds (`GC_IDLE_BUILDS`,
-/// currently 3) after the build in which it was last read.
+/// not. A read ([`get`]) touches the track, so a settled track whose last
+/// handle is dropped still gets a grace period of a few builds
+/// (`GC_IDLE_BUILDS`, currently 3) after the build in which it was last read;
+/// an unreferenced running [`Repeat::forever`](crate::Repeat::forever) track
+/// is collected as soon as the next build closes.
 ///
 /// A handle made with [`map`](Self::map) holds the same track and counts
 /// as a handle on it.

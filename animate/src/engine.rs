@@ -2956,30 +2956,45 @@ impl Motion {
         }
     }
 
-    /// Drops tracks that have settled (a track repeating for ever counts as
-    /// settled here), that no [`Anim`] handle references, and that no view
-    /// build has touched for a few builds.
+    /// Drops tracks that have settled, have no [`Anim`] handle referencing
+    /// them, and have not been touched for a few builds (`GC_IDLE_BUILDS`).
+    ///
+    /// An unreferenced running track repeating [`Repeat::forever`] has no
+    /// multi-build grace period: it is collected as soon as the build that
+    /// touched it closes ([`end_build`]), so removing its widget stops redraws
+    /// on the very next frame rather than waiting for further view rebuilds.
     ///
     /// Keys are derived from call sites and runtime data, so a long-running
     /// application would otherwise accumulate a track per element it ever
     /// showed. [`Host`] runs this once per view build; call it yourself only
     /// when driving the engine without a host.
     ///
+    /// [`Repeat::forever`]: crate::Repeat::forever
+    /// [`end_build`]: Self::end_build
     /// [`Host`]: crate::widget::Host
     pub fn collect(&self) {
         let build = self.build();
         let mut tracks = locked(&self.0.tracks);
         let mut segments = locked(&self.0.segments);
-        // A paused track is held, not settled: it stays.
+        let tracks_before = tracks.len();
+        // A paused finite track is held, not settled: it stays. An unreferenced
+        // running endless track has no widget left to read it and would keep
+        // requesting frames indefinitely, so it survives only while the build
+        // that touched it is still open (covering the `update()` → `view()`
+        // handoff before `end_build()`).
         let active_or_recent = |track: &Track| {
-            (!track.is_settled() && !track.is_forever())
-                || build.saturating_sub(track.last_touched()) < GC_IDLE_BUILDS
+            if track.is_forever() && track.is_moving() {
+                build <= track.last_touched()
+            } else {
+                (!track.is_settled() && !track.is_forever())
+                    || build.saturating_sub(track.last_touched()) < GC_IDLE_BUILDS
+            }
         };
         let keep_track =
             |track: &Arc<Track>| Arc::strong_count(track) > 1 || active_or_recent(track);
 
         // A group owns its anchor and leaves. Release it before counting
-        // track references, once no handle owns it and all its tracks can go.
+        // track references, once no handle owns it and its tracks can go.
         segments.retain(|key, state| match state {
             SegmentState::Ends { .. } => {
                 tracks.get(&TrackKey::Public(*key)).is_some_and(keep_track)
@@ -2988,12 +3003,33 @@ impl Motion {
                 if Arc::strong_count(group) > 1 {
                     return true;
                 }
-                let mut keep = false;
-                group.for_each(&mut |track| keep |= active_or_recent(track));
+                let mut any_moving_forever = false;
+                let mut forever_touched_this_build = false;
+                let mut any_active_or_recent = false;
+                group.for_each(&mut |track| {
+                    if track.is_forever() && track.is_moving() {
+                        any_moving_forever = true;
+                        forever_touched_this_build |= build <= track.last_touched();
+                    }
+                    any_active_or_recent |= active_or_recent(track);
+                });
+                let keep = if any_moving_forever {
+                    forever_touched_this_build
+                } else {
+                    any_active_or_recent
+                };
+                if !keep {
+                    group.remove_leaves(&mut tracks);
+                    let _ = tracks.remove(&TrackKey::Public(*key));
+                }
                 keep
             }
         });
         tracks.retain(|_, track| keep_track(track));
+
+        if tracks.len() < tracks_before {
+            self.0.cx.active.retain(|key| tracks.contains_key(key));
+        }
     }
 
     /// Runs [`collect`](Self::collect) once per view build rather than once

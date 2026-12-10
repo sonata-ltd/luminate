@@ -152,6 +152,11 @@ where
             crate::pixel::adopt_window_scale(*factor);
         }
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
+            // Collect before ticking so an orphaned forever-repeating track
+            // whose widget was removed in the preceding rebuild does not tick
+            // one spurious extra frame, invalidate layout, or emit events.
+            self.motion.gc_if_built();
+
             let status = self.motion.tick_from(*now, Some(self.id));
 
             // A moving `Layout`-tier track invalidates the layout; a
@@ -165,8 +170,6 @@ where
             if status.animating {
                 shell.request_redraw();
             }
-
-            self.motion.gc_if_built();
         }
 
         self.content.as_widget_mut().update(

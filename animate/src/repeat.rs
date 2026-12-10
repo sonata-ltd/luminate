@@ -64,9 +64,12 @@ pub enum RepeatDirection {
 ///
 /// **Cost.** A track repeating [`forever`](Self::forever) asks for a frame
 /// on every frame while it lives, and one read during `layout` relayouts on
-/// every frame (the engine logs a warning once). It is collected like a
-/// settled track: once nothing holds a handle and no build has touched it
-/// for a few builds.
+/// every frame (the engine logs a warning once). Unlike a settled track, an
+/// unreferenced running endless track has no multi-build grace period: it is
+/// collected as soon as the build that touched it closes
+/// ([`Motion::end_build`](crate::Motion::end_build)) with no
+/// [`Anim`](crate::Anim) handle referencing it, so removing its widget stops
+/// redraws on the very next frame.
 ///
 /// `enter` and `retire` ignore a repeat, with a warning: an entrance and an
 /// exit must end.
@@ -507,19 +510,84 @@ mod tests {
         drop(m.play(key!(), &forever, 0.0_f32, 1.0));
         let _ = clock.run(2);
 
+        // Still inside the declaring build (before `end_build()`): the
+        // unreferenced track survives for the `update()` → `view()` handoff.
+        m.collect();
+        assert_eq!(m.track_count(), 2);
+
+        // Once the build closes with no handle referencing the abandoned track,
+        // it is collected immediately on that single build.
+        m.end_build();
+        m.collect();
+        assert_eq!(m.track_count(), 1);
+        assert_eq!(m.active_count(), 1);
+
+        // The held track stays alive across arbitrary rebuilds.
         for _ in 0..=GC_IDLE_BUILDS {
             m.end_build();
             m.collect();
         }
         assert_eq!(m.track_count(), 1);
+        assert!(m.is_animating());
 
+        // Touch the held track (as a widget `draw()` does), drop the last
+        // handle, and close a single build: it must be collected immediately
+        // and clear `is_animating()` before the next tick.
+        let _ = held.get();
         drop(held);
+        m.end_build();
+        m.collect();
+        assert_eq!(m.track_count(), 0);
+        assert_eq!(m.active_count(), 0);
+        assert!(!m.is_animating(), "is_animating must clear immediately");
+        assert!(!clock.run(2).animating, "nothing left to ask for frames");
+    }
+
+    #[test]
+    fn abandoned_endless_structured_group_is_collected_with_zero_leaked_tracks() {
+        use crate::values::LengthPercentage;
+
+        let m = Motion::new();
+        let mut clock = FrameClock::new(&m);
+        let forever = linear().repeat(Repeat::forever().alternate());
+        let k = key!();
+
+        // Seed at 0 px (0%) and animate to 100 px (still 0%): this gives a
+        // settled anchor, one settled sibling leaf (percent), and one moving
+        // forever leaf (px).
+        let _ = m.to(k, &forever, LengthPercentage::px(0.0));
+        let handle = m.to(k, &forever, LengthPercentage::px(100.0));
+        let _ = clock.run(2);
+        assert!(m.is_animating());
+        assert_eq!(m.segment_count(), 1);
+        assert!(m.track_count() >= 3);
+
+        // Held across many builds: stays alive and animating.
         for _ in 0..=GC_IDLE_BUILDS {
             m.end_build();
             m.collect();
         }
-        assert_eq!(m.track_count(), 0);
-        assert!(!clock.run(2).animating, "nothing left to ask for frames");
+        assert!(m.is_animating());
+        assert_eq!(m.segment_count(), 1);
+
+        // Touch the handle (as a widget `draw()` does on the final frame before
+        // removal), drop it, close a single build, and collect: the anchor,
+        // settled sibling leaf, forever leaf, segment, and active entry must
+        // all go immediately.
+        let _ = handle.get();
+        drop(handle);
+        m.end_build();
+        m.collect();
+        assert_eq!(m.segment_count(), 0, "structured group must be dropped");
+        assert_eq!(
+            m.track_count(),
+            0,
+            "anchor and all leaves must be removed without leaks"
+        );
+        assert_eq!(m.active_count(), 0, "active set must be pruned");
+        assert!(!m.is_animating());
+        assert_eq!(m.presence(k), Presence::Gone);
+        assert!(!clock.run(2).animating);
     }
 
     #[test]

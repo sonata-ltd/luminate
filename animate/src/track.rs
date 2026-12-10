@@ -392,6 +392,14 @@ impl Active {
             .unwrap_or_else(PoisonError::into_inner)
             .extend(keys);
     }
+
+    /// Keeps only keys matching `keep`.
+    pub(crate) fn retain(&self, keep: impl FnMut(&TrackKey) -> bool) {
+        self.keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(keep);
+    }
 }
 
 /// What every track of one engine shares: the build counter (the garbage
