@@ -13,6 +13,7 @@ use super::blend::{
     assert_i3_run_isolated_with_shadows_tiled_and_3d,
     assert_i5_tiled_isolate_keeps_toggle_invalidates_tiles, assert_isolation_semantics,
     assert_isolation_with_blend_and_root_backdrop,
+    assert_w3c_backdrop_filter_source_over_semantics,
 };
 use super::clip_path::{
     assert_abutting_and_overlapping_clip_path_pixels, assert_animated_clip_path,
@@ -173,4 +174,10 @@ fn wgpu_i5_tiled_isolate_keeps_toggle_invalidates_tiles() {
         luminate_testkit::gpu::wgpu_default,
         "wgpu",
     );
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn wgpu_w3c_backdrop_filter_source_over_semantics() {
+    assert_w3c_backdrop_filter_source_over_semantics(luminate_testkit::gpu::wgpu_default, "wgpu");
 }

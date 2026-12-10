@@ -44,10 +44,11 @@ clip rasterisation, and animation in `iced_animate::compositing`.
     buffer on tiny-skia).
 - **`texture_cache/src/glass_graph/` + `context.rs` + `context_gpu.rs` +
   `shader/context.wgsl`:**
-  - `PendingRun`, `RunOp::{Over, Replace { opacity, blend }, Blend { mode }}`,
-    and `GroupMode::MaskedFilteredGroup` (`op == 6`) execute `mix-blend-mode`,
-    `isolation`, and masked/clipped backdrop-filter groups uniformly on both
-    backends (including `Preserve3d` scenes and `iced/web-colors`).
+  - `PendingRun`, `RunOp::{Over, Glass { opacity, blend }, Blend { mode }}`,
+    and `GroupMode::{BackdropPicture, FilteredGroup}` execute `mix-blend-mode`,
+    `isolation`, and masked/clipped backdrop-filter groups uniformly via W3C
+    Filter Effects 2 §2.1 Step 7 `source-over` compositing on both backends
+    (including `Preserve3d` scenes and `iced/web-colors`).
 - **`texture_cache/src/effect/` + `shader/effect.wgsl`:**
   - `FilterJob::with_alpha_mask` fuses `R8Unorm` / `u8` alpha-mask application
     into `fs_store` (`FLAG_ALPHA_MASK`) on wgpu and into the final store /
@@ -137,8 +138,8 @@ window/surface run scheduler (`glass_graph`):
   non-normal `mix-blend-mode` (without `backdrop-filter`), its composite plane
   is tagged `RunOp::Blend { mode }` and submitted through `PendingRun`. On
   wgpu, `context_gpu.rs` snapshots the current target into `dst_tex` once per
-  blended run segment and invokes `fs_replace` with `op == 7` (or blends
-  directly inside `op == 1..=6` when `RunOp::Replace { opacity, blend }`
+  blended run segment and invokes `fs_composite` with `op == 7` (or blends
+  directly inside `op == 1..=3` when `RunOp::Glass { opacity, blend }`
   combines `backdrop-filter` and `mix-blend-mode` on the same layer). On
   tiny-skia, `context.rs` blends straight against the target pixmap buffer.
 - **`isolates_blend_reads(node, picture)` (`node/render.rs`):** returns `true`
@@ -231,35 +232,28 @@ Masking 1 §7:
      `rasterise_combined_mask` multiplies their coverages into one combined
      `u8` alpha mask.
 
-## `GroupMode::MaskedFilteredGroup` (`op == 6`)
+## Backdrop-filter `source-over` compositing and masking
 
-When a layer combines `backdrop_filter` (reading `Backdrop::root()`) with
-`clip_path` and/or `mask`, simply replacing the destination across the whole
-bounding box with the masked filtered group `G` would punch clear-colour holes
-where the mask is `0` (`M = 0`).
+Per W3C Filter Effects Module Level 2 §2.1 Step 7 (and W3C CSSWG #14720 / FXTF
+#53), every `backdrop_filter` group — whether reading `Backdrop::root()` or a
+named source, and with or without a post-filter, `clip_path`, or `mask` —
+composites its premultiplied result over the destination via `source-over` (or
+CSS Compositing 1 §9–11 `mix-blend-mode` when non-normal):
 
-Instead, `glass_graph` emits `GroupMode::MaskedFilteredGroup` (`op == 6` in
-`shader/context.wgsl` and `context.rs`), binding:
-- `aux_tex` = `P` (the already-masked post-filter group picture `G`),
-- `src_tex` = `M` (the single-channel `R8Unorm` / `u8` alpha mask aligned with
-  the reader footprint),
-- `mask_tex` = `(r_cov, m_cov)` (reader and picture polygon coverage).
+- **`GroupMode::BackdropPicture` (`op == 2`):** forms `value = m · P + r · (1 − P.a) · F`
+  and composites `src = opacity · value` over `dst` (`src + (1 − src.a) · dst`).
+- **`GroupMode::FilteredGroup` (`op == 3`):** composites the post-filter group
+  picture `G` (already masked by any `clip_path` and/or `mask` via
+  `FilterJob::with_alpha_mask`) with `value = m · G` and `src = opacity · value`
+  over `dst`.
 
-With `m = max(m_raw, r)` and `mask = clamp(M, 0, 1)`:
-
-```text
-value    = m · P
-coverage = mask · r + (m − r) · P.a
-keep     = 1 − opacity · coverage
-under    = opacity · max(coverage − value.a, 0)
-out      = value · opacity + keep · dst + under · clear
-```
-
-Where `mask == 0` inside the reader footprint (`m == r`), both `value` and
-`coverage` are `0`, so `keep == 1`, `under == 0`, and `out == dst` — leaving
-the underlying backdrop completely untouched with zero clear-colour holes. When
-a non-normal `mix-blend-mode` is also active on the same layer, `fs_replace`
-hands `(dst, value, opacity)` directly to `blend_composite`.
+Because every glass operation uses premultiplied `source-over` (never
+destination-knockout replacement), transparent filtered backdrops (such as
+`backdrop-filter: opacity(0)` or `filter: opacity(0)`) and regions outside a
+`clip_path` or `mask` naturally have `src.a == 0` and leave `dst` completely
+untouched with zero clear-colour holes. Isolation layers likewise pop back onto
+their parent via standard premultiplied `source-over` without a separate keep
+buffer.
 
 ## `R8Unorm` `MaskHandle` / `MaskState` caching and chunking
 
@@ -268,9 +262,8 @@ hands `(dst, value, opacity)` directly to `blend_composite`.
   zero format-conversion overhead, 4× smaller than RGBA8); on tiny-skia, as an
   `Arc<Vec<u8>>` slice.
 - **`MaskState` (`node/tree.rs`) & semantic stamp (`alpha_mask_stamp`):**
-  every `Node` owns a `MaskState` holding `whole`, `reader` (for multi-part
-  `MaskedFilteredGroup`), and `chunks` (keyed by chunk texel bounds
-  `[x0, y0, x1, y1]`). Each slot caches a semantic hash of
+  every `Node` owns a `MaskState` holding `whole` and `chunks` (keyed by chunk
+  texel bounds `[x0, y0, x1, y1]`). Each slot caches a semantic hash of
   `(clip_path, mask, content_bounds, region, target_rect, scale)` —
   deliberately **excluding** content generation, transforms, opacity, filters,
   and box shadows — so content repaints and unrelated animations reuse the

@@ -7,8 +7,8 @@
 //!   `PREMULTIPLIED_ALPHA_BLENDING` (zero destination copies, zero readbacks).
 //! - Retained offscreen and glass-group renders (`render_retained_planes`)
 //!   use the same static shader module in a single GPU command submission,
-//!   handling `Over`, `Replace` and all four `GroupMode` formulas, with zero blocking GPU→CPU
-//!   readbacks.
+//!   handling `Over`, `Glass`, `Blend` and both `GroupMode` formulas, with zero
+//!   blocking GPU→CPU readbacks.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -271,7 +271,7 @@ pub(crate) fn canonical_role_params(
         extra: [
             match plane.op {
                 RunOp::Over | RunOp::Blend { .. } => plane.opacity.clamp(0.0, 1.0),
-                RunOp::Replace { .. } => 1.0,
+                RunOp::Glass { .. } => 1.0,
             },
             0.0,
             0.0,
@@ -407,9 +407,6 @@ struct FragmentUniform {
     reader_bounds: [f32; 4],
     reader_rows: [f32; 4],
     reader_radius: [f32; 4],
-    /// See `context.wgsl`: the window clear under a root backdrop's
-    /// replace, as stored in the target; zero elsewhere.
-    clear: [f32; 4],
     edges: [[f32; 4]; MAX_FRAGMENT_EDGES],
     /// The vertical radii beside `radii`, `warp_radius` and
     /// `reader_radius` (equal for circular corners).
@@ -441,7 +438,7 @@ fn pack_blend_flags(mode: BlendMode) -> f32 {
 struct FormatPipelines {
     over: wgpu::RenderPipeline,
     sample_unmasked: wgpu::RenderPipeline,
-    replace: wgpu::RenderPipeline,
+    composite: wgpu::RenderPipeline,
 }
 
 /// Static pipeline & layout cache for `shader/context.wgsl` (shared per device).
@@ -450,10 +447,8 @@ pub(crate) struct ContextResources {
     bg0_layout: wgpu::BindGroupLayout,
     bg1_layout: wgpu::BindGroupLayout,
     over_layout: wgpu::PipelineLayout,
-    replace_layout: wgpu::PipelineLayout,
+    composite_layout: wgpu::PipelineLayout,
     mask_pipeline: wgpu::RenderPipeline,
-    keep_over_pipeline: wgpu::RenderPipeline,
-    keep_mul_pipeline: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     formats: HashMap<wgpu::TextureFormat, FormatPipelines>,
     dummy_view: wgpu::TextureView,
@@ -527,8 +522,8 @@ impl ContextResources {
             bind_group_layouts: &[&bg0_layout],
             push_constant_ranges: &[],
         });
-        let replace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("context replace layout"),
+        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("context composite layout"),
             bind_group_layouts: &[&bg0_layout, &bg1_layout],
             push_constant_ranges: &[],
         });
@@ -564,78 +559,6 @@ impl ContextResources {
             multiview: None,
             cache: None,
         });
-        let keep_over_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("context isolation keep over"),
-            layout: Some(&over_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_over"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-        let keep_mul_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("context isolation keep mul"),
-            layout: Some(&replace_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_keep"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState {
-                        color: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::Src,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                        alpha: wgpu::BlendComponent {
-                            src_factor: wgpu::BlendFactor::Zero,
-                            dst_factor: wgpu::BlendFactor::SrcAlpha,
-                            operation: wgpu::BlendOperation::Add,
-                        },
-                    }),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
         let dummy_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("context 1x1 dummy"),
             size: wgpu::Extent3d {
@@ -658,10 +581,8 @@ impl ContextResources {
             bg0_layout,
             bg1_layout,
             over_layout,
-            replace_layout,
+            composite_layout,
             mask_pipeline,
-            keep_over_pipeline,
-            keep_mul_pipeline,
             sampler,
             formats: HashMap::new(),
             dummy_view,
@@ -718,10 +639,10 @@ impl ContextResources {
                     "fs_sample_unmasked",
                     wgpu::BlendState::REPLACE,
                 ),
-                replace: make(
-                    "context replace",
-                    &self.replace_layout,
-                    "fs_replace",
+                composite: make(
+                    "context composite",
+                    &self.composite_layout,
+                    "fs_composite",
                     wgpu::BlendState::REPLACE,
                 ),
             }
@@ -863,7 +784,6 @@ fn build_fragment_uniform(
         reader_bounds: params.reader.bounds,
         reader_rows: params.reader.rows,
         reader_radius: params.reader.radius,
-        clear: [0.0; 4],
         edges,
         radii_y: radii.map(|[_, y]| y),
         warp_radius_y: params.warp.radius_y,
@@ -1146,11 +1066,6 @@ pub(crate) struct RetainedOptions<'a> {
     /// on first use inside the same command encoder (avoiding a separate
     /// clear submission).
     pub(crate) clear_target: bool,
-    /// The window clear as stored in `target` (`iced_graphics::color::pack`
-    /// of the frame's background), which a root backdrop's replace leaves
-    /// under its result (see `context.wgsl`); zero for a target that
-    /// started transparent.
-    pub(crate) clear: [f32; 4],
     pub(crate) region: crate::glass_graph::Tile,
     pub(crate) grid: [i32; 2],
 }
@@ -1158,13 +1073,12 @@ pub(crate) struct RetainedOptions<'a> {
 struct IsolationLayer {
     id: u32,
     tex: crate::stored_view::StoredView,
-    keep_tex: crate::stored_view::StoredView,
     needs_clear: bool,
-    keep_needs_clear: bool,
 }
 
-/// Renders back-to-front BSP fragments (supporting `Over`, `Replace`, all 4
-/// `GroupMode`s) into `target` in one GPU command submission with zero blocking readbacks.
+/// Renders back-to-front BSP fragments (supporting `Over`, `Glass`, `Blend`,
+/// and both `GroupMode`s) into `target` in one GPU command submission with zero
+/// blocking readbacks.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render_retained_planes(
     gpu: &crate::record::GpuContext,
@@ -1237,97 +1151,49 @@ pub(crate) fn render_retained_planes(
     let mut dst_scratch: Option<crate::stored_view::StoredView> = None;
 
     let mut iso_stack: Vec<IsolationLayer> = Vec::new();
-    let pop_isolation =
-        |iso_stack: &mut Vec<IsolationLayer>,
-         encoder: &mut wgpu::CommandEncoder,
-         needs_clear: &mut bool,
-         dst_scratch: &mut Option<crate::stored_view::StoredView>| {
-            let Some(top) = iso_stack.pop() else {
-                return;
-            };
-            if top.needs_clear && top.keep_needs_clear {
-                return;
-            }
-            if top.needs_clear {
-                let _ = begin_clear_pass(encoder, top.tex.render(), "isolation empty clear");
-            }
-            if top.keep_needs_clear {
-                let _ =
-                    begin_clear_white_pass(encoder, top.keep_tex.render(), "isolation keep clear");
-            }
-            let mut u: FragmentUniform = bytemuck::Zeroable::zeroed();
-            u.rect = [
-                (opts.grid[0] + rx0.cast_signed()) as f32,
-                (opts.grid[1] + ry0.cast_signed()) as f32,
-                (opts.grid[0] + rx1.cast_signed()) as f32,
-                (opts.grid[1] + ry1.cast_signed()) as f32,
-            ];
-            u.viewport = vp;
-            u.op_info = [9.0, 0.0, 0.0, 0.0];
-            let ubuf = gpu
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("isolation composite uniform"),
-                    contents: bytemuck::bytes_of(&u),
-                    usage: wgpu::BufferUsages::UNIFORM,
-                });
-            let fmts = res.formats.get(&format).unwrap();
-            let (dst_view, dst_needs_clear, parent_keep): (
-                &wgpu::TextureView,
-                &mut bool,
-                Option<(&wgpu::TextureView, &mut bool)>,
-            ) = match iso_stack.last_mut() {
-                Some(parent) => (
-                    parent.tex.render(),
-                    &mut parent.needs_clear,
-                    Some((parent.keep_tex.render(), &mut parent.keep_needs_clear)),
-                ),
-                None => (target, needs_clear, None),
-            };
-            if *dst_needs_clear {
-                *dst_needs_clear = false;
-                let bg0 = res.create_bg0(&gpu.device, &ubuf, top.tex.render());
-                let mut pass = begin_clear_pass(encoder, dst_view, "isolation over");
-                pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-                pass.set_pipeline(&fmts.over);
-                pass.set_bind_group(0, &bg0, &[0]);
-                pass.draw(0..6, 0..1);
-            } else {
-                let dst = dst_scratch.get_or_insert_with(|| {
-                    scratch_texture(gpu, target_w, target_h, format, "dst copy")
-                });
-                let (dst_tex, dst_copy_view) = (dst.render().texture(), &**dst.render());
-                copy_window(encoder, dst_view.texture(), dst_tex, [rx0, ry0, rx1, ry1]);
-                let bg0 = res.create_bg0(&gpu.device, &ubuf, top.tex.render());
-                let bg1 = res.create_bg1(
-                    &gpu.device,
-                    dst_copy_view,
-                    None,
-                    Some(top.keep_tex.render()),
-                );
-                let mut pass = begin_load_pass(encoder, dst_view, "isolation composite");
-                pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-                pass.set_pipeline(&fmts.replace);
-                pass.set_bind_group(0, &bg0, &[0]);
-                pass.set_bind_group(1, &bg1, &[]);
-                pass.draw(0..6, 0..1);
-            }
-            if let Some((parent_keep_view, parent_keep_needs_clear)) = parent_keep {
-                let bg0 = res.create_bg0(&gpu.device, &ubuf, top.keep_tex.render());
-                let bg1 = res.create_bg1(&gpu.device, &res.dummy_view, None, None);
-                let mut pass = if *parent_keep_needs_clear {
-                    *parent_keep_needs_clear = false;
-                    begin_clear_white_pass(encoder, parent_keep_view, "isolation keep pop")
-                } else {
-                    begin_load_pass(encoder, parent_keep_view, "isolation keep pop")
-                };
-                pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-                pass.set_pipeline(&res.keep_mul_pipeline);
-                pass.set_bind_group(0, &bg0, &[0]);
-                pass.set_bind_group(1, &bg1, &[]);
-                pass.draw(0..6, 0..1);
-            }
+    let pop_isolation = |iso_stack: &mut Vec<IsolationLayer>,
+                         encoder: &mut wgpu::CommandEncoder,
+                         needs_clear: &mut bool| {
+        let Some(top) = iso_stack.pop() else {
+            return;
         };
+        if top.needs_clear {
+            return;
+        }
+        let mut u: FragmentUniform = bytemuck::Zeroable::zeroed();
+        u.rect = [
+            (opts.grid[0] + rx0.cast_signed()) as f32,
+            (opts.grid[1] + ry0.cast_signed()) as f32,
+            (opts.grid[0] + rx1.cast_signed()) as f32,
+            (opts.grid[1] + ry1.cast_signed()) as f32,
+        ];
+        u.viewport = vp;
+        u.op_info = [9.0, 0.0, 0.0, 0.0];
+        let ubuf = gpu
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("isolation composite uniform"),
+                contents: bytemuck::bytes_of(&u),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let fmts = res.formats.get(&format).unwrap();
+        let (dst_view, dst_needs_clear): (&wgpu::TextureView, &mut bool) =
+            match iso_stack.last_mut() {
+                Some(parent) => (parent.tex.render(), &mut parent.needs_clear),
+                None => (target, needs_clear),
+            };
+        let bg0 = res.create_bg0(&gpu.device, &ubuf, top.tex.render());
+        let mut pass = if *dst_needs_clear {
+            *dst_needs_clear = false;
+            begin_clear_pass(encoder, dst_view, "isolation over")
+        } else {
+            begin_load_pass(encoder, dst_view, "isolation over")
+        };
+        pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+        pass.set_pipeline(&fmts.over);
+        pass.set_bind_group(0, &bg0, &[0]);
+        pass.draw(0..6, 0..1);
+    };
 
     let mut idx = 0;
     while idx < fragments.len() {
@@ -1339,41 +1205,21 @@ pub(crate) fn render_retained_planes(
             .take_while(|(layer, w)| layer.id == **w)
             .count();
         while iso_stack.len() > lcp {
-            pop_isolation(
-                &mut iso_stack,
-                &mut encoder,
-                &mut needs_clear,
-                &mut dst_scratch,
-            );
+            pop_isolation(&mut iso_stack, &mut encoder, &mut needs_clear);
         }
         while iso_stack.len() < want_iso.len() {
             let id = want_iso[iso_stack.len()];
             iso_stack.push(IsolationLayer {
                 id,
                 tex: scratch_texture(gpu, target_w, target_h, format, "isolation layer"),
-                keep_tex: scratch_texture(
-                    gpu,
-                    target_w,
-                    target_h,
-                    wgpu::TextureFormat::Rgba8Unorm,
-                    "isolation keep",
-                ),
                 needs_clear: true,
-                keep_needs_clear: true,
             });
         }
-        let (cur_target, cur_needs_clear, cur_keep): (
-            &wgpu::TextureView,
-            &mut bool,
-            Option<(&wgpu::TextureView, &mut bool)>,
-        ) = match iso_stack.last_mut() {
-            Some(layer) => (
-                layer.tex.render(),
-                &mut layer.needs_clear,
-                Some((layer.keep_tex.render(), &mut layer.keep_needs_clear)),
-            ),
-            None => (target, &mut needs_clear, None),
-        };
+        let (cur_target, cur_needs_clear): (&wgpu::TextureView, &mut bool) =
+            match iso_stack.last_mut() {
+                Some(layer) => (layer.tex.render(), &mut layer.needs_clear),
+                None => (target, &mut needs_clear),
+            };
         if let Some(group) = opts.groups.get(first_plane).copied().flatten() {
             // Collect all contiguous fragments of this group identity.
             let start = idx;
@@ -1408,12 +1254,6 @@ pub(crate) fn render_retained_planes(
             }
             let gw = (gx1 - gx0) as u32;
             let gh = (gy1 - gy0) as u32;
-            let f_tex = scratch_texture(gpu, gw, gh, format, "group F");
-            let p_tex = scratch_texture(gpu, gw, gh, format, "group P");
-            let m_tex = scratch_texture(gpu, gw, gh, wgpu::TextureFormat::Rgba8Unorm, "group mask");
-            let f_view = f_tex.render();
-            let p_view = p_tex.render();
-            let m_view = m_tex.render();
             let group_vp = [gx0 as f32, gy0 as f32, gw as f32, gh as f32];
 
             // Build uniforms for Reader/Picture samples + masks.
@@ -1426,6 +1266,9 @@ pub(crate) fn render_retained_planes(
                     continue;
                 };
                 let role = opts.groups[frag.plane].unwrap().role;
+                if group.mode == GroupMode::FilteredGroup && role == GroupRole::Reader {
+                    continue;
+                }
                 let has_owned = multipart[frag.plane];
                 let sample_u = build_fragment_uniform(
                     frag,
@@ -1464,21 +1307,27 @@ pub(crate) fn render_retained_planes(
                 buf_bytes.resize(m_off as usize + stride, 0);
                 mask_draws.push((frag.plane, m_off));
             }
+            if group.mode == GroupMode::FilteredGroup && picture_draws.is_empty() {
+                continue;
+            }
 
-            // Combine uniform for fs_replace over group bbox on target.
+            let f_tex = (group.mode == GroupMode::BackdropPicture)
+                .then(|| scratch_texture(gpu, gw, gh, format, "group F"));
+            let p_tex = scratch_texture(gpu, gw, gh, format, "group P");
+            let m_tex = scratch_texture(gpu, gw, gh, wgpu::TextureFormat::Rgba8Unorm, "group mask");
+            let p_view = p_tex.render();
+            let m_view = m_tex.render();
+
+            // Combine uniform for fs_composite over group bbox on target.
             let combine_op = match group.mode {
                 GroupMode::BackdropPicture => 2.0,
                 GroupMode::FilteredGroup => 3.0,
-                GroupMode::NamedFilteredGroup => 4.0,
-                GroupMode::NamedBackdropPicture => 5.0,
-                GroupMode::MaskedFilteredGroup => 6.0,
             };
             let mut combine_u: FragmentUniform = bytemuck::Zeroable::zeroed();
             combine_u.rect = [gx0 as f32, gy0 as f32, gx1 as f32, gy1 as f32];
             combine_u.viewport = vp;
             combine_u.flags[2] = pack_blend_flags(group.blend);
             combine_u.op_info = [combine_op, group.opacity.clamp(0.0, 1.0), 0.0, 0.0];
-            combine_u.clear = opts.clear;
             let combine_off = buf_bytes.len() as u32;
             buf_bytes.extend_from_slice(bytemuck::bytes_of(&combine_u));
             buf_bytes.resize(combine_off as usize + stride, 0);
@@ -1516,13 +1365,16 @@ pub(crate) fn render_retained_planes(
                 ],
             );
 
-            let combine_bg0 = res.create_bg0(&gpu.device, &ubuf, f_view);
+            let combine_src_view = f_tex
+                .as_ref()
+                .map_or(&res.dummy_view, |tex| &**tex.render());
+            let combine_bg0 = res.create_bg0(&gpu.device, &ubuf, combine_src_view);
             let combine_bg1 = res.create_bg1(&gpu.device, dst_view, Some(p_view), Some(m_view));
             let fmts = res.formats.get(&format).unwrap();
 
-            // Pass 1: F scratch
-            {
-                let mut pass = begin_clear_pass(&mut encoder, f_view, "group F");
+            // Pass 1: F scratch (BackdropPicture only)
+            if let Some(f_tex) = &f_tex {
+                let mut pass = begin_clear_pass(&mut encoder, f_tex.render(), "group F");
                 pass.set_pipeline(&fmts.sample_unmasked);
                 for &(p, off) in &reader_draws {
                     pass.set_bind_group(0, &bgs[&p], &[off]);
@@ -1556,25 +1408,7 @@ pub(crate) fn render_retained_planes(
                     gw,
                     gh,
                 );
-                pass.set_pipeline(&fmts.replace);
-                pass.set_bind_group(0, &combine_bg0, &[combine_off]);
-                pass.set_bind_group(1, &combine_bg1, &[]);
-                pass.draw(0..6, 0..1);
-            }
-            if let Some((keep_view, keep_needs_clear)) = cur_keep {
-                let mut pass = if *keep_needs_clear {
-                    *keep_needs_clear = false;
-                    begin_clear_white_pass(&mut encoder, keep_view, "group keep")
-                } else {
-                    begin_load_pass(&mut encoder, keep_view, "group keep")
-                };
-                pass.set_scissor_rect(
-                    (gx0 - opts.grid[0]) as u32,
-                    (gy0 - opts.grid[1]) as u32,
-                    gw,
-                    gh,
-                );
-                pass.set_pipeline(&res.keep_mul_pipeline);
+                pass.set_pipeline(&fmts.composite);
                 pass.set_bind_group(0, &combine_bg0, &[combine_off]);
                 pass.set_bind_group(1, &combine_bg1, &[]);
                 pass.draw(0..6, 0..1);
@@ -1654,22 +1488,8 @@ pub(crate) fn render_retained_planes(
                         pass.draw(0..6, 0..1);
                     }
                 }
-                if let Some((keep_view, keep_needs_clear)) = cur_keep {
-                    let mut pass = if *keep_needs_clear {
-                        *keep_needs_clear = false;
-                        begin_clear_white_pass(&mut encoder, keep_view, "retained over keep")
-                    } else {
-                        begin_load_pass(&mut encoder, keep_view, "retained over keep")
-                    };
-                    pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-                    pass.set_pipeline(&res.keep_over_pipeline);
-                    for &(p, off) in &active {
-                        pass.set_bind_group(0, &bgs[&p], &[off]);
-                        pass.draw(0..6, 0..1);
-                    }
-                }
             }
-            RunOp::Replace { opacity, blend } => {
+            RunOp::Glass { opacity, blend } => {
                 // The contiguous pieces of one plane: they never overlap (they
                 // meet along crisp cuts), so one copy of the target serves all.
                 let start = idx;
@@ -1684,9 +1504,6 @@ pub(crate) fn render_retained_planes(
                 let Some((_, params)) = opts.shaded[plane].as_ref() else {
                     continue;
                 };
-                let root_backdrop = opts.planes[plane].glass.as_ref().is_some_and(|glass| {
-                    matches!(glass.backdrop, crate::glass_graph::GlassBackdrop::Root)
-                });
                 let window = [
                     batch.iter().map(|f| f.bbox[0]).min().unwrap_or(0) - opts.grid[0],
                     batch.iter().map(|f| f.bbox[1]).min().unwrap_or(0) - opts.grid[1],
@@ -1726,9 +1543,6 @@ pub(crate) fn render_retained_planes(
                         opacity.clamp(0.0, 1.0),
                     );
                     u.flags[2] = blend_flags;
-                    if root_backdrop {
-                        u.clear = opts.clear;
-                    }
                     let off = buf_bytes.len() as u32;
                     buf_bytes.extend_from_slice(bytemuck::bytes_of(&u));
                     buf_bytes.resize(off as usize + stride, 0);
@@ -1737,7 +1551,7 @@ pub(crate) fn render_retained_planes(
                 let ubuf = gpu
                     .device
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("retained replace uniforms"),
+                        label: Some("retained glass uniforms"),
                         contents: &buf_bytes,
                         usage: wgpu::BufferUsages::UNIFORM,
                     });
@@ -1745,24 +1559,9 @@ pub(crate) fn render_retained_planes(
                 let bg1 = res.create_bg1(&gpu.device, dst_view, None, None);
                 let fmts = res.formats.get(&format).unwrap();
                 {
-                    let mut pass = begin_load_pass(&mut encoder, cur_target, "retained replace");
+                    let mut pass = begin_load_pass(&mut encoder, cur_target, "retained glass");
                     pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-                    pass.set_pipeline(&fmts.replace);
-                    pass.set_bind_group(1, &bg1, &[]);
-                    for &off in &offsets {
-                        pass.set_bind_group(0, &bgs[&plane], &[off]);
-                        pass.draw(0..6, 0..1);
-                    }
-                }
-                if let Some((keep_view, keep_needs_clear)) = cur_keep {
-                    let mut pass = if *keep_needs_clear {
-                        *keep_needs_clear = false;
-                        begin_clear_white_pass(&mut encoder, keep_view, "retained replace keep")
-                    } else {
-                        begin_load_pass(&mut encoder, keep_view, "retained replace keep")
-                    };
-                    pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-                    pass.set_pipeline(&res.keep_mul_pipeline);
+                    pass.set_pipeline(&fmts.composite);
                     pass.set_bind_group(1, &bg1, &[]);
                     for &off in &offsets {
                         pass.set_bind_group(0, &bgs[&plane], &[off]);
@@ -1864,27 +1663,8 @@ pub(crate) fn render_retained_planes(
                         window[2] - window[0],
                         window[3] - window[1],
                     );
-                    pass.set_pipeline(&fmts.replace);
+                    pass.set_pipeline(&fmts.composite);
                     pass.set_bind_group(1, &bg1, &[]);
-                    for &(p, off) in &active {
-                        pass.set_bind_group(0, &bgs[&p], &[off]);
-                        pass.draw(0..6, 0..1);
-                    }
-                }
-                if let Some((keep_view, keep_needs_clear)) = cur_keep {
-                    let mut pass = if *keep_needs_clear {
-                        *keep_needs_clear = false;
-                        begin_clear_white_pass(&mut encoder, keep_view, "retained blend keep")
-                    } else {
-                        begin_load_pass(&mut encoder, keep_view, "retained blend keep")
-                    };
-                    pass.set_scissor_rect(
-                        window[0],
-                        window[1],
-                        window[2] - window[0],
-                        window[3] - window[1],
-                    );
-                    pass.set_pipeline(&res.keep_over_pipeline);
                     for &(p, off) in &active {
                         pass.set_bind_group(0, &bgs[&p], &[off]);
                         pass.draw(0..6, 0..1);
@@ -1895,12 +1675,7 @@ pub(crate) fn render_retained_planes(
     }
 
     while !iso_stack.is_empty() {
-        pop_isolation(
-            &mut iso_stack,
-            &mut encoder,
-            &mut needs_clear,
-            &mut dst_scratch,
-        );
+        pop_isolation(&mut iso_stack, &mut encoder, &mut needs_clear);
     }
 
     if needs_clear {
@@ -1947,23 +1722,6 @@ fn begin_clear_pass<'a>(
     view: &'a wgpu::TextureView,
     label: &'static str,
 ) -> wgpu::RenderPass<'a> {
-    begin_clear_colour_pass(encoder, view, label, wgpu::Color::TRANSPARENT)
-}
-
-fn begin_clear_white_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
-    view: &'a wgpu::TextureView,
-    label: &'static str,
-) -> wgpu::RenderPass<'a> {
-    begin_clear_colour_pass(encoder, view, label, wgpu::Color::WHITE)
-}
-
-fn begin_clear_colour_pass<'a>(
-    encoder: &'a mut wgpu::CommandEncoder,
-    view: &'a wgpu::TextureView,
-    label: &'static str,
-    clear_value: wgpu::Color,
-) -> wgpu::RenderPass<'a> {
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1971,7 +1729,7 @@ fn begin_clear_colour_pass<'a>(
             resolve_target: None,
             depth_slice: None,
             ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(clear_value),
+                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 store: wgpu::StoreOp::Store,
             },
         })],

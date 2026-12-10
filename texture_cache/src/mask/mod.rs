@@ -11,7 +11,7 @@ mod image_cache;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use iced_core::{Rectangle, Size};
+use iced_core::Size;
 
 pub(crate) use eval::rasterise_combined_mask;
 pub(crate) use image_cache::{DecodedMaskImage, MaskImageCache};
@@ -126,24 +126,4 @@ impl AlphaMaskJob {
             stamp: self.stamp,
         })
     }
-}
-
-/// One bounded, mutually-disjoint tile of the `Reader`-role alpha mask for
-/// `GroupMode::MaskedFilteredGroup` (`op == 6`).
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ReaderMaskPart {
-    /// Uploaded single-channel `R8Unorm` alpha mask texture for this tile.
-    pub(crate) mask: AlphaMaskJob,
-    /// Logical rectangle covered by `mask`'s stored texels (including any
-    /// 1-texel reconstruction gutter) in layer-local coordinates.
-    pub(crate) bounds: Rectangle,
-    /// Texel rectangle covered by `mask`'s stored texels (including any
-    /// 1-texel gutter) in the layer's mask texel lattice.
-    pub(crate) storage: crate::effect::TexelRect,
-    /// Mutually-disjoint owned texel rectangle within the full reader mask
-    /// lattice (`None` when a single tile covers the entire reader footprint).
-    pub(crate) owned: Option<crate::effect::TexelRect>,
-    /// Internal partition edges `[top, right, bottom, left]` between sibling
-    /// mask tiles.
-    pub(crate) split_edges: [bool; 4],
 }

@@ -586,26 +586,17 @@ fn draw_group<R: SnapshotRenderer>(
                                         region_index: part.region_index,
                                     })
                                     .collect(),
-                                reader_mask: planned.reader_mask,
                             }),
-                            // A valid alpha-zero/no-ink filter still
-                            // performs transparent Replace wherever the
-                            // original Reader consumed the backdrop. Preserve
-                            // the reader alpha mask when `clip_path`/`mask` is
-                            // active on a root backdrop so `MaskedFilteredGroup`
-                            // (`op == 6`) leaves outside pixels untouched.
+                            // A valid alpha-zero/no-ink filter produces an
+                            // empty post-filter `G` which composites as a
+                            // no-op under W3C Filter Effects 2 §2.1 Step 7
+                            // source-over.
                             Err(Filtered::Nothing) => Some(crate::record::GroupedGlassFilter {
                                 filter: picture.effects.filter.clone(),
                                 source_bounds: region,
                                 output_bounds: Rectangle::new(region.position(), Size::ZERO),
                                 output_content: shown,
                                 parts: Vec::new(),
-                                reader_mask: reader_mask_for_nothing(
-                                    Some(node),
-                                    picture,
-                                    renderer,
-                                    region,
-                                ),
                             }),
                             Err(Filtered::PastOneTexture) => {
                                 panic!(
@@ -1170,7 +1161,7 @@ pub(super) fn grouped_surface_picture_planes(
                 continue;
             }
             plane.opacity = 1.0;
-            plane.op = crate::glass_graph::RunOp::Replace {
+            plane.op = crate::glass_graph::RunOp::Glass {
                 opacity,
                 blend: picture.effects.blend,
             };
@@ -1300,7 +1291,7 @@ fn push_grouped_surface_readers(
         // Only the first carries the pane's final Reader role; the rest are
         // data witnesses, never duplicate full-pane draws.
         outer.sample_only = index != 0;
-        outer.op = crate::glass_graph::RunOp::Replace { opacity, blend };
+        outer.op = crate::glass_graph::RunOp::Glass { opacity, blend };
         outer.opacity = 1.0;
         outer.glass = Some(glass_plane(backdrop, reader.clone(), source));
         planes.push(outer);
@@ -3371,193 +3362,6 @@ fn prepare_chunk_alpha_mask<R: SnapshotRenderer>(
     Some(crate::mask::AlphaMaskJob::new(handle, size, stamp))
 }
 
-/// Rasterises and uploads (or reuses) bounded, mutually-disjoint `Reader`-role
-/// alpha mask tiles covering `picture.content` for `GroupMode::MaskedFilteredGroup`
-/// (`op == 6`).
-///
-/// Uses the single-tile fast path via `node.mask_state.reader` when
-/// `picture.content` fits one backend texture; otherwise partitions
-/// `picture.content` via [`bounded_group_windows`] into guttered tiles cached
-/// in `node.mask_state.chunks` and appends every active tile key to
-/// `active_keys` so stale tiles prune cleanly.
-#[allow(clippy::too_many_lines)]
-fn prepare_reader_alpha_masks<R: SnapshotRenderer>(
-    node: Option<&Node>,
-    picture: &Picture,
-    renderer: &R,
-    region: Rectangle,
-    active_keys: &mut Vec<[i64; 4]>,
-) -> Vec<crate::mask::ReaderMaskPart> {
-    use crate::effect::TexelRect;
-
-    let scale = picture.geometry.texture_scale;
-    // Include the layer's cache bleed around `picture.content` so bilinear
-    // sampling of the reader alpha mask at the exact border of `pane_bounds`
-    // (e.g. along a live GPU genie edge) matches `part_0`'s alpha mask bleed
-    // instead of clamping to opaque interior texels.
-    let content = picture.content.union(&picture.geometry.cache_bounds);
-    let x0 = ((f64::from(content.x) - f64::from(region.x)) * f64::from(scale)).floor() as i64;
-    let y0 = ((f64::from(content.y) - f64::from(region.y)) * f64::from(scale)).floor() as i64;
-    let x1 = ((f64::from(content.x) + f64::from(content.width) - f64::from(region.x))
-        * f64::from(scale))
-    .ceil() as i64;
-    let y1 = ((f64::from(content.y) + f64::from(content.height) - f64::from(region.y))
-        * f64::from(scale))
-    .ceil() as i64;
-    let full = TexelRect::new(x0, y0, x1.max(x0 + 1), y1.max(y0 + 1));
-    let local = |rect: TexelRect| Rectangle {
-        x: (f64::from(region.x) + rect.x0 as f64 / f64::from(scale)) as f32,
-        y: (f64::from(region.y) + rect.y0 as f64 / f64::from(scale)) as f32,
-        width: ((rect.x1 as f64 - rect.x0 as f64) / f64::from(scale)) as f32,
-        height: ((rect.y1 as f64 - rect.y0 as f64) / f64::from(scale)) as f32,
-    };
-    let fits = |rect: TexelRect| {
-        rect.x1
-            .checked_sub(rect.x0)
-            .and_then(|width| u32::try_from(width).ok())
-            .zip(
-                rect.y1
-                    .checked_sub(rect.y0)
-                    .and_then(|height| u32::try_from(height).ok()),
-            )
-            .is_some_and(|(width, height)| renderer.fits(Size::new(width, height)))
-    };
-
-    if fits(full) {
-        let Ok(w) = u32::try_from(full.x1 - full.x0) else {
-            return Vec::new();
-        };
-        let Ok(h) = u32::try_from(full.y1 - full.y0) else {
-            return Vec::new();
-        };
-        let size = Size::new(w, h);
-        let mask_bounds = local(full);
-        let stamp = alpha_mask_stamp(picture, region, full, scale);
-        let handle = if let Some(node) = node {
-            let handle = node.mask_state.reader.borrow().clone();
-            if node.mask_state.reader_stamp.get() == Some(stamp)
-                && renderer.holds_alpha_mask(&handle)
-            {
-                return vec![crate::mask::ReaderMaskPart {
-                    mask: crate::mask::AlphaMaskJob::new(handle, size, stamp),
-                    bounds: mask_bounds,
-                    storage: full,
-                    owned: None,
-                    split_edges: [false; 4],
-                }];
-            }
-            handle
-        } else {
-            crate::mask::MaskHandle::new()
-        };
-        let bytes = crate::mask::rasterise_combined_mask(
-            &picture.effects.clip_path,
-            &picture.effects.mask,
-            picture.geometry.content_bounds,
-            [f64::from(region.x), f64::from(region.y)],
-            full,
-            scale,
-            &|img| renderer.resolve_mask_image(img),
-        );
-        if !renderer.upload_alpha_mask(&handle, size, bytes) {
-            if let Some(node) = node {
-                node.mask_state.reader_stamp.set(None);
-            }
-            return Vec::new();
-        }
-        if let Some(node) = node {
-            node.mask_state.reader_stamp.set(Some(stamp));
-        }
-        return vec![crate::mask::ReaderMaskPart {
-            mask: crate::mask::AlphaMaskJob::new(handle, size, stamp),
-            bounds: mask_bounds,
-            storage: full,
-            owned: None,
-            split_edges: [false; 4],
-        }];
-    }
-
-    let Ok(owned_windows) = bounded_group_windows(full, full, fits) else {
-        return Vec::new();
-    };
-    let mut parts = Vec::with_capacity(owned_windows.len());
-    for owned in owned_windows {
-        let storage = with_gutter(owned, full);
-        let (Ok(w), Ok(h)) = (
-            u32::try_from(storage.x1 - storage.x0),
-            u32::try_from(storage.y1 - storage.y0),
-        ) else {
-            return Vec::new();
-        };
-        let size = Size::new(w, h);
-        let key = [storage.x0, storage.y0, storage.x1, storage.y1];
-        let mask_job = if let Some(node) = node {
-            active_keys.push(key);
-            prepare_chunk_alpha_mask(node, picture, renderer, key, region, storage, size)
-        } else {
-            let stamp = alpha_mask_stamp(picture, region, storage, scale);
-            let handle = crate::mask::MaskHandle::new();
-            let bytes = crate::mask::rasterise_combined_mask(
-                &picture.effects.clip_path,
-                &picture.effects.mask,
-                picture.geometry.content_bounds,
-                [f64::from(region.x), f64::from(region.y)],
-                storage,
-                scale,
-                &|img| renderer.resolve_mask_image(img),
-            );
-            renderer
-                .upload_alpha_mask(&handle, size, bytes)
-                .then(|| crate::mask::AlphaMaskJob::new(handle, size, stamp))
-        };
-        let Some(mask) = mask_job else {
-            return Vec::new();
-        };
-        parts.push(crate::mask::ReaderMaskPart {
-            mask,
-            bounds: local(storage),
-            storage,
-            owned: Some(owned),
-            split_edges: [
-                owned.y0 > full.y0,
-                owned.x1 < full.x1,
-                owned.y1 < full.y1,
-                owned.x0 > full.x0,
-            ],
-        });
-    }
-    parts
-}
-
-/// Builds the `Reader`-role alpha mask tiles when `bounded_group_filter_for`
-/// returns [`Filtered::Nothing`] (e.g. an alpha-zero/no-ink filter or empty
-/// post-filter demand), and prunes stale per-chunk masks on `node`.
-pub(super) fn reader_mask_for_nothing<R: SnapshotRenderer>(
-    node: Option<&Node>,
-    picture: &Picture,
-    renderer: &R,
-    region: Rectangle,
-) -> Vec<crate::mask::ReaderMaskPart> {
-    let is_root_backdrop = picture
-        .effects
-        .backdrop
-        .as_ref()
-        .is_some_and(|(_, b)| b.source().is_none());
-    let mut active_keys = Vec::new();
-    let mask = if picture.effects.has_clip_or_mask() && is_root_backdrop {
-        prepare_reader_alpha_masks(node, picture, renderer, region, &mut active_keys)
-    } else {
-        Vec::new()
-    };
-    if let Some(node) = node {
-        node.mask_state
-            .chunks
-            .borrow_mut()
-            .retain(|key, _| active_keys.contains(key));
-    }
-    mask
-}
-
 /// What [`plan_filtered`] plans and [`run_planned`] makes: the filtered
 /// texture, where it lies and its texels, the stamp of what it is made
 /// from, and the job making it.
@@ -4012,9 +3816,6 @@ pub(super) struct BoundedGroupFilter {
     pub(super) output_bounds: Rectangle,
     pub(super) output_content: Rectangle,
     pub(super) parts: Vec<BoundedGroupFilterPart>,
-    /// Bounded, mutually-disjoint alpha mask tiles retained on the `Reader`
-    /// role plane for `GroupMode::MaskedFilteredGroup` (`op == 6`).
-    pub(super) reader_mask: Vec<crate::mask::ReaderMaskPart>,
 }
 
 /// Expands `owned` by [`CHUNK_GUTTER`] on every side and clamps to `region`.
@@ -4322,7 +4123,6 @@ pub(super) fn bounded_group_filter_for<R: SnapshotRenderer>(
     let Some(whole_output) = bounding_texels(parts.iter().map(|part| part.output)) else {
         return Err(Filtered::Nothing);
     };
-    let mut reader_mask = Vec::new();
     let mut active_mask_keys = Vec::new();
     if picture.effects.has_clip_or_mask() {
         let single_part = parts.len() == 1;
@@ -4373,33 +4173,6 @@ pub(super) fn bounded_group_filter_for<R: SnapshotRenderer>(
             };
             part.job = part.job.clone().with_alpha_mask(mask_job);
         }
-        let is_root_backdrop = picture
-            .effects
-            .backdrop
-            .as_ref()
-            .is_some_and(|(_, b)| b.source().is_none());
-        if is_root_backdrop {
-            reader_mask = if single_part
-                && let Some(part) = parts.first()
-                && let Some(mask_job) = part.job.alpha_mask()
-            {
-                vec![crate::mask::ReaderMaskPart {
-                    mask: mask_job.clone(),
-                    bounds: local(part.output),
-                    storage: part.output,
-                    owned: None,
-                    split_edges: [false; 4],
-                }]
-            } else {
-                prepare_reader_alpha_masks(
-                    node,
-                    picture,
-                    renderer,
-                    source_bounds,
-                    &mut active_mask_keys,
-                )
-            };
-        }
     }
     if let Some(node) = node {
         node.mask_state
@@ -4421,7 +4194,6 @@ pub(super) fn bounded_group_filter_for<R: SnapshotRenderer>(
         output_bounds,
         output_content,
         parts,
-        reader_mask,
     })
 }
 
@@ -6486,7 +6258,7 @@ mod reader_chunk_tests {
     }
 
     #[test]
-    fn c2_filtered_nothing_root_backdrop_with_clip_path_retains_reader_mask() {
+    fn c2_filtered_nothing_root_backdrop_with_clip_path_produces_empty_post_filter() {
         use iced_animate::compositing::{ClipPath, Position, ShapeRadius};
         use iced_animate::filter::{Filter, FilterList};
         use iced_animate::transform::scene::BackfaceVisibility;
@@ -6542,8 +6314,8 @@ mod reader_chunk_tests {
             "fixture must hit the Err(Filtered::Nothing) branch"
         );
         assert!(
-            !group_filter.reader_mask.is_empty(),
-            "C2: Err(Filtered::Nothing) on Backdrop::root() + clip_path must still populate reader_mask"
+            group_filter.output_planes.is_empty(),
+            "C2: Err(Filtered::Nothing) produces empty output_planes, leaving the destination untouched under source-over"
         );
     }
 }

@@ -80,7 +80,6 @@ impl Fixture {
                 view,
                 size: dimensions,
                 grid: [0, 0],
-                clear: [0.0; 4],
             },
             identity: crate::TextureCache::new(),
         }
@@ -95,7 +94,7 @@ impl Fixture {
         )));
         let mut plane = crate::ContextPlane::new(self.source.clone(), bounds, bounds, translation);
         plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
-        plane.op = RunOp::Replace {
+        plane.op = RunOp::Glass {
             opacity: 1.0,
             blend: iced_animate::compositing::BlendMode::Normal,
         };
@@ -546,7 +545,6 @@ fn named_f_reuse_recomputes_p_dependent_post_filter_g() {
         local_reader: (*glass.reader).clone(),
         local_pictures: vec![own.clone()],
         output_planes: vec![own.clone()],
-        reader_mask: Vec::new(),
         parts: vec![crate::glass_graph::GroupFilterPart {
             job: crate::effect::FilterJob::new(
                 crate::effect::plan(&css, 1.),

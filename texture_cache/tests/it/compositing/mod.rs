@@ -18,10 +18,10 @@
 //!   `MaskPosition`, `MaskClip` (`BorderBox` vs `NoClip`), `MaskComposite`
 //!   (all 4 ops + bottom-to-top folding + `MaskSource::None`), chunked tiling,
 //!   genie, named `Backdrop::of`, and pointer pass-through guarantee.
-//! - [`interactions`]: `GroupMode::MaskedFilteredGroup` (`op == 6`) and full
-//!   cross-feature interaction matrix (`backdrop_filter` + `border_radius` +
-//!   `clip_path` + `mask` + `box_shadow` + `text_shadow` + `filter` +
-//!   `mix_blend_mode` + `genie` + `Preserve3d`).
+//! - [`interactions`]: `backdrop_filter` + `clip_path`/`mask` source-over
+//!   compositing and full cross-feature interaction matrix (`backdrop_filter` +
+//!   `border_radius` + `clip_path` + `mask` + `box_shadow` + `text_shadow` +
+//!   `filter` + `mix_blend_mode` + `genie` + `Preserve3d`).
 //! - [`gpu`]: real-GPU `#[ignore]` suite (`compositing::gpu::*`), wired into
 //!   CI for both default linear `wgpu` and `iced_wgpu/web-colors`.
 #![allow(

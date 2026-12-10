@@ -3,7 +3,7 @@
 //! The adapter owns scheduling, stable graph caching and the coherent reader
 //! lattices. GPU segments own the immutable actual root prefix and selected
 //! source views captured at the run's original ordering boundary; the exact
-//! context kernel owns sampling, coverage and Replace.
+//! context kernel owns sampling, coverage and compositing.
 
 use std::sync::Arc;
 
@@ -388,144 +388,6 @@ pub(crate) fn multipart_role(
         .iter()
         .map(|_| {
             let mut plane = role.clone();
-            plane.sample_family = family;
-            plane
-        })
-        .collect();
-    Ok((planes, samples))
-}
-
-fn reader_mask_plane(role: &crate::ContextPlane, bounds: Rectangle) -> crate::ContextPlane {
-    let mut mask_plane = role.clone();
-    mask_plane.bounds = bounds;
-    mask_plane.filter = crate::FilterQuality::Bilinear;
-    mask_plane.window = None;
-    mask_plane.sample_grid = None;
-    mask_plane.sample_owned = None;
-    mask_plane.mip_window = None;
-    mask_plane.sample_family = 0;
-    mask_plane
-}
-
-/// Expands a `GroupMode::MaskedFilteredGroup` (`op == 6`) `Reader` role into
-/// one plane per bounded [`ReaderMaskPart`](crate::mask::ReaderMaskPart) tile.
-///
-/// A single-tile mask uses the direct `shading_reads` fast path. A multi-tile
-/// mask shares one logical lattice through [`multipart_lattice_read_samples`]
-/// with outer edges opened and interior boundaries split by half-open
-/// `owned` bounds so every pixel writes `masks.r` once with zero bilinear seams.
-pub(crate) fn expand_reader_alpha_mask(
-    reader_mask: &[crate::mask::ReaderMaskPart],
-    role: &crate::ContextPlane,
-    to_device: Affine,
-    frozen: &FrozenSources,
-    missing_glass: usize,
-    missing_origin: [i32; 2],
-) -> Result<(Vec<crate::ContextPlane>, crate::context_gpu::Shaded), ResolveError> {
-    let missing = || ResolveError::MissingNested {
-        glass: missing_glass,
-        px: missing_origin[0],
-        py: missing_origin[1],
-    };
-    if reader_mask.is_empty() {
-        return Err(missing());
-    }
-    if let [part] = reader_mask {
-        let (mask_view, mask_size) = frozen
-            .masks
-            .get(&part.mask.handle.id())
-            .ok_or_else(missing)?;
-        let mask_plane = reader_mask_plane(role, part.bounds);
-        let mut shaded = crate::context_gpu::ContextPrimitive::shading_reads(
-            std::slice::from_ref(&mask_plane),
-            to_device,
-            &[Some((mask_view.read(), *mask_size))],
-        );
-        return Ok((vec![mask_plane], vec![shaded.pop().flatten()]));
-    }
-    expand_multipart_reader_alpha_mask(reader_mask, role, to_device, frozen, missing)
-}
-
-fn expand_multipart_reader_alpha_mask(
-    reader_mask: &[crate::mask::ReaderMaskPart],
-    role: &crate::ContextPlane,
-    to_device: Affine,
-    frozen: &FrozenSources,
-    missing: impl Fn() -> ResolveError,
-) -> Result<(Vec<crate::ContextPlane>, crate::context_gpu::Shaded), ResolveError> {
-    let (full_x0, full_y0, full_x1, full_y1, full_bounds) = reader_mask.iter().fold(
-        (i64::MAX, i64::MAX, i64::MIN, i64::MIN, None::<Rectangle>),
-        |(x0, y0, x1, y1, bounds), part| {
-            (
-                x0.min(part.storage.x0),
-                y0.min(part.storage.y0),
-                x1.max(part.storage.x1),
-                y1.max(part.storage.y1),
-                Some(bounds.map_or(part.bounds, |acc| acc.union(&part.bounds))),
-            )
-        },
-    );
-    let full_bounds = full_bounds.ok_or_else(&missing)?;
-    let to_tile = |rect: crate::effect::TexelRect| -> Result<Tile, ResolveError> {
-        let err = |_| invalid_picture(Tile::new(0, 0, 0, 0), 0);
-        Ok(Tile::new(
-            i32::try_from(rect.x0).map_err(err)?,
-            i32::try_from(rect.y0).map_err(err)?,
-            i32::try_from(rect.x1).map_err(err)?,
-            i32::try_from(rect.y1).map_err(err)?,
-        ))
-    };
-    let full_tile = to_tile(crate::effect::TexelRect::new(
-        full_x0, full_y0, full_x1, full_y1,
-    ))?;
-    let semantic = size(full_tile)?;
-    let role_plane = reader_mask_plane(role, full_bounds);
-
-    let open = |edge: i32, outer: i32, unbounded: i32| if edge == outer { unbounded } else { edge };
-    let mut parts = Vec::with_capacity(reader_mask.len());
-    for part in reader_mask {
-        let (mask_view, _) = frozen
-            .masks
-            .get(&part.mask.handle.id())
-            .ok_or_else(&missing)?;
-        let storage = to_tile(part.storage)?;
-        let owned_raw = to_tile(part.owned.unwrap_or(part.storage))?;
-        let owned = Tile::new(
-            open(owned_raw.x0, full_tile.x0, i32::MIN),
-            open(owned_raw.y0, full_tile.y0, i32::MIN),
-            open(owned_raw.x1, full_tile.x1, i32::MAX),
-            open(owned_raw.y1, full_tile.y1, i32::MAX),
-        );
-        parts.push((mask_view.read(), storage, owned));
-    }
-
-    let texel_to_local =
-        crate::read::Map64::translate(f64::from(full_bounds.x), f64::from(full_bounds.y))
-            .then_after(crate::read::Map64::scale(
-                f64::from(full_bounds.width) / f64::from(semantic.width),
-                f64::from(full_bounds.height) / f64::from(semantic.height),
-            ))
-            .then_after(crate::read::Map64::translate(
-                -f64::from(full_tile.x0),
-                -f64::from(full_tile.y0),
-            ));
-    let lattice_to_target = crate::read::Map64::from_affine(to_device)
-        .then_after(crate::read::Map64::from_plane(role_plane.transform))
-        .then_after(texel_to_local);
-    let derived = crate::context_gpu::canonical_role_params(&role_plane, to_device, semantic);
-    let (family, samples) = crate::context_gpu::multipart_lattice_read_samples(
-        parts,
-        full_tile,
-        lattice_to_target,
-        &role_plane,
-        to_device,
-        derived.as_ref(),
-    )
-    .ok_or_else(|| invalid_picture(full_tile, 0))?;
-    let planes = samples
-        .iter()
-        .map(|_| {
-            let mut plane = role_plane.clone();
             plane.sample_family = family;
             plane
         })
@@ -1059,7 +921,6 @@ fn initialise_from_prefix(
             groups: &groups,
             shaded: &shaded,
             clear_target: true,
-            clear: [0.0; 4],
             region,
             grid: [region.x0, region.y0],
         },
@@ -1173,6 +1034,15 @@ fn named_backdrop(
     frozen: &FrozenSources,
     budget: &mut iced_animate::transform::scene::Budget,
 ) -> Result<Picture, ResolveError> {
+    struct NamedCoverEntry {
+        key: (crate::TextureCacheId, Option<[u32; 4]>, Option<[u32; 4]>),
+        grown: Tile,
+        source: crate::ContextPlane,
+        part_cache: crate::TextureCache,
+        view: crate::stored_view::StoredView,
+        source_size: Size<u32>,
+    }
+
     let glass = &scene.glasses[dense];
     let payload = run.elements[glass.pieces[0]]
         .plane
@@ -1204,9 +1074,7 @@ fn named_backdrop(
         return Err(invalid_picture(region, 0));
     };
     let unit = Rectangle::new(Point::ORIGIN, Size::new(1.0, 1.0));
-    let mut geometry = Vec::with_capacity(regions.len());
-    let mut sources = Vec::with_capacity(regions.len());
-    let mut views = Vec::with_capacity(regions.len());
+    let mut dedup: Vec<NamedCoverEntry> = Vec::with_capacity(regions.len());
     for (piece, grown) in regions {
         let grown = if glass.inputs.len() > 1 {
             region
@@ -1249,10 +1117,40 @@ fn named_backdrop(
         if source_size != part.mip.as_ref().map_or(part.size, |mip| mip.size) {
             return Err(invalid_picture(region, 0));
         }
-        let exact_f32 = |value: i32| {
-            let converted = value as f32;
-            ((converted as i32) == value).then_some(converted)
-        };
+        let key = (
+            source.cache.id(),
+            part.window.map(|w| w.map(f32::to_bits)),
+            part.sample_owned.map(|o| o.map(f32::to_bits)),
+        );
+        if let Some(existing) = dedup.iter_mut().find(|entry| entry.key == key) {
+            existing.grown = existing.grown.union(grown);
+        } else {
+            dedup.push(NamedCoverEntry {
+                key,
+                grown,
+                source,
+                part_cache: part.cache.clone(),
+                view,
+                source_size,
+            });
+        }
+    }
+    let exact_f32 = |value: i32| {
+        let converted = value as f32;
+        ((converted as i32) == value).then_some(converted)
+    };
+    let mut geometry = Vec::with_capacity(dedup.len());
+    let mut sources = Vec::with_capacity(dedup.len());
+    let mut views = Vec::with_capacity(dedup.len());
+    for NamedCoverEntry {
+        grown,
+        source,
+        part_cache,
+        view,
+        source_size,
+        ..
+    } in dedup
+    {
         let (Some(x), Some(y), Some(width), Some(height)) = (
             exact_f32(grown.x0),
             exact_f32(grown.y0),
@@ -1264,7 +1162,7 @@ fn named_backdrop(
         let to_region =
             Affine::with_translation(Vector::new(x, y)) * Affine::with_scale(width, height);
         let mut cover = crate::ContextPlane::new(
-            part.cache.clone(),
+            part_cache,
             unit,
             unit,
             Matrix3d::from(from_device * to_region),
@@ -1287,13 +1185,7 @@ fn named_backdrop(
         views.push(Some((view.read(), source_size)));
     }
     let samples = crate::context_gpu::ContextPrimitive::shading_reads(&sources, to_device, &views);
-    let ops = vec![
-        RunOp::Replace {
-            opacity: 1.0,
-            blend: iced_animate::compositing::BlendMode::Normal,
-        };
-        geometry.len()
-    ];
+    let ops = vec![RunOp::Over; geometry.len()];
     let groups = vec![None; geometry.len()];
     let stored = render_stored_picture(store, region, |tile, output| {
         crate::context_gpu::render_retained_planes(
@@ -1307,7 +1199,6 @@ fn named_backdrop(
                 groups: &groups,
                 shaded: &samples,
                 clear_target: true,
-                clear: [0.0; 4],
                 region: tile,
                 grid: [tile.x0, tile.y0],
             },
@@ -1405,13 +1296,7 @@ fn prepared_backdrop(
                 plane
             })
             .collect::<Vec<_>>();
-        let ops = vec![
-            RunOp::Replace {
-                opacity: 1.0,
-                blend: iced_animate::compositing::BlendMode::Normal,
-            };
-            planes.len()
-        ];
+        let ops = vec![RunOp::Over; planes.len()];
         let groups = vec![None; planes.len()];
         render_stored_picture(store, destination, |tile, output| {
             crate::context_gpu::render_retained_planes(
@@ -1425,7 +1310,6 @@ fn prepared_backdrop(
                     groups: &groups,
                     shaded: &samples,
                     clear_target: true,
-                    clear: [0.0; 4],
                     region: tile,
                     grid: [tile.x0, tile.y0],
                 },
@@ -1478,12 +1362,8 @@ fn root_backdrop(
                     .get(&plane.cache.id())
                     .map(|(view, size)| (view.read(), *size)));
             };
-            if !matches!(
-                group.mode,
-                crate::glass_graph::GroupMode::FilteredGroup
-                    | crate::glass_graph::GroupMode::MaskedFilteredGroup
-                    | crate::glass_graph::GroupMode::NamedFilteredGroup
-            ) || group.role != crate::glass_graph::GroupRole::Picture
+            if group.mode != crate::glass_graph::GroupMode::FilteredGroup
+                || group.role != crate::glass_graph::GroupRole::Picture
             {
                 return Ok(frozen
                     .views
@@ -1529,12 +1409,8 @@ fn root_backdrop(
             samples.push(canonical[plane].clone());
             continue;
         };
-        if matches!(
-            group.mode,
-            crate::glass_graph::GroupMode::FilteredGroup
-                | crate::glass_graph::GroupMode::MaskedFilteredGroup
-                | crate::glass_graph::GroupMode::NamedFilteredGroup
-        ) && group.role == crate::glass_graph::GroupRole::Picture
+        if group.mode == crate::glass_graph::GroupMode::FilteredGroup
+            && group.role == crate::glass_graph::GroupRole::Picture
         {
             let Some((_, child)) = node
                 .children
@@ -1584,34 +1460,6 @@ fn root_backdrop(
             expanded_planes.push(prepared.planes[plane].clone());
             expanded_roles.push(role.clone());
             samples.push(canonical[plane].clone());
-            continue;
-        }
-        if group.mode == crate::glass_graph::GroupMode::MaskedFilteredGroup {
-            let glass = run.elements[role.original].plane.glass.as_ref().ok_or(
-                ResolveError::MissingNested {
-                    glass: group.identity,
-                    px: region.x0,
-                    py: region.y0,
-                },
-            )?;
-            let reader_mask = glass
-                .post_filter
-                .as_ref()
-                .map(|filter| filter.reader_mask.as_slice())
-                .unwrap_or_default();
-            let (mask_planes, mask_samples) = expand_reader_alpha_mask(
-                reader_mask,
-                &prepared.planes[plane],
-                to_device,
-                frozen,
-                group.identity,
-                [region.x0, region.y0],
-            )?;
-            for (mask_plane, mask_sample) in mask_planes.into_iter().zip(mask_samples) {
-                expanded_planes.push(mask_plane);
-                expanded_roles.push(role.clone());
-                samples.push(mask_sample);
-            }
             continue;
         }
         let Some((_, child)) = node
@@ -1701,7 +1549,6 @@ fn root_backdrop(
                 groups: &active_groups,
                 shaded: &active_samples,
                 clear_target: false,
-                clear: prefix.clear,
                 region: tile,
                 grid: [tile.x0, tile.y0],
             },
@@ -2120,7 +1967,6 @@ fn post_filter_part(
                 groups: &groups,
                 shaded: &samples,
                 clear_target: true,
-                clear: [0.0; 4],
                 region,
                 grid: [0, 0],
             },
@@ -2235,7 +2081,6 @@ fn post_filter_part(
                             groups: &groups,
                             shaded: &samples,
                             clear_target: true,
-                            clear: [0.0; 4],
                             region: tile,
                             grid: [tile.x0, tile.y0],
                         },

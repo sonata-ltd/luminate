@@ -3,11 +3,13 @@
 //! - **The backdrop.** `B(X)` is what lies behind glass plane `X` at each
 //!   point, over the window prefix: painting order between 3D blocks, depth
 //!   inside one (ties by painting order), never `X`'s own pieces. A glass
-//!   plane `Y` met behind `X` is drawn with the replace rule from its own
-//!   filtered backdrop `F(Y)`. `F(X)` is one filter run over the one
-//!   coherent `B(X)`, so the filter's reach crosses split pieces.
-//! - **The replace rule.** `S ← χ·o·over(p, f) + (1 − χ·o)·S`; an ordinary
-//!   plane is source-over: `S ← χ·s + (1 − χ·k)·S`.
+//!   plane `Y` met behind `X` composites source-over from its own filtered
+//!   backdrop `F(Y)`. `F(X)` is one filter run over the one coherent `B(X)`,
+//!   so the filter's reach crosses split pieces.
+//! - **Compositing (W3C Filter Effects Level 2 §2.1 Step 7).** Every glass
+//!   pane and ordinary plane composites source-over (or with its authored
+//!   `mix-blend-mode`): `S ← χ·o·C + (1 − χ·o·C_a)·S` where `C = over(p, f)`
+//!   (or post-filter `G`). Transparent filtered backdrops leave `S` untouched.
 //! - **Order.** Glass planes are evaluated after every glass plane behind
 //!   them. Glass in one 3D rendering context can be behind each other
 //!   (a cycle); CSS does not define that case. The cycle is broken once by
@@ -251,7 +253,7 @@ fn hash_plane_geometry(plane: &crate::ContextPlane, state: &mut impl Hasher) {
     plane.isolation.hash(state);
     match plane.op {
         crate::glass_graph::RunOp::Over => 0_u8.hash(state),
-        crate::glass_graph::RunOp::Replace { opacity, blend } => {
+        crate::glass_graph::RunOp::Glass { opacity, blend } => {
             1_u8.hash(state);
             hash_f32(opacity, state);
             blend.to_u32().hash(state);
@@ -788,7 +790,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             });
             continue;
         };
-        let RunOp::Replace { opacity, blend } = element.plane.op else {
+        let RunOp::Glass { opacity, blend } = element.plane.op else {
             return Err(ResolveError::InvalidOpacity { element: original });
         };
         if !(opacity.is_finite() && (0.0..=1.0).contains(&opacity)) {
@@ -825,22 +827,8 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             identities.len() - 1
         };
         let painting = specifications[dense].0;
-        let is_named = matches!(
-            &glass.backdrop,
-            GlassBackdrop::Named(_)
-                | GlassBackdrop::NamedPrepared(_)
-                | GlassBackdrop::NamedTransparent
-        );
-        let mode = if let Some(filter) = &glass.post_filter {
-            if is_named {
-                GroupMode::NamedFilteredGroup
-            } else if !filter.reader_mask.is_empty() {
-                GroupMode::MaskedFilteredGroup
-            } else {
-                GroupMode::FilteredGroup
-            }
-        } else if is_named {
-            GroupMode::NamedBackdropPicture
+        let mode = if glass.post_filter.is_some() {
+            GroupMode::FilteredGroup
         } else {
             GroupMode::BackdropPicture
         };
@@ -1328,18 +1316,6 @@ fn hash_post_filter(filter: Option<&GroupFilter>, state: &mut impl Hasher) {
             mask.stamp.hash(state);
         }
         hash_plane_geometry(&part.output, state);
-    }
-    filter.reader_mask.len().hash(state);
-    for part in &filter.reader_mask {
-        part.mask.handle.id().hash(state);
-        part.mask.size.width.hash(state);
-        part.mask.size.height.hash(state);
-        part.mask.origin.hash(state);
-        part.mask.stamp.hash(state);
-        hash_rectangle(part.bounds, state);
-        part.storage.hash(state);
-        part.owned.hash(state);
-        part.split_edges.hash(state);
     }
 }
 

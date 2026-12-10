@@ -297,11 +297,6 @@ pub(crate) struct MaskState {
     pub(crate) whole: RefCell<crate::mask::MaskHandle>,
     /// Semantic stamp of the last bytes uploaded to `whole`.
     pub(crate) whole_stamp: Cell<Option<u64>>,
-    /// Dedicated reader alpha mask when a multi-part `MaskedFilteredGroup`
-    /// cannot reuse a single part's mask.
-    pub(crate) reader: RefCell<crate::mask::MaskHandle>,
-    /// Semantic stamp of the last bytes uploaded to `reader`.
-    pub(crate) reader_stamp: Cell<Option<u64>>,
     /// Per-chunk alpha masks for windowed/oversized filtered layers, keyed by
     /// chunk texel bounds `[x0, y0, x1, y1]`.
     pub(crate) chunks: RefCell<HashMap<[i64; 4], (crate::mask::MaskHandle, u64)>>,
@@ -312,8 +307,6 @@ impl Default for MaskState {
         Self {
             whole: RefCell::new(crate::mask::MaskHandle::new()),
             whole_stamp: Cell::new(None),
-            reader: RefCell::new(crate::mask::MaskHandle::new()),
-            reader_stamp: Cell::new(None),
             chunks: RefCell::new(HashMap::new()),
         }
     }
@@ -325,9 +318,6 @@ impl MaskState {
     pub(crate) fn clear(&self) {
         if self.whole_stamp.replace(None).is_some() {
             *self.whole.borrow_mut() = crate::mask::MaskHandle::new();
-        }
-        if self.reader_stamp.replace(None).is_some() {
-            *self.reader.borrow_mut() = crate::mask::MaskHandle::new();
         }
         self.chunks.borrow_mut().clear();
     }
@@ -2300,42 +2290,34 @@ mod scene_graph_invariants_tests {
         let rect = Rectangle::new(Point::ORIGIN, Size::new(64.0, 64.0));
         let node = Node::new(TextureCache::new());
 
-        let populate = |renderer: &mut Renderer| -> (MaskHandle, MaskHandle, MaskHandle) {
+        let populate = |renderer: &mut Renderer| -> (MaskHandle, MaskHandle) {
             let whole = MaskHandle::new();
-            let reader = MaskHandle::new();
             let chunk = MaskHandle::new();
             renderer.upload_alpha_mask(&whole, Size::new(8, 8), vec![255_u8; 64]);
-            renderer.upload_alpha_mask(&reader, Size::new(8, 8), vec![128_u8; 64]);
             renderer.upload_alpha_mask(&chunk, Size::new(4, 4), vec![64_u8; 16]);
             *node.mask_state.whole.borrow_mut() = whole.clone();
             node.mask_state.whole_stamp.set(Some(1));
-            *node.mask_state.reader.borrow_mut() = reader.clone();
-            node.mask_state.reader_stamp.set(Some(2));
             node.mask_state
                 .chunks
                 .borrow_mut()
                 .insert([0, 0, 4, 4], (chunk.clone(), 3));
-            (whole, reader, chunk)
+            (whole, chunk)
         };
 
         // 1. `release_single` drops handles so the backend prunes them on the
         //    next `begin_frame`.
-        let (whole, reader, chunk) = populate(&mut renderer);
+        let (whole, chunk) = populate(&mut renderer);
         assert!(renderer.holds_alpha_mask(&whole));
-        assert!(renderer.holds_alpha_mask(&reader));
         assert!(renderer.holds_alpha_mask(&chunk));
 
         let whole_id = whole.id();
-        let reader_id = reader.id();
         let chunk_id = chunk.id();
-        drop((whole, reader, chunk));
+        drop((whole, chunk));
 
         node.release_single(&mut renderer);
         assert!(node.mask_state.whole_stamp.get().is_none());
-        assert!(node.mask_state.reader_stamp.get().is_none());
         assert!(node.mask_state.chunks.borrow().is_empty());
         assert_ne!(node.mask_state.whole.borrow().id(), whole_id);
-        assert_ne!(node.mask_state.reader.borrow().id(), reader_id);
         let _ = chunk_id;
 
         // 2. `release_unused` retains mask_state while clip_path is active,
@@ -2362,7 +2344,7 @@ mod scene_graph_invariants_tests {
             }
         };
 
-        let (whole, reader, chunk) = populate(&mut renderer);
+        let (whole, chunk) = populate(&mut renderer);
         let active_clip = ClipPath::circle(
             ShapeRadius::px(20.0),
             iced_animate::compositing::Position::center(),
@@ -2374,17 +2356,14 @@ mod scene_graph_invariants_tests {
             .expect("advance frame 1");
         node.release_unused(&mut renderer);
         assert_eq!(node.mask_state.whole_stamp.get(), Some(1));
-        assert_eq!(node.mask_state.reader_stamp.get(), Some(2));
         assert_eq!(node.mask_state.chunks.borrow().len(), 1);
         assert!(renderer.holds_alpha_mask(&whole));
-        assert!(renderer.holds_alpha_mask(&reader));
         assert!(renderer.holds_alpha_mask(&chunk));
 
         // Now remove clip_path: `release_unused` must clear `mask_state`, and
         // after dropping our test clones, `begin_frame` prunes them in the store.
         let whole_old = whole.id();
-        let reader_old = reader.id();
-        drop((whole, reader, chunk));
+        drop((whole, chunk));
 
         node.picture.set(Some(make_pic(ClipPath::none())));
         renderer.begin_frame(target).expect("begin_frame");
@@ -2393,9 +2372,7 @@ mod scene_graph_invariants_tests {
             .expect("advance frame 2");
         node.release_unused(&mut renderer);
         assert!(node.mask_state.whole_stamp.get().is_none());
-        assert!(node.mask_state.reader_stamp.get().is_none());
         assert!(node.mask_state.chunks.borrow().is_empty());
         assert_ne!(node.mask_state.whole.borrow().id(), whole_old);
-        assert_ne!(node.mask_state.reader.borrow().id(), reader_old);
     }
 }

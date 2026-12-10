@@ -672,31 +672,15 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
     let store_colour = |linear: f64| (blending::encode(linear) * 255.0 + 0.5).floor() as u8;
     let g_red = blending::decode(156.0 / 255.0);
     let g_alpha = 85.0 / 255.0;
-    // Root backdrop: the Reader replaces what was painted, the white clear
-    // included, and the result lies over the clear (GLASS's replace rule,
-    // as frosted.rs `composition_run_post_filter_keeps_reader_replace_and_
-    // spill_over` holds for the same group on tiny-skia): the translucent
-    // Reader pixels, alpha `0.5·G + 0.5`, are over white.
-    let clear = 1.0 - (0.5 * g_alpha + 0.5);
-    let spill = [
-        store_colour(0.5 * g_red),
-        0,
-        store_colour(1.0 - 0.5 * g_alpha),
-        255,
-    ];
+    // W3C Filter Effects Level 2 §2.1 Step 7: post-filter G (alpha g_alpha,
+    // black at x=0 and red at x=1/x=2) composites source-over the opaque blue
+    // destination at group opacity 0.5 (effective alpha 0.5 * g_alpha, keep =
+    // 1 - 0.5 * g_alpha, zero clear-colour bleed).
+    let keep = 1.0 - 0.5 * g_alpha;
+    let spill = [store_colour(0.5 * g_red), 0, store_colour(keep), 255];
     let expected = [
-        [
-            store_colour(clear),
-            store_colour(clear),
-            store_colour(0.5 + clear),
-            255,
-        ],
-        [
-            store_colour(0.5 * g_red + clear),
-            store_colour(clear),
-            store_colour(0.5 + clear),
-            255,
-        ],
+        [0, 0, store_colour(keep), 255],
+        spill,
         [0, 0, 255, 255],
         [0, 0, 255, 255],
     ];

@@ -451,7 +451,7 @@ mod tests {
         let mut plane =
             crate::ContextPlane::new(source.clone(), bounds, bounds, Matrix3d::IDENTITY);
         plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
-        plane.op = crate::glass_graph::RunOp::Replace {
+        plane.op = crate::glass_graph::RunOp::Glass {
             opacity: 1.0,
             blend: iced_animate::compositing::BlendMode::Normal,
         };

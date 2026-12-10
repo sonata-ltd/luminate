@@ -77,7 +77,7 @@ pub(crate) struct Element {
     pub(crate) depth: [f64; 3],
     pub(crate) shape: Shape,
     /// Its picture, premultiplied, opacity applied (glass: before its own
-    /// opacity, which the replace rule applies).
+    /// opacity, which the `source-over` composite applies).
     pub(crate) colour: Rgba,
     pub(crate) glass: Option<Glass>,
     /// Version of the element (content, place).
@@ -197,7 +197,8 @@ impl Scene {
     /// The run operator at `(px, py)`: back to front over the background,
     /// restricted to what lies behind `x` (when given), every glass in
     /// `excluded` left out whole (its picture too), every other glass
-    /// replacing with `nested`'s filtered picture.
+    /// compositing source-over with `nested`'s filtered picture per W3C Filter
+    /// Effects Level 2 §2.1 Step 7.
     #[allow(clippy::many_single_char_names)] // the design's own names
     pub(crate) fn fold(
         &self,
@@ -232,7 +233,7 @@ impl Scene {
                     let f = nested(g.id).unwrap_or([0.0; 4]);
                     let c = over(e.colour, f);
                     let k = chi * g.opacity;
-                    s = std::array::from_fn(|ch| k * c[ch] + (1.0 - k) * s[ch]);
+                    s = std::array::from_fn(|ch| k * c[ch] + (1.0 - k * c[3]) * s[ch]);
                 }
                 None => {
                     s = std::array::from_fn(|ch| {

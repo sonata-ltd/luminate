@@ -12,126 +12,6 @@ use super::placement::grid_of;
 use super::tiny_skia::TinySkiaRenderer;
 use super::{Backend, FrameEnd as _};
 
-/// Bilinearly samples a single-channel `u8` alpha mask at texel coordinates
-/// `(x, y)` (clamped to `[0.5, dim - 0.5]`, matching GPU `sample_bilinear`).
-fn sample_alpha_mask_bilinear(bytes: &[u8], size: Size<u32>, x: f32, y: f32) -> f64 {
-    let w = size.width as usize;
-    let h = size.height as usize;
-    if w == 0 || h == 0 || bytes.len() < w * h {
-        return 0.0;
-    }
-    let cx = f64::from(x).clamp(0.5, (w as f64 - 0.5).max(0.5)) - 0.5;
-    let cy = f64::from(y).clamp(0.5, (h as f64 - 0.5).max(0.5)) - 0.5;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let x0 = (cx.floor() as usize).min(w - 1);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let y0 = (cy.floor() as usize).min(h - 1);
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let tx = (cx - x0 as f64).clamp(0.0, 1.0);
-    let ty = (cy - y0 as f64).clamp(0.0, 1.0);
-    let at = |px: usize, py: usize| f64::from(bytes[py * w + px]) / 255.0;
-    let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
-    let bot = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
-    (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.0)
-}
-
-/// One bounded, guttered tile of a software `MaskedFilteredGroup` reader mask.
-#[derive(Clone)]
-struct SoftReaderMaskTile {
-    bytes: Arc<Vec<u8>>,
-    size: Size<u32>,
-    storage: [i64; 4],
-    owned: [i64; 4],
-}
-
-/// Software bilinear sampler for single- or multi-tile `Reader`-role alpha
-/// masks (`GroupMode::MaskedFilteredGroup`).
-#[derive(Clone)]
-struct SoftReaderMask {
-    full: [i64; 4],
-    read: crate::read::ReadMap,
-    tiles: Vec<SoftReaderMaskTile>,
-}
-
-impl SoftReaderMask {
-    fn build(
-        parts: &[crate::mask::ReaderMaskPart],
-        plane: &crate::ContextPlane,
-        to_device: Affine,
-        alpha_mask: impl Fn(crate::mask::MaskId) -> Option<(Arc<Vec<u8>>, Size<u32>)>,
-    ) -> Option<Self> {
-        if parts.is_empty() {
-            return None;
-        }
-        let mut full = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
-        let mut full_bounds: Option<Rectangle> = None;
-        for part in parts {
-            full[0] = full[0].min(part.storage.x0);
-            full[1] = full[1].min(part.storage.y0);
-            full[2] = full[2].max(part.storage.x1);
-            full[3] = full[3].max(part.storage.y1);
-            full_bounds = Some(full_bounds.map_or(part.bounds, |acc| acc.union(&part.bounds)));
-        }
-        let full_bounds = full_bounds?;
-        let full_w = (full[2] - full[0]) as f32;
-        let full_h = (full[3] - full[1]) as f32;
-        if !(full_w > 0.0 && full_h > 0.0 && full_w.is_finite() && full_h.is_finite()) {
-            return None;
-        }
-        let final_to_device = crate::read::Map64::from_affine(to_device)
-            .then_after(crate::read::Map64::from_plane(plane.transform));
-        let read = crate::read::ReadMap::new(final_to_device, full_bounds, (full_w, full_h))?;
-        let open =
-            |edge: i64, outer: i64, unbounded: i64| if edge == outer { unbounded } else { edge };
-        let mut tiles = Vec::with_capacity(parts.len());
-        for part in parts {
-            let (bytes, size) = alpha_mask(part.mask.handle.id())?;
-            let owned_raw = part.owned.unwrap_or(part.storage);
-            let owned = [
-                open(owned_raw.x0, full[0], i64::MIN),
-                open(owned_raw.y0, full[1], i64::MIN),
-                open(owned_raw.x1, full[2], i64::MAX),
-                open(owned_raw.y1, full[3], i64::MAX),
-            ];
-            tiles.push(SoftReaderMaskTile {
-                bytes,
-                size,
-                storage: [
-                    part.storage.x0,
-                    part.storage.y0,
-                    part.storage.x1,
-                    part.storage.y1,
-                ],
-                owned,
-            });
-        }
-        Some(Self { full, read, tiles })
-    }
-
-    fn sample(&self, px: i32, py: i32) -> f64 {
-        let Some((x, y)) = self.read.eval((i64::from(px), i64::from(py))) else {
-            return 0.0;
-        };
-        if let [single] = self.tiles.as_slice() {
-            return sample_alpha_mask_bilinear(&single.bytes, single.size, x, y);
-        }
-        let gx = f64::from(x) + self.full[0] as f64;
-        let gy = f64::from(y) + self.full[1] as f64;
-        let Some(tile) = self.tiles.iter().find(|tile| {
-            gx >= tile.owned[0] as f64
-                && gx < tile.owned[2] as f64
-                && gy >= tile.owned[1] as f64
-                && gy < tile.owned[3] as f64
-        }) else {
-            return 0.0;
-        };
-        let local_x = (gx - tile.storage[0] as f64) as f32;
-        let local_y = (gy - tile.storage[1] as f64) as f32;
-        sample_alpha_mask_bilinear(&tile.bytes, tile.size, local_x, local_y)
-    }
-}
-
 impl TinySkiaRenderer {
     pub(super) fn prepare_glass_scene_soft(
         &mut self,
@@ -608,7 +488,7 @@ impl TinySkiaRenderer {
                                                 .plane
                                                 .op
                                             {
-                                                crate::glass_graph::RunOp::Replace {
+                                                crate::glass_graph::RunOp::Glass {
                                                     opacity,
                                                     blend,
                                                 } => (opacity.clamp(0.0, 1.0), blend),
@@ -1170,10 +1050,8 @@ impl TinySkiaRenderer {
 
         // A nested post-filter group contributes its retained G picture as
         // the Picture role. Its Reader role is the independently retained F
-        // lattice, mapped through the role's canonical pre-warp geometry (or
-        // the single-channel alpha mask for `MaskedFilteredGroup`).
+        // lattice, mapped through the role's canonical pre-warp geometry.
         let mut reader_pictures = vec![None; planes.len()];
-        let mut reader_alpha_masks = vec![None; planes.len()];
         let mut available = vec![true; planes.len()];
         for (plane, role) in grouped.roles.iter().enumerate() {
             let Some(group) = &role.group else { continue };
@@ -1183,29 +1061,6 @@ impl TinySkiaRenderer {
                 .find(|(glass, _)| *glass == group.identity)
                 .map(|(_, child)| *child);
             match group.role {
-                GroupRole::Reader if group.mode == GroupMode::MaskedFilteredGroup => {
-                    let glass = run.elements[role.original].plane.glass.as_ref().ok_or(
-                        ResolveError::MissingNested {
-                            glass: group.identity,
-                            px: region.x0,
-                            py: region.y0,
-                        },
-                    )?;
-                    let parts = glass
-                        .post_filter
-                        .as_ref()
-                        .map(|filter| filter.reader_mask.as_slice())
-                        .unwrap_or_default();
-                    let mask = SoftReaderMask::build(parts, &planes[plane], to_device, |id| {
-                        self.store.alpha_mask(id)
-                    })
-                    .ok_or(ResolveError::MissingNested {
-                        glass: group.identity,
-                        px: region.x0,
-                        py: region.y0,
-                    })?;
-                    reader_alpha_masks[plane] = Some(mask);
-                }
                 GroupRole::Reader => {
                     let Some(child) = child else {
                         available[plane] = false;
@@ -1221,14 +1076,7 @@ impl TinySkiaRenderer {
                         })?;
                     reader_pictures[plane] = Some(picture);
                 }
-                GroupRole::Picture
-                    if matches!(
-                        group.mode,
-                        GroupMode::FilteredGroup
-                            | GroupMode::MaskedFilteredGroup
-                            | GroupMode::NamedFilteredGroup
-                    ) =>
-                {
+                GroupRole::Picture if group.mode == GroupMode::FilteredGroup => {
                     let Some(child) = child else {
                         available[plane] = false;
                         continue;
@@ -1378,10 +1226,6 @@ impl TinySkiaRenderer {
                 &|plane, px, py| {
                     if plane >= planes.len() {
                         return [0.0; 4];
-                    }
-                    if let Some(mask) = &reader_alpha_masks[plane] {
-                        let m = mask.sample(px, py);
-                        return [m, 0.0, 0.0, 1.0];
                     }
                     if let Some(parts) = &reader_maps[plane] {
                         let Some((texture, _read, size, _storage, _owned, x, y)) = parts
@@ -1739,12 +1583,7 @@ impl TinySkiaRenderer {
             .map(|(plane, candidate)| {
                 let role = &grouped.roles[plane];
                 let post = role.group.as_ref().is_some_and(|group| {
-                    matches!(
-                        group.mode,
-                        GroupMode::FilteredGroup
-                            | GroupMode::MaskedFilteredGroup
-                            | GroupMode::NamedFilteredGroup
-                    ) && group.role == GroupRole::Picture
+                    group.mode == GroupMode::FilteredGroup && group.role == GroupRole::Picture
                 });
                 if post {
                     if let Some(cache) = run.elements[role.original]
@@ -1768,29 +1607,13 @@ impl TinySkiaRenderer {
                 }
             })
             .collect();
-        let reader_alpha_masks: Vec<_> = grouped
-            .roles
-            .iter()
-            .enumerate()
-            .map(|(plane, role)| {
-                let group = role.group.as_ref()?;
-                if group.role != GroupRole::Reader || group.mode != GroupMode::MaskedFilteredGroup {
-                    return None;
-                }
-                let glass = run.elements[role.original].plane.glass.as_ref()?;
-                let parts = glass.post_filter.as_ref()?.reader_mask.as_slice();
-                SoftReaderMask::build(parts, &planes[plane], to_device, |id| {
-                    self.store.alpha_mask(id)
-                })
-            })
-            .collect();
         let reader_maps: Vec<_> = grouped
             .roles
             .iter()
             .enumerate()
             .map(|(plane, role)| {
                 let group = role.group.as_ref()?;
-                if group.role != GroupRole::Reader || group.mode == GroupMode::MaskedFilteredGroup {
+                if group.role != GroupRole::Reader || group.mode == GroupMode::FilteredGroup {
                     return None;
                 }
                 let glass = run.elements[role.original].plane.glass.as_ref()?;
@@ -1828,10 +1651,6 @@ impl TinySkiaRenderer {
                 &planes,
                 &groups,
                 &|plane, px, py| {
-                    if let Some(mask) = reader_alpha_masks[plane].as_ref() {
-                        let m = mask.sample(px, py);
-                        return [m, 0.0, 0.0, 1.0];
-                    }
                     if let Some((filtered, read, fx0, fy0, first_texture)) =
                         reader_maps[plane].as_ref()
                     {
@@ -2302,7 +2121,7 @@ mod tests {
             let rect_a = Rectangle::new(Point::new(0.0, 0.0), Size::new(30.0, 30.0));
             let mut plane_a =
                 crate::ContextPlane::new(solid_red.clone(), rect_a, rect_a, Matrix3d::IDENTITY);
-            plane_a.op = RunOp::Replace {
+            plane_a.op = RunOp::Glass {
                 opacity: 1.0,
                 blend: iced_animate::compositing::BlendMode::Normal,
             };
@@ -2338,7 +2157,7 @@ mod tests {
             let rect_b = Rectangle::new(Point::new(30.0, 0.0), Size::new(30.0, 30.0));
             let mut plane_b =
                 crate::ContextPlane::new(solid_red.clone(), rect_b, rect_b, Matrix3d::IDENTITY);
-            plane_b.op = RunOp::Replace {
+            plane_b.op = RunOp::Glass {
                 opacity: 1.0,
                 blend: iced_animate::compositing::BlendMode::Normal,
             };
@@ -2418,7 +2237,7 @@ mod tests {
                 rect_a,
                 Matrix3d::IDENTITY,
             );
-            plane_a.op = RunOp::Replace {
+            plane_a.op = RunOp::Glass {
                 opacity: 1.0,
                 blend: iced_animate::compositing::BlendMode::Normal,
             };
@@ -2452,7 +2271,7 @@ mod tests {
             let rect_b = Rectangle::new(Point::new(30.0, 0.0), Size::new(30.0, 30.0));
             let mut plane_b =
                 crate::ContextPlane::new(solid_red.clone(), rect_b, rect_b, Matrix3d::IDENTITY);
-            plane_b.op = RunOp::Replace {
+            plane_b.op = RunOp::Glass {
                 opacity: 1.0,
                 blend: iced_animate::compositing::BlendMode::Normal,
             };
@@ -2693,7 +2512,7 @@ mod tests {
             Matrix3d::with_translation(0.0, 0.0, 50.0),
         );
         p_glass.budget_slot = Some(slot.clone());
-        p_glass.op = RunOp::Replace {
+        p_glass.op = RunOp::Glass {
             opacity: 1.0,
             blend: iced_animate::compositing::BlendMode::Normal,
         };
@@ -2776,7 +2595,7 @@ mod tests {
         let root = renderer.core.root.id();
         let rect = Rectangle::new(Point::new(5.0, 5.0), Size::new(30.0, 30.0));
         let mut plane = crate::ContextPlane::new(solid_red.clone(), rect, rect, Matrix3d::IDENTITY);
-        plane.op = RunOp::Replace {
+        plane.op = RunOp::Glass {
             opacity: 1.0,
             blend: iced_animate::compositing::BlendMode::Normal,
         };

@@ -1766,7 +1766,7 @@ pub(crate) fn sample_at(
     };
     let opacity = match plane.op {
         RunOp::Over | RunOp::Blend { .. } => f64::from(plane.opacity.clamp(0.0, 1.0)),
-        RunOp::Replace { .. } => 1.0,
+        RunOp::Glass { .. } => 1.0,
     };
     let a = colour[3].clamp(0.0, 255.0);
     let held = |c: f32| f64::from(c.clamp(0.0, a)) * opacity;
@@ -1877,12 +1877,13 @@ pub(crate) fn rasterise(
                             dst[c] = s[c] + keep * dst[c];
                         }
                     }
-                    RunOp::Replace { opacity, blend } => {
+                    RunOp::Glass { opacity, blend } => {
                         let o = opacity.clamp(0.0, 1.0) * cov;
                         if blend.is_normal() {
-                            let keep = 1.0 - o;
+                            let s = src.map(|c| c * o);
+                            let keep = (1.0 - s[3]).clamp(0.0, 1.0);
                             for c in 0..4 {
-                                dst[c] = src[c] * o + keep * dst[c];
+                                dst[c] = s[c] + keep * dst[c];
                             }
                         } else {
                             let s = src.map(|c| f64::from(c) * f64::from(o));
@@ -1930,12 +1931,11 @@ pub(crate) fn rasterise(
 struct IsoLayer {
     id: u32,
     accum: Vec<[f64; 4]>,
-    keep: Vec<f64>,
 }
 
 /// Premultiplied encoded RGBA8 compositing of `prepared` directly into `rgba`
-/// (in-place, sized `size` at global device origin `grid`), supporting both
-/// ordinary `Over`/`Replace` planes and grouped glass (`GroupMode`).
+/// (in-place, sized `size` at global device origin `grid`), supporting
+/// ordinary `Over`/`Blend`/`Glass` planes and grouped glass (`GroupMode`).
 #[cfg(feature = "tiny-skia")]
 #[allow(
     clippy::too_many_arguments,
@@ -1989,26 +1989,13 @@ pub(crate) fn composite_over(
     let mut iso_stack: Vec<IsoLayer> = Vec::new();
     let pop_isolation = |iso_stack: &mut Vec<IsoLayer>, accum: &mut [[f64; 4]]| {
         if let Some(layer) = iso_stack.pop() {
-            match iso_stack.last_mut() {
-                Some(parent) => {
-                    for ((d, s), (dk, sk)) in parent
-                        .accum
-                        .iter_mut()
-                        .zip(&layer.accum)
-                        .zip(parent.keep.iter_mut().zip(&layer.keep))
-                    {
-                        for c in 0..4 {
-                            d[c] = s[c] + *sk * d[c];
-                        }
-                        *dk *= *sk;
-                    }
-                }
-                None => {
-                    for ((d, s), &sk) in accum.iter_mut().zip(&layer.accum).zip(&layer.keep) {
-                        for c in 0..4 {
-                            d[c] = s[c] + sk * d[c];
-                        }
-                    }
+            let parent = iso_stack
+                .last_mut()
+                .map_or(accum, |parent| parent.accum.as_mut_slice());
+            for (d, s) in parent.iter_mut().zip(&layer.accum) {
+                let keep = (1.0 - s[3]).clamp(0.0, 1.0);
+                for c in 0..4 {
+                    d[c] = s[c] + keep * d[c];
                 }
             }
         }
@@ -2027,7 +2014,6 @@ pub(crate) fn composite_over(
             iso_stack.push(IsoLayer {
                 id,
                 accum: vec![[0.0_f64; 4]; rw * rh],
-                keep: vec![1.0_f64; rw * rh],
             });
         }
     };
@@ -2036,11 +2022,10 @@ pub(crate) fn composite_over(
     while idx < prepared.fragments.len() {
         let first_plane = prepared.fragments[idx].plane;
         sync_isolation(&mut iso_stack, &mut accum, &planes[first_plane].isolation);
-        let (target_accum, mut target_keep): (&mut [[f64; 4]], Option<&mut [f64]>) =
-            match iso_stack.last_mut() {
-                Some(layer) => (layer.accum.as_mut_slice(), Some(layer.keep.as_mut_slice())),
-                None => (accum.as_mut_slice(), None),
-            };
+        let target_accum: &mut [[f64; 4]] = match iso_stack.last_mut() {
+            Some(layer) => layer.accum.as_mut_slice(),
+            None => accum.as_mut_slice(),
+        };
         if let Some(group) = groups.get(first_plane).copied().flatten() {
             // Collect all contiguous fragments belonging to this group identity.
             let start = idx;
@@ -2127,36 +2112,17 @@ pub(crate) fn composite_over(
                     if r_cov <= 0.0 && m_cov <= 0.0 {
                         continue;
                     }
-                    let m = m_cov.max(r_cov);
-                    let r = r_cov;
-                    let behind = 1.0 - p_sample[3];
-                    let (value, coverage): ([f64; 4], f64) = match group.mode {
+                    let value: [f64; 4] = match group.mode {
                         GroupMode::BackdropPicture => {
-                            let val: [f64; 4] =
-                                std::array::from_fn(|c| m * p_sample[c] + r * behind * f_sample[c]);
-                            (val, r + (m - r) * p_sample[3])
+                            let m = m_cov.max(r_cov);
+                            let r = r_cov;
+                            let behind = 1.0 - p_sample[3];
+                            std::array::from_fn(|c| m * p_sample[c] + r * behind * f_sample[c])
                         }
-                        GroupMode::FilteredGroup => {
-                            let val: [f64; 4] = std::array::from_fn(|c| m * p_sample[c]);
-                            (val, r + (m - r) * p_sample[3])
-                        }
-                        GroupMode::MaskedFilteredGroup => {
-                            let mask = f_sample[0].clamp(0.0, 1.0);
-                            let val: [f64; 4] = std::array::from_fn(|c| m * p_sample[c]);
-                            (val, mask * r + (m - r) * p_sample[3])
-                        }
-                        GroupMode::NamedFilteredGroup => {
-                            let val: [f64; 4] = std::array::from_fn(|c| m * p_sample[c]);
-                            (val, m * p_sample[3])
-                        }
-                        GroupMode::NamedBackdropPicture => {
-                            let val: [f64; 4] =
-                                std::array::from_fn(|c| m * p_sample[c] + r * behind * f_sample[c]);
-                            (val, m * p_sample[3] + r * behind * f_sample[3])
-                        }
+                        GroupMode::FilteredGroup => std::array::from_fn(|c| m_cov * p_sample[c]),
                     };
-                    let keep_pane = (1.0 - opacity * coverage).clamp(0.0, 1.0);
                     let source = value.map(|v| v * opacity);
+                    let keep_pane = (1.0 - source[3]).clamp(0.0, 1.0);
                     let dst_idx = dst_row + (px - rx0) as usize;
                     let dst = &mut target_accum[dst_idx];
                     if group.blend.is_normal() {
@@ -2169,9 +2135,6 @@ pub(crate) fn composite_over(
                             *dst,
                             source,
                         );
-                    }
-                    if let Some(keep_buf) = target_keep.as_deref_mut() {
-                        keep_buf[dst_idx] *= keep_pane;
                     }
                 }
             }
@@ -2210,14 +2173,11 @@ pub(crate) fn composite_over(
                             for c in 0..4 {
                                 dst[c] = s[c] + keep * dst[c];
                             }
-                            if let Some(keep_buf) = target_keep.as_deref_mut() {
-                                keep_buf[dst_idx] *= keep;
-                            }
                         }
-                        RunOp::Replace { opacity, blend } => {
+                        RunOp::Glass { opacity, blend } => {
                             let o = f64::from(opacity.clamp(0.0, 1.0)) * cov;
-                            let keep_pane = (1.0 - o).clamp(0.0, 1.0);
                             let source = src.map(|c| c * o);
+                            let keep_pane = (1.0 - source[3]).clamp(0.0, 1.0);
                             if blend.is_normal() {
                                 for c in 0..4 {
                                     dst[c] = source[c] + keep_pane * dst[c];
@@ -2227,18 +2187,12 @@ pub(crate) fn composite_over(
                                     blend, *dst, source,
                                 );
                             }
-                            if let Some(keep_buf) = target_keep.as_deref_mut() {
-                                keep_buf[dst_idx] *= keep_pane;
-                            }
                         }
                         RunOp::Blend { mode } => {
                             let source = src.map(|c| c * cov);
                             *dst = iced_animate::compositing::blend::composite_srgb_premul_f64(
                                 mode, *dst, source,
                             );
-                            if let Some(keep_buf) = target_keep.as_deref_mut() {
-                                keep_buf[dst_idx] *= (1.0 - source[3]).clamp(0.0, 1.0);
-                            }
                         }
                     }
                 }

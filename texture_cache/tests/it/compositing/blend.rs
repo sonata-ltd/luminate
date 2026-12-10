@@ -1157,12 +1157,14 @@ pub(super) fn assert_blended_overflow_cut_no_seam(
     }
 }
 
-/// Regression tests for I1: `iso_stack` must track per-pixel destination keep
-/// factors and clear colour so `Backdrop::root()` `Replace` / grouped glass
-/// panes inside an in-run isolation scope knock out the outer target cleanly
-/// (Trigger A: `Filter::Opacity(0.0)` / `Filter::Opacity(0.5)` over opaque
-/// red + white/black clear; Trigger B: `Filter::Blur(4.0)` over translucent
-/// 50%-alpha blue inside a transparent recording target must not double-blend).
+/// Regression tests for I1: `iso_stack` preserves W3C Filter Effects Level 2
+/// §2.1 Step 7 `source-over` semantics for `Backdrop::root()` glass panes
+/// inside an in-run isolation scope without punching holes or leaking clear
+/// colour (Trigger A: `Filter::Opacity(0.0)` / `Filter::Opacity(0.5)` over
+/// opaque red + white/black clear both keep solid red; Trigger B:
+/// `Filter::Blur(4.0)` over translucent 50%-alpha blue inside a transparent
+/// recording target composites `source-over` onto the destination, matching
+/// the non-isolated control with alpha ~189 per W3C CSSWG #14720).
 #[allow(clippy::too_many_lines)]
 pub(super) fn assert_i1_iso_stack_backdrop_root_knockout_and_clear(
     mut make_renderer: impl FnMut() -> Renderer,
@@ -1171,13 +1173,11 @@ pub(super) fn assert_i1_iso_stack_backdrop_root_knockout_and_clear(
     let red = Color::from_rgb(1.0, 0.0, 0.0);
     let green = Color::from_rgb(0.0, 1.0, 0.0);
     let half_blue = Color::from_rgba(0.0, 0.0, 1.0, 0.5);
+    let red_px = [255_u8, 0, 0, 255];
     let size = Size::new(120.0, 120.0);
 
     // Trigger A1: Filter::Opacity(0.0) over opaque red + WHITE clear, and BLACK clear.
-    for (clear, clear_px, clear_name) in [
-        (Color::WHITE, [255_u8, 255, 255, 255], "white"),
-        (Color::BLACK, [0_u8, 0, 0, 255], "black"),
-    ] {
+    for (clear, clear_name) in [(Color::WHITE, "white"), (Color::BLACK, "black")] {
         let mut win = Window::new(make_renderer(), size, clear);
         let shot = win.frame(stack![
             solid(red, 120.0, 120.0),
@@ -1200,17 +1200,18 @@ pub(super) fn assert_i1_iso_stack_backdrop_root_knockout_and_clear(
         // Difference child stays isolated -> solid red.
         assert_pixel_near(
             pixel(&shot, 120, 30, 30),
-            [255, 0, 0, 255],
+            red_px,
             2,
             &format!("{backend} I1 Trigger A1 ({clear_name}): Difference child stays isolated"),
         );
-        // Backdrop::root() Filter::Opacity(0.0) knocks out outer red -> clear colour.
+        // W3C Filter Effects 2 §2.1 Step 7: transparent filtered backdrop composites
+        // source-over and leaves the red background untouched (zero clear-colour hole).
         assert_pixel_near(
             pixel(&shot, 120, 85, 35),
-            clear_px,
+            red_px,
             2,
             &format!(
-                "{backend} I1 Trigger A1 ({clear_name}): Filter::Opacity(0.0) inside iso_stack must output clear, not outer red"
+                "{backend} I1 Trigger A1 ({clear_name}): Filter::Opacity(0.0) inside iso_stack must preserve outer red"
             ),
         );
     }
@@ -1256,23 +1257,23 @@ pub(super) fn assert_i1_iso_stack_backdrop_root_knockout_and_clear(
                 "{backend} I1 Trigger A2 ({clear_name}): Filter::Opacity(0.5) inside iso_stack must match non-isolated control"
             ),
         );
-        if clear == Color::WHITE {
-            assert!(
-                got[1] >= 120,
-                "{backend} I1 Trigger A2 (white): expected 50% red over white, got {got:?}"
-            );
-        } else {
-            assert!(
-                got[0] <= 195,
-                "{backend} I1 Trigger A2 (black): expected 50% red over black, got {got:?}"
-            );
-        }
+        // 50% red source-over opaque red = opaque red regardless of clear colour.
+        assert_pixel_near(
+            got,
+            red_px,
+            2,
+            &format!(
+                "{backend} I1 Trigger A2 ({clear_name}): 50% red source-over opaque red stays red with zero clear bleed"
+            ),
+        );
     }
 
     // Trigger B: Transparent recording target (outer Layer with opacity 0.99)
     // containing 50%-alpha blue + Isolation::Isolate with Difference child +
-    // overlapping Backdrop::root() Filter::Blur(4.0) must NOT double-blend the
-    // backdrop over itself (alpha ~126, NOT ~190).
+    // overlapping Backdrop::root() Filter::Blur(4.0). Per W3C Filter Effects 2
+    // §2.1 Step 7 (CSSWG #14720), F (50% blue) composites source-over the
+    // destination (50% blue) yielding alpha 0.75 * 0.99 * 255 ~= 189, matching
+    // the non-isolated control.
     {
         let mut win_ctrl = Window::new(make_renderer(), size, Color::TRANSPARENT);
         let ctrl = win_ctrl.frame(
@@ -1312,9 +1313,10 @@ pub(super) fn assert_i1_iso_stack_backdrop_root_knockout_and_clear(
         let want = pixel(&ctrl, 120, 60, 60);
         let got = pixel(&iso, 120, 60, 60);
         assert!(
-            got[3].abs_diff(126) <= 3,
+            got[3].abs_diff(189) <= 4,
             "{backend} I1 Trigger B: blur over 50%-alpha blue inside opacity(0.99) + iso_stack \
-             must keep alpha ~126 (not double-blended ~190); got={got:?}, ctrl={want:?}"
+             must composite source-over (alpha ~189 per W3C Filter Effects 2 §2.1 Step 7); \
+             got={got:?}, ctrl={want:?}"
         );
         assert_pixel_near(
             got,
@@ -1323,6 +1325,231 @@ pub(super) fn assert_i1_iso_stack_backdrop_root_knockout_and_clear(
             &format!(
                 "{backend} I1 Trigger B: iso_stack blur over translucent backdrop must match control"
             ),
+        );
+    }
+}
+
+/// Permanent regression suite for W3C Filter Effects Module Level 2 §2.1
+/// Step 7 (`source-over` backdrop-filter compositing, W3C CSSWG #14720 & FXTF
+/// #53) across all 8 canonical scenarios on both `tiny-skia` and real `wgpu`
+/// (linear and `web-colors`).
+#[allow(clippy::too_many_lines)]
+pub(super) fn assert_w3c_backdrop_filter_source_over_semantics(
+    mut make_renderer: impl FnMut() -> Renderer,
+    backend: &str,
+) {
+    use iced_animate::compositing::{ClipPath, Position, ShapeRadius};
+
+    let size = Size::new(100.0, 100.0);
+    let red = Color::from_rgb(1.0, 0.0, 0.0);
+    let cyan = Color::from_rgb(0.0, 1.0, 1.0);
+    let half_blue = Color::from_rgba(0.0, 0.0, 1.0, 0.5);
+    let red_px = [255_u8, 0, 0, 255];
+    let cyan_px = [0_u8, 255, 255, 255];
+
+    // 1. `backdrop-filter: opacity(0)` over opaque red (white & black clear) -> solid red.
+    for (clear, clear_name) in [(Color::WHITE, "white"), (Color::BLACK, "black")] {
+        let mut win = Window::new(make_renderer(), size, clear);
+        let shot = win.frame(stack![
+            solid(red, 100.0, 100.0),
+            at(
+                layer(space().width(60.0).height(60.0))
+                    .backdrop_filter(FilterList::from(Filter::Opacity(0.0))),
+                20.0,
+                20.0,
+            ),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 100, 50, 50),
+            red_px,
+            2,
+            &format!("{backend} W3C #1 ({clear_name}): backdrop-filter opacity(0) preserves red"),
+        );
+    }
+
+    // 2. `backdrop-filter: opacity(0.5)` over opaque red (white & black clear) -> solid red.
+    for (clear, clear_name) in [(Color::WHITE, "white"), (Color::BLACK, "black")] {
+        let mut win = Window::new(make_renderer(), size, clear);
+        let shot = win.frame(stack![
+            solid(red, 100.0, 100.0),
+            at(
+                layer(space().width(60.0).height(60.0))
+                    .backdrop_filter(FilterList::from(Filter::Opacity(0.5))),
+                20.0,
+                20.0,
+            ),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 100, 50, 50),
+            red_px,
+            2,
+            &format!("{backend} W3C #2 ({clear_name}): backdrop-filter opacity(0.5) preserves red"),
+        );
+    }
+
+    // 3. `backdrop-filter: invert(1) opacity(0.5)` over opaque red -> 50% cyan source-over red
+    //    (medium grey in the renderer's blending space, invariant to white/black clear).
+    {
+        let probe_renderer = make_renderer();
+        let blend_space = Space::of(&probe_renderer);
+        drop(probe_renderer);
+        let want_grey = expected_rgba8_in(BlendMode::Normal, red, cyan, 0.5, blend_space);
+        let mut white_px = [0_u8; 4];
+        for (clear, clear_name) in [(Color::WHITE, "white"), (Color::BLACK, "black")] {
+            let mut win = Window::new(make_renderer(), size, clear);
+            let shot = win.frame(stack![
+                solid(red, 100.0, 100.0),
+                at(
+                    layer(space().width(60.0).height(60.0)).backdrop_filter(FilterList::new([
+                        Filter::Invert(1.0),
+                        Filter::Opacity(0.5),
+                    ])),
+                    20.0,
+                    20.0,
+                ),
+            ]);
+            let got = pixel(&shot, 100, 50, 50);
+            assert_pixel_near(
+                got,
+                want_grey,
+                2,
+                &format!(
+                    "{backend} W3C #3 ({clear_name}): invert(1) opacity(0.5) = 50% cyan source-over red"
+                ),
+            );
+            if clear == Color::WHITE {
+                white_px = got;
+            } else {
+                assert_pixel_near(
+                    got,
+                    white_px,
+                    1,
+                    &format!(
+                        "{backend} W3C #3: white vs black clear must produce identical pixels"
+                    ),
+                );
+            }
+        }
+    }
+
+    // 4. `backdrop-filter: opacity(0)` + `mix-blend-mode: difference` over red (white clear) -> red.
+    {
+        let mut win = Window::new(make_renderer(), size, Color::WHITE);
+        let shot = win.frame(stack![
+            solid(red, 100.0, 100.0),
+            at(
+                layer(space().width(60.0).height(60.0))
+                    .backdrop_filter(FilterList::from(Filter::Opacity(0.0)))
+                    .mix_blend_mode(BlendMode::Difference),
+                20.0,
+                20.0,
+            ),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 100, 50, 50),
+            red_px,
+            2,
+            &format!(
+                "{backend} W3C #4: backdrop-filter opacity(0) + mix-blend-mode difference preserves red"
+            ),
+        );
+    }
+
+    // 5. `backdrop-filter: blur(4)` + `filter: opacity(0)` + `clip_path(circle)` -> red outside AND inside.
+    {
+        let mut win = Window::new(make_renderer(), size, Color::WHITE);
+        let shot = win.frame(stack![
+            solid(red, 100.0, 100.0),
+            layer(space().width(100.0).height(100.0))
+                .backdrop_filter(FilterList::from(Filter::Blur(Length::px(4.0))))
+                .filter(FilterList::from(Filter::Opacity(0.0)))
+                .clip_path(ClipPath::circle(ShapeRadius::px(25.0), Position::center())),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 100, 5, 5),
+            red_px,
+            2,
+            &format!("{backend} W3C #5: outside clip_path stays red under filter opacity(0)"),
+        );
+        assert_pixel_near(
+            pixel(&shot, 100, 50, 50),
+            red_px,
+            2,
+            &format!("{backend} W3C #5: inside clip_path stays red under filter opacity(0)"),
+        );
+    }
+
+    // 6. Element `opacity(0.5)` + `backdrop-filter: opacity(0)` over red -> red.
+    {
+        let mut win = Window::new(make_renderer(), size, Color::WHITE);
+        let shot = win.frame(stack![
+            solid(red, 100.0, 100.0),
+            at(
+                layer(space().width(60.0).height(60.0))
+                    .opacity(0.5)
+                    .backdrop_filter(FilterList::from(Filter::Opacity(0.0))),
+                20.0,
+                20.0,
+            ),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 100, 50, 50),
+            red_px,
+            2,
+            &format!(
+                "{backend} W3C #6: element opacity(0.5) + backdrop-filter opacity(0) stays red"
+            ),
+        );
+    }
+
+    // 7. Stacked glass panes (`invert(1)` below, `opacity(0)` above) over red -> cyan preserved.
+    {
+        let mut win = Window::new(make_renderer(), size, Color::WHITE);
+        let shot = win.frame(stack![
+            solid(red, 100.0, 100.0),
+            at(
+                layer(space().width(80.0).height(80.0))
+                    .backdrop_filter(FilterList::from(Filter::Invert(1.0))),
+                10.0,
+                10.0,
+            ),
+            at(
+                layer(space().width(40.0).height(40.0))
+                    .backdrop_filter(FilterList::from(Filter::Opacity(0.0))),
+                30.0,
+                30.0,
+            ),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 100, 50, 50),
+            cyan_px,
+            2,
+            &format!(
+                "{backend} W3C #7: stacked glass invert(1) below + opacity(0) above preserves cyan"
+            ),
+        );
+    }
+
+    // 8. Translucent backdrop (50% blue) inside `opacity(0.99)` transparent target -> source-over alpha ~189.
+    {
+        let mut win = Window::new(make_renderer(), size, Color::TRANSPARENT);
+        let shot = win.frame(
+            layer(stack![
+                solid(half_blue, 100.0, 100.0),
+                at(
+                    layer(space().width(60.0).height(60.0))
+                        .backdrop_filter(FilterList::from(Filter::Blur(Length::px(4.0)))),
+                    20.0,
+                    20.0,
+                ),
+            ])
+            .opacity(0.99),
+        );
+        let got = pixel(&shot, 100, 50, 50);
+        assert!(
+            got[3].abs_diff(189) <= 4,
+            "{backend} W3C #8: translucent 50% blue backdrop inside opacity(0.99) must have \
+             source-over alpha ~189 (0.75 * 0.99 * 255); got {got:?}"
         );
     }
 }
@@ -1819,4 +2046,10 @@ fn tiny_skia_i5_tiled_isolate_keeps_toggle_invalidates_tiles() {
         luminate_testkit::gpu::tiny_skia,
         "tiny-skia",
     );
+}
+
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn tiny_skia_w3c_backdrop_filter_source_over_semantics() {
+    assert_w3c_backdrop_filter_source_over_semantics(luminate_testkit::gpu::tiny_skia, "tiny-skia");
 }

@@ -15,7 +15,7 @@ pub(crate) fn backdrop_filter_executions() -> u64 {
     BACKDROP_FILTER_EXECUTIONS.with(std::cell::Cell::get)
 }
 
-/// The graph identity, replacement opacity and blend mode of a nested glass element.
+/// The graph identity, group opacity and blend mode of a nested glass element.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Glass {
     pub(crate) identity: usize,
@@ -145,7 +145,7 @@ pub(crate) fn backdrop(
         p.op = if index == marker {
             RunOp::Over
         } else if let Some(g) = glasses.get(index).and_then(|g| g.as_ref()) {
-            RunOp::Replace {
+            RunOp::Glass {
                 opacity: g.opacity,
                 blend: g.blend,
             }

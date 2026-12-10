@@ -15,10 +15,6 @@ pub(crate) struct RootPrefix {
     pub(crate) size: Size<u32>,
     /// Global reader/device coordinates of copied texel (0,0).
     pub(crate) grid: [i32; 2],
-    /// The colour the target was cleared to, as stored (see
-    /// `RetainedOptions::clear`): what lies under a root backdrop's
-    /// replace. Zero until the run sets it.
-    pub(crate) clear: [f32; 4],
 }
 
 /// The source textures a deferred run samples, held as they were when the
@@ -29,8 +25,7 @@ pub(crate) struct RootPrefix {
 pub(crate) struct FrozenSources {
     pub(crate) views: HashMap<crate::TextureCacheId, (crate::stored_view::StoredView, Size<u32>)>,
     pub(crate) scales: HashMap<crate::TextureCacheId, f32>,
-    /// Single-channel `R8Unorm` alpha masks held immutable for deferred post-filter
-    /// and `MaskedFilteredGroup` draws.
+    /// Single-channel `R8Unorm` alpha masks held immutable for deferred post-filter draws.
     pub(crate) masks: HashMap<crate::mask::MaskId, (crate::stored_view::StoredView, Size<u32>)>,
 }
 
@@ -132,7 +127,6 @@ impl RootPrefix {
                 grid[0].saturating_add_unsigned(origin[0]),
                 grid[1].saturating_add_unsigned(origin[1]),
             ],
-            clear: [0.0; 4],
         }
     }
 }

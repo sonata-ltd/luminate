@@ -1921,13 +1921,11 @@ fn reference_pane(
 /// The mirrored filter sees the same picture from a Root and from
 /// a published named snapshot. The root scene's layer is a passive
 /// backdrop root (an identity filter that is not `none`), so its pane reads
-/// the source over transparent, as the snapshot holds it. Root replaces
-/// the reader's share of its root's picture, which is then composited
-/// over the clear; named composites its filtered picture over the actual
-/// destination, keeping it through translucent F. On a clear matching the
-/// block colour those operations agree everywhere: where F is translucent
-/// the painted block over the clear is still the clear colour. On white
-/// their different retention is visible.
+/// the source over transparent, as the snapshot holds it. Both root and
+/// named backdrops composite their filtered picture `F` `source-over` the
+/// destination per W3C Filter Effects Level 2 §2.1 Step 7, so translucent `F`
+/// over the opaque painted block keeps the block intact regardless of the
+/// window clear colour (matching `colour` or white).
 fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
     use iced_animate::filter::{Filter, FilterList};
     use iced_texture_cache::effect::{Backdrop, BackdropEdge};
@@ -1958,11 +1956,11 @@ fn assert_named_mirror_matches_the_root(renderer: fn() -> Renderer) {
             let published = Window::new(renderer()).frame_over(root_scene(), colour);
             let white_root = Window::new(renderer()).frame(root_scene());
             // (73,49) is inside the opaque block and the turned pane. Its
-            // blur reads transparent neighbours, so its F is translucent.
-            // The named destination here is the block on either clear.
+            // blur reads transparent neighbours, so its F is translucent;
+            // source-over keeps the opaque block intact on either clear.
             let probe = (49 * SIZE.width as usize + 73) * 4;
             let probe = probe..probe + 4;
-            assert_ne!(published[probe.clone()], white_root[probe.clone()]);
+            assert_eq!(published[probe.clone()], white_root[probe.clone()]);
             for same_scene in [false, true] {
                 let named = TextureCache::new();
                 let named_scene = |backdrop| -> El<'static> {

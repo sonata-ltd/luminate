@@ -153,7 +153,7 @@ fn invisible_named(pieces: &[RunElement]) -> bool {
 fn sole_picture(pieces: &[RunElement], root: crate::TextureCacheId) -> Option<RunElement> {
     let block = pieces[0].block;
     let support = pieces[0].plane.support;
-    let RunOp::Replace {
+    let RunOp::Glass {
         opacity: 1.0,
         blend,
     } = pieces[0].plane.op
@@ -169,7 +169,7 @@ fn sole_picture(pieces: &[RunElement], root: crate::TextureCacheId) -> Option<Ru
             && matches!(glass.backdrop, GlassBackdrop::Root)
             && glass.post_filter.is_none()
             && glass.filtered.is_none()
-            && matches!(plane.op, RunOp::Replace { opacity, blend: b } if opacity == 1.0 && b == blend)
+            && matches!(plane.op, RunOp::Glass { opacity, blend: b } if opacity == 1.0 && b == blend)
             && element.block == block
             && plane.support == support
             && glass.reader.support == support
@@ -274,7 +274,7 @@ mod tests {
         let root = crate::TextureCache::new();
         let mut plane = crate::ContextPlane::new(cache.clone(), bounds, bounds, map.into());
         plane.clip = crate::clip::ClipPolygon::rect(clip);
-        plane.op = RunOp::Replace {
+        plane.op = RunOp::Glass {
             opacity: 1.0,
             blend: iced_animate::compositing::BlendMode::Normal,
         };

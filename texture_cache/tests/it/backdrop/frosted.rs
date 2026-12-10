@@ -644,11 +644,11 @@ fn composition_run_grouped_root_folds_all_four_regions_once() {
 }
 
 /// A CSS filter after the backdrop group stores C once at opacity one,
-/// filters that store to G, then uses the original Reader as the regional
-/// Replace mask. G spill outside Reader is ordinary Over; transparent G
-/// under Reader still replaces the backdrop rather than disappearing.
+/// filters that store to G, and composites G source-over the destination
+/// per W3C Filter Effects Level 2 §2.1 Step 7 (including both Reader-covered
+/// texels and G spill outside Reader, with zero clear-colour hole-punching).
 #[test]
-fn composition_run_post_filter_keeps_reader_replace_and_spill_over() {
+fn composition_run_post_filter_keeps_reader_and_spill_source_over() {
     let scene = || {
         let own: El<'static> = row![
             shape().width(1.0).height(1.0).fill(Color::TRANSPARENT),
@@ -685,16 +685,15 @@ fn composition_run_post_filter_keeps_reader_replace_and_spill_over() {
         "P has one intentional group surface before exact C",
     );
     // F is opaque black; P is opaque red at overlap and spill. CSS
-    // opacity(1/3) stores G red/alpha 85. At authored group opacity 1/2,
-    // the exact premultiplied group results are Reader-only [0,0,128,170],
-    // overlap [43,0,128,170], G-only [43,0,213,255], and unchanged blue.
-    // The screenshot then composites the two translucent results over the
-    // harness's opaque white frame background, yielding the first two pixels
-    // below. This final white composition is outside the glass group.
+    // opacity(1/3) stores G alpha 85 (black at x=0, red at x=1 and x=2).
+    // At authored group opacity 1/2, G composites source-over the opaque
+    // blue destination with effective alpha 1/6 (keep = 5/6):
+    // Reader-only [0,0,213,255], overlap [43,0,213,255], G-only spill
+    // [43,0,213,255], and unchanged blue [0,0,255,255].
     assert_eq!(
         actual,
         [
-            85, 85, 213, 255, 128, 85, 213, 255, 43, 0, 213, 255, 0, 0, 255, 255,
+            0, 0, 213, 255, 43, 0, 213, 255, 43, 0, 213, 255, 0, 0, 255, 255,
         ],
     );
     let after_filters = filter_runs();
@@ -743,9 +742,12 @@ fn composition_run_nested_glass_reads_retained_child_g_once() {
     let before_records = group_surface_records();
     let actual = harness.frame(scene());
     // Child C is opaque red. Opacity(1/3) stores premultiplied G as
-    // [85,0,0,85]. The transparent parent P replaces with its identity F,
-    // which is that retained G. The harness then composites it over white.
-    assert_eq!(actual, [255, 170, 170, 255]);
+    // [85,0,0,85], which composites source-over the opaque blue root to
+    // [85,0,170,255] (W3C Filter Effects 2 §2.1 Step 7). The transparent
+    // parent reads that [85,0,170,255] backdrop with identity Brightness(1.0)
+    // and composites it source-over the destination, yielding [85,0,170,255]
+    // (distinct from unfiltered child red [255,0,0,255] and blue [0,0,255,255]).
+    assert_eq!(actual, [85, 0, 170, 255]);
     // The exact pink byte above proves the child C→G filter ran; the
     // software backend's public filter counter tracks a different retained
     // filter path, so only its settled-frame delta is a cache assertion.
@@ -836,14 +838,16 @@ fn composition_run_crossing_glass_cycle_is_broken_by_painting_order() {
 }
 
 /// A glass plane kept inside a 3D context retains unfiltered P and runs its
-/// authored CSS filter once as the graph's C→G stage. Empty G does not erase
-/// the Reader role: transparent Replace still consumes half the blue root.
+/// authored CSS filter once as the graph's C→G stage, compositing G
+/// source-over per W3C Filter Effects Level 2 §2.1 Step 7: zero-alpha G leaves
+/// the blue root untouched regardless of frame clear colour, while
+/// semi-transparent G (`Opacity(0.5)`) darkens the blue root cleanly.
 #[test]
-fn composition_run_context_post_filter_keeps_transparent_reader_replace() {
+fn composition_run_context_post_filter_uses_source_over() {
     use iced_texture_cache::transform::scene::TransformStyle;
 
     let root = TextureCache::new();
-    let scene = || {
+    let scene = |filter_opacity: f32| {
         Layer::with_cache(
             root.clone(),
             stack![
@@ -853,7 +857,7 @@ fn composition_run_context_post_filter_keeps_transparent_reader_replace() {
                     .fill(Color::from_rgb8(0, 0, 255)),
                 layer(shape().width(1.0).height(1.0).fill(Color::TRANSPARENT))
                     .opacity(0.5)
-                    .filter(FilterList::new([Filter::Opacity(0.0)]))
+                    .filter(FilterList::new([Filter::Opacity(filter_opacity)]))
                     .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
                     .backdrop(Backdrop::root()),
             ],
@@ -864,24 +868,14 @@ fn composition_run_context_post_filter_keeps_transparent_reader_replace() {
     let _runs = CompositionRuns::enabled();
     let blue = [0_u8, 0, 255, 255];
     let mut harness = Harness::new(Size::new(1.0, 1.0));
-    for (background, outside) in [
-        (Color::WHITE, [255_u8; 4]),
-        (Color::BLACK, [0, 0, 0, 255]),
-        (Color::TRANSPARENT, [0; 4]),
-    ] {
-        // G is zero and full Reader coverage keeps exactly half of what
-        // lies under the pane: the opaque blue (the clear is under it and
-        // in the backdrop too). The target holds that, premultiplied and
-        // quantised (127.5 rounds to 128); the harness then composites it
-        // over `background`, which adds 127/255 of `outside`. Exact:
-        // software CPU arithmetic.
-        let kept: [u8; 4] =
-            blue.map(|channel| u8::try_from(u16::from(channel).div_ceil(2)).unwrap());
-        let expected: [u8; 4] = std::array::from_fn(|channel| {
-            let under = u16::from(outside[channel]) * u16::from(255 - kept[3]) / 255;
-            u8::try_from(u16::from(kept[channel]) + under).unwrap()
-        });
-        assert_eq!(harness.frame_over(scene(), background), expected);
+    for background in [Color::WHITE, Color::BLACK, Color::TRANSPARENT] {
+        // Zero-alpha G composites source-over as a no-op: blue stays untouched
+        // with zero clear-colour hole-punching.
+        assert_eq!(harness.frame_over(scene(0.0), background), blue);
+        // Semi-transparent G (opaque black F * Opacity(0.5) * group opacity 0.5
+        // = 0.25 black source-over blue): keeps 3/4 of blue (191.25 -> 191),
+        // proving the C→G post-filter stage runs inside Preserve3d.
+        assert_eq!(harness.frame_over(scene(0.5), background), [0, 0, 191, 255],);
     }
 }
 
@@ -1088,8 +1082,7 @@ fn composition_run_tiled_post_filter_matches_one_texture_across_seam() {
     assert_eq!(
         expected,
         [
-            127, 127, 255, 255, 128, 0, 128, 255, 0, 128, 128, 255, 128, 0, 128, 255, 0, 128, 128,
-            255,
+            0, 0, 255, 255, 128, 0, 128, 255, 0, 128, 128, 255, 128, 0, 128, 255, 0, 128, 128, 255,
         ],
     );
 
@@ -1152,7 +1145,7 @@ fn composition_run_oversized_post_filter_streams_c_and_g() {
     let window = Size::new(1131.0, 1.0);
     let mut whole = Harness::new(window);
     let expected = whole.frame(scene());
-    assert_eq!(&expected[0..4], &[127, 127, 255, 255]);
+    assert_eq!(&expected[0..4], &[0, 0, 255, 255]);
     assert_eq!(&expected[1023 * 4..1024 * 4], &[128, 0, 128, 255]);
     assert_eq!(&expected[1055 * 4..1056 * 4], &[0, 128, 128, 255]);
     assert_eq!(&expected[1099 * 4..1100 * 4], &[128, 0, 128, 255]);
@@ -1200,7 +1193,13 @@ fn composition_run_one_texel_extreme_reach_reads_bounded_c() {
                 .height(1.0)
                 .fill(Color::from_rgb8(0, 0, 255)),
             layer(shape().width(1.0).height(1.0).fill(RED))
-                .filter(FilterList::new([Filter::Blur(Length::px(40.0))]))
+                .filter(FilterList::new([
+                    Filter::DropShadow(
+                        DropShadow::new(Vector::new(2.0, 0.0), Color::from_rgb8(0, 255, 0))
+                            .with_blur(Length::px(40.0)),
+                    ),
+                    Filter::Invert(1.0),
+                ]))
                 .backdrop_filter(FilterList::new([Filter::Opacity(0.0)]))
                 .backdrop(Backdrop::root()),
         ]
@@ -1210,10 +1209,10 @@ fn composition_run_one_texel_extreme_reach_reads_bounded_c() {
     let window = Size::new(8.0, 1.0);
     let mut whole = Harness::new(window);
     let expected = whole.frame(scene());
-    assert_ne!(
-        expected,
-        [0, 0, 255, 255].repeat(8),
-        "the filter oracle must differ from the unfiltered/background result"
+    assert_eq!(
+        &expected[0..4],
+        &[0, 255, 255, 255],
+        "the filter oracle must invert the preserved red texel to cyan (differing from both blue background and unfiltered red)"
     );
 
     // The source C is one texel, but this blur's per-output read reach is
@@ -1435,12 +1434,11 @@ fn flat_filter_finite_source_past_limit_streams_instead_of_refusing() {
     assert_eq!(actual, expected);
 }
 
-/// A post-filter that removes every G texel does not remove the logical
-/// Reader operation. Its authored group opacity still replaces that region
-/// with transparent G; dropping the group as "nothing to draw" would leave
-/// the blue destination unchanged.
+/// A post-filter that removes every G texel (`Filter::Opacity(0.0)`) leaves
+/// the destination untouched under W3C Filter Effects Level 2 §2.1 Step 7
+/// source-over, with zero clear-colour hole-punching.
 #[test]
-fn composition_run_zero_alpha_post_filter_keeps_transparent_replace() {
+fn composition_run_zero_alpha_post_filter_does_not_punch_hole() {
     let scene = || {
         stack![
             shape()
@@ -1464,9 +1462,8 @@ fn composition_run_zero_alpha_post_filter_keeps_transparent_replace() {
     let before_records = group_surface_records();
     let actual = harness.frame(scene());
     assert_eq!(group_surface_records() - before_records, 1);
-    // G is transparent. The raw group result is half the opaque blue S,
-    // [0,0,128,128]; the harness then composites it over opaque white.
-    assert_eq!(actual, [127, 127, 255, 255]);
+    // G is transparent; source-over leaves the opaque blue destination untouched.
+    assert_eq!(actual, [0, 0, 255, 255]);
 }
 
 /// Source masking happens before the authored post-filter, while the
@@ -1510,14 +1507,14 @@ fn composition_run_post_filter_spill_is_clipped_after_filtering() {
     let _runs = CompositionRuns::enabled();
     let mut harness = Harness::new(Size::new(2.0, 0.5));
     let actual = harness.frame_scaled(scene(), 2.0);
-    // x0: transparent G under Reader replaces half the blue, then the
-    // frame's white background shows through. x1: opaque red G under Reader
-    // is half red/half blue. The green shadow was produced beyond x1, but
-    // the destination clip removes x2 after filtering; x2/x3 stay blue.
+    // x0: transparent G under Reader composites source-over and leaves blue
+    // untouched. x1: opaque red G under Reader is half red/half blue. The
+    // green shadow was produced beyond x1, but the destination clip removes
+    // x2 after filtering; x2/x3 stay blue.
     assert_eq!(
         actual,
         [
-            127, 127, 255, 255, 128, 0, 128, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+            0, 0, 255, 255, 128, 0, 128, 255, 0, 0, 255, 255, 0, 0, 255, 255,
         ],
     );
 }

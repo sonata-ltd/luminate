@@ -52,12 +52,8 @@ impl GlassRender<'_> {
                         .get(&plane.cache.id())
                         .map(|(view, size)| (view.read(), *size)));
                 };
-                if matches!(
-                    group.mode,
-                    crate::glass_graph::GroupMode::FilteredGroup
-                        | crate::glass_graph::GroupMode::MaskedFilteredGroup
-                        | crate::glass_graph::GroupMode::NamedFilteredGroup
-                ) && group.role == crate::glass_graph::GroupRole::Picture
+                if group.mode == crate::glass_graph::GroupMode::FilteredGroup
+                    && group.role == crate::glass_graph::GroupRole::Picture
                 {
                     let glass = self.deferred.run.elements[role.original]
                         .plane
@@ -130,27 +126,6 @@ impl GlassRender<'_> {
             .as_ref()
             .expect("reader payload");
         let group = role.group.as_ref().expect("expanded Reader role");
-        if group.mode == crate::glass_graph::GroupMode::MaskedFilteredGroup {
-            let reader_mask = glass
-                .post_filter
-                .as_ref()
-                .map(|filter| filter.reader_mask.as_slice())
-                .unwrap_or_default();
-            let (mask_planes, mask_samples) = crate::glass_graph::gpu::expand_reader_alpha_mask(
-                reader_mask,
-                &prepared.planes[index],
-                self.deferred.to_device,
-                &self.deferred.frozen,
-                index,
-                self.deferred.grid,
-            )?;
-            for (mask_plane, mask_sample) in mask_planes.into_iter().zip(mask_samples) {
-                expanded.planes.push(mask_plane);
-                expanded.roles.push(role.clone());
-                expanded.samples.push(mask_sample);
-            }
-            return Ok(());
-        }
         let picture = self
             .pictures
             .iter()
@@ -168,32 +143,30 @@ impl GlassRender<'_> {
             crate::glass_graph::gpu::RetainedMap::GlobalF,
             canonical[index].as_ref().map(|(_, params)| params),
         )?;
-        // A standalone named Reader at unit opacity can composite its
-        // complete F as an ordinary Over sample. The named group fold
-        // applies any fractional authored opacity to F and its alpha.
+        // A standalone Reader without a picture or post-filter and with normal
+        // blend mode composites its filtered backdrop directly via hardware
+        // premultiplied source-over (W3C Filter Effects 2 §2.1 Step 7).
         // Check every role because the Reader and Picture may be separate.
-        let standalone_named = group.opacity == 1.0
-            && group.blend.is_normal()
+        let standalone_over = group.blend.is_normal()
             && glass.picture.is_none()
             && glass.post_filter.is_none()
-            && matches!(
-                &glass.backdrop,
-                crate::glass_graph::GlassBackdrop::Named(_)
-                    | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
-                    | crate::glass_graph::GlassBackdrop::NamedTransparent
-            )
             && !prepared.roles.iter().any(|candidate| {
                 candidate.group.as_ref().is_some_and(|candidate| {
                     candidate.identity == group.identity
                         && candidate.role == crate::glass_graph::GroupRole::Picture
                 })
             });
-        for (plane, sample) in reader_planes.into_iter().zip(reader_samples) {
-            expanded.planes.push(plane);
+        for (mut plane, mut sample) in reader_planes.into_iter().zip(reader_samples) {
             let mut final_role = role.clone();
-            if standalone_named {
+            if standalone_over {
+                let opacity = group.opacity.clamp(0.0, 1.0);
+                plane.opacity = opacity;
+                if let Some((_, params)) = sample.as_mut() {
+                    params.extra[0] = opacity;
+                }
                 final_role.group = None;
             }
+            expanded.planes.push(plane);
             expanded.roles.push(final_role);
             expanded.samples.push(sample);
         }
@@ -265,12 +238,8 @@ impl GlassRender<'_> {
                 if group.is_some_and(|group| group.role == crate::glass_graph::GroupRole::Reader) {
                     self.expand_reader(index, role, &prepared, &canonical, &mut expanded)
                 } else if group.is_some_and(|group| {
-                    matches!(
-                        group.mode,
-                        crate::glass_graph::GroupMode::FilteredGroup
-                            | crate::glass_graph::GroupMode::MaskedFilteredGroup
-                            | crate::glass_graph::GroupMode::NamedFilteredGroup
-                    ) && group.role == crate::glass_graph::GroupRole::Picture
+                    group.mode == crate::glass_graph::GroupMode::FilteredGroup
+                        && group.role == crate::glass_graph::GroupRole::Picture
                 }) {
                     self.expand_picture(index, role, &prepared, &canonical, &mut expanded)
                 } else {
@@ -485,13 +454,6 @@ impl WgpuRenderer {
                             frozen.capture_mask(mask.handle.id(), view, size);
                         }
                     }
-                    for part in &filter.reader_mask {
-                        if let Some((view, size)) =
-                            self.store.alpha_mask_stored(part.mask.handle.id())
-                        {
-                            frozen.capture_mask(part.mask.handle.id(), view, size);
-                        }
-                    }
                 }
                 if let crate::glass_graph::GlassBackdrop::Named(read) = &glass.backdrop {
                     caches.push(read.cache.clone());
@@ -690,7 +652,6 @@ impl DeferredGlass {
         frame: u64,
         target: &wgpu::TextureView,
         prefix: &mut Option<RootPrefix>,
-        clear: [f32; 4],
         budget: &mut iced_animate::transform::scene::Budget,
     ) -> Result<(Tile, ExpandedGlass), ReaderFailure> {
         let size = Size::new(target.texture().width(), target.texture().height());
@@ -729,9 +690,6 @@ impl DeferredGlass {
                 ));
             }
         }
-        if let Some(prefix) = prefix.as_mut() {
-            prefix.clear = clear;
-        }
         let pictures = {
             let _span = crate::timing::cpu_span("GPU DeferredGlass evaluate run");
             crate::glass_graph::gpu::evaluate_run_with_named_keys(
@@ -764,8 +722,7 @@ impl DeferredGlass {
     }
 
     /// Evaluates and draws the run over `target`. `retained_prefix` is a
-    /// copy of the whole target when the caller already holds one. `clear`
-    /// is the colour `target` was cleared to (see `RetainedOptions::clear`).
+    /// copy of the whole target when the caller already holds one.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render(
         &self,
@@ -774,11 +731,9 @@ impl DeferredGlass {
         frame: u64,
         target: &wgpu::TextureView,
         retained_prefix: Option<RootPrefix>,
-        clear: iced_core::Color,
         budget: &mut iced_animate::transform::scene::Budget,
     ) -> Result<(), ResolveError> {
         let _render_span = crate::timing::cpu_span("GPU DeferredGlass render total");
-        let clear = iced_graphics::color::pack(clear).components();
         let mut prefix = retained_prefix;
         let Some((
             region,
@@ -796,7 +751,7 @@ impl DeferredGlass {
                     std::borrow::Cow::Owned(cloned)
                 }
             };
-            candidate.prepare_frame(store, cache, frame, target, &mut prefix, clear, budget)
+            candidate.prepare_frame(store, cache, frame, target, &mut prefix, budget)
         })?
         else {
             return Ok(());
@@ -819,7 +774,6 @@ impl DeferredGlass {
                 groups: &groups,
                 shaded: &samples,
                 clear_target: false,
-                clear,
                 region,
                 grid: self.grid,
             },
@@ -846,7 +800,7 @@ mod tests {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(16.0, 16.0));
         let mut plane =
             crate::ContextPlane::new(source.clone(), bounds, bounds, Matrix3d::IDENTITY);
-        plane.op = RunOp::Replace {
+        plane.op = RunOp::Glass {
             opacity: 1.0,
             blend: iced_animate::compositing::BlendMode::Normal,
         };
@@ -1006,7 +960,7 @@ mod tests {
         let root = renderer.core.root.id();
         let rect = Rectangle::new(Point::new(5.0, 5.0), Size::new(30.0, 30.0));
         let mut plane = crate::ContextPlane::new(solid_red.clone(), rect, rect, Matrix3d::IDENTITY);
-        plane.op = RunOp::Replace {
+        plane.op = RunOp::Glass {
             opacity: 1.0,
             blend: iced_animate::compositing::BlendMode::Normal,
         };

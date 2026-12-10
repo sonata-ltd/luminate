@@ -542,8 +542,9 @@ clips pointer events or suppresses native overlays.
 
 All three of `mix_blend_mode`, `clip_path`, and `mask` accept animated
 `Anim<T>` handles bound at `Tier::Composite` (never re-recording `own_cache`),
-and combine seamlessly with `backdrop_filter` (`GroupMode::MaskedFilteredGroup`
-leaves the outside backdrop untouched with zero clear-colour holes),
+and combine seamlessly with `backdrop_filter` (W3C Filter Effects 2 §2.1 Step 7
+`source-over` compositing leaves transparent and unmasked regions untouched
+with zero clear-colour holes),
 `box_shadow`, `text_shadow`, `filter`, `genie`, and `Preserve3d`. See
 `docs/design/compositing.md`.
 

@@ -19,9 +19,10 @@ pub(crate) const FLAT_SUPPORT: Matrix3d = Matrix3d::IDENTITY;
 pub enum RunOp {
     /// Premultiplied source-over: `S ← s + (1 − s_a)·S`.
     Over,
-    /// Backdrop glass replacement: `S ← o·C + (1 − o)·S`, or W3C blended
-    /// against `S` when `blend` is not [`BlendMode::Normal`].
-    Replace {
+    /// Glass pane or group compositing per W3C Filter Effects Level 2 §2.1
+    /// Step 7: premultiplied source-over `S ← o·C + (1 − o·C_a)·S`, or W3C
+    /// blended against `S` when `blend` is not [`BlendMode::Normal`].
+    Glass {
         /// Group or pane opacity in `0..=1`.
         opacity: f32,
         /// CSS `mix-blend-mode` applied when compositing the group onto the destination.
@@ -47,18 +48,12 @@ pub(crate) enum GroupRole {
 /// How a glass group's `Reader` and `Picture` roles combine at the final store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GroupMode {
-    /// `Picture` is `P` and `Reader` is `F`; form `P` over `F` before `Replace`.
+    /// `Picture` is `P` and `Reader` is `F`; form `P` over `F` and composite
+    /// source-over (or `mix-blend-mode`) onto the destination.
     BackdropPicture,
-    /// `Picture` is the post-filter `G`; `Reader` selects `Replace` rather than `Over`.
+    /// `Picture` is the post-filter `G` (already masked by any `clip-path` or
+    /// `mask`); composite `G` source-over (or `mix-blend-mode`) onto the destination.
     FilteredGroup,
-    /// `Picture` is the masked post-filter `G`; `Reader` carries the single-channel
-    /// alpha mask `M` so `coverage = M * r + (m - r) * G.a` leaves outside backdrop
-    /// untouched with zero clear-color holes (`op == 6`).
-    MaskedFilteredGroup,
-    /// External named `F` with post-filter `G`: `G` composites `Over` the target.
-    NamedFilteredGroup,
-    /// External named `F` with `P` and no post-filter: `P` over `F` composites `Over`.
-    NamedBackdropPicture,
 }
 
 /// Logical glass group membership for a single plane role.
@@ -200,10 +195,6 @@ pub(crate) struct GroupFilter {
     pub(crate) local_pictures: Vec<ContextPlane>,
     pub(crate) output_planes: Vec<ContextPlane>,
     pub(crate) parts: Vec<GroupFilterPart>,
-    /// Bounded, mutually-disjoint alpha mask tiles (`clip-path` and/or `mask`)
-    /// retained on the `Reader` role plane for [`GroupMode::MaskedFilteredGroup`].
-    /// Empty when no reader mask is active.
-    pub(crate) reader_mask: Vec<crate::mask::ReaderMaskPart>,
 }
 
 /// One bounded storage window of a post-C filter.
@@ -332,7 +323,7 @@ impl Run {
                     || match e.plane.op {
                         RunOp::Over => false,
                         RunOp::Blend { .. } => true,
-                        RunOp::Replace { blend, .. } => !blend.is_normal(),
+                        RunOp::Glass { blend, .. } => !blend.is_normal(),
                     }
             })
     }
@@ -962,7 +953,6 @@ mod tests {
                 local_pictures: vec![local_pic],
                 output_planes: vec![out_plane],
                 parts: Vec::new(),
-                reader_mask: Vec::new(),
             })),
             picture_version: 1,
             publication: None,

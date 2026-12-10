@@ -36,14 +36,12 @@ struct FragmentUniform {
     // [op_mode, group_opacity, warp_lattice_read, has_warp]
     // op_mode:
     //   0 = Over (unused in fs_over)
-    //   1 = Standalone Replace (optional blend_mode in flags.z)
-    //   2 = Group BackdropPicture
-    //   3 = Group FilteredGroup
-    //   4 = Group NamedFilteredGroup
-    //   5 = Group NamedBackdropPicture
-    //   6 = Group MaskedFilteredGroup
-    //   7 = Standalone Blend (in fs_replace) / Mask Role Reader (in fs_mask)
+    //   1 = Standalone Glass (source-over or blend_mode in flags.z)
+    //   2 = Group BackdropPicture (P over F, then source-over or blend_mode)
+    //   3 = Group FilteredGroup (post-filter G, then source-over or blend_mode)
+    //   7 = Standalone Blend (in fs_composite) / Mask Role Reader (in fs_mask)
     //   8 = Mask Role Picture (in fs_mask)
+    //   9 = Isolation layer pop (in fs_over)
     op_info: vec4<f32>,
     // Genie warp uniforms (matching `warp.wgsl`).
     warp_phases: vec4<f32>,
@@ -57,12 +55,6 @@ struct FragmentUniform {
     reader_bounds: vec4<f32>,
     reader_rows: vec4<f32>,
     reader_radius: vec4<f32>,
-    // The window clear under a root backdrop's run, as stored in the
-    // target (zero inside a recording, whose target starts transparent).
-    // A root pane replaces what was painted, and the result lies over the
-    // clear: with dst already holding the clear, `o·F + (1 − o)·dst` gains
-    // `(o − α(o·F))·clear`. Zero for named backdrops, which composite over.
-    clear: vec4<f32>,
     // Up to 8 convex polygon edge half-planes:
     //   xy = inward unit normal, z = offset c,
     //   w = 0.0 (AA Original/Near), +1.0 (Split top-left inclusive), -1.0 (Split non-top-left).
@@ -410,8 +402,8 @@ fn in_owned(at: vec2<f32>) -> bool {
 var<private> sample_owned_hit: bool = true;
 // The coverage of a live warp (its edges and the reader's corners) or of a
 // read's near cut at the last sample: 1 without either. `evaluate_sample`
-// applies it; a group's masks and a replace take it as coverage instead, as
-// the edge coverage is.
+// applies it; a group's masks and standalone `fs_composite` ops (`Glass`,
+// `Blend`) take it as coverage instead, as the edge coverage is.
 var<private> sample_mask: f32 = 1.0;
 
 fn evaluate_sample(centre: vec2<f32>) -> vec4<f32> {
@@ -780,7 +772,7 @@ fn blend_composite(
 }
 
 @fragment
-fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
+fn fs_composite(in: VertexOutput) -> @location(0) vec4<f32> {
     let local_px = vec2<i32>(floor(in.position.xy));
     let centre = in.position.xy + u.viewport.xy;
     let op = i32(u.op_info.x + 0.5);
@@ -789,14 +781,6 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
     let is_linear = (blend_bits & 64u) != 0u;
 
     let dst = textureLoad(dst_tex, local_px, 0);
-
-    if (op == 9) {
-        // Pop isolation layer `(C_top, K_top)` onto parent destination `dst`:
-        // `C_out = C_top + K_top * dst`.
-        let iso_c = textureLoad(src_tex, local_px, 0);
-        let keep = clamp(textureLoad(mask_tex, local_px, 0).r, 0.0, 1.0);
-        return iso_c + keep * dst;
-    }
 
     if (op == 7) {
         // Standalone RunOp::Blend { mode }.
@@ -813,35 +797,30 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
     }
 
     if (op == 1) {
-        // Standalone Replace: o * cov * F + (1 - o * cov) * dst (or blended).
+        // Standalone RunOp::Glass: W3C Filter Effects 2 §2.1 Step 7 source-over
+        // (or CSS Compositing 1 §9–11 blend_mode when non-normal).
         let cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
         if (cov <= 0.0) {
             return dst;
         }
-        // A live warp's mask is coverage, as the edges' is: outside it the
-        // pane replaces nothing.
         let colour = evaluate_unmasked(centre);
         if (!sample_owned_hit) {
             discard;
         }
         let o = cov * sample_mask * clamp(u.op_info.y, 0.0, 1.0);
-        let under = o * max(1.0 - colour.a, 0.0);
         if (blend_mode != 0u) {
             if (o <= 0.0) {
                 return dst;
             }
-            if (under > 0.0 && u.clear.a > 0.0) {
-                let src = o * colour + under * u.clear;
-                return blend_composite(dst, src, 1.0, blend_mode, is_linear);
-            }
             return blend_composite(dst, colour, o, blend_mode, is_linear);
         }
-        return o * colour + (1.0 - o) * dst + under * u.clear;
+        let src = o * colour;
+        return src + clamp(1.0 - src.a, 0.0, 1.0) * dst;
     }
 
-    // Grouped glass combine (op == 2..=6):
-    // src_tex = F (reader sample, unmasked or premultiplied; or R8Unorm mask M for op == 6)
-    // aux_tex = P (picture/G sample)
+    // Grouped glass combine (op == 2 BackdropPicture, op == 3 FilteredGroup):
+    // src_tex = F (reader sample, unused for FilteredGroup)
+    // aux_tex = P (picture or post-filter G sample)
     // mask_tex = (r_cov, m_cov, 0, 0) in target-relative bbox coords
     let mask_local = vec2<i32>(floor(centre - u.rect.xy));
     let masks = textureLoad(mask_tex, mask_local, 0);
@@ -850,109 +829,25 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
     if (r <= 0.0 && m_raw <= 0.0) {
         return dst;
     }
-    let m = max(m_raw, r);
-    let f = textureLoad(src_tex, mask_local, 0);
     let p = textureLoad(aux_tex, mask_local, 0);
-    let behind = max(1.0 - p.a, 0.0);
     let opacity = clamp(u.op_info.y, 0.0, 1.0);
 
     var value = vec4<f32>(0.0);
-    var coverage = 0.0;
     if (op == 2) {
-        // BackdropPicture
+        // BackdropPicture: P over F, then source-over (or blend) onto dst.
+        let m = max(m_raw, r);
+        let f = textureLoad(src_tex, mask_local, 0);
+        let behind = max(1.0 - p.a, 0.0);
         value = m * p + r * behind * f;
-        coverage = r + (m - r) * p.a;
-    } else if (op == 3) {
-        // FilteredGroup
-        value = m * p;
-        coverage = r + (m - r) * p.a;
-    } else if (op == 4) {
-        // NamedFilteredGroup
-        value = m * p;
-        coverage = m * p.a;
-    } else if (op == 6) {
-        // MaskedFilteredGroup
-        let mask = clamp(f.r, 0.0, 1.0);
-        value = m * p;
-        coverage = mask * r + (m - r) * p.a;
     } else {
-        // NamedBackdropPicture (op == 5)
-        value = m * p + r * behind * f;
-        coverage = m * p.a + r * behind * f.a;
+        // FilteredGroup (op == 3): post-filter G (already masked by any
+        // clip-path or mask), composited source-over (or blend) onto dst.
+        value = m_raw * p;
     }
 
-    let keep = 1.0 - opacity * coverage;
-    // The clear under what the group replaced (zero for the named modes,
-    // whose coverage is the value's alpha).
-    let under = opacity * max(coverage - value.a, 0.0);
     if (blend_mode != 0u) {
-        if (under > 0.0 && u.clear.a > 0.0) {
-            let src = value * opacity + under * u.clear;
-            return blend_composite(dst, src, 1.0, blend_mode, is_linear);
-        }
         return blend_composite(dst, value, opacity, blend_mode, is_linear);
     }
-
-    return value * opacity + keep * dst + under * u.clear;
-}
-
-// Outputs per-pixel destination keep factor `k` in `[0, 1]` to be multiplied
-// into an isolation layer's `keep_tex` via hardware blend (`dst * src`).
-@fragment
-fn fs_keep(in: VertexOutput) -> @location(0) vec4<f32> {
-    let local_px = vec2<i32>(floor(in.position.xy));
-    let centre = in.position.xy + u.viewport.xy;
-    let op = i32(u.op_info.x + 0.5);
-
-    if (op == 9) {
-        let k = clamp(textureLoad(src_tex, local_px, 0).r, 0.0, 1.0);
-        return vec4<f32>(k, k, k, k);
-    }
-
-    if (op == 1) {
-        let cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
-        if (cov <= 0.0) {
-            discard;
-        }
-        let _colour = evaluate_unmasked(centre);
-        if (!sample_owned_hit) {
-            discard;
-        }
-        let o = cov * sample_mask * clamp(u.op_info.y, 0.0, 1.0);
-        let k = clamp(1.0 - o, 0.0, 1.0);
-        return vec4<f32>(k, k, k, k);
-    }
-
-    // Grouped glass combine (op == 2..=6):
-    let mask_local = vec2<i32>(floor(centre - u.rect.xy));
-    let masks = textureLoad(mask_tex, mask_local, 0);
-    let r = clamp(masks.r, 0.0, 1.0);
-    let m_raw = clamp(masks.g, 0.0, 1.0);
-    if (r <= 0.0 && m_raw <= 0.0) {
-        discard;
-    }
-    let m = max(m_raw, r);
-    let f = textureLoad(src_tex, mask_local, 0);
-    let p = textureLoad(aux_tex, mask_local, 0);
-    let behind = max(1.0 - p.a, 0.0);
-    let opacity = clamp(u.op_info.y, 0.0, 1.0);
-
-    var coverage = 0.0;
-    if (op == 2 || op == 3) {
-        // BackdropPicture / FilteredGroup
-        coverage = r + (m - r) * p.a;
-    } else if (op == 4) {
-        // NamedFilteredGroup
-        coverage = m * p.a;
-    } else if (op == 6) {
-        // MaskedFilteredGroup
-        let mask = clamp(f.r, 0.0, 1.0);
-        coverage = mask * r + (m - r) * p.a;
-    } else {
-        // NamedBackdropPicture (op == 5)
-        coverage = m * p.a + r * behind * f.a;
-    }
-
-    let k = clamp(1.0 - opacity * coverage, 0.0, 1.0);
-    return vec4<f32>(k, k, k, k);
+    let src = value * opacity;
+    return src + clamp(1.0 - src.a, 0.0, 1.0) * dst;
 }

@@ -479,7 +479,7 @@ pub(super) fn hash_context_plane(plane: &ContextPlane, hasher: &mut impl Hasher)
     plane.block.hash(hasher);
     match plane.op {
         crate::glass_graph::RunOp::Over => hasher.write_u8(0),
-        crate::glass_graph::RunOp::Replace { opacity, blend } => {
+        crate::glass_graph::RunOp::Glass { opacity, blend } => {
             hasher.write_u8(1);
             hash_f32(opacity, hasher);
             blend.hash(hasher);

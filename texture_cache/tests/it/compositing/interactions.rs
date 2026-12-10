@@ -1,7 +1,7 @@
 //! Cross-feature compositing interaction matrix (CPU `tiny-skia` + shared
 //! assertions reused by `compositing::gpu`):
 //! - `backdrop_filter(Invert(1.0))` + `clip_path(circle)` / `mask`
-//!   (`GroupMode::MaskedFilteredGroup` / `op == 6`, zero clear-color holes);
+//!   (W3C `source-over` compositing, zero clear-colour holes);
 //! - `backdrop_filter(Invert(1.0))` + `clip_path(circle)` + `mix_blend_mode(Screen)`;
 //! - `filter(Invert(1.0))` + `clip_path(circle)`;
 //! - outer `box_shadow` + `clip_path(inset(0))`;
@@ -350,7 +350,7 @@ pub(super) fn assert_full_cross_feature_matrix(
             2,
             &format!("{backend} kitchen-sink live genie outside layer stays untouched bg"),
         );
-        // Clipped/masked regions must have ZERO black/clear-color holes anywhere in the frame.
+        // Clipped/masked regions must have ZERO black/clear-colour holes anywhere in the frame.
         for y in (0..120_u32).step_by(4) {
             for x in (0..120_u32).step_by(4) {
                 let px = pixel(&shot, 120, x, y);
@@ -368,8 +368,9 @@ pub(super) fn assert_full_cross_feature_matrix(
 // ---------------------------------------------------------------------------
 
 /// C2: `Filter::Opacity(0.0)` (`Filtered::Nothing`) on a `Backdrop::root()` +
-/// `clip_path`/`mask` layer must still use `GroupMode::MaskedFilteredGroup`
-/// (`op == 6`) so pixels outside the clip/mask leave the background untouched.
+/// `clip_path`/`mask` layer must composite source-over per W3C Filter Effects 2
+/// §2.1 Step 7 so pixels both outside and inside the clip/mask leave the
+/// background completely untouched.
 pub(super) fn assert_c2_opacity_zero_filter_root_backdrop_clip_and_mask(
     mut make_renderer: impl FnMut() -> Renderer,
     backend: &str,
@@ -393,6 +394,12 @@ pub(super) fn assert_c2_opacity_zero_filter_root_backdrop_clip_and_mask(
             red_px,
             2,
             &format!("{backend} C2: outside circle under Opacity(0.0) filter must stay red"),
+        );
+        assert_pixel_near(
+            pixel(&shot, 100, 50, 50),
+            red_px,
+            2,
+            &format!("{backend} C2: inside circle under Opacity(0.0) filter must stay red"),
         );
     }
 

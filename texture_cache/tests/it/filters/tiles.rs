@@ -356,13 +356,14 @@ fn assert_filter_stores_and_composites_meet_the_reference(renderer: fn() -> Rend
     let filtered_expected: [(u8, u8); 3] =
         std::array::from_fn(|channel| space::opaque_over(space, SOURCE[channel], 0.5, 255));
     // A root backdrop reads everything painted before the pane, the clear
-    // and any underlay included (F12 gone): here the opaque SOURCE. F,
-    // inverted SOURCE at half alpha, replaces what was painted inside the
-    // pane (the replace rule), and the result is composited over the
-    // window's clear outside it, white in the screenshot. So an underlay,
-    // white or black, never shows.
-    let inverted_expected: [(u8, u8); 3] =
-        std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 255));
+    // and any underlay included: here the opaque SOURCE. Per W3C Filter
+    // Effects Level 2 §2.1 Step 7, F (inverted SOURCE at half alpha)
+    // composites source-over the already-painted destination (SOURCE) rather
+    // than replacing it, so an underlay — white or black — never bleeds
+    // through opaque SOURCE.
+    let inverted_expected: [(u8, u8); 3] = std::array::from_fn(|channel| {
+        space::opaque_over(space, 255 - SOURCE[channel], 0.5, SOURCE[channel])
+    });
     let black_expected = inverted_expected;
     let named_expected: [(u8, u8); 3] =
         std::array::from_fn(|channel| space::opaque_over(space, 255 - SOURCE[channel], 0.5, 255));

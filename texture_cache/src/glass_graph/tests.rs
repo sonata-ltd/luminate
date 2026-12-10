@@ -332,9 +332,11 @@ impl<'a> Reference<'a> {
 
     /// One pixel: every element back to front (depth, then painting
     /// order), only those strictly behind `x` (or tied and painted before)
-    /// when `x` is given. A glass plane replaces with its own filtered
-    /// backdrop, except one evaluated after `x`, which is left out.
-    #[allow(clippy::many_single_char_names)] // the replace rule's names
+    /// when `x` is given. A glass plane composites its picture over its own
+    /// filtered backdrop and then `source-over` the destination (W3C Filter
+    /// Effects Level 2 §2.1 Step 7), except one evaluated after `x`, which is
+    /// left out.
+    #[allow(clippy::many_single_char_names)] // the W3C source-over formula's names
     fn pixel(&mut self, px: i32, py: i32, x: Option<usize>) -> Rgba {
         let elements = self.scene.elements.clone();
         let mut ids: Vec<usize> = (0..elements.len()).collect();
@@ -366,10 +368,10 @@ impl<'a> Reference<'a> {
                     continue;
                 }
                 let f = self.filtered(g.id)[idx(px, py).unwrap()];
-                // over(picture, filtered), then replace with k = χ·o.
+                // over(picture, filtered), then source-over with k = χ·o (W3C Filter Effects 2 §2.1 Step 7).
                 let c: Rgba = std::array::from_fn(|ch| e.colour[ch] + f[ch] * (1.0 - e.colour[3]));
                 let k = cover * g.opacity;
-                value = std::array::from_fn(|ch| k * c[ch] + (1.0 - k) * value[ch]);
+                value = std::array::from_fn(|ch| k * c[ch] + (1.0 - k * c[3]) * value[ch]);
             } else {
                 value = std::array::from_fn(|ch| {
                     cover * e.colour[ch] + (1.0 - cover * e.colour[3]) * value[ch]
@@ -864,35 +866,40 @@ fn flat_panes_tie_by_painting_order() {
 }
 
 /// A lone glass plane behind nothing: its scene evaluates once and the
-/// glass draws the replace rule over the background.
+/// glass composites source-over the background per W3C Filter Effects Level 2
+/// §2.1 Step 7 (tested on both opaque and translucent backgrounds so
+/// `(1 − o·C_a)` is distinguished from `(1 − o)`).
 #[test]
-#[allow(clippy::many_single_char_names)] // the replace rule's own names
-fn lone_glass_is_the_replace_rule() {
-    let scene = Scene {
-        background: stripes(1.0),
-        elements: vec![glass(0, [8.0, 8.0, 40.0, 30.0], 0.0, [0.0, 0.0, 0.0], 1)],
-        glass: 1,
-    };
-    let (got, _) = evaluate(&scene);
-    // Inside, away from the blur's edge: the stripes blurred, the picture
-    // over, at o = ¾ over the stripes.
-    let f = blur(
-        &(0..width() * 48)
-            .map(|i| {
-                let x = i32::try_from(i % width()).unwrap();
-                (scene.background)(x, 0)
-            })
-            .collect::<Vec<_>>(),
-        1,
-    );
-    let (x, y) = (20, 20);
-    let fv = f[idx(x, 5).unwrap()];
-    let pic = [0.125, 0.0, 0.0625, 0.25];
-    let c: Rgba = std::array::from_fn(|ch| pic[ch] + fv[ch] * 0.75);
-    let s = (scene.background)(x, y);
-    let want: Rgba = std::array::from_fn(|ch| 0.75 * c[ch] + 0.25 * s[ch]);
-    // Exact: dyadic CPU arithmetic.
-    assert_eq!(got.at(x, y), want);
+#[allow(clippy::many_single_char_names)] // the compositing rule's own names
+fn lone_glass_is_source_over() {
+    for alpha in [1.0, 0.5] {
+        let scene = Scene {
+            background: stripes(alpha),
+            elements: vec![glass(0, [8.0, 8.0, 40.0, 30.0], 0.0, [0.0, 0.0, 0.0], 1)],
+            glass: 1,
+        };
+        let (got, _) = evaluate(&scene);
+        // Inside, away from the blur's edge: the stripes blurred, the picture
+        // over, at o = ¾ source-over the stripes.
+        let f = blur(
+            &(0..width() * 48)
+                .map(|i| {
+                    let x = i32::try_from(i % width()).unwrap();
+                    (scene.background)(x, 0)
+                })
+                .collect::<Vec<_>>(),
+            1,
+        );
+        let (x, y) = (20, 20);
+        let fv = f[idx(x, 5).unwrap()];
+        let pic = [0.125, 0.0, 0.0625, 0.25];
+        let c: Rgba = std::array::from_fn(|ch| pic[ch] + fv[ch] * 0.75);
+        let s = (scene.background)(x, y);
+        let keep = 1.0 - 0.75 * c[3];
+        let want: Rgba = std::array::from_fn(|ch| 0.75 * c[ch] + keep * s[ch]);
+        // Exact: dyadic CPU arithmetic.
+        assert_eq!(got.at(x, y), want);
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -915,7 +922,7 @@ fn run_piece(
         bounds,
         Matrix3d::IDENTITY,
     );
-    plane.op = crate::glass_graph::RunOp::Replace {
+    plane.op = crate::glass_graph::RunOp::Glass {
         opacity: 0.75,
         blend: iced_animate::compositing::BlendMode::Normal,
     };
@@ -1701,7 +1708,7 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
         corners: iced_animate::Corners::ZERO,
         filter: FilterList::none(),
     };
-    piece.plane.op = crate::glass_graph::RunOp::Replace {
+    piece.plane.op = crate::glass_graph::RunOp::Glass {
         opacity: 0.5,
         blend: iced_animate::compositing::BlendMode::Normal,
     };
@@ -1746,13 +1753,13 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
     assert_eq!(
         got,
         vec![
-            [64, 0, 128, 192],
-            [32, 64, 128, 223],
+            [64, 0, 191, 255],
+            [32, 64, 159, 255],
             [0, 64, 191, 255],
             [0, 0, 255, 255],
         ],
-        "reader-only Replace, P-over-F Replace, P-only Over, and neither; \
-         each byte is independently derived in the test comment"
+        "reader-only source-over, P-over-F source-over, P-only source-over, and neither \
+         (W3C Filter Effects 2 §2.1 Step 7)"
     );
 }
 

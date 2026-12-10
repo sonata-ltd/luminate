@@ -99,10 +99,6 @@ pub(crate) struct GroupedGlassFilter {
     /// half-open ownership while each part stores only its required C input
     /// and filtered output (including reconstruction gutters).
     pub(crate) parts: Vec<GroupedGlassFilterPart>,
-    /// Bounded, mutually-disjoint alpha mask tiles (`clip-path` and/or `mask`)
-    /// retained on the `Reader` role plane for `GroupMode::MaskedFilteredGroup`
-    /// (`op == 6`). Empty when no reader mask is active.
-    pub(crate) reader_mask: Vec<crate::mask::ReaderMaskPart>,
 }
 
 #[doc(hidden)]

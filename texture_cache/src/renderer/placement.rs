@@ -435,7 +435,6 @@ pub(super) fn grouped_glass_elements(
             local_pictures,
             output_planes,
             parts,
-            reader_mask: filter.reader_mask,
         })
     });
 
@@ -451,7 +450,7 @@ pub(super) fn grouped_glass_elements(
     reader.clip.clone_from(&composite.clip);
     reader.shape = Some(pane_bounds);
     reader.support = Some(crate::glass_graph::FLAT_SUPPORT);
-    reader.op = crate::glass_graph::RunOp::Replace { opacity, blend };
+    reader.op = crate::glass_graph::RunOp::Glass { opacity, blend };
     reader.block = block;
 
     let payload = |reader: crate::ContextPlane, picture: Option<TextureCache>| {
@@ -525,7 +524,7 @@ pub(super) fn grouped_glass_elements(
     };
     for outer in &mut outer_planes {
         outer.block = block;
-        outer.op = crate::glass_graph::RunOp::Replace { opacity, blend };
+        outer.op = crate::glass_graph::RunOp::Glass { opacity, blend };
         outer.opacity = 1.0;
         if let Some(warp) = outer.warp.as_mut() {
             warp.content = pane_bounds;
@@ -566,7 +565,7 @@ pub(super) fn grouped_glass_elements(
             elements.push(crate::glass_graph::RunElement { plane, block });
             continue;
         }
-        plane.op = crate::glass_graph::RunOp::Replace { opacity, blend };
+        plane.op = crate::glass_graph::RunOp::Glass { opacity, blend };
         plane.block = block;
         let mut empty_reader = crate::ContextPlane::new(picture.clone(), empty, empty, transform);
         empty_reader.shape = Some(empty);
@@ -686,7 +685,7 @@ pub(super) fn frosted_live_element(
     plane.corners = frost.corners;
     plane.filter = source.filter;
     plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
-    plane.op = crate::glass_graph::RunOp::Replace {
+    plane.op = crate::glass_graph::RunOp::Glass {
         opacity,
         blend: iced_animate::compositing::BlendMode::Normal,
     };
@@ -751,7 +750,7 @@ pub(super) fn frosted_snapshot_elements(
             plane.corners = frost.corners;
             plane.filter = input.quality;
             plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
-            plane.op = crate::glass_graph::RunOp::Replace {
+            plane.op = crate::glass_graph::RunOp::Glass {
                 opacity,
                 blend: iced_animate::compositing::BlendMode::Normal,
             };

@@ -24,8 +24,8 @@ as an `Affine`, and 2D lists keep 2D arithmetic bit for bit.
     compiled once per target format. Ordinary contexts draw their fragments
     directly inside `iced_wgpu`'s render pass with hardware premultiplied
     blending; retained offscreen and glass-group renders use the same module
-    in one command submission (`Over`, `Replace` and the group modes), with
-    no blocking readback. Textures are read texel by texel (`textureLoad`)
+    in one command submission (`Over`, `Glass`, `Blend`, and both group modes),
+    with no blocking readback. Textures are read texel by texel (`textureLoad`)
     and filtered in `f32` (bilinear from 4 loads, Catmull-Rom from 16), so a
     plane drawn from tiles matches itself drawn from one texture.
 - **Retained scene and culled discovery (`texture_cache/src/cached.rs`,

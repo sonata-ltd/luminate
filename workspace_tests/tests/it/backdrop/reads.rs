@@ -551,7 +551,10 @@ mod gpu {
 
     /// Surrounding blur reads transparent black beyond the painted root. Both
     /// backends blur the same encoded premultiplied input, then composite
-    /// their stored result over white in their respective blending spaces.
+    /// their stored result `source-over` the underlying destination pixel
+    /// `plain[i]` in their respective blending spaces (encoded premultiplied
+    /// sRGB on CPU, linear light on wgpu) per W3C Filter Effects Level 2 §2.1
+    /// Step 7.
     fn assert_surrounding_blur(cpu: &[u8], gpu: &[u8], plain: &[u8], size: Size) {
         let (width, height) = (size.width as usize, size.height as usize);
         let [cpu, gpu, plain] = [cpu, gpu, plain].map(|shot| {
@@ -586,10 +589,13 @@ mod gpu {
                 );
             }
             for c in 0..3 {
-                let under = 255 - alpha;
-                let encoded = working[c] + under;
+                let under = f64::from(255 - alpha) / 255.0;
+                let encoded =
+                    (f64::from(working[c]) + f64::from(plain[i][c]) * under).round() as u8;
                 let stored = space::glass::carried(working[c], alpha);
-                let linear = space::decode(f64::from(stored) / 255.0) + f64::from(under) / 255.0;
+                let linear = (space::decode(f64::from(stored) / 255.0)
+                    + space::decode(f64::from(plain[i][c]) / 255.0) * under)
+                    .clamp(0.0, 1.0);
                 let srgb = (255.0 * space::encode(linear)).round() as u8;
                 assert!(
                     cpu[c].abs_diff(encoded) <= luminate_testkit::tolerance::ROUNDING.levels,

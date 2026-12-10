@@ -233,7 +233,7 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
             reader.sample_only = false;
 
             output.opacity = 1.0;
-            output.op = crate::glass_graph::RunOp::Replace { opacity, blend };
+            output.op = crate::glass_graph::RunOp::Glass { opacity, blend };
             output.glass = Some(glass_plane(
                 backdrops[0].clone(),
                 reader,
@@ -264,7 +264,7 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
                 // data witnesses, never duplicate full-pane draws.
                 outer.sample_only = index != 0;
                 outer.opacity = 1.0;
-                outer.op = crate::glass_graph::RunOp::Replace { opacity, blend };
+                outer.op = crate::glass_graph::RunOp::Glass { opacity, blend };
                 outer.glass = Some(glass_plane(backdrop, reader.clone(), source, None));
                 planes.push(outer);
                 ids.push(pane.own.borrow().id());
@@ -403,12 +403,6 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
                 local_pictures: Vec::new(),
                 output_planes: Vec::new(),
                 parts: Vec::new(),
-                reader_mask: super::render::reader_mask_for_nothing(
-                    node,
-                    picture,
-                    renderer,
-                    source_bounds,
-                ),
             }));
         }
         Err(Filtered::PastOneTexture) => {
@@ -475,7 +469,6 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
         local_pictures,
         output_planes,
         parts,
-        reader_mask: planned.reader_mask,
     }))
 }
 
@@ -1723,7 +1716,6 @@ mod tests {
             source_bounds: bounds,
             output_bounds,
             output_content: bounds,
-            reader_mask: Vec::new(),
             parts: vec![crate::node::render::BoundedGroupFilterPart {
                 job: crate::effect::FilterJob::new(
                     crate::effect::plan(&iced_animate::filter::FilterList::none(), 1.0),
