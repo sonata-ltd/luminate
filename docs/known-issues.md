@@ -5,16 +5,23 @@ are listed in `CHANGELOG.md`.
 
 ## Design boundaries
 
-### Content changes a `Layer` cannot detect
+### Content changes an explicit `.cache(handle)` `Layer` cannot detect
 
 A `Layer` records its texture again when its cache is invalidated, when its
-layout size, scale factor or supersample factor changes, when its content
-reacts to an event (`auto_invalidate(true)`), or when its content's widget
-tree changes shape above nested layers. iced gives every stateless widget the
-same tag, so replacing a stateless widget with another of the same child
-count, or changing paint without an event (a subscription-driven colour
-change, a paint-tier `Motion` track inside a cached subtree), is invisible to
-`Layer`. Call `TextureCache::invalidate` (or `invalidate_region`) for such
+layout size, scale factor or supersample factor changes, when the draw-time
+theme (`iced_core::theme::Base`) or base `renderer::Style` changes, when its
+content reacts to an event (`auto_invalidate(true)`), or when its content's
+widget tree changes shape above nested layers. An uncached `layer(content)`
+(without `.cache(handle)`) also refreshes automatically on every view rebuild
+while still reusing its texture across idle redraws and compositor-tier
+animations.
+
+When you attach an explicit `.cache(handle)` to persist a texture across view
+rebuilds, iced gives every stateless widget the same tag, so replacing a
+stateless widget with another of the same child count, changing text or
+container colours with the same layout bounds and theme, or driving a
+paint-tier `Motion` track inside a cached subtree without an event is invisible
+to `Layer`. Call `TextureCache::invalidate` (or `invalidate_region`) for such
 updates, or bind the animation on the `Layer` itself.
 
 ### Process-wide settings

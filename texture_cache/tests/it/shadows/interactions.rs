@@ -870,6 +870,7 @@ fn tiny_skia_surface_tiles_text_shadow_does_not_thrash_stamp() {
     let win_size = Size::new(140.0, 140.0);
     let w = win_size.width as u32;
 
+    let layer_cache = iced_texture_cache::TextureCache::new();
     let build = || -> El<'static> {
         let content = container(solid(BLUE, 20.0, 20.0))
             .padding(Padding {
@@ -882,6 +883,7 @@ fn tiny_skia_surface_tiles_text_shadow_does_not_thrash_stamp() {
             .height(60.0);
         at(
             layer(content)
+                .cache(layer_cache.clone())
                 .box_shadow(BoxShadow::new(Vector::new(0.0, 16.0), GREEN))
                 .text_shadow(TextShadow::new(Vector::new(24.0, 0.0), RED)),
             24.0,
@@ -921,8 +923,10 @@ fn tiny_skia_surface_tiles_text_shadow_does_not_thrash_stamp() {
     );
 
     // Also verify zero stamp thrashing when `has_members` is true across multi-tile surface!
+    let outer_cache = iced_texture_cache::TextureCache::new();
+    let member_cache = iced_texture_cache::TextureCache::new();
     let build_members = || -> El<'static> {
-        let content = container(layer(solid(BLUE, 20.0, 20.0)))
+        let content = container(layer(solid(BLUE, 20.0, 20.0)).cache(member_cache.clone()))
             .padding(Padding {
                 top: 10.0,
                 right: 30.0,
@@ -933,6 +937,7 @@ fn tiny_skia_surface_tiles_text_shadow_does_not_thrash_stamp() {
             .height(60.0);
         at(
             layer(content)
+                .cache(outer_cache.clone())
                 .box_shadow(BoxShadow::new(Vector::new(0.0, 16.0), GREEN))
                 .text_shadow(TextShadow::new(Vector::new(24.0, 0.0), RED)),
             24.0,

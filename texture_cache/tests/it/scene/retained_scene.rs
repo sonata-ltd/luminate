@@ -488,17 +488,20 @@ fn assert_an_unchanged_tiled_member_draws_nothing(renderer: fn() -> Renderer) {
     set_up();
     force_tiles(true);
     let size = Size::new(200.0, 200.0);
+    let (outer_cache, member_cache) = (TextureCache::new(), TextureCache::new());
     let scene = || -> El<'static> {
         layer(stack![
             solid(Color::WHITE, 200.0, 200.0),
             canvas(Counting).width(10.0).height(10.0),
-            scrollable(layer(canvas(Counting).width(2000.0).height(150.0))).direction(
-                scrollable::Direction::Both {
-                    vertical: scrollable::Scrollbar::new().width(0).scroller_width(0),
-                    horizontal: scrollable::Scrollbar::new().width(0).scroller_width(0),
-                }
-            ),
+            scrollable(
+                layer(canvas(Counting).width(2000.0).height(150.0)).cache(member_cache.clone())
+            )
+            .direction(scrollable::Direction::Both {
+                vertical: scrollable::Scrollbar::new().width(0).scroller_width(0),
+                horizontal: scrollable::Scrollbar::new().width(0).scroller_width(0),
+            }),
         ])
+        .cache(outer_cache.clone())
         .into()
     };
     let mut window = Window::new(renderer(), size);
@@ -1086,13 +1089,18 @@ fn assert_glass_over_a_static_context_blurs_once(renderer: fn() -> Renderer) {
     let size = Size::new(100.0, 100.0);
     for preserve in [false, true] {
         let source = TextureCache::new();
+        let member_cache = TextureCache::new();
         let scene = || -> El<'static> {
             stack![
                 Layer::with_cache(
                     source.clone(),
                     stack![
                         solid(Color::WHITE, 100.0, 100.0),
-                        at(layer(solid(RED, 20.0, 20.0)), 30.0, 40.0),
+                        at(
+                            layer(solid(RED, 20.0, 20.0)).cache(member_cache.clone()),
+                            30.0,
+                            40.0
+                        ),
                     ]
                 )
                 .transform_style(if preserve {
@@ -1622,7 +1630,7 @@ impl canvas::Program<(), iced::Theme, Renderer> for Generated {
 
 /// Forty canvases of 100 × 50 in a column, 2 000 px tall, in a layer in a
 /// scrollable showing 100 px of it.
-fn tall(live: bool) -> El<'static> {
+fn tall(live: bool, outer_cache: &TextureCache, list_cache: &TextureCache) -> El<'static> {
     let column = iced::widget::column((0..40).map(|i| {
         canvas(Generated(if i % 2 == 0 { RED } else { BLUE }))
             .width(100.0)
@@ -1633,10 +1641,11 @@ fn tall(live: bool) -> El<'static> {
     let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
     layer(stack![
         solid(GREEN, 200.0, 100.0),
-        scrollable(layer(column).live_at_rest(live))
+        scrollable(layer(column).cache(list_cache.clone()).live_at_rest(live))
             .direction(scrollable::Direction::Vertical(hidden()))
             .height(100.0),
     ])
+    .cache(outer_cache.clone())
     .into()
 }
 
@@ -1648,13 +1657,14 @@ fn assert_content_out_of_view_costs_nothing_at_rest(renderer: fn() -> Renderer) 
         ("live, partly in view", true, false),
     ] {
         force_tiles(tiles);
+        let (outer_cache, list_cache) = (TextureCache::new(), TextureCache::new());
         let mut window = Window::new(renderer(), size);
         GENERATED.with(|count| count.set(0));
-        let _ = window.frame(tall(live));
+        let _ = window.frame(tall(live, &outer_cache, &list_cache));
         let first = GENERATED.with(std::cell::Cell::get);
         GENERATED.with(|count| count.set(0));
         for _ in 0..3 {
-            let _ = window.frame(tall(live));
+            let _ = window.frame(tall(live, &outer_cache, &list_cache));
         }
         let at_rest = GENERATED.with(std::cell::Cell::get);
         force_tiles(false);

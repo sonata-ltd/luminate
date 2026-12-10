@@ -1148,6 +1148,78 @@ fn moving(frame: u64) -> f32 {
 const MOVED_AT: u64 = 4;
 const FRAMES: u64 = 9;
 
+fn wrap_in_glass_group(
+    with_source: bool,
+    source: &TextureCache,
+    group_cache: &TextureCache,
+    frame: u64,
+    pane: El<'static>,
+) -> El<'static> {
+    let group = |content: El<'static>| -> El<'static> {
+        layer(container(content).width(WINDOW.width).height(WINDOW.height))
+            .cache(group_cache.clone())
+            .border_radius(WRAP_CORNER)
+            .into()
+    };
+    if with_source {
+        group(stack![source_at(source, moving(frame)), pane].into())
+    } else {
+        stack![source_at(source, moving(frame)), group(pane)].into()
+    }
+}
+
+fn glass_group_scene(
+    with_source: bool,
+    source: &TextureCache,
+    group_cache: &TextureCache,
+    pane_cache: &TextureCache,
+    radius: f32,
+    frame: u64,
+) -> El<'static> {
+    let frosted: El<'static> = frosted(source.clone())
+        .radius(radius)
+        .width(PANE.1)
+        .height(PANE.1)
+        .into();
+    let pane = if with_source {
+        layer(frosted).cache(pane_cache.clone()).into()
+    } else {
+        frosted
+    };
+    wrap_in_glass_group(
+        with_source,
+        source,
+        group_cache,
+        frame,
+        container(pane).padding(PANE.0).into(),
+    )
+}
+
+fn grid_group_scene(
+    with_source: bool,
+    source: &TextureCache,
+    group_cache: &TextureCache,
+    pane_cache: &TextureCache,
+    radius: f32,
+    frame: u64,
+) -> El<'static> {
+    let pane = container(
+        layer(
+            shape()
+                .width(PANE.1)
+                .height(PANE.1)
+                .fill(Color::TRANSPARENT),
+        )
+        .cache(pane_cache.clone())
+        .filter_quality(FilterQuality::Bilinear)
+        .backdrop_filter(FilterList::new([Filter::Blur(Length::px(radius))]))
+        .backdrop(Backdrop::of(source.clone())),
+    )
+    .padding(PANE.0)
+    .into();
+    wrap_in_glass_group(with_source, source, group_cache, frame, pane)
+}
+
 /// A retained pane reads the previous completed frame's source placement,
 /// whether its source is inside or outside the group. At the next boundary
 /// it matches a fresh pane built at the final pose, then reuses its recording.
@@ -1156,50 +1228,35 @@ fn assert_glass_in_a_group_follows_and_settles(renderer: fn() -> Renderer) {
     let mut failures = Vec::new();
     let radius = 6.0;
     for with_source in [false, true] {
-        let wrap = move |source: &TextureCache, frame: u64, pane: El<'static>| -> El<'static> {
-            if with_source {
-                grouped(stack![source_at(source, moving(frame)), pane].into())
-            } else {
-                stack![source_at(source, moving(frame)), grouped(pane)].into()
-            }
-        };
-        let glass_scene = |source: &TextureCache, frame| {
-            let frosted: El<'static> = frosted(source.clone())
-                .radius(radius)
-                .width(PANE.1)
-                .height(PANE.1)
-                .into();
-            let pane = if with_source {
-                layer(frosted).into()
-            } else {
-                frosted
-            };
-            wrap(source, frame, container(pane).padding(PANE.0).into())
-        };
-        let source = TextureCache::new();
-        let glass = shots(&mut renderer(), |frame| glass_scene(&source, frame), FRAMES);
-        let source = TextureCache::new();
-        let fresh = shots(&mut renderer(), |_| glass_scene(&source, MOVED_AT), 3);
+        let (s, g, p) = (
+            TextureCache::new(),
+            TextureCache::new(),
+            TextureCache::new(),
+        );
+        let glass = shots(
+            &mut renderer(),
+            |f| glass_group_scene(with_source, &s, &g, &p, radius, f),
+            FRAMES,
+        );
+        let (s, g, p) = (
+            TextureCache::new(),
+            TextureCache::new(),
+            TextureCache::new(),
+        );
+        let fresh = shots(
+            &mut renderer(),
+            |_| glass_group_scene(with_source, &s, &g, &p, radius, MOVED_AT),
+            3,
+        );
         let final_pose = &fresh.last().unwrap().0;
-        let source = TextureCache::new();
+        let (s, g, p) = (
+            TextureCache::new(),
+            TextureCache::new(),
+            TextureCache::new(),
+        );
         let grid = shots(
             &mut renderer(),
-            |frame| {
-                let pane = container(
-                    layer(
-                        shape()
-                            .width(PANE.1)
-                            .height(PANE.1)
-                            .fill(Color::TRANSPARENT),
-                    )
-                    .filter_quality(FilterQuality::Bilinear)
-                    .backdrop_filter(FilterList::new([Filter::Blur(Length::px(radius))]))
-                    .backdrop(Backdrop::of(source.clone())),
-                )
-                .padding(PANE.0)
-                .into();
-                wrap(&source, frame, pane)
-            },
+            |f| grid_group_scene(with_source, &s, &g, &p, radius, f),
             FRAMES,
         );
         let records: Vec<u64> = glass.iter().map(|(_, records)| *records).collect();

@@ -277,13 +277,22 @@ pub(crate) struct Tile {
     pub(crate) edges: [f32; 4],
 }
 
+/// The active planning generation counter.
+pub(crate) fn current_plan() -> u64 {
+    frame(|frame| frame.plan.get())
+}
+
 /// Plans what drawing `node` needs this frame without drawing it: every
 /// tiled layer works out the tiles it will show — the visible part of it,
 /// under every map and clip around — and, if any is missing or stale, asks
 /// to be reached so that its own `draw` records them. Called with the same
 /// arguments as [`render`], just before it.
 pub(crate) fn plan<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, viewport: Rectangle) {
-    frame(|frame| frame.plan.set(frame.plan.get().wrapping_add(1)));
+    let plan_id = frame(|frame| {
+        let next = frame.plan.get().wrapping_add(1);
+        frame.plan.set(next);
+        next
+    });
     scoped(
         |frame| &frame.planning,
         true,
@@ -291,6 +300,30 @@ pub(crate) fn plan<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, viewp
             renderer.with_primitives(false, |r| render(node, r, None, None, None, viewport));
         },
     );
+    prune_unwanted_tiles(node, plan_id);
+}
+
+/// Drops recorded tiles from any tiled node that the just-completed `plan_id`
+/// actively visited and no longer wants. Nodes skipped by a reused group
+/// surface have `wanted.0 != plan_id` and keep their tiles untouched.
+fn prune_unwanted_tiles(node: &Rc<Node>, plan_id: u64) {
+    let mut stack = vec![Rc::clone(node)];
+    while let Some(current) = stack.pop() {
+        if current.lifecycle_state.strategy.get() == Strategy::Tiled {
+            let wanted = current.tile_state.wanted.borrow();
+            if wanted.0 == plan_id {
+                let mut tiles = current.tile_state.tiles.borrow_mut();
+                if tiles
+                    .keys()
+                    .any(|key| !wanted.1.iter().any(|tile| tile.key == *key))
+                {
+                    tiles.retain(|key, _| wanted.1.iter().any(|tile| tile.key == *key));
+                }
+            }
+        }
+        let members = current.members.borrow();
+        stack.extend(members.iter().cloned());
+    }
 }
 
 /// Whether `node`'s own plane, drawn as `drawn` within `viewport`, needs a

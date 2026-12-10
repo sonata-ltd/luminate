@@ -2129,13 +2129,43 @@ fn feedback_side(
 ) -> El<'static> {
     use iced_animate::filter::Filter;
     let blue = Color::from_rgba(0.1, 0.3, 0.9, 0.5);
-    feedback_side_with(source, reads, colour, x, Filter::Brightness(0.5), blue)
+    feedback_side_with(
+        source,
+        reads,
+        None,
+        colour,
+        x,
+        Filter::Brightness(0.5),
+        blue,
+    )
+}
+
+/// [`feedback_side`] with an explicit cache handle for its feedback pane.
+fn feedback_side_cached(
+    source: &TextureCache,
+    reads: &TextureCache,
+    pane_cache: &TextureCache,
+    colour: Color,
+    x: f32,
+) -> El<'static> {
+    use iced_animate::filter::Filter;
+    let blue = Color::from_rgba(0.1, 0.3, 0.9, 0.5);
+    feedback_side_with(
+        source,
+        reads,
+        Some(pane_cache),
+        colour,
+        x,
+        Filter::Brightness(0.5),
+        blue,
+    )
 }
 
 /// [`feedback_side`] with another backdrop filter and pane colour.
 fn feedback_side_with(
     source: &TextureCache,
     reads: &TextureCache,
+    pane_cache: Option<&TextureCache>,
     colour: Color,
     x: f32,
     filter: iced_animate::filter::Filter,
@@ -2143,15 +2173,16 @@ fn feedback_side_with(
 ) -> El<'static> {
     use iced_animate::filter::FilterList;
     use iced_texture_cache::effect::{Backdrop, BackdropEdge};
+    let mut pane_layer = layer(solid(pane, 30.0, 20.0))
+        .backdrop_filter(FilterList::new([filter]))
+        .backdrop(Backdrop::of(reads.clone()).edge(BackdropEdge::Mirror))
+        .translate(Vector::new(12.0, 10.0));
+    if let Some(cache) = pane_cache {
+        pane_layer = pane_layer.cache(cache.clone());
+    }
     cached(
         source.clone(),
-        stack![
-            solid(colour, 64.0, 42.0),
-            layer(solid(pane, 30.0, 20.0))
-                .backdrop_filter(FilterList::new([filter]))
-                .backdrop(Backdrop::of(reads.clone()).edge(BackdropEdge::Mirror))
-                .translate(Vector::new(12.0, 10.0)),
-        ],
+        stack![solid(colour, 64.0, 42.0), pane_layer],
     )
     .translate(Vector::new(x, 5.0))
     .into()
@@ -2169,6 +2200,7 @@ fn assert_oscillating_feedback_runs_on(renderer: fn() -> Renderer) {
         feedback_side_with(
             &source,
             &source,
+            None,
             colour,
             6.0,
             Filter::Invert(1.0),
@@ -2230,11 +2262,13 @@ fn feedback_windows_are_independent() {
 /// is the one a window drawing every frame (asked or not) and publishing
 /// every capture (`testing::feedback_never_same`) reaches after 60.
 fn assert_feedback_settles(renderer: fn() -> Renderer) {
-    let side = feedback_side;
+    let side = feedback_side_cached;
     // One source reading itself: runs, settles, runs again on a change.
     let source = TextureCache::new();
+    let pane = TextureCache::new();
     let mut window = Window::new(renderer());
     let reference = TextureCache::new();
+    let reference_pane = TextureCache::new();
     let mut always = Window::new(renderer());
     let mut colour = Color::from_rgb(0.85, 0.75, 0.2);
     let mut runs = Vec::new();
@@ -2249,16 +2283,16 @@ fn assert_feedback_settles(renderer: fn() -> Renderer) {
         iced_texture_cache::testing::feedback_never_same(true);
         let mut want = Vec::new();
         for _ in 0..60 {
-            want = always.frame(side(&reference, &reference, colour, 6.0));
+            want = always.frame(side(&reference, &reference, &reference_pane, colour, 6.0));
         }
         iced_texture_cache::testing::feedback_never_same(false);
-        let mut last = window.frame(side(&source, &source, colour, 6.0));
+        let mut last = window.frame(side(&source, &source, &pane, colour, 6.0));
         let mut run = 1;
         while window.asked && run < 60 {
-            last = window.frame(side(&source, &source, colour, 6.0));
+            last = window.frame(side(&source, &source, &pane, colour, 6.0));
             run += 1;
         }
-        let again = window.frame(side(&source, &source, colour, 6.0));
+        let again = window.frame(side(&source, &source, &pane, colour, 6.0));
         assert_eq!(worst(&last, &again).0, 0, "settled after {run} frames");
         let (difference, pixels) = worst(&last, &want);
         assert_eq!(

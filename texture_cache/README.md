@@ -84,27 +84,37 @@ application changes. `iced_animate` is re-exported as
 
 ### Recording and compositing
 
-`Layer` records its content when the cache is new or invalidated, or when the
-content's size, the window's scale factor or the supersample factor changes.
-Every other frame it composites the texture under the effective transform.
-`translate`, `scale` and `opacity` take `Anim` values from the engine and bind
-them at `Tier::Composite`; `supersample(f)` records at `f` times the device
-resolution for content that will be enlarged.
+`Layer` records its content when the cache is new or invalidated, when the
+draw-time theme or base renderer style changes, when the content's size, the
+window's scale factor or the supersample factor changes, or — for an uncached
+`layer(content)` without an explicit `.cache(handle)` — when the view rebuilds.
+Every other frame (idle redraws and compositor-tier animations) it composites
+the texture under the effective transform. `translate`, `scale` and `opacity`
+take `Anim` values from the engine and bind them at `Tier::Composite`;
+`supersample(f)` records at `f` times the device resolution for content that
+will be enlarged.
 
 ### Invalidation
 
 Invalidation is automatic when the content reacts to an event (captures it,
 publishes a message, invalidates layout or widgets, requests a redraw, or
-changes its hover appearance). Call `TextureCache::invalidate` for content
-that changes without an event; `auto_invalidate(false)` makes that the only
-event-driven trigger (size and scale changes still re-record).
+changes its hover appearance) or when the draw-time theme (`iced_core::theme::Base`)
+or base `renderer::Style` changes. Uncached `layer(content)` layers also
+refresh automatically on view rebuilds so text and colour changes never stick
+with stale pixels. Attach `.cache(TextureCache)` when you want a layer's
+texture to persist across view rebuilds, and call `TextureCache::invalidate`
+for same-size, same-theme content changes inside an explicit cache that occur
+without an event; `auto_invalidate(false)` disables event-driven invalidation
+(size, scale, shape and theme changes still re-record).
 `TextureCache::generation()` counts invalidations.
 
 ### Layers and members
 
-`layer(content)` (or `Layer::new(content)`) keeps its texture in the widget
-tree; `.cache(TextureCache)` (or `Layer::with_cache(cache, content)`) attaches
-an explicit handle. A layer's texture holds its **own plane**:
+`layer(content)` (or `Layer::new(content)`) keeps a private texture in the
+widget tree that refreshes on view rebuilds while staying cached across idle
+redraws and compositor animations; `.cache(TextureCache)` (or
+`Layer::with_cache(cache, content)`) attaches an explicit handle that persists
+across view rebuilds until invalidated. A layer's texture holds its **own plane**:
 the layers inside its content are its *members*, kept in a retained scene
 with where each lies (the translations and clips of the content between),
 and composited after it, directly, under its map composed with theirs —

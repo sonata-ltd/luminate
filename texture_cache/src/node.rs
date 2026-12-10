@@ -151,7 +151,7 @@ pub(crate) use snapshot::{
 pub(crate) use tiles::PYRAMID_BUDGET;
 pub(crate) use tiles::{
     Area, AreaKey, EXACT_LEVELS, MAX_LEVEL, TILE_TEXELS, Tile, TileEntry, TileKey, area_level,
-    evict_areas, next_frame, plan, tile_of, tiled_past_exact, visible_tiles,
+    current_plan, evict_areas, next_frame, plan, tile_of, tiled_past_exact, visible_tiles,
 };
 #[cfg(any(feature = "tiny-skia", feature = "wgpu"))]
 pub(crate) use tree::quietly;

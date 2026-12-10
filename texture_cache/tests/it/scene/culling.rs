@@ -269,7 +269,12 @@ fn compare(
 /// Forty rows in a column, 2 000 px tall, in a layer inside a scrollable
 /// 100 px tall, in a layer: the shape of `review.rs`'s culling case, built
 /// from luminate's containers.
-fn tall(live: bool, member: Option<(usize, Vector)>) -> El<'static> {
+fn tall_cached(
+    live: bool,
+    member: Option<(usize, Vector)>,
+    outer_cache: Option<&TextureCache>,
+    list_cache: Option<&TextureCache>,
+) -> El<'static> {
     let mut rows: Vec<El<'static>> = (0..40)
         .map(|i| if live { cell(i) } else { canvas_cell(i) })
         .collect();
@@ -282,13 +287,24 @@ fn tall(live: bool, member: Option<(usize, Vector)>) -> El<'static> {
         .into();
     }
     let column = iced::widget::column(rows);
-    layer(stack![
+    let mut list_layer = layer(column).live_at_rest(live);
+    if let Some(cache) = list_cache {
+        list_layer = list_layer.cache(cache.clone());
+    }
+    let mut outer_layer = layer(stack![
         solid(GREEN, 200.0, 100.0),
-        iced::widget::scrollable(layer(column).live_at_rest(live))
+        iced::widget::scrollable(list_layer)
             .direction(hidden())
             .height(100.0),
-    ])
-    .into()
+    ]);
+    if let Some(cache) = outer_cache {
+        outer_layer = outer_layer.cache(cache.clone());
+    }
+    outer_layer.into()
+}
+
+fn tall(live: bool, member: Option<(usize, Vector)>) -> El<'static> {
+    tall_cached(live, member, None, None)
 }
 
 // 1. An eligible path draws nothing out of view on its first frame.
@@ -297,7 +313,14 @@ fn assert_an_eligible_path_draws_nothing_out_of_view(renderer: fn() -> Renderer)
     set_up();
     // Live: the content kept as a display list, captured for what is in
     // view. Three rows touch the 100 px in view (grown by its margin).
-    let (_, culled, full) = compare("live", renderer, 4, &|_| tall(true, None), &no_events);
+    let (live_outer, live_list) = (TextureCache::new(), TextureCache::new());
+    let (_, culled, full) = compare(
+        "live",
+        renderer,
+        4,
+        &|_| tall_cached(true, None, Some(&live_outer), Some(&live_list)),
+        &no_events,
+    );
     assert!(culled[0].counts.text_draws <= 4, "live: {:?}", culled[0]);
     assert!(full[0].counts.text_draws >= 40, "live, full: {:?}", full[0]);
     assert!(culled[0].counts.culled_passes >= 1, "live: {:?}", culled[0]);
@@ -311,7 +334,14 @@ fn assert_an_eligible_path_draws_nothing_out_of_view(renderer: fn() -> Renderer)
     // members draws three rows; the tiles in view are recorded whole (a
     // tile is 1 024 texels: rows 0 to 20).
     force_tiles(true);
-    let (_, culled, full) = compare("tiled", renderer, 4, &|_| tall(false, None), &no_events);
+    let (tiled_outer, tiled_list) = (TextureCache::new(), TextureCache::new());
+    let (_, culled, full) = compare(
+        "tiled",
+        renderer,
+        4,
+        &|_| tall_cached(false, None, Some(&tiled_outer), Some(&tiled_list)),
+        &no_events,
+    );
     force_tiles(false);
     let membership = full[0].canvases - culled[0].canvases;
     assert!(
@@ -1042,12 +1072,23 @@ fn assert_refresh_coverage(renderer: fn() -> Renderer) {
 
 fn assert_an_unreached_member_asks_once(renderer: fn() -> Renderer) {
     set_up();
-    let scene = |_: usize, _: bool| -> El<'static> {
-        layer(iced::widget::column![
+    let outer_cache = TextureCache::new();
+    let inner_cache = TextureCache::new();
+    let scene = |_: usize, reference: bool| -> El<'static> {
+        let mut inner = layer(solid(ORANGE, 20.0, 20.0));
+        let mut outer = layer(iced::widget::column![
             solid(GREEN, 100.0, 150.0),
-            layer(solid(ORANGE, 20.0, 20.0)),
-        ])
-        .into()
+            if reference {
+                inner
+            } else {
+                inner = inner.cache(inner_cache.clone());
+                inner
+            },
+        ]);
+        if !reference {
+            outer = outer.cache(outer_cache.clone());
+        }
+        outer.into()
     };
     let (_, work) = compare_fresh("unreached", renderer, 6, &scene, &no_events, false);
     let at_rest: u64 = work[2..]
@@ -1357,6 +1398,8 @@ fn assert_a_member_used_in_the_frame_it_is_dropped_stays_for_it(renderer: fn() -
 fn lifted_member(cache: TextureCache, lift: f32, reference: bool) -> El<'static> {
     lifted_by(
         cache,
+        None,
+        None,
         iced_animate::Anim::from(Vector::new(60.0, -lift)),
         reference,
     )
@@ -1365,6 +1408,8 @@ fn lifted_member(cache: TextureCache, lift: f32, reference: bool) -> El<'static>
 /// [`lifted_member`] moved by `offset`, which may be animated.
 fn lifted_by(
     cache: TextureCache,
+    outer_cache: Option<&TextureCache>,
+    list_cache: Option<&TextureCache>,
     offset: iced_animate::Anim<Vector>,
     reference: bool,
 ) -> El<'static> {
@@ -1376,17 +1421,22 @@ fn lifted_by(
     ]
     .height(50.0)
     .into();
-    layer(
-        iced::widget::scrollable(
-            layer(iced::widget::column(rows))
-                .live_at_rest(true)
-                .auto_invalidate(reference),
-        )
-        .direction(hidden())
-        .height(100.0),
+    let mut list_layer = layer(iced::widget::column(rows))
+        .live_at_rest(true)
+        .auto_invalidate(reference);
+    if let Some(list_cache) = list_cache {
+        list_layer = list_layer.cache(list_cache.clone());
+    }
+    let mut outer_layer = layer(
+        iced::widget::scrollable(list_layer)
+            .direction(hidden())
+            .height(100.0),
     )
-    .auto_invalidate(reference)
-    .into()
+    .auto_invalidate(reference);
+    if let Some(outer_cache) = outer_cache {
+        outer_layer = outer_layer.cache(outer_cache.clone());
+    }
+    outer_layer.into()
 }
 
 fn assert_a_visible_transformed_member_stays_selected(renderer: fn() -> Renderer) {
@@ -1446,7 +1496,9 @@ fn assert_a_stale_selection_expires_after_the_refresh(renderer: fn() -> Renderer
         Duration::from_millis(1000),
     ));
     let cache = TextureCache::new();
+    let (outer_cache, list_cache) = (TextureCache::new(), TextureCache::new());
     let kept_in_full = TextureCache::new();
+    let (full_outer, full_list) = (TextureCache::new(), TextureCache::new());
     let (motion, motion_in_full) = (iced_animate::Motion::new(), iced_animate::Motion::new());
     let mut window = Window::new(renderer());
     let mut fresh = Window::new(renderer());
@@ -1466,7 +1518,13 @@ fn assert_a_stale_selection_expires_after_the_refresh(renderer: fn() -> Renderer
         let offset = motion.to(iced_animate::key!(), &curve, target(frame));
         let shot = window.frame(
             motion
-                .host(lifted_by(cache.clone(), offset.clone(), false))
+                .host(lifted_by(
+                    cache.clone(),
+                    Some(&outer_cache),
+                    Some(&list_cache),
+                    offset.clone(),
+                    false,
+                ))
                 .into(),
         );
         // Still moving once this frame's tick is done.
@@ -1475,7 +1533,13 @@ fn assert_a_stale_selection_expires_after_the_refresh(renderer: fn() -> Renderer
         cull_members(false);
         let reference = fresh.frame(
             motion_in_full
-                .host(lifted_by(kept_in_full.clone(), offset, true))
+                .host(lifted_by(
+                    kept_in_full.clone(),
+                    Some(&full_outer),
+                    Some(&full_list),
+                    offset,
+                    true,
+                ))
                 .into(),
         );
         cull_members(true);

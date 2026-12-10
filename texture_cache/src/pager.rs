@@ -563,6 +563,7 @@ where
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Pager<'_, Message, Theme, Renderer>
 where
+    Theme: iced_core::theme::Base,
     Renderer: renderer::Renderer + SnapshotRenderer,
 {
     fn tag(&self) -> tree::Tag {
@@ -1097,7 +1098,7 @@ impl<'a, Message, Theme, Renderer> From<Pager<'a, Message, Theme, Renderer>>
     for Element<'a, Message, Theme, Renderer>
 where
     Message: 'a,
-    Theme: 'a,
+    Theme: iced_core::theme::Base + 'a,
     Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn from(pager: Pager<'a, Message, Theme, Renderer>) -> Self {

@@ -1713,14 +1713,19 @@ fn idle_root_glass_layer_does_not_advance_scene_epoch_wgpu() {
 
     luminate_testkit::isolated::run(|| {
         let window = Size::new(80.0, 80.0);
+        let pane_cache = TextureCache::new();
+        let group_cache = TextureCache::new();
+        let member_cache = TextureCache::new();
         let view = || -> El<'static> {
             let pane = layer(shape().width(40.0).height(40.0).fill(Color::TRANSPARENT))
+                .cache(pane_cache.clone())
                 .backdrop_filter(FilterList::new([Filter::Blur(Length::px(4.0))]))
                 .backdrop(Backdrop::root());
             let grouped = layer(stack![
                 container(space()).width(20.0).height(20.0),
-                layer(container(space()).width(10.0).height(10.0)),
+                layer(container(space()).width(10.0).height(10.0)).cache(member_cache.clone()),
             ])
+            .cache(group_cache.clone())
             .opacity(0.5);
             stack![shape().width(80.0).height(80.0).fill(RED), pane, grouped].into()
         };

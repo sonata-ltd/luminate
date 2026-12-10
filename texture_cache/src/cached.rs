@@ -109,15 +109,18 @@ pub enum PixelSnap {
     LayoutOnly,
 }
 
-/// A compositing layer: caches the rasterization of `content` in a
+/// A compositing layer: caches the rasterisation of `content` in a
 /// [`TextureCache`] and composites that texture, optionally transformed, on
 /// every frame.
 ///
 /// A layer has no size of its own: it reports and lays out exactly as its
-/// content does. Build one with [`layer`] or [`Layer::new`], which keeps its
-/// texture in the widget tree, or [`Layer::with_cache`] / [`.cache(handle)`](Self::cache),
-/// which records under a [`TextureCache`] you hold (to invalidate it, or read
-/// it through [`Frosted`](crate::Frosted)).
+/// content does. Build one with [`layer`] or [`Layer::new`], which keeps a
+/// private texture in the widget tree and refreshes it whenever the view
+/// rebuilds (while still reusing it across idle redraws and compositor-tier
+/// animations), or [`Layer::with_cache`] / [`.cache(handle)`](Self::cache),
+/// which records under a [`TextureCache`] you hold so it persists across view
+/// rebuilds until you invalidate it (or read it through
+/// [`Frosted`](crate::Frosted)).
 ///
 /// # Members
 ///
@@ -153,6 +156,12 @@ pub enum PixelSnap {
 /// # When the texture is recorded
 ///
 /// * the cache is new or was [`invalidated`](TextureCache::invalidate);
+/// * the layer has no explicit [`.cache(handle)`](Self::cache) and the view
+///   rebuilt (its widget tree diffed); idle redraws and compositor-tier
+///   animations reuse the texture without re-recording;
+/// * the draw-time theme (`iced_core::theme::Base` name, mode, base style, or
+///   palette) or base `renderer::Style` changed, for both private and explicit
+///   caches;
 /// * the layout size or the window's scale factor changed;
 /// * the content's widget tree changed shape (another widget, or another
 ///   number of children, anywhere above the layers it holds), as when one
@@ -257,8 +266,6 @@ pub struct Layer<'a, Message, Theme = iced_core::Theme, Renderer = crate::Render
 pub(super) struct LayerPolicy {
     /// Whether `cache` was given; see [`Layer::cache`].
     pub(super) explicit: bool,
-    /// Refresh a private page texture when its view rebuilds during a slide.
-    pub(super) refresh_on_diff: bool,
     pub(super) auto_invalidate: bool,
     /// See [`Layer::live_at_rest`].
     pub(super) live_at_rest: bool,
@@ -292,7 +299,6 @@ impl Default for LayerPolicy {
     fn default() -> Self {
         Self {
             explicit: false,
-            refresh_on_diff: false,
             auto_invalidate: true,
             live_at_rest: false,
             culled_discovery: false,
@@ -440,8 +446,12 @@ where
     }
 }
 
-/// A [`Layer`] of `content`, which keeps its texture in its own tree state.
-/// See [`Layer`].
+/// A [`Layer`] of `content`, which keeps a private texture in its own tree
+/// state. Because the caller holds no [`TextureCache`] handle, the cached
+/// plane refreshes whenever the view rebuilds while still reusing the texture
+/// across idle redraws and compositor-tier animations. Attach
+/// [`.cache(handle)`](Layer::cache) to persist across view rebuilds. See
+/// [`Layer`].
 #[must_use]
 pub fn layer<'a, Message, Theme, Renderer>(
     content: impl Into<Element<'a, Message, Theme, Renderer>>,
@@ -457,7 +467,6 @@ pub(crate) fn page_layer<Message, Theme, Renderer>(
     pixel_snap: PixelSnap,
 ) -> Layer<'_, Message, Theme, Renderer> {
     let mut page = layer(content);
-    page.policy.refresh_on_diff = true;
     page.policy.live_at_rest = true;
     page.policy.quality = quality;
     page.policy.pixel_snap = pixel_snap;
@@ -465,8 +474,10 @@ pub(crate) fn page_layer<Message, Theme, Renderer>(
 }
 
 impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
-    /// Creates a [`Layer`] of `content` that keeps its texture in its own
-    /// widget-tree state (matching [`layer`]).
+    /// Creates a [`Layer`] of `content` that keeps a private texture in its
+    /// own widget-tree state (matching [`layer`]). Refreshes on view rebuilds
+    /// and theme changes, and reuses the texture across idle redraws and
+    /// compositor-tier animations.
     #[must_use]
     pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
@@ -484,7 +495,9 @@ impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
     }
 
     /// Creates a [`Layer`] of `content` recorded under the explicit `cache`
-    /// handle (equivalent to `Layer::new(content).cache(cache)`).
+    /// handle (equivalent to `Layer::new(content).cache(cache)`). The texture
+    /// persists across view rebuilds until `cache` is invalidated (or size,
+    /// scale, shape, theme, or an observed event triggers a refresh).
     #[must_use]
     pub fn with_cache(
         cache: TextureCache,
@@ -493,10 +506,12 @@ impl<'a, Message, Theme, Renderer> Layer<'a, Message, Theme, Renderer> {
         Self::new(content).cache(cache)
     }
 
-    /// Records the layer's own plane under `cache`: to invalidate it from
-    /// outside, or to read it as a [`Frosted`](crate::Frosted) or
+    /// Records the layer's own plane under `cache`: to persist across view
+    /// rebuilds and control invalidation from outside, or to read it as a
+    /// [`Frosted`](crate::Frosted) or
     /// [`Backdrop::of`](crate::effect::Backdrop::of) source. Without one the
-    /// layer keeps a texture in its tree state.
+    /// layer keeps a private texture in its tree state that refreshes on view
+    /// rebuilds.
     #[must_use]
     pub fn cache(mut self, cache: TextureCache) -> Self {
         self.cache = Some(cache);
@@ -1920,7 +1935,7 @@ where
     /// reached `update` still has the flag from its live spell, and a texture
     /// that predates it.
     fn leave_live(&self, state: &State) {
-        if state.live {
+        if state.live.replace(false) {
             self.own_cache().invalidate();
         }
     }
@@ -2074,10 +2089,11 @@ pub(super) struct State {
     /// shadows, ink overflow) seen on the previous `RedrawRequested`, so
     /// animating them notifies non-layer recording ancestors too.
     last_effects_hash: Option<u64>,
-    /// Whether the previous frame was drawn live ([`Cached::live_at_rest`]).
-    /// Starts `true`, so a layer that is moving from its very first frame
-    /// records afresh even with a cache that holds another tree's picture.
-    live: bool,
+    /// Whether the previous frame was drawn live in place (`Role::Own`,
+    /// [`Layer::live_at_rest`]). Starts `true`, so a layer that is moving from
+    /// its very first frame records afresh even with a cache that holds
+    /// another tree's picture.
+    live: Cell<bool>,
     /// The content tree's shape after the last diff ([`content_shape`]): a
     /// new one re-records the layer's own plane.
     shape: Option<u64>,
@@ -2095,6 +2111,10 @@ pub(super) struct State {
     /// soft-edged ([`Layer::settle`]): a record of it asks for a settling
     /// frame.
     soft: Cell<bool>,
+    /// Fingerprint of the draw-time theme (`iced_core::theme::Base`) and
+    /// `renderer::Style` last drawn with; a change re-records this layer's
+    /// own plane so theme switches never leave stale pixels behind.
+    draw_theme: Cell<Option<u64>>,
 }
 
 impl State {
@@ -2132,12 +2152,13 @@ impl State {
             propagated_generation: 0,
             last_composite: None,
             last_effects_hash: None,
-            live: true,
+            live: Cell::new(true),
             shape: None,
             unsettled: Cell::new(None),
             retried: Cell::new(None),
             first_drawn: Cell::new(None),
             soft: Cell::new(false),
+            draw_theme: Cell::new(None),
         }
     }
 }
@@ -2226,12 +2247,14 @@ fn warming(node: &Rc<Node>) -> bool {
 
 /// The shape of a layer's content tree: each widget's tag and its number of
 /// children, down to the layers it holds (which keep their own planes and
-/// shapes) but not into them. iced keeps a widget's state, and with it the
-/// layer's texture, while the tags match; a new shape is new content, which
-/// no event or size change need announce. Widgets without state share one
-/// tag, so a stateless widget replaced by another with as many children
-/// keeps the shape: like a paint change, that must be told
-/// ([`TextureCache::invalidate`]).
+/// shapes) but not into them. iced keeps a widget's state, and with it an
+/// explicit layer's texture, while the tags match; a new shape is new content,
+/// which no event or size change need announce. Widgets without state share
+/// one tag, so for an explicit [`.cache(handle)`](Layer::cache) layer,
+/// replacing a stateless widget with another of the same child count keeps
+/// the shape: like a paint change, that must be signalled via
+/// [`TextureCache::invalidate`]. Uncached layers (`layer(content)`) refresh
+/// automatically on every view rebuild.
 fn content_shape(tree: &Tree) -> u64 {
     use std::hash::{Hash, Hasher};
     fn walk(tree: &Tree, hasher: &mut std::collections::hash_map::DefaultHasher) {
@@ -2271,9 +2294,59 @@ fn content_hash(shape: Option<u64>, layout: Layout<'_>) -> u64 {
     hasher.finish()
 }
 
+/// Fingerprint of the draw-time theme and base renderer style used to detect
+/// theme switches and `Themer` overrides in [`Layer::draw`].
+fn draw_theme_stamp<Theme: iced_core::theme::Base>(theme: &Theme, style: &renderer::Style) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    fn hash_color(color: iced_core::Color, hasher: &mut std::collections::hash_map::DefaultHasher) {
+        let canonical = |v: f32| {
+            if v == 0.0 {
+                0.0_f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        [
+            canonical(color.r),
+            canonical(color.g),
+            canonical(color.b),
+            canonical(color.a),
+        ]
+        .hash(hasher);
+    }
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    theme.name().hash(&mut hasher);
+    match theme.mode() {
+        iced_core::theme::Mode::None => 0_u8,
+        iced_core::theme::Mode::Light => 1_u8,
+        iced_core::theme::Mode::Dark => 2_u8,
+    }
+    .hash(&mut hasher);
+    let base = theme.base();
+    hash_color(base.background_color, &mut hasher);
+    hash_color(base.text_color, &mut hasher);
+    match theme.palette() {
+        Some(palette) => {
+            1_u8.hash(&mut hasher);
+            hash_color(palette.background, &mut hasher);
+            hash_color(palette.text, &mut hasher);
+            hash_color(palette.primary, &mut hasher);
+            hash_color(palette.success, &mut hasher);
+            hash_color(palette.warning, &mut hasher);
+            hash_color(palette.danger, &mut hasher);
+        }
+        None => 0_u8.hash(&mut hasher),
+    }
+    hash_color(style.text_color, &mut hasher);
+    hasher.finish()
+}
+
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
     for Layer<'_, Message, Theme, Renderer>
 where
+    Theme: iced_core::theme::Base,
     Renderer: renderer::Renderer + SnapshotRenderer,
 {
     fn tag(&self) -> tree::Tag {
@@ -2307,9 +2380,14 @@ where
         let state = tree.state.downcast_mut::<State>();
         state.overlay_epoch = state.overlay_epoch.wrapping_add(1);
         let shape_changed = state.shape.replace(shape).is_some_and(|old| old != shape);
-        // Leaving live drawing already invalidates the page. Invalidating it
-        // on every live rebuild would also keep its enclosing scene busy at rest.
-        if (self.policy.refresh_on_diff && !state.live) || shape_changed {
+        // An uncached layer (`!explicit`) has no handle with which its caller
+        // can signal a content change, so every view rebuild refreshes its
+        // cached representation (texture, tiles, or live-member display list).
+        // A standalone `live_at_rest` layer draws its content directly without
+        // caching, and `update` already invalidates when it leaves live
+        // drawing.
+        let caches_content = !state.live.get() || state.member.get();
+        if (!self.policy.explicit && caches_content) || shape_changed {
             state.own.invalidate();
         }
     }
@@ -2481,13 +2559,16 @@ where
             // Leaving live drawing: whatever the texture holds predates what
             // was drawn live, so the first moving frame must record afresh.
             // Tracked whatever the option says now: switching it off leaves
-            // live drawing as well.
+            // live drawing as well. Members and `preserve-3d` layers never
+            // draw live in place — they go through `prepare`.
             // Carried by a moving ancestor, a layer is not at rest either.
-            let live = state.at_rest && self.draws_live(bounds, renderer.scale_factor());
-            if state.live && !live {
+            let live = !state.member.get()
+                && !self.preserves()
+                && state.at_rest
+                && self.draws_live(bounds, renderer.scale_factor());
+            if state.live.replace(live) && !live {
                 self.own_cache().invalidate();
             }
-            state.live = live;
 
             // The picture the scene draws this frame, and whether a layer
             // around must reach this one to record it.
@@ -2784,7 +2865,7 @@ where
             // (a fixed-layout `Pager`) already translates pointer events and IME output
             // by its carried offset, so remove `carried` here so `ime::forward`
             // runs in the same uncarried space as `*viewport`.
-            if state.live
+            if state.live.get()
                 && !picture.preserves
                 && ancestors::enclosing_layer().is_none()
                 && let Some(affine) = user_transform.to_affine()
@@ -2952,6 +3033,17 @@ where
         // recorded again before it is read.
         node.forget_evicted(renderer, true);
         node.set_own(self.own_cache());
+        let theme_stamp = draw_theme_stamp(theme, style);
+        if state
+            .draw_theme
+            .replace(Some(theme_stamp))
+            .is_some_and(|previous| previous != theme_stamp)
+        {
+            self.own_cache().invalidate_layer_recording();
+            node.damage_state
+                .untold
+                .set(node.damage_state.untold.get().wrapping_add(1));
+        }
         state.member.set(matches!(role, Role::Member(_)));
         self.set_inherited_perspective(match &role {
             Role::Member(parent) => parent.perspective,
@@ -3004,6 +3096,7 @@ where
                 let shown = scene_node::visible_part(&picture, &picture.composite, *viewport);
                 scene_node::note_visible(&node, renderer.frame(), shown, true);
                 if state.at_rest && self.draws_live(bounds, scale) && !picture.preserves {
+                    state.live.set(true);
                     self.draw_live(tree, renderer, theme, style, layout, cursor, viewport);
                     return;
                 }
@@ -3036,7 +3129,7 @@ impl<'a, Message, Theme, Renderer> From<Layer<'a, Message, Theme, Renderer>>
     for Element<'a, Message, Theme, Renderer>
 where
     Message: 'a,
-    Theme: 'a,
+    Theme: iced_core::theme::Base + 'a,
     Renderer: renderer::Renderer + SnapshotRenderer + 'a,
 {
     fn from(cached: Layer<'a, Message, Theme, Renderer>) -> Self {

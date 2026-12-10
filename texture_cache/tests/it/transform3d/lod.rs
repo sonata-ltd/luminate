@@ -450,16 +450,22 @@ fn assert_levels_meet_without_a_seam(renderer: fn() -> Renderer) {
 fn assert_a_scroll_records_only_new_surface_tiles(renderer: fn() -> Renderer) {
     // 100 x 40 000: too tall for one texture on either backend; one tile
     // wide.
+    let (group_cache, square_cache) = (
+        iced_texture_cache::TextureCache::new(),
+        iced_texture_cache::TextureCache::new(),
+    );
     let scene =
         |y: f32| -> El<'static> {
             let square =
                 layer(container(space()).width(50.0).height(50.0).style(|_| {
                     container::Style::default().background(Color::from_rgb(0.0, 0.8, 0.0))
-                }));
+                }))
+                .cache(square_cache.clone());
             let group = layer(stack![
                 canvas(Grid(10.0)).width(100.0).height(40_000.0),
                 square
             ])
+            .cache(group_cache.clone())
             .opacity(0.5)
             .translate(Vector::new(0.0, -y));
             unbounded(group)
@@ -651,13 +657,19 @@ fn assert_a_tiled_group_follows_its_perspective(renderer: fn() -> Renderer) {
 /// one new surface tile is recorded, the two already there are not (with
 /// one stamp for the whole surface, all three were).
 fn assert_a_member_tile_rerecords_only_the_surface_tiles_it_lands_in(renderer: fn() -> Renderer) {
+    let (group_cache, member_cache) = (
+        iced_texture_cache::TextureCache::new(),
+        iced_texture_cache::TextureCache::new(),
+    );
     let scene = |y: f32| -> El<'static> {
         let member = layer(canvas(Grid(10.0)).width(100.0).height(20_000.0))
+            .cache(member_cache.clone())
             .translate(Vector::new(0.0, 512.0));
         let group = layer(stack![
             canvas(Grid(20.0)).width(100.0).height(40_000.0),
             member
         ])
+        .cache(group_cache.clone())
         .opacity(0.5)
         .translate(Vector::new(0.0, -y));
         unbounded(group)

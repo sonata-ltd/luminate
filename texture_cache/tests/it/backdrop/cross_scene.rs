@@ -157,8 +157,14 @@ fn source_at(cache: &TextureCache, rgb: [u8; 3], x: f32) -> El<'static> {
 /// A source holding, over its right half, a pane reading `reads` through
 /// `brightness(0.5)`: a cycle of two of them contracts to a fixed point (two
 /// `invert`s would oscillate with period two, which runs on: feedback that does not converge keeps asking).
-fn source_reading(cache: &TextureCache, rgb: [u8; 3], reads: &TextureCache) -> El<'static> {
+fn source_reading(
+    cache: &TextureCache,
+    pane_cache: &TextureCache,
+    rgb: [u8; 3],
+    reads: &TextureCache,
+) -> El<'static> {
     let half = layer(space().width(SIDE / 2.0).height(SIDE))
+        .cache(pane_cache.clone())
         .backdrop_filter(FilterList::new([Filter::Brightness(0.5)]))
         .backdrop(Backdrop::of(reads.clone()))
         .filter_quality(FilterQuality::Bilinear);
@@ -2810,14 +2816,15 @@ fn assert_cross_scene_cycle(renderer: fn() -> Renderer, cycle: Cycle) {
     let mut runs = Vec::new();
     for order in orders {
         let (a, b) = (TextureCache::new(), TextureCache::new());
+        let (a_pane, b_pane) = (TextureCache::new(), TextureCache::new());
         let scene = move |frame: usize| {
             let rgb = if frame < 2 { RED } else { BLUE };
             if frame == 2 {
                 a.invalidate();
             }
             let mut layers: Vec<Option<El<'static>>> = vec![
-                Some(source_reading(&a, rgb, &b)),
-                Some(source_reading(&b, b_rgb, &a)),
+                Some(source_reading(&a, &a_pane, rgb, &b)),
+                Some(source_reading(&b, &b_pane, b_rgb, &a)),
                 Some(pane(&a)),
             ];
             scenes(

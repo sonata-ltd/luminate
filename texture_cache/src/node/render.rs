@@ -1745,6 +1745,7 @@ pub(super) fn draw_own_plane_checked<R: SnapshotRenderer>(
         }
         Strategy::Tiled => {
             let Some(mut composite) = drawn else {
+                super::tiles::want(node, &[]);
                 return true;
             };
             let (shown, complete) =

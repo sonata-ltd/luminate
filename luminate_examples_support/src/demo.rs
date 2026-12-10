@@ -432,7 +432,7 @@ pub fn translate<'a, Message, Theme>(
 ) -> Element<'a, Message, Theme, iced_texture_cache::Renderer>
 where
     Message: 'a,
-    Theme: text::Catalog + container::Catalog + 'a,
+    Theme: iced::theme::Base + text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
 {
@@ -469,7 +469,7 @@ pub fn scale<'a, Message, Theme>(
 ) -> Element<'a, Message, Theme, iced_texture_cache::Renderer>
 where
     Message: 'a,
-    Theme: text::Catalog + container::Catalog + 'a,
+    Theme: iced::theme::Base + text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
 {
@@ -502,7 +502,7 @@ pub fn opacity<'a, Message, Theme>(
 ) -> Element<'a, Message, Theme, iced_texture_cache::Renderer>
 where
     Message: 'a,
-    Theme: text::Catalog + container::Catalog + 'a,
+    Theme: iced::theme::Base + text::Catalog + container::Catalog + 'a,
     <Theme as text::Catalog>::Class<'a>: From<text::StyleFn<'a, Theme>>,
     <Theme as container::Catalog>::Class<'a>: From<container::StyleFn<'a, Theme>>,
 {

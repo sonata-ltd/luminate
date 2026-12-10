@@ -578,6 +578,8 @@ fn composition_run_named_glass_ignores_unrelated_target_prefix() {
 /// neither.
 #[test]
 fn composition_run_grouped_root_folds_all_four_regions_once() {
+    let member_cache = TextureCache::new();
+    let group_cache = TextureCache::new();
     let scene = |prefix: Color| {
         let own: El<'static> = row![
             shape().width(1.0).height(1.0).fill(Color::TRANSPARENT),
@@ -593,12 +595,14 @@ fn composition_run_grouped_root_folds_all_four_regions_once() {
                 .height(1.0)
                 .fill(Color::from_rgba8(0, 255, 0, 0.5)),
         )
+        .cache(member_cache.clone())
         .translate(Vector::new(2.0, 0.0))
         .into();
         stack![
             shape().width(4.0).height(1.0).fill(prefix),
             container(
                 layer(stack![own, member])
+                    .cache(group_cache.clone())
                     .opacity(0.5)
                     .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
                     .backdrop(Backdrop::root()),
@@ -649,6 +653,8 @@ fn composition_run_grouped_root_folds_all_four_regions_once() {
 /// texels and G spill outside Reader, with zero clear-colour hole-punching).
 #[test]
 fn composition_run_post_filter_keeps_reader_and_spill_source_over() {
+    let member_cache = TextureCache::new();
+    let group_cache = TextureCache::new();
     let scene = || {
         let own: El<'static> = row![
             shape().width(1.0).height(1.0).fill(Color::TRANSPARENT),
@@ -656,6 +662,7 @@ fn composition_run_post_filter_keeps_reader_and_spill_source_over() {
         ]
         .into();
         let member: El<'static> = layer(shape().width(1.0).height(1.0).fill(RED))
+            .cache(member_cache.clone())
             .translate(Vector::new(2.0, 0.0))
             .into();
         stack![
@@ -665,6 +672,7 @@ fn composition_run_post_filter_keeps_reader_and_spill_source_over() {
                 .fill(Color::from_rgb8(0, 0, 255)),
             container(
                 layer(stack![own, member])
+                    .cache(group_cache.clone())
                     .opacity(0.5)
                     .filter(FilterList::new([Filter::Opacity(1.0 / 3.0)]))
                     .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
@@ -719,12 +727,16 @@ fn composition_run_post_filter_keeps_reader_and_spill_source_over() {
 /// persistent nested F/G route from the legacy `P over F` adapter.
 #[test]
 fn composition_run_nested_glass_reads_retained_child_g_once() {
+    let child_cache = TextureCache::new();
+    let parent_cache = TextureCache::new();
     let scene = || {
         let child = layer(shape().width(1.0).height(1.0).fill(RED))
+            .cache(child_cache.clone())
             .filter(FilterList::new([Filter::Opacity(1.0 / 3.0)]))
             .backdrop_filter(FilterList::new([Filter::Brightness(0.0)]))
             .backdrop(Backdrop::root());
         let parent = layer(shape().width(1.0).height(1.0).fill(Color::TRANSPARENT))
+            .cache(parent_cache.clone())
             .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
             .backdrop(Backdrop::root());
         stack![
@@ -1526,7 +1538,7 @@ fn composition_run_post_filter_spill_is_clipped_after_filtering() {
 #[test]
 fn composition_run_grouped_named_matches_canonical_without_old_filter() {
     let one = Size::new(1.0, 1.0);
-    let scene = |source: &TextureCache| {
+    let scene = |source: &TextureCache, pane_cache: &TextureCache| {
         stack![
             Layer::with_cache(source.clone(), shape().width(1.0).height(1.0).fill(RED)),
             shape()
@@ -1539,6 +1551,7 @@ fn composition_run_grouped_named_matches_canonical_without_old_filter() {
                     .height(1.0)
                     .fill(Color::from_rgba8(0, 0, 255, 0.5)),
             )
+            .cache(pane_cache.clone())
             .opacity(0.5)
             .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
             .backdrop(Backdrop::of(source.clone())),
@@ -1547,17 +1560,19 @@ fn composition_run_grouped_named_matches_canonical_without_old_filter() {
 
     let _control_runs = CompositionRuns::set(false);
     let source = TextureCache::new();
+    let pane_cache = TextureCache::new();
     let mut control = Harness::new(one);
-    let expected_first = control.frame(scene(&source));
-    let expected_second = control.frame(scene(&source));
+    let expected_first = control.frame(scene(&source, &pane_cache));
+    let expected_second = control.frame(scene(&source, &pane_cache));
 
     let _run_guard = CompositionRuns::set(true);
     let source = TextureCache::new();
+    let pane_cache = TextureCache::new();
     let mut run = Harness::new(one);
     let before_records = group_surface_records();
-    let actual_first = run.frame(scene(&source));
+    let actual_first = run.frame(scene(&source, &pane_cache));
     let after_first_records = group_surface_records();
-    let actual_second = run.frame(scene(&source));
+    let actual_second = run.frame(scene(&source, &pane_cache));
     assert_eq!(actual_first, expected_first);
     assert_eq!(actual_second, expected_second);
     // The first cross-scene read has transparent B. P=half-blue at group
@@ -2412,14 +2427,19 @@ fn idle_root_glass_layer_does_not_advance_scene_epoch_soft() {
     use iced_texture_cache::testing::{scene_epoch, surface_evidence_walks};
 
     luminate_testkit::isolated::run(|| {
+        let pane_cache = TextureCache::new();
+        let group_cache = TextureCache::new();
+        let member_cache = TextureCache::new();
         let view = || -> El<'static> {
             let pane = layer(shape().width(40.0).height(40.0).fill(Color::TRANSPARENT))
+                .cache(pane_cache.clone())
                 .backdrop_filter(FilterList::new([Filter::Blur(Length::px(4.0))]))
                 .backdrop(Backdrop::root());
             let grouped = layer(stack![
                 container(space()).width(20.0).height(20.0),
-                layer(container(space()).width(10.0).height(10.0)),
+                layer(container(space()).width(10.0).height(10.0)).cache(member_cache.clone()),
             ])
+            .cache(group_cache.clone())
             .opacity(0.5);
             stack![shape().width(80.0).height(80.0).fill(RED), pane, grouped].into()
         };

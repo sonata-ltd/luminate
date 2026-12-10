@@ -110,23 +110,36 @@ fn at(x: f32, y: f32, content: impl Into<El<'static>>) -> El<'static> {
 }
 
 /// A pane reading `reads` (mirrored, `brightness(0.5)`).
-fn pane(reads: &TextureCache, width: f32, height: f32) -> El<'static> {
-    layer(block(width, height, colour(BLUE, BLUE_ALPHA)))
+fn pane(
+    pane_cache: Option<&TextureCache>,
+    reads: &TextureCache,
+    width: f32,
+    height: f32,
+) -> El<'static> {
+    let mut layer = layer(block(width, height, colour(BLUE, BLUE_ALPHA)))
         .backdrop_filter(FilterList::new([Filter::Brightness(0.5)]))
         .backdrop(Backdrop::of(reads.clone()).edge(BackdropEdge::Mirror))
-        .filter_quality(FilterQuality::Bilinear)
-        .into()
+        .filter_quality(FilterQuality::Bilinear);
+    if let Some(cache) = pane_cache {
+        layer = layer.cache(cache.clone());
+    }
+    layer.into()
 }
 
 /// `S` holding a pane that reads `reads`.
-fn source(cache: &TextureCache, reads: &TextureCache, shape: &Shape) -> El<'static> {
+fn source(
+    cache: &TextureCache,
+    reads: &TextureCache,
+    pane_cache: Option<&TextureCache>,
+    shape: &Shape,
+) -> El<'static> {
     let (w, h) = shape.source;
     let mut children = vec![
         space().width(w).height(h).into(),
         block(w, h, colour(C, 1.0)),
     ];
     if let Some([x, y, pw, ph]) = shape.pane {
-        children.push(at(x, y, pane(reads, pw, ph)));
+        children.push(at(x, y, pane(pane_cache, reads, pw, ph)));
     }
     Layer::with_cache(cache.clone(), stack(children))
         .filter_quality(FilterQuality::Bilinear)
@@ -398,6 +411,7 @@ fn run_shapes(
     failures: &mut Vec<String>,
 ) {
     let src = TextureCache::new();
+    let pane_cache = TextureCache::new();
     let mut window = Window::new(renderer());
     let mut previous: Option<Shot> = None;
     let mut previous_boundary = None;
@@ -406,7 +420,7 @@ fn run_shapes(
     for (frame, shape) in shapes.iter().enumerate() {
         let mut boundary = None;
         let pixels = window.frame_with_hook(
-            source_at(&src, &src, shape),
+            source_at_cached(&src, &src, &pane_cache, shape),
             shape.window,
             shape.scale,
             |renderer| {
@@ -458,7 +472,7 @@ fn run_shapes(
         previous = Some(shot);
     }
     let last = *shapes.last().expect("a frame");
-    let (settled, run) = settle(&mut window, &src, &last);
+    let (settled, run) = settle(&mut window, &src, &pane_cache, &last);
     // The reference: the same frames, every capture published, 60 frames.
     feedback_never_same(true);
     let reference = TextureCache::new();
@@ -492,7 +506,17 @@ fn run_shapes(
 
 /// `S` placed in the window.
 fn source_at(cache: &TextureCache, reads: &TextureCache, shape: &Shape) -> El<'static> {
-    at(AT.0, AT.1, source(cache, reads, shape))
+    at(AT.0, AT.1, source(cache, reads, None, shape))
+}
+
+/// `S` placed in the window with an explicit cache handle for its feedback pane.
+fn source_at_cached(
+    cache: &TextureCache,
+    reads: &TextureCache,
+    pane_cache: &TextureCache,
+    shape: &Shape,
+) -> El<'static> {
+    at(AT.0, AT.1, source(cache, reads, Some(pane_cache), shape))
 }
 
 /// Draws `shape` until the window stops asking (at most 60 frames), then
@@ -500,11 +524,20 @@ fn source_at(cache: &TextureCache, reads: &TextureCache, shape: &Shape) -> El<'s
 /// feedback did not ask for may have changed the source, so it asks for one
 /// more (the feedback wake), which then finds the fixed point and stops: never two
 /// asks running. Returns the settled picture and how many frames it took.
-fn settle(window: &mut Window, src: &TextureCache, shape: &Shape) -> (Vec<u8>, usize) {
+fn settle(
+    window: &mut Window,
+    src: &TextureCache,
+    pane_cache: &TextureCache,
+    shape: &Shape,
+) -> (Vec<u8>, usize) {
     let mut run = 0;
     let mut last = Vec::new();
     while run < 60 {
-        last = window.frame(source_at(src, src, shape), shape.window, shape.scale);
+        last = window.frame(
+            source_at_cached(src, src, pane_cache, shape),
+            shape.window,
+            shape.scale,
+        );
         run += 1;
         if !window.asked {
             break;
@@ -516,7 +549,11 @@ fn settle(window: &mut Window, src: &TextureCache, shape: &Shape) -> (Vec<u8>, u
         iced_texture_cache::testing::canonical_software_backdrop_filter_runs(),
     );
     for extra in 0..4 {
-        let again = window.frame(source_at(src, src, shape), shape.window, shape.scale);
+        let again = window.frame(
+            source_at_cached(src, src, pane_cache, shape),
+            shape.window,
+            shape.scale,
+        );
         asked.push(window.asked);
         assert_eq!(again, last, "settled, frame {extra} after: changed");
     }
@@ -1072,8 +1109,8 @@ fn assert_cycle_source_removed(renderer: fn() -> Renderer) {
     let shape = base();
     let both = |a: &TextureCache, b: &TextureCache| -> El<'static> {
         iced::widget::stack![
-            at(AT.0, AT.1, source(a, b, &shape)),
-            at(AT.0 + 110.0, AT.1, source(b, a, &shape)),
+            at(AT.0, AT.1, source(a, b, None, &shape)),
+            at(AT.0 + 110.0, AT.1, source(b, a, None, &shape)),
         ]
         .into()
     };
@@ -1082,7 +1119,7 @@ fn assert_cycle_source_removed(renderer: fn() -> Renderer) {
     for _ in 0..5 {
         let _ = window.frame(both(&a, &b), size, 1.0);
     }
-    let alone = || at(AT.0, AT.1, source(&a, &b, &shape));
+    let alone = || at(AT.0, AT.1, source(&a, &b, None, &shape));
     let mut shots = Vec::new();
     let mut asked = Vec::new();
     for _ in 0..6 {
@@ -1158,6 +1195,7 @@ struct NativeWakeSample {
 fn native_wake_samples(
     window: &mut Window,
     source: &TextureCache,
+    pane_cache: &TextureCache,
     shape: Shape,
 ) -> Vec<NativeWakeSample> {
     let mut samples: Vec<NativeWakeSample> = Vec::new();
@@ -1165,7 +1203,7 @@ fn native_wake_samples(
     for frame in 0..9 {
         let mut boundary = None;
         let pixels = window.frame_with_hook(
-            source_at(source, source, &shape),
+            source_at_cached(source, source, pane_cache, &shape),
             shape.window,
             shape.scale,
             |renderer| {
@@ -1206,6 +1244,7 @@ fn assert_completed_native_feedback_fixed_point_keeps_changed_input_wakes(make: 
     let _tiles = RestoreTiles(iced_texture_cache::testing::force_tiles_setting());
     force_tiles(true);
     let source = TextureCache::new();
+    let pane_cache = TextureCache::new();
     let mut window = Window::new(make());
     let wide = Shape {
         window: (1112.0, 72.0),
@@ -1213,13 +1252,13 @@ fn assert_completed_native_feedback_fixed_point_keeps_changed_input_wakes(make: 
         pane: Some([1004.0, 20.0, 40.0, 24.0]),
         ..base()
     };
-    let samples = native_wake_samples(&mut window, &source, wide);
+    let samples = native_wake_samples(&mut window, &source, &pane_cache, wide);
     let changed = Shape {
         pane: Some([1004.0, 20.0, 48.0, 24.0]),
         ..wide
     };
     let pixels = window.frame(
-        source_at(&source, &source, &changed),
+        source_at_cached(&source, &source, &pane_cache, &changed),
         changed.window,
         changed.scale,
     );

@@ -370,12 +370,15 @@ fn idle_tiled_layer_does_not_advance_scene_epoch() {
     luminate_testkit::isolated::run(|| {
         let mut harness = Harness::new(headless_tiny_skia());
         let tiled_cache = TextureCache::new();
+        let group_cache = TextureCache::new();
+        let member_cache = TextureCache::new();
         let view = || -> El<'static> {
             let tiled = Layer::with_cache(tiled_cache.clone(), stripes(HUGE));
             let grouped = layer(stack![
                 container(space()).width(20.0).height(20.0),
-                layer(container(space()).width(10.0).height(10.0)),
+                layer(container(space()).width(10.0).height(10.0)).cache(member_cache.clone()),
             ])
+            .cache(group_cache.clone())
             .opacity(0.5);
             column![tiled, grouped].into()
         };

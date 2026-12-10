@@ -184,15 +184,21 @@ where
         let version = node.tile_state.version.get();
         // The plan's tiles, as the picture recorded now lays them out: a
         // plan made for an earlier picture (another size, or before the layer
-        // left tiles and came back) names keys, not their old rectangles.
-        let wanted: Vec<scene_node::Tile> = node
-            .tile_state
-            .wanted
-            .borrow()
-            .1
-            .iter()
-            .filter_map(|tile| scene_node::tile_of(&picture, tile.key))
-            .collect();
+        // left tiles and came back) names keys, not their old rectangles. A
+        // tiled node that was not visited by the active plan (e.g. clipped off
+        // screen while kept alive for a reader) wants no viewport tiles.
+        let wanted: Vec<scene_node::Tile> = {
+            let planned = node.tile_state.wanted.borrow();
+            if planned.0 == scene_node::current_plan() {
+                planned
+                    .1
+                    .iter()
+                    .filter_map(|tile| scene_node::tile_of(&picture, tile.key))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        };
         let has_unwanted = node
             .tile_state
             .tiles
