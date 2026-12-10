@@ -597,13 +597,31 @@ const NOISE_PERIOD: i32 = 64;
 
 /// The dither's anchor along one axis: the phase, in `0..64`, of the
 /// device coordinate `origin` (placed in `f64`) rounded to a whole pixel.
-/// The noise repeats every 64 pixels, so the phase is all of the anchor
-/// that matters, and it is exact for every finite `origin`, where an
-/// `i32` would saturate. Not finite (no such paint draws): 0. The shader
-/// receives this phase, so its integer arithmetic stays small too.
+/// Half-pixel values round towards `+∞` so shifting `origin` by any whole
+/// pixel grid offset preserves the phase even when crossing zero. The noise
+/// repeats every 64 pixels, so the phase is all of the anchor that matters,
+/// and it is exact for every finite `origin`, where an `i32` would saturate.
+/// Not finite (no such paint draws): 0. The shader receives this phase, so
+/// its integer arithmetic stays small too.
 pub(crate) fn dither_phase(origin: f64) -> i32 {
-    let phase = origin.round().rem_euclid(f64::from(NOISE_PERIOD));
-    if phase.is_finite() { phase as i32 } else { 0 }
+    if !origin.is_finite() {
+        return 0;
+    }
+    let rounded = if origin.fract() == 0.0 {
+        origin
+    } else {
+        origin.floor() + f64::from(origin.rem_euclid(1.0) >= 0.5)
+    };
+    rounded.rem_euclid(f64::from(NOISE_PERIOD)) as i32
+}
+
+/// The dither's anchor along one axis in a target shifted by whole device
+/// pixels `grid` (`record_in_grid`): the unshifted phase of `origin`, moved
+/// into target pixel coordinates in exact modular integer arithmetic so no
+/// `enter_grid` translation or floating-point subtraction can flip a `.5` tie.
+#[cfg(feature = "wgpu")]
+pub(crate) fn dither_phase_in_grid(origin: f64, grid: i32) -> i32 {
+    (dither_phase(origin) - grid.rem_euclid(NOISE_PERIOD)).rem_euclid(NOISE_PERIOD)
 }
 
 /// Device pixel `x`'s position in the noise's period, measured from the

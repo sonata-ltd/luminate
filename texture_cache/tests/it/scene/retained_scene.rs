@@ -18,12 +18,16 @@ use iced::widget::{canvas, space};
 use iced::widget::{container, scrollable};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, Vector, mouse, window};
 use iced_test::runtime::user_interface::{self, UserInterface};
+use iced_texture_cache::iced_animate::gradient::{Gradient, Side};
 use iced_texture_cache::stack;
-use iced_texture_cache::testing::{force_tiles, headless_tiny_skia};
+use iced_texture_cache::testing::{
+    force_surface_tiles, force_surface_tiles_setting, force_tiles, headless_tiny_skia,
+};
 use iced_texture_cache::transform::TransformList;
 use iced_texture_cache::transform::scene::TransformStyle;
 use iced_texture_cache::{
-    Layer, Morph, Renderer, TextureCache, TextureRenderer, frosted, layer, pager,
+    GradientCache, GradientPaint, GradientRenderer as _, Layer, Morph, Renderer, TextureCache,
+    TextureRenderer, frosted, gradient, layer, pager,
 };
 
 type El<'a> = iced_texture_cache::Element<'a, ()>;
@@ -68,6 +72,10 @@ impl Window {
     }
 
     fn frame(&mut self, root: El<'_>) -> Vec<u8> {
+        self.frame_at_scale(root, 1.0)
+    }
+
+    fn frame_at_scale(&mut self, root: El<'_>, scale: f32) -> Vec<u8> {
         self.now += Duration::from_millis(16);
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
@@ -89,8 +97,11 @@ impl Window {
             mouse::Cursor::Unavailable,
         );
         self.cache = Some(ui.into_cache());
-        let physical = Size::new(self.size.width as u32, self.size.height as u32);
-        crate::digest::note(self.renderer.screenshot(physical, 1.0, Color::WHITE))
+        let physical = Size::new(
+            (self.size.width * scale).round() as u32,
+            (self.size.height * scale).round() as u32,
+        );
+        crate::digest::note(self.renderer.screenshot(physical, scale, Color::WHITE))
     }
 }
 
@@ -1659,6 +1670,424 @@ fn assert_content_out_of_view_costs_nothing_at_rest(renderer: fn() -> Renderer) 
     }
 }
 
+struct SurfaceTileGuard(Option<u32>);
+
+impl SurfaceTileGuard {
+    fn new(side: Option<u32>) -> Self {
+        let previous = force_surface_tiles_setting();
+        force_surface_tiles(side);
+        Self(previous)
+    }
+}
+
+impl Drop for SurfaceTileGuard {
+    fn drop(&mut self) {
+        force_surface_tiles(self.0);
+    }
+}
+
+fn max_channel_diff(a: &[u8], b: &[u8]) -> (u8, usize, [u8; 4], [u8; 4]) {
+    assert_eq!(a.len(), b.len());
+    let mut worst = 0_u8;
+    let mut worst_px = 0_usize;
+    let mut worst_a = [0_u8; 4];
+    let mut worst_b = [0_u8; 4];
+    for (idx, (pa, pb)) in a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0)
+        .enumerate()
+    {
+        let diff = (0..4).map(|c| pa[c].abs_diff(pb[c])).max().unwrap_or(0);
+        if diff > worst {
+            worst = diff;
+            worst_px = idx;
+            worst_a = *pa;
+            worst_b = *pb;
+        }
+    }
+    (worst, worst_px, worst_a, worst_b)
+}
+
+fn red_to_blue_gradient() -> Gradient {
+    Gradient::linear(Side::Right).stop(RED).stop(BLUE)
+}
+
+fn green_to_blue_gradient() -> Gradient {
+    Gradient::linear(Side::Right).stop(GREEN).stop(BLUE)
+}
+
+/// A `Live` gradient member overflowing into negative surface-window grid
+/// coordinates (both wholly negative and straddling the parent's origin)
+/// must render identically to its cached control on both backends.
+fn assert_a_live_gradient_in_a_negative_grid_surface_window_shows(renderer: fn() -> Renderer) {
+    set_up();
+    let size = Size::new(160.0, 160.0);
+    let scene = |live: bool| -> El<'static> {
+        let negative_only = layer(
+            gradient(red_to_blue_gradient())
+                .dither(false)
+                .width(40.0)
+                .height(40.0),
+        )
+        .live_at_rest(live)
+        .transform(TransformList::new().translate(-50.0, -50.0));
+
+        let straddling = layer(
+            gradient(red_to_blue_gradient())
+                .dither(false)
+                .width(50.0)
+                .height(30.0),
+        )
+        .live_at_rest(live)
+        .transform(TransformList::new().translate(-25.0, 10.0));
+
+        let group =
+            layer(stack![solid(GREEN, 60.0, 60.0), negative_only, straddling,]).opacity(0.95);
+
+        layer(stack![
+            solid(Color::WHITE, size.width, size.height),
+            at(group, 60.0, 60.0),
+        ])
+        .into()
+    };
+
+    let render = |live: bool| {
+        let mut window = Window::new(renderer(), size);
+        let mut shot = Vec::new();
+        for _ in 0..3 {
+            shot = window.frame(scene(live));
+        }
+        shot
+    };
+
+    let live_shot = render(true);
+    let cached_shot = render(false);
+    let (diff, idx, pa, pb) = max_channel_diff(&live_shot, &cached_shot);
+    assert!(
+        diff <= luminate_testkit::tolerance::ROUNDING.levels,
+        "negative-grid live gradient differed from cached control by {diff} at pixel {idx}: live={pa:?} cached={pb:?}"
+    );
+
+    // Verify expected red -> blue progression in the fully negative-grid gradient [10..50, 10..50].
+    // Under linear-light blending (`wgpu`), 5% white background contributes ~63 sRGB levels.
+    let neg_left = pixel(&live_shot, size, 12, 30);
+    let neg_mid = pixel(&live_shot, size, 30, 30);
+    let neg_right = pixel(&live_shot, size, 47, 30);
+    assert!(
+        neg_left[0] > 200 && neg_left[2] < 90,
+        "negative-grid left edge should be red-dominant, got {neg_left:?}"
+    );
+    assert!(
+        neg_mid[0] > 80 && neg_mid[2] > 80,
+        "negative-grid midpoint should blend red and blue, got {neg_mid:?}"
+    );
+    assert!(
+        neg_right[2] > 200 && neg_right[0] < 90,
+        "negative-grid right edge should be blue-dominant, got {neg_right:?}"
+    );
+
+    // Verify expected red -> blue progression in the straddling gradient [35..85, 70..100].
+    let strad_left = pixel(&live_shot, size, 37, 85);
+    let strad_mid = pixel(&live_shot, size, 60, 85);
+    let strad_right = pixel(&live_shot, size, 82, 85);
+    assert!(
+        strad_left[0] > 200 && strad_left[2] < 90,
+        "straddling left edge (negative local x) should be red-dominant, got {strad_left:?}"
+    );
+    assert!(
+        strad_mid[0] > 80 && strad_mid[2] > 80,
+        "straddling midpoint (at local x = 0) should blend red and blue, got {strad_mid:?}"
+    );
+    assert!(
+        strad_right[2] > 200 && strad_right[0] < 90,
+        "straddling right edge (positive local x) should be blue-dominant, got {strad_right:?}"
+    );
+}
+
+/// A `Live` gradient member inside non-origin surface tiles (positive `grid`)
+/// and straddling tile seams must render identically to both the cached tiled
+/// control and the untiled control on both backends.
+fn assert_a_live_gradient_in_a_positive_grid_surface_tile_shows(renderer: fn() -> Renderer) {
+    set_up();
+    let size = Size::new(200.0, 100.0);
+    let scene = |live: bool| -> El<'static> {
+        let non_origin = at(
+            layer(
+                gradient(red_to_blue_gradient())
+                    .dither(false)
+                    .width(90.0)
+                    .height(70.0),
+            )
+            .live_at_rest(live),
+            80.0,
+            10.0,
+        );
+        let seam_straddling = at(
+            layer(
+                gradient(green_to_blue_gradient())
+                    .dither(false)
+                    .width(50.0)
+                    .height(40.0),
+            )
+            .live_at_rest(live),
+            35.0,
+            50.0,
+        );
+        let group = layer(stack![
+            solid(Color::WHITE, size.width, size.height),
+            non_origin,
+            seam_straddling,
+        ])
+        .opacity(0.95);
+        layer(group).into()
+    };
+
+    let render = |live: bool, tile_side: Option<u32>| {
+        let _guard = SurfaceTileGuard::new(tile_side);
+        let mut window = Window::new(renderer(), size);
+        let mut shot = Vec::new();
+        for _ in 0..3 {
+            shot = window.frame(scene(live));
+        }
+        shot
+    };
+
+    let live_tiled = render(true, Some(64));
+    let cached_tiled = render(false, Some(64));
+    let live_untiled = render(true, None);
+
+    let (diff_cached, idx_c, pa_c, pb_c) = max_channel_diff(&live_tiled, &cached_tiled);
+    assert!(
+        diff_cached <= luminate_testkit::tolerance::ROUNDING.levels,
+        "positive-grid tiled live gradient differed from tiled cached control by {diff_cached} at pixel {idx_c}: live={pa_c:?} cached={pb_c:?}"
+    );
+    let (diff_untiled, idx_u, pa_u, pb_u) = max_channel_diff(&live_tiled, &live_untiled);
+    assert!(
+        diff_untiled <= luminate_testkit::tolerance::ROUNDING.levels,
+        "positive-grid tiled live gradient differed from untiled control by {diff_untiled} at pixel {idx_u}: tiled={pa_u:?} untiled={pb_u:?}"
+    );
+
+    // Non-origin tiles (64, 0), (128, 0), (128, 64): gradient spans [80..170, 10..80].
+    let tile_left = pixel(&live_tiled, size, 85, 30);
+    let tile_mid = pixel(&live_tiled, size, 125, 30);
+    let tile_right = pixel(&live_tiled, size, 165, 30);
+    let lower_right_tile = pixel(&live_tiled, size, 155, 72);
+    assert!(
+        tile_left[0] > 200 && tile_left[2] < 90,
+        "non-origin tile (64,0) left edge should be red-dominant, got {tile_left:?}"
+    );
+    assert!(
+        tile_mid[0] > 80 && tile_mid[2] > 80,
+        "non-origin tile seam near x=128 should blend red and blue, got {tile_mid:?}"
+    );
+    assert!(
+        tile_right[2] > 200 && tile_right[0] < 90,
+        "non-origin tile (128,0) right edge should be blue-dominant, got {tile_right:?}"
+    );
+    assert!(
+        lower_right_tile[2] > 180 && lower_right_tile[0] < 100,
+        "non-origin tile (128,64) should show blue-dominant gradient, got {lower_right_tile:?}"
+    );
+
+    // Seam-straddling gradient [35..85, 50..90] across x = 64 and y = 64.
+    let seam_left = pixel(&live_tiled, size, 38, 70);
+    let seam_right = pixel(&live_tiled, size, 82, 70);
+    assert!(
+        seam_left[1] > 150 && seam_left[2] < 90,
+        "seam-straddling left side (x<64, y>=64) should be green-dominant, got {seam_left:?}"
+    );
+    assert!(
+        seam_right[2] > 200 && seam_right[1] < 90,
+        "seam-straddling right side (x>=64, y>=64) should be blue-dominant, got {seam_right:?}"
+    );
+}
+
+fn check_negative_grid_fractional_scale(
+    renderer: fn() -> Renderer,
+    size: Size,
+    scale: f32,
+    dither: bool,
+) {
+    let scene = |overflow_group: bool| -> El<'static> {
+        let make_member = || {
+            layer(
+                gradient(red_to_blue_gradient())
+                    .dither(dither)
+                    .width(40.0)
+                    .height(32.0),
+            )
+            .live_at_rest(true)
+            .transform(
+                TransformList::new()
+                    .translate(-42.0, -28.0)
+                    .scale(1.25, 1.25),
+            )
+        };
+
+        if overflow_group {
+            let group = layer(stack![solid(GREEN, 56.0, 56.0), make_member()]).opacity(0.95);
+            layer(stack![
+                solid(Color::WHITE, size.width, size.height),
+                at(group, 60.0, 44.0),
+            ])
+            .into()
+        } else {
+            let group = layer(stack![
+                solid(Color::TRANSPARENT, size.width, size.height),
+                at(solid(GREEN, 56.0, 56.0), 60.0, 44.0),
+                at(make_member(), 60.0, 44.0),
+            ])
+            .opacity(0.95);
+            layer(stack![solid(Color::WHITE, size.width, size.height), group]).into()
+        }
+    };
+
+    let render = |overflow_group: bool| {
+        let mut window = Window::new(renderer(), size);
+        let mut shot = Vec::new();
+        for _ in 0..3 {
+            shot = window.frame_at_scale(scene(overflow_group), scale);
+        }
+        shot
+    };
+
+    let neg_live = render(true);
+    let neg_control = render(false);
+    let (diff, idx, pa, pb) = max_channel_diff(&neg_live, &neg_control);
+    let limit = luminate_testkit::tolerance::ROUNDING.levels;
+    assert!(
+        diff <= limit,
+        "scale={scale} dither={dither} negative-grid live vs zero-grid live control diff={diff} > {limit} at px {idx}: live={pa:?} control={pb:?}"
+    );
+
+    // Check that the translated+scaled gradient actually drew in the negative-grid region
+    // [13..63, 12..52] in logical coordinates.
+    let phys_w = (size.width * scale).round() as usize;
+    let sample = |shot: &[u8], lx: f32, ly: f32| -> [u8; 3] {
+        let px = (lx * scale).round() as usize;
+        let py = (ly * scale).round() as usize;
+        let at = (py * phys_w + px) * 4;
+        [shot[at], shot[at + 1], shot[at + 2]]
+    };
+    let left_px = sample(&neg_live, 16.0, 28.0);
+    let right_px = sample(&neg_live, 59.0, 28.0);
+    assert!(
+        left_px[0] > 200 && left_px[2] < 100,
+        "scale={scale} dither={dither} negative-grid left edge expected red, got {left_px:?}"
+    );
+    assert!(
+        right_px[2] > 200 && right_px[0] < 100,
+        "scale={scale} dither={dither} negative-grid right edge expected blue, got {right_px:?}"
+    );
+}
+
+fn check_positive_grid_fractional_scale(
+    renderer: fn() -> Renderer,
+    size: Size,
+    scale: f32,
+    dither: bool,
+) {
+    let scene = || -> El<'static> {
+        let tiled_member = layer(
+            gradient(red_to_blue_gradient())
+                .dither(dither)
+                .width(64.0)
+                .height(48.0),
+        )
+        .live_at_rest(true)
+        .transform(TransformList::new().translate(74.0, 22.0));
+
+        let group = layer(stack![
+            solid(Color::WHITE, size.width, size.height),
+            tiled_member,
+        ])
+        .opacity(0.95);
+        layer(group).into()
+    };
+
+    let render = |tile_side: Option<u32>| {
+        let _guard = SurfaceTileGuard::new(tile_side);
+        let mut window = Window::new(renderer(), size);
+        let mut shot = Vec::new();
+        for _ in 0..3 {
+            shot = window.frame_at_scale(scene(), scale);
+        }
+        shot
+    };
+
+    let pos_tiled = render(Some(64));
+    let pos_untiled = render(None);
+    let (pos_diff, pos_idx, pos_a, pos_b) = max_channel_diff(&pos_tiled, &pos_untiled);
+    let pos_limit = luminate_testkit::tolerance::ROUNDING.levels;
+    assert!(
+        pos_diff <= pos_limit,
+        "scale={scale} dither={dither} positive-grid tiled vs untiled diff={pos_diff} > {pos_limit} at px {pos_idx}: tiled={pos_a:?} untiled={pos_b:?}"
+    );
+}
+
+/// Fractional scale factors (`1.25`, `1.5`) combined with non-zero recording
+/// grids (both negative-grid overflow and positive-grid surface tiles),
+/// non-identity local transforms, and dithering on/off must neither drop
+/// nor misalign gradient strips by a pixel.
+fn assert_a_live_gradient_in_a_surface_window_at_fractional_scale_shows(
+    renderer: fn() -> Renderer,
+) {
+    set_up();
+    let size = Size::new(180.0, 120.0);
+    for scale in [1.25_f32, 1.5_f32] {
+        for dither in [false, true] {
+            check_negative_grid_fractional_scale(renderer, size, scale, dither);
+            check_positive_grid_fractional_scale(renderer, size, scale, dither);
+        }
+    }
+}
+
+/// A gradient drawn inside nested clip layers where the inner layer is wider
+/// than the outer clip must still be clipped to the intersection of all open
+/// clips, on both backends.
+fn assert_a_gradient_honors_nested_clips(renderer: fn() -> Renderer) {
+    set_up();
+    let size = Size::new(100.0, 100.0);
+    let mut r = renderer();
+    let outer = Rectangle::new(Point::new(20.0, 20.0), Size::new(40.0, 40.0));
+    let inner = Rectangle::new(Point::ORIGIN, size);
+    let paint = GradientPaint::new(red_to_blue_gradient(), inner).with_dither(false);
+    let cache = GradientCache::default();
+
+    r.reset(Rectangle::with_size(size));
+    r.with_layer(outer, |r| {
+        r.with_layer(inner, |r| {
+            r.draw_gradient(&paint, &cache);
+        });
+    });
+    let shot = crate::digest::note(r.screenshot(
+        Size::new(size.width as u32, size.height as u32),
+        1.0,
+        Color::WHITE,
+    ));
+
+    for (x, y) in [(10, 30), (70, 30), (30, 10), (30, 70)] {
+        let p = pixel(&shot, size, x, y);
+        assert_eq!(
+            p,
+            [255, 255, 255],
+            "pixel ({x}, {y}) outside outer clip must stay white, got {p:?}"
+        );
+    }
+    let inside_left = pixel(&shot, size, 24, 40);
+    let inside_right = pixel(&shot, size, 56, 40);
+    assert!(
+        inside_left[0] > 150 && inside_left[1] < 30,
+        "pixel inside outer clip (24, 40) should show gradient, got {inside_left:?}"
+    );
+    assert!(
+        inside_right[2] > 100 && inside_right[1] < 30,
+        "pixel inside outer clip (56, 40) should show gradient, got {inside_right:?}"
+    );
+}
+
 macro_rules! both {
     ($($name:ident => $assert:ident;)*) => {
         $(
@@ -1721,6 +2150,13 @@ both! {
         assert_glass_reads_a_context_in_a_later_surface_tile;
     only_luminate_stacks_pass_through => assert_only_luminate_stacks_pass_through;
     content_out_of_view_costs_nothing_at_rest => assert_content_out_of_view_costs_nothing_at_rest;
+    a_live_gradient_in_a_negative_grid_surface_window_shows =>
+        assert_a_live_gradient_in_a_negative_grid_surface_window_shows;
+    a_live_gradient_in_a_positive_grid_surface_tile_shows =>
+        assert_a_live_gradient_in_a_positive_grid_surface_tile_shows;
+    a_live_gradient_in_a_surface_window_at_fractional_scale_shows =>
+        assert_a_live_gradient_in_a_surface_window_at_fractional_scale_shows;
+    a_gradient_honors_nested_clips => assert_a_gradient_honors_nested_clips;
 }
 
 // 10. `Snap` in a 3D context at a fractional placement: the backends agree.

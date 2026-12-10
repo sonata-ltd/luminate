@@ -124,6 +124,65 @@ fn the_dither_anchor_is_the_box_origins_phase() {
         let other = (64 - phase) % 64;
         assert_eq!(device.anchor, [phase, other], "origin {origin}");
     }
+    // Shifting any origin — including a half-pixel origin crossing zero — by an
+    // integer grid offset must advance the phase by the exact same integer mod 64.
+    for origin in [-70.5_f64, -0.5, 0.5, 19.5] {
+        for shift in [-90_i32, -1, 1, 64, 90] {
+            let shifted = super::dither_phase(origin + f64::from(shift));
+            let expected = (super::dither_phase(origin) + shift).rem_euclid(64);
+            assert_eq!(
+                shifted, expected,
+                "dither_phase({origin} + {shift}) must match phase + {shift} (mod 64)"
+            );
+        }
+    }
+    // 1-ULP boundary values around ±0.5, signed zero, sub-half negatives,
+    // non-finite values, and huge exact integers.
+    for (origin, expected) in [
+        (0.5_f64.next_down(), 0),
+        (0.5_f64, 1),
+        ((-0.5_f64).next_down(), 63),
+        (-0.5_f64, 0),
+        ((-0.5_f64).next_up(), 0),
+        (-0.0_f64, 0),
+        (0.0_f64, 0),
+        (-1e-30_f64, 0),
+        ((-1.0_f64).next_up(), 63),
+        ((-1.0_f64).next_down(), 63),
+        (f64::NAN, 0),
+        (f64::INFINITY, 0),
+        (f64::NEG_INFINITY, 0),
+        (2_f64.powi(53), 0),
+        (-2_f64.powi(53), 0),
+        (2_f64.powi(53) + 64.0, 0),
+        (f64::MAX, 0),
+        (f64::MIN, 0),
+    ] {
+        assert_eq!(
+            super::dither_phase(origin),
+            expected,
+            "dither_phase({origin:?})"
+        );
+    }
+    #[cfg(feature = "wgpu")]
+    {
+        for origin in [-70.5_f64, -0.5, 0.5, 27.5, 92.5] {
+            for grid in [i32::MIN, -90, -50, -1, 0, 1, 10, 64, 90, i32::MAX] {
+                let target_anchor = super::dither_phase_in_grid(origin, grid);
+                assert!((0..64).contains(&target_anchor));
+                let world_anchor = super::dither_phase(origin);
+                // Any target pixel `tx` corresponds to world pixel `tx + grid`.
+                for tx in [0_i32, 1, 17, 63] {
+                    let target_u = super::pixel_phase(tx, target_anchor);
+                    let world_u = super::pixel_phase(
+                        (tx.rem_euclid(64) + grid.rem_euclid(64)).rem_euclid(64),
+                        world_anchor,
+                    );
+                    assert_eq!(target_u, world_u, "origin={origin} grid={grid} tx={tx}");
+                }
+            }
+        }
+    }
 }
 
 /// The device placement covers whole pixels outwards, and fractional

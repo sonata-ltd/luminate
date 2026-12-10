@@ -21,7 +21,7 @@ use crate::texture_cache::TextureCache;
 use super::core::{
     RecordingTarget, RendererCore, ReplayTarget, decoration_visible_pixels, device_clip,
     device_map, frame_mismatch, note_primitive, past_simulated_limit, replay_display_list,
-    tiles_forced, visible_device_pixels, visible_pixels,
+    tiles_forced, visible_device_pixels,
 };
 use super::placement::{
     Placed, append_grouped_reader_backdrops, frosted_live_element, frosted_snapshot_elements,
@@ -2127,17 +2127,19 @@ impl crate::GradientRenderer for WgpuRenderer {
         // The primitive is placed on whole device pixels (outwards), so
         // iced's scissor (its rounded bounds) never cuts the anti-aliased
         // edge pixels; the shader computes coverage itself.
-        let (scale, offset) =
-            device_map(self.core.transformations.current(), self.core.scale_factor);
+        let transformation = self.core.transformations.current();
+        let (scale, offset) = device_map(transformation, self.core.scale_factor);
         let Some(device) = paint.device(scale, offset) else {
             return;
         };
-        let Some(pixels) = visible_pixels(
-            &device,
+        let target = self.core.target.as_ref().map(|target| target.size);
+        let Some(pixels) = visible_device_pixels(
+            device.pixels,
             paint.visible(),
             &[],
-            None,
+            target,
             self.core.viewport,
+            self.core.grid,
             scale,
             offset,
             self.core.scale_factor,
@@ -2146,14 +2148,12 @@ impl crate::GradientRenderer for WgpuRenderer {
         };
         // In the inherited transformation's space (iced applies it to the
         // primitive's bounds): device / scale_factor, untransformed.
-        let transformation = self.core.transformations.current();
         let t = transformation.translation();
         let k = transformation.scale_factor();
         let root = crate::gradient::logical(pixels, self.core.scale_factor, [0.0, 0.0]);
-        // A viewport wgpu accepts (`viewport_safe`), in the same
-        // logical units: the bounds and the primitive's own `logical` move
-        // together, so its placement (their ratio and offset) is unchanged,
-        // and iced's rounded scissor is still `pixels`.
+        // A viewport wgpu accepts (`viewport_safe`), in the same logical
+        // units: iced's rounded scissor is still `pixels`, while the primitive
+        // carries the exact local transformation and recording grid directly.
         let root = {
             let device = Rectangle::new(
                 Point::new(0.0, 0.0),
@@ -2184,20 +2184,30 @@ impl crate::GradientRenderer for WgpuRenderer {
             width: root.width / k,
             height: root.height / k,
         };
-        let primitive = crate::gradient::gpu::GradientPrimitive::new(paint, bounds);
+        let primitive = crate::gradient::gpu::GradientPrimitive::new(
+            paint,
+            transformation,
+            grid_of(self.core.grid),
+        );
         // In a layer of its own, as every composite is (`draw_cached`):
         // iced draws a layer's own primitives before the layers opened in it,
         // so a gradient drawn into the current layer after a composite would
         // land under it. Its own layer, cut to the clip it is drawn in (iced
         // does not cut a layer to its parent's), keeps the order of the calls.
-        let layer = match self.core.clips.last() {
-            Some((clip, _)) => {
-                let Some(cut) = (bounds * transformation).intersection(clip) else {
-                    return;
-                };
-                cut * transformation.inverse()
-            }
-            None => bounds,
+        let layer = if self.core.clips.is_empty() {
+            bounds
+        } else {
+            let Some(cut) = self
+                .core
+                .clips
+                .iter()
+                .try_fold(bounds * transformation, |acc, (clip, _)| {
+                    acc.intersection(clip)
+                })
+            else {
+                return;
+            };
+            cut * transformation.inverse()
         };
         self.with_layer(layer, |renderer| {
             renderer.drawing().draw_primitive(bounds, primitive);

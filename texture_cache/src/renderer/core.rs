@@ -856,31 +856,6 @@ pub(super) fn visible_device_pixels(
     Some(pixels)
 }
 
-/// [`visible_device_pixels`] for a [`crate::gradient::Device`].
-#[allow(clippy::too_many_arguments)] // one paint's placement and every bound on it
-pub(super) fn visible_pixels(
-    device: &crate::gradient::Device,
-    visible: Option<Rectangle>,
-    clips: &[(Rectangle, ClipKind)],
-    target: Option<Size<u32>>,
-    viewport: Option<Rectangle>,
-    scale: f32,
-    offset: [f32; 2],
-    scale_factor: f32,
-) -> Option<[i32; 4]> {
-    visible_device_pixels(
-        device.pixels,
-        visible,
-        clips,
-        target,
-        viewport,
-        Vector::ZERO,
-        scale,
-        offset,
-        scale_factor,
-    )
-}
-
 /// Internal hooks needed to replay a captured [`crate::DisplayList`] into a
 /// concrete renderer half.
 pub(super) trait ReplayTarget:

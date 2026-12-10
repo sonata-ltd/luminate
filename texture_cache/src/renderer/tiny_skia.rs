@@ -22,7 +22,7 @@ use crate::texture_cache::TextureCache;
 use super::core::{
     RecordingTarget, RendererCore, ReplayTarget, decoration_visible_pixels, device_clip,
     device_map, frame_mismatch, oversized_raster, past_simulated_limit, replay_display_list,
-    tiles_forced, visible_device_pixels, visible_pixels, whole_pixels,
+    tiles_forced, visible_device_pixels, whole_pixels,
 };
 use super::placement::{
     Placed, append_grouped_reader_backdrops, frosted_live_element, frosted_snapshot_elements,
@@ -1769,40 +1769,52 @@ impl crate::GradientRenderer for TinySkiaRenderer {
             return;
         }
         self.store.grids.note(paint.terms());
-        let (scale, offset) =
-            device_map(self.core.transformations.current(), self.core.scale_factor);
+        let transformation = self.core.transformations.current();
+        let (scale, offset) = device_map(transformation, self.core.scale_factor);
         let Some(device) = paint.device(scale, offset) else {
             return;
         };
         let target = self.core.target.as_ref().map(|target| target.size);
-        let Some(pixels) = visible_pixels(
-            &device,
+        let Some(pixels) = visible_device_pixels(
+            device.pixels,
             paint.visible(),
             &self.core.clips,
             target,
             self.core.viewport,
+            self.core.grid,
             scale,
             offset,
             self.core.scale_factor,
         ) else {
             return;
         };
-        for (handle, rect) in cache.strips(paint, device, pixels) {
-            // 1:1 on whole device pixels: nearest sampling copies the bytes.
-            let bounds = crate::gradient::logical(rect, scale, offset);
-            image::Renderer::draw_image(
-                self.drawing(),
-                image::Image {
-                    handle,
-                    filter_method: image::FilterMethod::Nearest,
-                    rotation: iced_core::Radians(0.0),
-                    border_radius: iced_core::border::Radius::default(),
-                    opacity: 1.0,
-                    snap: false,
-                },
-                bounds,
-                bounds,
-            );
+        let sf = self.core.scale_factor;
+        let grid = self.core.grid;
+        let strips = cache.strips(paint, device, pixels);
+        let draw_strips = |inner: &mut TapeRenderer| {
+            for (handle, rect) in strips {
+                // 1:1 on whole device pixels: nearest sampling copies the bytes.
+                let bounds = exact_strip_bounds(rect, grid, sf);
+                image::Renderer::draw_image(
+                    inner,
+                    image::Image {
+                        handle,
+                        filter_method: image::FilterMethod::Nearest,
+                        rotation: iced_core::Radians(0.0),
+                        border_radius: iced_core::border::Radius::default(),
+                        opacity: 1.0,
+                        snap: false,
+                    },
+                    bounds,
+                    bounds,
+                );
+            }
+        };
+        if transformation == Transformation::IDENTITY {
+            draw_strips(self.drawing());
+        } else {
+            self.drawing()
+                .with_transformation(transformation.inverse(), draw_strips);
         }
     }
 }

@@ -15,12 +15,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use iced_animate::__internal::geometry;
 use iced_animate::gradient::Encoding;
-use iced_core::Rectangle;
+use iced_core::{Rectangle, Transformation};
 use iced_graphics::Viewport;
 use iced_wgpu::primitive::{Pipeline, Primitive};
 
 use super::ramp::{self, SEG_LEN, TERM_HEADER_LEN};
-use super::{GradientPaint, PaintTerm, SnapshotRaster, dither_phase, intersect};
+use super::{GradientPaint, PaintTerm, SnapshotRaster, dither_phase_in_grid, intersect};
 
 /// Initial segment store capacity in `vec4<f32>` vectors.
 const INITIAL_STORE_CAPACITY: u32 = 1024;
@@ -76,8 +76,13 @@ const _: () = assert!(PARAMS_SIZE == 128);
 #[derive(Debug)]
 pub(crate) struct GradientPrimitive {
     paint: GradientPaint,
-    /// Logical bounds handed to iced before its transformation.
-    logical: Rectangle,
+    /// Local transformation scale factor (`transformation.scale_factor()`).
+    local_scale: f64,
+    /// Local transformation translation (`transformation.translation()`).
+    local_translation: [f64; 2],
+    /// Recording grid offset in whole device pixels (`[0, 0]` outside
+    /// `record_in_grid`).
+    grid: [i32; 2],
     /// Slot index assigned during `prepare()`.
     slot: AtomicUsize,
     settings: crate::diagnostics::GpuSettings,
@@ -85,11 +90,19 @@ pub(crate) struct GradientPrimitive {
 }
 
 impl GradientPrimitive {
-    /// Creates a gradient primitive for `paint` at `logical`.
-    pub(crate) fn new(paint: &GradientPaint, logical: Rectangle) -> Self {
+    /// Creates a gradient primitive for `paint` drawn under `transformation`
+    /// in a recording grid whose origin is `grid` whole device pixels.
+    pub(crate) fn new(
+        paint: &GradientPaint,
+        transformation: Transformation,
+        grid: (i32, i32),
+    ) -> Self {
+        let t = transformation.translation();
         Self {
             paint: paint.clone(),
-            logical,
+            local_scale: f64::from(transformation.scale_factor()),
+            local_translation: [f64::from(t.x), f64::from(t.y)],
+            grid: [grid.0, grid.1],
             slot: AtomicUsize::new(usize::MAX),
             settings: crate::diagnostics::settings().gpu,
             counters: crate::diagnostics::gpu(),
@@ -809,7 +822,7 @@ impl Primitive for GradientPrimitive {
         pipeline: &mut Self::Pipeline,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        bounds: &Rectangle,
+        _bounds: &Rectangle,
         viewport: &Viewport,
     ) {
         let slot = pipeline.prepared.len();
@@ -820,25 +833,27 @@ impl Primitive for GradientPrimitive {
             return;
         }
         let sf = f64::from(viewport.scale_factor());
-        let k = if self.logical.width > 0.0 {
-            f64::from(bounds.width) / f64::from(self.logical.width)
-        } else {
-            1.0
-        };
-        let scale = sf * k;
+        let scale = sf * self.local_scale;
         if !(scale.is_finite() && scale > 0.0) {
             return;
         }
-        let offset = [
-            (f64::from(bounds.x) - f64::from(self.logical.x) * k) * sf,
-            (f64::from(bounds.y) - f64::from(self.logical.y) * k) * sf,
+        let world_offset = [
+            self.local_translation[0] * sf,
+            self.local_translation[1] * sf,
         ];
-        if !offset.iter().all(|v| v.is_finite()) {
+        if !world_offset.iter().all(|v| v.is_finite()) {
             return;
         }
 
-        let shape_f64 = map_rect_f64(self.paint.shape(), scale, offset);
-        let box_f64 = map_rect_f64(self.paint.gradient_box(), scale, offset);
+        let shift = |r: [f64; 4]| {
+            let gx = f64::from(self.grid[0]);
+            let gy = f64::from(self.grid[1]);
+            [r[0] - gx, r[1] - gy, r[2] - gx, r[3] - gy]
+        };
+        let world_shape_f64 = map_rect_f64(self.paint.shape(), scale, world_offset);
+        let world_box_f64 = map_rect_f64(self.paint.gradient_box(), scale, world_offset);
+        let shape_f64 = shift(world_shape_f64);
+        let box_f64 = shift(world_box_f64);
         let rect_f64 = [
             shape_f64[0].max(box_f64[0]),
             shape_f64[1].max(box_f64[1]),
@@ -866,7 +881,7 @@ impl Primitive for GradientPrimitive {
             }
             let Some(clipped) = intersect(
                 pixels,
-                f64_rect_to_pixels(map_rect_f64(visible, scale, offset)),
+                f64_rect_to_pixels(shift(map_rect_f64(visible, scale, world_offset))),
             ) else {
                 return;
             };
@@ -986,8 +1001,8 @@ impl Primitive for GradientPrimitive {
         let has_corners = radii.iter().any(|r| r[0] > 0.0 && r[1] > 0.0);
 
         let anchor = [
-            dither_phase(box_origin_dev[0]) as f32,
-            dither_phase(box_origin_dev[1]) as f32,
+            dither_phase_in_grid(world_box_f64[0], self.grid[0]) as f32,
+            dither_phase_in_grid(world_box_f64[1], self.grid[1]) as f32,
         ];
         let mut flags = target_format_flags(pipeline.format);
         if self.paint.dither() {
