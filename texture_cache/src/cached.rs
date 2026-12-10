@@ -10,6 +10,7 @@ mod tiles;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use iced_animate::compositing::{BlendMode, ClipPath, Isolation, MaskList};
 use iced_animate::filter::FilterList;
 use iced_animate::shadow::{BoxShadowList, TextShadowList};
 
@@ -337,6 +338,14 @@ pub(super) struct LayerEffects {
     pub(super) box_shadow: Anim<BoxShadowList>,
     /// See [`Layer::text_shadow`].
     pub(super) text_shadow: Anim<TextShadowList>,
+    /// See [`Layer::mix_blend_mode`].
+    pub(super) mix_blend_mode: Anim<BlendMode>,
+    /// See [`Layer::isolation`].
+    pub(super) isolation: Isolation,
+    /// See [`Layer::clip_path`].
+    pub(super) clip_path: Anim<ClipPath>,
+    /// See [`Layer::mask`].
+    pub(super) mask: Anim<MaskList>,
     /// See [`Layer::ink_overflow`].
     pub(super) ink_overflow: Padding,
     /// The shape a genie collapses with, or `None` for no warp at all.
@@ -359,6 +368,10 @@ impl Default for LayerEffects {
             backdrop: Backdrop::default(),
             box_shadow: Anim::constant(BoxShadowList::none()),
             text_shadow: Anim::constant(TextShadowList::none()),
+            mix_blend_mode: Anim::constant(BlendMode::Normal),
+            isolation: Isolation::Auto,
+            clip_path: Anim::constant(ClipPath::none()),
+            mask: Anim::constant(MaskList::none()),
             ink_overflow: Padding::ZERO,
             warp_shape: None,
             warp_progress: Anim::constant(1.0),
@@ -412,6 +425,10 @@ where
                 .field("backdrop", &effects.backdrop)
                 .field("box_shadow", &effects.box_shadow)
                 .field("text_shadow", &effects.text_shadow)
+                .field("mix_blend_mode", &effects.mix_blend_mode)
+                .field("isolation", &effects.isolation)
+                .field("clip_path", &effects.clip_path)
+                .field("mask", &effects.mask)
                 .field("ink_overflow", &effects.ink_overflow)
                 .field("warp_shape", &effects.warp_shape)
                 .field("warp_progress", &effects.warp_progress)
@@ -797,6 +814,76 @@ where
         let shadow = shadow.into();
         shadow.mark_tier(Tier::Composite);
         self.effects_mut().text_shadow = shadow;
+        self
+    }
+
+    /// CSS `mix-blend-mode`: how this layer and its members blend with what
+    /// lies behind them, evaluated in gamma-encoded sRGB per CSS Compositing
+    /// and Blending Level 1 (§9–11).
+    ///
+    /// Any value other than [`BlendMode::Normal`] establishes a compositing
+    /// group and a backdrop root (Filter Effects 2 §3), flattens
+    /// `preserve-3d` (CSS Transforms 2 §7.1), and bakes any box shadows into
+    /// the group so they blend with the layer. Animating the mode runs at
+    /// [`Tier::Composite`] without re-recording the layer's content texture.
+    #[must_use]
+    pub fn mix_blend_mode(mut self, mode: impl Into<Anim<BlendMode>>) -> Self {
+        let mode = mode.into();
+        mode.mark_tier(Tier::Composite);
+        self.effects_mut().mix_blend_mode = mode;
+        self
+    }
+
+    /// CSS `isolation`: whether this layer creates a new isolated compositing
+    /// group for descendant [`mix_blend_mode`](Self::mix_blend_mode) layers
+    /// (CSS Compositing and Blending Level 1 §5).
+    ///
+    /// [`Isolation::Isolate`] prevents blended descendants from blending with
+    /// anything painted behind this layer — including stock iced widgets
+    /// beneath a root-level layer — and flattens `preserve-3d` (CSS
+    /// Transforms 2 §7.1). Unlike [`mix_blend_mode`](Self::mix_blend_mode),
+    /// `isolation: isolate` does not establish a backdrop root for
+    /// [`backdrop_filter`](Self::backdrop_filter).
+    #[must_use]
+    pub fn isolation(mut self, isolation: Isolation) -> Self {
+        self.effects_mut().isolation = isolation;
+        self
+    }
+
+    /// CSS `clip-path`: clips this layer and its members (including outer box
+    /// shadows, filters, and backdrop filters) to a geometric shape per CSS
+    /// Masking Level 1 (§6).
+    ///
+    /// Any value other than [`ClipPath::none()`] establishes a compositing
+    /// group and a backdrop root (Filter Effects 2 §3), flattens
+    /// `preserve-3d` (CSS Transforms 2 §7.1), clips pointer hit-testing in
+    /// 2D and 3D (so clicks outside the clip pass through to layers behind),
+    /// and suppresses native overlays whose anchor lies wholly outside the
+    /// shape. Animating the clip path runs at [`Tier::Composite`] without
+    /// re-recording the layer's content texture.
+    #[must_use]
+    pub fn clip_path(mut self, clip_path: impl Into<Anim<ClipPath>>) -> Self {
+        let clip_path = clip_path.into();
+        clip_path.mark_tier(Tier::Composite);
+        self.effects_mut().clip_path = clip_path;
+        self
+    }
+
+    /// CSS `mask`: modulates the alpha of this layer and its members using
+    /// one or more image or gradient mask layers per CSS Masking Level 1 (§7).
+    ///
+    /// Any value other than [`MaskList::none()`] establishes a compositing
+    /// group and a backdrop root (Filter Effects 2 §3) and flattens
+    /// `preserve-3d` (CSS Transforms 2 §7.1). Unlike
+    /// [`clip_path`](Self::clip_path), `mask` affects painted output only and
+    /// never clips pointer hit-testing or suppresses native overlays.
+    /// Animating the mask runs at [`Tier::Composite`] without re-recording
+    /// the layer's content texture.
+    #[must_use]
+    pub fn mask(mut self, mask: impl Into<Anim<MaskList>>) -> Self {
+        let mask = mask.into();
+        mask.mark_tier(Tier::Composite);
+        self.effects_mut().mask = mask;
         self
     }
 
@@ -2609,13 +2696,17 @@ where
                 self.morph_progress_value(),
             );
             let effects_hash = {
-                use std::hash::Hasher;
+                use std::hash::{Hash as _, Hasher};
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 let effects = self.visual_effects();
                 effects.filter.hash_exact(&mut hasher);
                 scene_node::hash_corners(effects.corners, &mut hasher);
                 effects.box_shadow.hash_exact(&mut hasher);
                 effects.text_shadow.hash_exact(&mut hasher);
+                effects.blend.hash(&mut hasher);
+                effects.isolation.hash(&mut hasher);
+                effects.clip_path.hash_exact(&mut hasher);
+                effects.mask.hash_exact(&mut hasher);
                 effects.ink_overflow.hash_exact(&mut hasher);
                 hasher.finish()
             };

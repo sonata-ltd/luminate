@@ -135,6 +135,21 @@ impl Transform {
         self.to_local(local, point).is_some()
     }
 
+    /// Whether `point` is over `local` as drawn and inside `clip`.
+    ///
+    /// Maps `point` back into `local` via [`to_local`](Self::to_local) and
+    /// tests the resulting point against `clip` relative to `local`'s bounds.
+    #[must_use]
+    pub fn hits_clipped(
+        self,
+        local: Rectangle,
+        point: Point,
+        clip: &crate::compositing::ClipPath,
+    ) -> bool {
+        self.to_local(local, point)
+            .is_some_and(|p| clip.contains_in(p, local))
+    }
+
     /// Whether the front of a box drawn under this transform faces the
     /// viewer; see [`Matrix3d::is_front_facing`]. Always for a 2D
     /// transform, mirrors included.

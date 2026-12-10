@@ -285,6 +285,54 @@ impl Default for FilterCacheState {
     }
 }
 
+/// Uploaded single-channel alpha-mask cache state owned by a [`Node`].
+///
+/// Keyed by `(clip_path, mask, content_bounds, target_rect, scale)` (never by
+/// content generation, transform, opacity, filter, or `box_shadow`) so content
+/// repaints and filter/transform animations reuse the rasterised mask with zero
+/// re-rasterisation or re-upload.
+#[derive(Debug)]
+pub(crate) struct MaskState {
+    /// Handle for the whole-layer alpha mask.
+    pub(crate) whole: RefCell<crate::mask::MaskHandle>,
+    /// Semantic stamp of the last bytes uploaded to `whole`.
+    pub(crate) whole_stamp: Cell<Option<u64>>,
+    /// Dedicated reader alpha mask when a multi-part `MaskedFilteredGroup`
+    /// cannot reuse a single part's mask.
+    pub(crate) reader: RefCell<crate::mask::MaskHandle>,
+    /// Semantic stamp of the last bytes uploaded to `reader`.
+    pub(crate) reader_stamp: Cell<Option<u64>>,
+    /// Per-chunk alpha masks for windowed/oversized filtered layers, keyed by
+    /// chunk texel bounds `[x0, y0, x1, y1]`.
+    pub(crate) chunks: RefCell<HashMap<[i64; 4], (crate::mask::MaskHandle, u64)>>,
+}
+
+impl Default for MaskState {
+    fn default() -> Self {
+        Self {
+            whole: RefCell::new(crate::mask::MaskHandle::new()),
+            whole_stamp: Cell::new(None),
+            reader: RefCell::new(crate::mask::MaskHandle::new()),
+            reader_stamp: Cell::new(None),
+            chunks: RefCell::new(HashMap::new()),
+        }
+    }
+}
+
+impl MaskState {
+    /// Drops all live mask handles and stamps so backend stores prune their
+    /// GPU `R8Unorm` textures / CPU buffers at the next `begin_frame()`.
+    pub(crate) fn clear(&self) {
+        if self.whole_stamp.replace(None).is_some() {
+            *self.whole.borrow_mut() = crate::mask::MaskHandle::new();
+        }
+        if self.reader_stamp.replace(None).is_some() {
+            *self.reader.borrow_mut() = crate::mask::MaskHandle::new();
+        }
+        self.chunks.borrow_mut().clear();
+    }
+}
+
 /// Quadtree tile & reduction pyramid state owned by a [`Node`].
 #[derive(Debug)]
 pub(crate) struct TileState {
@@ -514,6 +562,8 @@ pub(crate) struct Node {
     pub(crate) surface_state: SurfaceState,
     /// CSS filter output & chunk cache state.
     pub(super) filter_state: FilterCacheState,
+    /// Single-channel alpha-mask (`clip-path` & `mask`) cache state.
+    pub(crate) mask_state: MaskState,
     /// Box-shadow and text-shadow cache state.
     pub(crate) shadow_state: ShadowState,
     /// Quadtree tile & reduction pyramid state.
@@ -632,6 +682,7 @@ impl Node {
             pending: Cell::new(false),
             surface_state: SurfaceState::default(),
             filter_state: FilterCacheState::default(),
+            mask_state: MaskState::default(),
             shadow_state: ShadowState::default(),
             tile_state: TileState::default(),
             glass_state: GlassReaderState::default(),
@@ -757,19 +808,22 @@ impl Node {
         renderer.set_evictable(&self.filter_state.filtered.borrow().clone(), true);
         renderer.set_evictable(&self.shadow_state.content_surface.borrow().clone(), true);
         renderer.set_evictable(&self.shadow_state.text_shadowed.borrow().clone(), true);
-        match self.picture.get() {
-            Some(picture) => {
-                if !picture.effects.has_outer_box_shadow() {
-                    self.shadow_state.outer.clear();
-                }
-                if !picture.effects.has_inset_box_shadow() {
-                    self.shadow_state.inset.clear();
-                }
-                if !picture.effects.has_text_shadow() {
-                    self.shadow_state.text_shadow_stamp.set(None);
-                }
+        if let Some(picture) = self.picture.get() {
+            if !picture.effects.has_outer_box_shadow() {
+                self.shadow_state.outer.clear();
             }
-            None => self.shadow_state.clear(),
+            if !picture.effects.has_inset_box_shadow() {
+                self.shadow_state.inset.clear();
+            }
+            if !picture.effects.has_text_shadow() {
+                self.shadow_state.text_shadow_stamp.set(None);
+            }
+            if !picture.effects.has_clip_or_mask() {
+                self.mask_state.clear();
+            }
+        } else {
+            self.shadow_state.clear();
+            self.mask_state.clear();
         }
         if let Some((_, _, mip)) = self.filter_state.mip.borrow().as_ref() {
             renderer.set_evictable(mip, true);
@@ -822,6 +876,7 @@ impl Node {
         renderer.set_evictable(&self.shadow_state.content_surface.borrow().clone(), true);
         renderer.set_evictable(&self.shadow_state.text_shadowed.borrow().clone(), true);
         self.shadow_state.clear();
+        self.mask_state.clear();
         if let Some((_, _, mip)) = self.filter_state.mip.borrow().as_ref() {
             renderer.set_evictable(mip, true);
         }
@@ -2226,5 +2281,121 @@ mod scene_graph_invariants_tests {
             node.shadow_state.outer.is_empty(),
             "release_unused must clear outer ShadowCache when shadows are removed"
         );
+    }
+
+    #[cfg(feature = "tiny-skia")]
+    #[test]
+    fn mask_state_evicted_on_release_single_and_release_unused() {
+        use crate::Renderer;
+        use crate::geometry::composite_geometry;
+        use crate::mask::MaskHandle;
+        use crate::node::picture::{Picture, VisualEffects};
+        use crate::record::{Composite, InternalRenderer as _, TextureRenderer as _};
+        use iced_animate::compositing::clip_path::{ClipPath, ShapeRadius};
+        use iced_animate::transform::scene::BackfaceVisibility;
+        use iced_core::{Color, Point, Size};
+
+        let mut renderer = crate::testing::headless_tiny_skia();
+        let target = crate::FrameTarget::new(Size::new(64, 64), 1.0).expect("target");
+        let rect = Rectangle::new(Point::ORIGIN, Size::new(64.0, 64.0));
+        let node = Node::new(TextureCache::new());
+
+        let populate = |renderer: &mut Renderer| -> (MaskHandle, MaskHandle, MaskHandle) {
+            let whole = MaskHandle::new();
+            let reader = MaskHandle::new();
+            let chunk = MaskHandle::new();
+            renderer.upload_alpha_mask(&whole, Size::new(8, 8), vec![255_u8; 64]);
+            renderer.upload_alpha_mask(&reader, Size::new(8, 8), vec![128_u8; 64]);
+            renderer.upload_alpha_mask(&chunk, Size::new(4, 4), vec![64_u8; 16]);
+            *node.mask_state.whole.borrow_mut() = whole.clone();
+            node.mask_state.whole_stamp.set(Some(1));
+            *node.mask_state.reader.borrow_mut() = reader.clone();
+            node.mask_state.reader_stamp.set(Some(2));
+            node.mask_state
+                .chunks
+                .borrow_mut()
+                .insert([0, 0, 4, 4], (chunk.clone(), 3));
+            (whole, reader, chunk)
+        };
+
+        // 1. `release_single` drops handles so the backend prunes them on the
+        //    next `begin_frame`.
+        let (whole, reader, chunk) = populate(&mut renderer);
+        assert!(renderer.holds_alpha_mask(&whole));
+        assert!(renderer.holds_alpha_mask(&reader));
+        assert!(renderer.holds_alpha_mask(&chunk));
+
+        let whole_id = whole.id();
+        let reader_id = reader.id();
+        let chunk_id = chunk.id();
+        drop((whole, reader, chunk));
+
+        node.release_single(&mut renderer);
+        assert!(node.mask_state.whole_stamp.get().is_none());
+        assert!(node.mask_state.reader_stamp.get().is_none());
+        assert!(node.mask_state.chunks.borrow().is_empty());
+        assert_ne!(node.mask_state.whole.borrow().id(), whole_id);
+        assert_ne!(node.mask_state.reader.borrow().id(), reader_id);
+        let _ = chunk_id;
+
+        // 2. `release_unused` retains mask_state while clip_path is active,
+        //    and clears it once clip_path & mask are both removed.
+        let make_pic = |clip_path: ClipPath| {
+            let geometry = composite_geometry(3, rect, 1.0, 1.0, None);
+            Picture {
+                layout_origin: rect.position(),
+                geometry,
+                content: geometry.content_bounds,
+                crop: None,
+                composite: Composite::new(crate::filter::FilterQuality::Bilinear),
+                children: Matrix3d::IDENTITY,
+                perspective: None,
+                preserves: false,
+                grouped: false,
+                backface: BackfaceVisibility::Visible,
+                hidden: false,
+                grown_from: None,
+                effects: VisualEffects {
+                    clip_path,
+                    ..VisualEffects::default()
+                },
+            }
+        };
+
+        let (whole, reader, chunk) = populate(&mut renderer);
+        let active_clip = ClipPath::circle(
+            ShapeRadius::px(20.0),
+            iced_animate::compositing::Position::center(),
+        );
+        node.picture.set(Some(make_pic(active_clip)));
+        renderer.begin_frame(target).expect("begin_frame");
+        let _ = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("advance frame 1");
+        node.release_unused(&mut renderer);
+        assert_eq!(node.mask_state.whole_stamp.get(), Some(1));
+        assert_eq!(node.mask_state.reader_stamp.get(), Some(2));
+        assert_eq!(node.mask_state.chunks.borrow().len(), 1);
+        assert!(renderer.holds_alpha_mask(&whole));
+        assert!(renderer.holds_alpha_mask(&reader));
+        assert!(renderer.holds_alpha_mask(&chunk));
+
+        // Now remove clip_path: `release_unused` must clear `mask_state`, and
+        // after dropping our test clones, `begin_frame` prunes them in the store.
+        let whole_old = whole.id();
+        let reader_old = reader.id();
+        drop((whole, reader, chunk));
+
+        node.picture.set(Some(make_pic(ClipPath::none())));
+        renderer.begin_frame(target).expect("begin_frame");
+        let _ = renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("advance frame 2");
+        node.release_unused(&mut renderer);
+        assert!(node.mask_state.whole_stamp.get().is_none());
+        assert!(node.mask_state.reader_stamp.get().is_none());
+        assert!(node.mask_state.chunks.borrow().is_empty());
+        assert_ne!(node.mask_state.whole.borrow().id(), whole_old);
+        assert_ne!(node.mask_state.reader.borrow().id(), reader_old);
     }
 }

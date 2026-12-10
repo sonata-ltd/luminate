@@ -28,9 +28,11 @@ pub use crate::color::{
     StopColor,
 };
 pub use crate::structured::ColorAnimation;
+pub use crate::values::Position;
 pub use motion::{GradientAnimation, GradientMix, MixTerm, Snapshot};
 pub use resolve::{Encoding, Geometry, Resolved};
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use iced_core::Degrees;
@@ -138,42 +140,6 @@ pub enum EllipseSize {
     Extents(Extent, Extent),
     /// Explicit radii; percentages of the box's width and height.
     Radii(LengthPercentage, LengthPercentage),
-}
-
-/// A point in the gradient box: offsets from its top-left corner,
-/// percentages of its width and height.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Position {
-    /// From the left edge.
-    pub x: LengthPercentage,
-    /// From the top edge.
-    pub y: LengthPercentage,
-}
-
-impl Position {
-    /// The centre: `50% 50%`.
-    #[must_use]
-    pub fn center() -> Self {
-        Self {
-            x: LengthPercentage::fraction(0.5),
-            y: LengthPercentage::fraction(0.5),
-        }
-    }
-
-    /// `x` from the left, `y` from the top.
-    #[must_use]
-    pub fn new(x: impl Into<LengthPercentage>, y: impl Into<LengthPercentage>) -> Self {
-        Self {
-            x: x.into(),
-            y: y.into(),
-        }
-    }
-}
-
-impl Default for Position {
-    fn default() -> Self {
-        Self::center()
-    }
 }
 
 /// A radial gradient's ending shape and centre.
@@ -577,6 +543,234 @@ impl Gradient {
                 at.unit,
                 if conic { "conic" } else { "linear or radial" },
             );
+        }
+    }
+
+    /// Whether two gradients are structurally and bitwise identical (suitable
+    /// for cache keys; `0.0` and `-0.0` differ).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        self.repeating == other.repeating
+            && self.interpolation == other.interpolation
+            && self.shape.exact_eq(&other.shape)
+            && (Arc::ptr_eq(&self.items, &other.items)
+                || (self.items.len() == other.items.len()
+                    && self
+                        .items
+                        .iter()
+                        .zip(other.items.iter())
+                        .all(|(a, b)| a.exact_eq(b))))
+    }
+
+    /// Feeds every part of this gradient to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.shape.hash_exact(state);
+        self.items.len().hash(state);
+        for item in self.items.iter() {
+            item.hash_exact(state);
+        }
+        self.interpolation.hash(state);
+        self.repeating.hash(state);
+    }
+}
+
+impl Direction {
+    fn exact_eq(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Angle(a), Self::Angle(b)) => a.0.to_bits() == b.0.to_bits(),
+            (Self::To(a), Self::To(b)) => a == b,
+            (Self::ToCorner(a), Self::ToCorner(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn hash_exact<H: Hasher>(self, state: &mut H) {
+        match self {
+            Self::Angle(angle) => {
+                0_u8.hash(state);
+                angle.0.to_bits().hash(state);
+            }
+            Self::To(side) => {
+                1_u8.hash(state);
+                side.hash(state);
+            }
+            Self::ToCorner(corner) => {
+                2_u8.hash(state);
+                corner.hash(state);
+            }
+        }
+    }
+}
+
+impl CircleSize {
+    fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Extent(a), Self::Extent(b)) => a == b,
+            (Self::Radius(a), Self::Radius(b)) => a.exact_eq(b),
+            _ => false,
+        }
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Extent(extent) => {
+                0_u8.hash(state);
+                extent.hash(state);
+            }
+            Self::Radius(radius) => {
+                1_u8.hash(state);
+                radius.hash_exact(state);
+            }
+        }
+    }
+}
+
+impl EllipseSize {
+    fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Extent(a), Self::Extent(b)) => a == b,
+            (Self::Extents(ax, ay), Self::Extents(bx, by)) => ax == bx && ay == by,
+            (Self::Radii(ax, ay), Self::Radii(bx, by)) => ax.exact_eq(bx) && ay.exact_eq(by),
+            _ => false,
+        }
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Extent(extent) => {
+                0_u8.hash(state);
+                extent.hash(state);
+            }
+            Self::Extents(rx, ry) => {
+                1_u8.hash(state);
+                rx.hash(state);
+                ry.hash(state);
+            }
+            Self::Radii(rx, ry) => {
+                2_u8.hash(state);
+                rx.hash_exact(state);
+                ry.hash_exact(state);
+            }
+        }
+    }
+}
+
+impl Ending {
+    fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Circle(a), Self::Circle(b)) => a.exact_eq(b),
+            (Self::Ellipse(a), Self::Ellipse(b)) => a.exact_eq(b),
+            _ => false,
+        }
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Circle(size) => {
+                0_u8.hash(state);
+                size.hash_exact(state);
+            }
+            Self::Ellipse(size) => {
+                1_u8.hash(state);
+                size.hash_exact(state);
+            }
+        }
+    }
+}
+
+impl RadialShape {
+    fn exact_eq(&self, other: &Self) -> bool {
+        self.ending.exact_eq(&other.ending) && self.center.exact_eq(&other.center)
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.ending.hash_exact(state);
+        self.center.hash_exact(state);
+    }
+}
+
+impl Shape {
+    fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Linear(a), Self::Linear(b)) => a.exact_eq(*b),
+            (Self::Radial(a), Self::Radial(b)) => a.exact_eq(b),
+            (
+                Self::Conic {
+                    from: fa,
+                    center: ca,
+                },
+                Self::Conic {
+                    from: fb,
+                    center: cb,
+                },
+            ) => fa.0.to_bits() == fb.0.to_bits() && ca.exact_eq(cb),
+            _ => false,
+        }
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Linear(direction) => {
+                0_u8.hash(state);
+                direction.hash_exact(state);
+            }
+            Self::Radial(radial) => {
+                1_u8.hash(state);
+                radial.hash_exact(state);
+            }
+            Self::Conic { from, center } => {
+                2_u8.hash(state);
+                from.0.to_bits().hash(state);
+                center.hash_exact(state);
+            }
+        }
+    }
+}
+
+impl LineOffset {
+    fn exact_eq(&self, other: &Self) -> bool {
+        self.length.exact_eq(&other.length)
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.length.hash_exact(state);
+    }
+}
+
+impl Item {
+    fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Stop { color: ca, at: ata }, Self::Stop { color: cb, at: atb }) => {
+                ca.exact_eq(cb)
+                    && match (ata, atb) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.exact_eq(b),
+                        _ => false,
+                    }
+            }
+            (Self::Hint(a), Self::Hint(b)) => a.exact_eq(b),
+            _ => false,
+        }
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Stop { color, at } => {
+                0_u8.hash(state);
+                color.hash_exact(state);
+                match at {
+                    None => 0_u8.hash(state),
+                    Some(offset) => {
+                        1_u8.hash(state);
+                        offset.hash_exact(state);
+                    }
+                }
+            }
+            Self::Hint(offset) => {
+                1_u8.hash(state);
+                offset.hash_exact(state);
+            }
         }
     }
 }

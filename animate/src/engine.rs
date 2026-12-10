@@ -2121,6 +2121,8 @@ playable_by_blend!(
     crate::gradient::Gradient,
     crate::shadow::BoxShadowList,
     crate::shadow::TextShadowList,
+    crate::compositing::ClipPath,
+    crate::compositing::MaskList,
 );
 
 #[cfg(test)]

@@ -35,9 +35,11 @@ use id::{
     hash_held, hash_opt_picture, hash_picture, hash_texel_rect,
 };
 use picture::{PictureCell, same_content, same_picture};
+#[cfg(test)]
+use render::bounded_group_filter;
 use render::{
     BoundedGroupFilter, Chunks, FilterDemand, Filtered, aim, backdrop_path, backdrop_stamp,
-    bounded_group_filter, contains, corners_in_surface, cut_for, draw_own_plane,
+    bounded_group_filter_for, contains, corners_in_surface, cut_for, draw_own_plane,
     draw_surface_layers, empty_group_reader, filter_demand_decision, filtered_chunks, grid_offset,
     grouped_backdrops, grouped_frost, is_sparse_disconnected, member_frame, overflowing,
     overflowing_without_ink, own_depth, own_with_ink, pane_from_root, plan_filtered,
@@ -124,7 +126,8 @@ pub(crate) use picture::{
     Attachment, GroupOp, InkOutset, MAX_INK_OVERFLOW, Picture, Strategy, VisualEffects,
 };
 pub(crate) use render::{
-    addressed, flattening, isolates_backdrop_reads, matrix_of, render, render_members,
+    addressed, flattening, has_root_backdrop_descendant, isolates_backdrop_reads,
+    isolates_blend_reads, matrix_of, render, render_members,
 };
 pub(crate) use runtime::{
     ContextPart, ReadInstance, ReaderDeclaration, Registry, ResolvedPlacement, SourceHeld,

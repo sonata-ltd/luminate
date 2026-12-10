@@ -2,6 +2,7 @@
 
 use crate::value::Animatable;
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 
 /// A length along one side of a reference box: `px` logical pixels plus
 /// `fraction` of the side, CSS's `calc(px + percentage)`.
@@ -51,6 +52,21 @@ impl Offset {
     #[must_use]
     pub fn is_finite(self) -> bool {
         self.px.is_finite() && self.fraction.is_finite()
+    }
+
+    /// Whether two offsets are bitwise identical in both fields (an
+    /// equivalence relation suitable for cache keys; `0.0` and `-0.0` differ).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        self.px.to_bits() == other.px.to_bits()
+            && self.fraction.to_bits() == other.fraction.to_bits()
+    }
+
+    /// Feeds both fields' bits to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.px.to_bits().hash(state);
+        self.fraction.to_bits().hash(state);
     }
 
     /// A size-independent order on nonnegative reference lengths.

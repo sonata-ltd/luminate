@@ -227,6 +227,10 @@ where
                 .then_some((backdrop_list, effects.backdrop.clone())),
             box_shadow: effects.box_shadow.get(),
             text_shadow: effects.text_shadow.get(),
+            blend: effects.mix_blend_mode.get(),
+            isolation: effects.isolation,
+            clip_path: effects.clip_path.get(),
+            mask: effects.mask.get(),
             ink_overflow: InkOutset::from_padding(effects.ink_overflow),
             corners: effects.corners.get(),
             warp: self.warp(),
@@ -241,9 +245,11 @@ where
         self.policy.live_at_rest
             && !self.is_moving()
             && !self.opacity.is_animating()
-            // A filter or shadow needs the picture's pixels or analytic paint.
+            // A filter, shadow, blend, clip-path or mask needs the picture's pixels or analytic paint.
             && !self.filter_animating()
             && !self.shadow_animating()
+            && !self.blend_animating()
+            && !self.clip_mask_animating()
             && self.visual_effects().supports_live_draw()
             // Live drawing goes through iced's own transformations, which
             // only translate and scale uniformly: the map must be one of
@@ -337,6 +343,10 @@ where
             backdrop,
             box_shadow,
             text_shadow,
+            blend,
+            isolation,
+            clip_path,
+            mask,
             ink_overflow,
             corners: _,
             warp: _,
@@ -361,6 +371,10 @@ where
                 backdrop: backdrop.clone(),
                 box_shadow: box_shadow.clone(),
                 text_shadow: text_shadow.clone(),
+                blend: composite.blend,
+                isolation,
+                clip_path: clip_path.clone(),
+                mask: mask.clone(),
                 ink_overflow,
                 corners: composite.corners,
                 warp: composite.warp,
@@ -422,6 +436,7 @@ where
                         Composite::new(filter)
                             .transform(placement * Matrix3d::from(Affine::from(morph.transform())))
                             .opacity(opacity)
+                            .blend(blend)
                             .corners(corners),
                     )
                 }
@@ -430,6 +445,7 @@ where
                     Composite::new(filter)
                         .transform(placement)
                         .opacity(opacity)
+                        .blend(blend)
                         .corners(corners)
                         .warp(warp),
                 ),
@@ -502,6 +518,7 @@ where
                 Composite::new(filter)
                     .transform(carried * Matrix3d::from(Affine::from(morph.transform())))
                     .opacity(opacity)
+                    .blend(blend)
                     .corners(morph_corners(morph, transform, scale)),
             ),
             None => (
@@ -509,6 +526,7 @@ where
                 Composite::new(filter)
                     .transform(Transform::from(carried))
                     .opacity(opacity)
+                    .blend(blend)
                     .corners(corners)
                     .warp(warp),
             ),
@@ -680,5 +698,17 @@ where
         self.effects
             .as_deref()
             .is_some_and(|e| e.box_shadow.is_animating() || e.text_shadow.is_animating())
+    }
+
+    fn blend_animating(&self) -> bool {
+        self.effects
+            .as_deref()
+            .is_some_and(|e| e.mix_blend_mode.is_animating())
+    }
+
+    fn clip_mask_animating(&self) -> bool {
+        self.effects
+            .as_deref()
+            .is_some_and(|e| e.clip_path.is_animating() || e.mask.is_animating())
     }
 }

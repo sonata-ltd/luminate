@@ -409,6 +409,23 @@ pub(super) fn render_source<R: SnapshotRenderer>(
     if picture.hidden {
         return;
     }
+    if picture.effects.has_clip_or_mask() {
+        let mut source_picture = picture.clone();
+        source_picture.effects.backdrop = None;
+        let mut own = source_picture
+            .composite
+            .clone()
+            .opacity(1.0)
+            .blend(iced_animate::compositing::BlendMode::Normal);
+        own.sample_family = crate::sampling::fresh_family();
+        let to_own = map * own.transform.to_matrix();
+        let drawn = own.transform(Transform::from(to_own)).clip(None);
+        let members = node.members.borrow().clone();
+        if super::render::draw_filtered(node, &source_picture, renderer, &drawn, viewport, &members)
+        {
+            return;
+        }
+    }
     if picture.effects.has_outer_box_shadow() {
         let outer = crate::shadow_paint::ShadowPaint::new(
             picture.effects.box_shadow.clone(),
@@ -421,7 +438,11 @@ pub(super) fn render_source<R: SnapshotRenderer>(
             r.draw_box_shadow(&outer, &node.shadow_state.outer);
         });
     }
-    let mut own = picture.composite.clone().opacity(1.0);
+    let mut own = picture
+        .composite
+        .clone()
+        .opacity(1.0)
+        .blend(iced_animate::compositing::BlendMode::Normal);
     // A snapshot part reads the source's own tiles as one picture.
     own.sample_family = crate::sampling::fresh_family();
     let to_own = map * own.transform.to_matrix();
@@ -496,6 +517,8 @@ pub(super) fn independently_spatial(node: &Node) -> bool {
         || picture.perspective.is_some()
         || picture.effects.backdrop.is_some()
         || !picture.effects.filter.is_identity()
+        || !picture.effects.blend.is_normal()
+        || picture.effects.has_clip_or_mask()
         || picture.effects.has_text_shadow()
         || !matches!(picture.composite.warp, crate::warp::Warp::None)
         || picture
@@ -2006,6 +2029,10 @@ pub(super) fn surface_evidence(
                 warp: crate::warp::Warp::None,
                 morph: false,
                 opacity: 1.0,
+                blend: iced_animate::compositing::BlendMode::Normal,
+                isolation: iced_animate::compositing::Isolation::Auto,
+                clip_path: iced_animate::compositing::ClipPath::none(),
+                mask: iced_animate::compositing::MaskList::none(),
             };
         }
         if !root || include_backdrop {

@@ -275,6 +275,7 @@ pub(super) fn grouped_glass_elements(
     reader_is_outer_content: bool,
     software_final_transform: Option<iced_animate::transform::Matrix3d>,
 ) -> Vec<crate::glass_graph::RunElement> {
+    let blend = composite.blend;
     let transform = composite.transform.to_matrix();
     composite.warp_frame = Some(pane_bounds);
     composite.opacity = 1.0;
@@ -284,6 +285,7 @@ pub(super) fn grouped_glass_elements(
     // Reader and final Reader/P/G roles share the stand-in in device space.
     let final_transform = software_final_transform.unwrap_or(transform);
     let mut final_composite = composite.clone();
+    final_composite.blend = iced_animate::compositing::BlendMode::Normal;
     if software_final_transform.is_some() {
         final_composite.warp = crate::warp::Warp::None;
     }
@@ -295,6 +297,7 @@ pub(super) fn grouped_glass_elements(
         let mut local = composite.clone();
         local.transform = Transform::IDENTITY;
         local.opacity = 1.0;
+        local.blend = iced_animate::compositing::BlendMode::Normal;
         local.corners = iced_animate::Corners::ZERO;
         local.warp = crate::warp::Warp::None;
         local.clip = None;
@@ -328,6 +331,7 @@ pub(super) fn grouped_glass_elements(
         let mut output = final_composite.clone();
         output.opacity = 1.0;
         output.corners = iced_animate::Corners::ZERO;
+        output.cut = None;
         let warped = output.warp.is_live();
         let shared_multipart = filter.parts.len() > 1;
         let output_bounds = filter
@@ -431,6 +435,7 @@ pub(super) fn grouped_glass_elements(
             local_pictures,
             output_planes,
             parts,
+            reader_mask: filter.reader_mask,
         })
     });
 
@@ -446,7 +451,7 @@ pub(super) fn grouped_glass_elements(
     reader.clip.clone_from(&composite.clip);
     reader.shape = Some(pane_bounds);
     reader.support = Some(crate::glass_graph::FLAT_SUPPORT);
-    reader.op = crate::glass_graph::RunOp::Replace { opacity };
+    reader.op = crate::glass_graph::RunOp::Replace { opacity, blend };
     reader.block = block;
 
     let payload = |reader: crate::ContextPlane, picture: Option<TextureCache>| {
@@ -497,14 +502,30 @@ pub(super) fn grouped_glass_elements(
                         1.0,
                     )
                 },
-                |filter| filter.output_planes.clone(),
+                |filter| {
+                    // Emit a single canonical `Reader` outer plane covering the
+                    // full post-filter output bounds so multi-part `post_filter`
+                    // outputs (`N > 1`, e.g. disconnected `drop_shadow`) never
+                    // duplicate the `Reader` role or multiply additive `masks.r`
+                    // coverage by `N`. All `N` `filter.output_planes` are emitted
+                    // as `GroupRole::Picture` in `prepare_group_planes`.
+                    let mut outer = filter.output_planes[0].clone();
+                    outer.bounds = filter.output_bounds;
+                    outer.content = filter.output_bounds;
+                    outer.shape = Some(filter.output_bounds);
+                    outer.window = None;
+                    outer.sample_grid = None;
+                    outer.sample_owned = None;
+                    outer.sample_family = 0;
+                    vec![outer]
+                },
             )
     } else {
         vec![reader.clone()]
     };
     for outer in &mut outer_planes {
         outer.block = block;
-        outer.op = crate::glass_graph::RunOp::Replace { opacity };
+        outer.op = crate::glass_graph::RunOp::Replace { opacity, blend };
         outer.opacity = 1.0;
         if let Some(warp) = outer.warp.as_mut() {
             warp.content = pane_bounds;
@@ -545,7 +566,7 @@ pub(super) fn grouped_glass_elements(
             elements.push(crate::glass_graph::RunElement { plane, block });
             continue;
         }
-        plane.op = crate::glass_graph::RunOp::Replace { opacity };
+        plane.op = crate::glass_graph::RunOp::Replace { opacity, blend };
         plane.block = block;
         let mut empty_reader = crate::ContextPlane::new(picture.clone(), empty, empty, transform);
         empty_reader.shape = Some(empty);
@@ -665,7 +686,10 @@ pub(super) fn frosted_live_element(
     plane.corners = frost.corners;
     plane.filter = source.filter;
     plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
-    plane.op = crate::glass_graph::RunOp::Replace { opacity };
+    plane.op = crate::glass_graph::RunOp::Replace {
+        opacity,
+        blend: iced_animate::compositing::BlendMode::Normal,
+    };
     plane.block = block;
     let reader = Box::new(plane.clone());
     let identity = {
@@ -727,7 +751,10 @@ pub(super) fn frosted_snapshot_elements(
             plane.corners = frost.corners;
             plane.filter = input.quality;
             plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
-            plane.op = crate::glass_graph::RunOp::Replace { opacity };
+            plane.op = crate::glass_graph::RunOp::Replace {
+                opacity,
+                blend: iced_animate::compositing::BlendMode::Normal,
+            };
             plane.block = block;
             plane.clip = destination_clip;
             let reader = if let Some(support) = filter_support {

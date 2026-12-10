@@ -76,6 +76,47 @@ impl WgpuRenderer {
         }
     }
 
+    /// Records a box shadow into a private offscreen texture and enqueues it
+    /// into the active isolation run so `draw_box_shadow` never flushes an open
+    /// isolation scope.
+    fn draw_box_shadow_isolated(
+        &mut self,
+        paint: &crate::shadow_paint::ShadowPaint,
+        cache: &crate::shadow_paint::ShadowCache,
+        pixels: [i32; 4],
+        transformation: Transformation,
+        bounds: Rectangle,
+        layer: Rectangle,
+    ) {
+        let width = pixels[2].saturating_sub(pixels[0]).max(0).cast_unsigned();
+        let height = pixels[3].saturating_sub(pixels[1]).max(0).cast_unsigned();
+        if width == 0 || height == 0 {
+            return;
+        }
+        let temp = crate::node::quietly(TextureCache::new);
+        let grid = (pixels[0], pixels[1]);
+        let rec = self.record_in_grid(
+            &temp,
+            Size::new(width, height),
+            self.core.scale_factor,
+            grid,
+            |nested| {
+                nested.with_transformation(transformation, |r| {
+                    r.draw_box_shadow(paint, cache);
+                });
+            },
+        );
+        if !matches!(rec, Record::Uncacheable) {
+            self.draw_cached(
+                &temp,
+                bounds,
+                bounds,
+                layer,
+                Composite::new(FilterQuality::Bilinear),
+            );
+        }
+    }
+
     /// Marks the next layer opened as a stacking one.
     pub(crate) fn mark_stacking(&mut self) {
         self.core.mark_stacking();
@@ -338,8 +379,10 @@ impl WgpuRenderer {
                 let to_device =
                     Affine::with_scale(renderer.core.scale_factor, renderer.core.scale_factor)
                         * Affine::from(renderer.core.transformations.current());
-                if run.elements.iter().any(|e| e.plane.glass.is_some()) {
-                    renderer.store.mark_reader();
+                if run.needs_deferred() {
+                    if run.has_glass() {
+                        renderer.store.mark_reader();
+                    }
                     renderer.enqueue_gpu_glass(run, to_device);
                     let _ = renderer.core.primitives.pop();
                     return;
@@ -461,10 +504,11 @@ impl renderer::Renderer for WgpuRenderer {
         // clip kind before drawing those layers.
         let (kind, command) = self.core.take_layer_kind(bounds);
         // No run boundary, unless the layer would cut the run.
-        if !self
-            .core
-            .run
-            .fits_in(bounds, Affine::from(self.core.transformations.current()))
+        if !self.core.run.in_isolation()
+            && !self
+                .core
+                .run
+                .fits_in(bounds, Affine::from(self.core.transformations.current()))
         {
             self.flush_run();
         }
@@ -847,12 +891,19 @@ impl TextureRenderer for WgpuRenderer {
         grid: (i32, i32),
         f: impl FnOnce(&mut Self),
     ) -> Record {
-        // A texture the open run reads, recorded again: the run is stored
-        // first, with what it read; so it is when a texture it shows was
-        // invalidated since (a nested record may record it again). Any
-        // other record leaves it open.
+        // A texture the open run reads, recorded again: while inside an open
+        // isolation scope, freeze queued reads in place so the scope stays
+        // intact; otherwise store the run first. Any other record leaves it open.
         if self.core.run.reads(cache.id()) || self.core.run.stale() {
-            self.flush_run();
+            let frozen = self.core.run.in_isolation() && {
+                let store = Arc::clone(&self.store);
+                self.core
+                    .run
+                    .freeze_caches(cache.id(), |src| store.freeze_texture(src))
+            };
+            if !frozen {
+                self.flush_run();
+            }
         }
         // A simulated device limit refuses what the device would.
         if past_simulated_limit(size) {
@@ -1142,6 +1193,35 @@ impl TextureRenderer for WgpuRenderer {
             bounds,
             own_logical(self.core.grid, self.core.scale_factor, placed.to_root),
         );
+        if !composite.blend.is_normal() || self.core.run.in_isolation() {
+            let Some(run_clip) = self.core.run_clip(clip, composite.viewport_clip) else {
+                return;
+            };
+            self.set_evictable(cache, false);
+            let block = self.core.run.next_block();
+            let to_root = Affine::from(self.core.transformations.current());
+            for mut plane in crate::glass_graph::planes_of(
+                cache,
+                bounds,
+                content,
+                &composite,
+                composite.transform.to_matrix(),
+                opacity,
+            ) {
+                if !plane.sample_only && !composite.blend.is_normal() {
+                    plane.op = crate::glass_graph::RunOp::Blend {
+                        mode: composite.blend,
+                    };
+                }
+                plane.block = block;
+                self.core.run.push(
+                    crate::glass_graph::RunElement { plane, block },
+                    run_clip,
+                    to_root,
+                );
+            }
+            return;
+        }
         self.flush_run();
 
         // At rest the texture is cut to the content's own corners, measured
@@ -1339,7 +1419,9 @@ impl TextureRenderer for WgpuRenderer {
         {
             return;
         }
-        self.flush_run();
+        if !self.core.run.in_isolation() {
+            self.flush_run();
+        }
         let viewport_clip = self.core.frosted_viewport_clip;
         if self.core.keep(&mut self.capture, || {
             crate::display_list::Command::Frosted(
@@ -1439,6 +1521,18 @@ impl crate::record::InternalRenderer for WgpuRenderer {
 
     fn end_run(&mut self) {
         self.flush_run();
+    }
+
+    fn begin_isolation(&mut self) {
+        self.core.run.begin_isolation();
+    }
+
+    fn end_isolation(&mut self) {
+        self.core.run.end_isolation();
+    }
+
+    fn in_isolation(&self) -> bool {
+        self.core.run.in_isolation()
     }
 
     fn draw_frosted_in_viewport(
@@ -1590,7 +1684,9 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         if frost.radius == 0.0 && frost.filter.filters().is_empty() {
             return;
         }
-        self.flush_run();
+        if !self.core.run.in_isolation() {
+            self.flush_run();
+        }
         if self.core.keep(&mut self.capture, || {
             crate::display_list::Command::FrostedSnapshot(
                 input.clone(),
@@ -1784,7 +1880,10 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         if !self.core.draws() || !self.core.bounded() {
             return;
         }
-        self.flush_run();
+        let in_iso = self.core.run.in_isolation();
+        if !in_iso {
+            self.flush_run();
+        }
         let (scale, offset) =
             device_map(self.core.transformations.current(), self.core.scale_factor);
         let Some(device) = paint.device(scale, offset) else {
@@ -1837,7 +1936,6 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             width: root.width / k,
             height: root.height / k,
         };
-        let primitive = crate::shadow_paint::gpu::ShadowPrimitive::new(paint, bounds);
         let layer = if self.core.clips.is_empty() {
             bounds
         } else {
@@ -1853,6 +1951,11 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             };
             cut * transformation.inverse()
         };
+        if in_iso {
+            self.draw_box_shadow_isolated(paint, cache, pixels, transformation, bounds, layer);
+            return;
+        }
+        let primitive = crate::shadow_paint::gpu::ShadowPrimitive::new(paint, bounds);
         self.with_layer(layer, |renderer| {
             renderer.drawing().draw_primitive(bounds, primitive);
         });
@@ -1864,6 +1967,26 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         textures: &[TextureCache],
     ) -> bool {
         self.store.complete_transfer(transfer, textures)
+    }
+
+    fn upload_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        size: Size<u32>,
+        bytes: Vec<u8>,
+    ) -> bool {
+        self.store.upload_alpha_mask(handle, size, &bytes)
+    }
+
+    fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool {
+        self.store.holds_alpha_mask(handle)
+    }
+
+    fn resolve_mask_image(
+        &self,
+        handle: &iced_core::image::Handle,
+    ) -> Option<std::sync::Arc<crate::mask::DecodedMaskImage>> {
+        self.store.resolve_mask_image(handle)
     }
 }
 

@@ -915,7 +915,10 @@ fn run_piece(
         bounds,
         Matrix3d::IDENTITY,
     );
-    plane.op = crate::glass_graph::RunOp::Replace { opacity: 0.75 };
+    plane.op = crate::glass_graph::RunOp::Replace {
+        opacity: 0.75,
+        blend: iced_animate::compositing::BlendMode::Normal,
+    };
     let reader = Box::new(plane.clone());
     plane.glass = Some(crate::glass_graph::GlassPlane {
         identity,
@@ -1698,7 +1701,10 @@ fn grouped_reader_and_picture_fold_once_in_all_four_regions() {
         corners: iced_animate::Corners::ZERO,
         filter: FilterList::none(),
     };
-    piece.plane.op = crate::glass_graph::RunOp::Replace { opacity: 0.5 };
+    piece.plane.op = crate::glass_graph::RunOp::Replace {
+        opacity: 0.5,
+        blend: iced_animate::compositing::BlendMode::Normal,
+    };
     let run = crate::glass_graph::Run {
         root,
         elements: vec![piece],

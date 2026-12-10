@@ -190,6 +190,32 @@ impl Component {
             Self::Missing => 0.0,
         }
     }
+
+    /// Whether two components are bitwise identical (an equivalence relation
+    /// suitable for cache keys; `0.0` and `-0.0` differ).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Value(a), Self::Value(b)) => a.to_bits() == b.to_bits(),
+            (Self::Missing, Self::Missing) => true,
+            _ => false,
+        }
+    }
+
+    /// Feeds this component's variant and bits to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        match *self {
+            Self::Value(v) => {
+                0_u8.hash(state);
+                v.to_bits().hash(state);
+            }
+            Self::Missing => {
+                1_u8.hash(state);
+            }
+        }
+    }
 }
 
 impl From<f32> for Component {
@@ -338,6 +364,32 @@ impl StopColor {
         };
         self.alpha = Component::Value(a);
         self
+    }
+
+    /// Whether two stop colours are bitwise identical in every field (suitable
+    /// for cache keys).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        self.space == other.space
+            && self.legacy == other.legacy
+            && self.alpha.exact_eq(&other.alpha)
+            && self
+                .components
+                .iter()
+                .zip(&other.components)
+                .all(|(a, b)| a.exact_eq(b))
+    }
+
+    /// Feeds every field's bits to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: std::hash::Hasher>(&self, state: &mut H) {
+        use std::hash::Hash as _;
+        self.space.hash(state);
+        self.legacy.hash(state);
+        for component in self.components {
+            component.hash_exact(state);
+        }
+        self.alpha.hash_exact(state);
     }
 
     fn make(

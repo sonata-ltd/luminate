@@ -28,6 +28,7 @@ mod hash;
 #[cfg(feature = "wgpu")]
 mod hash_gpu;
 mod layer_context;
+mod mask;
 mod morph;
 mod node;
 mod pager;
@@ -105,6 +106,16 @@ pub(crate) use publication::{
 pub(crate) use snapshot::Sampling as ReaderSampling;
 
 pub use iced_animate;
+/// CSS compositing, blending, clipping and masking: `iced_animate::compositing`,
+/// re-exported so a host styling [`Layer::mix_blend_mode`],
+/// [`Layer::isolation`], [`Layer::clip_path`], and [`Layer::mask`] names the
+/// same types.
+pub use iced_animate::compositing;
+pub use iced_animate::compositing::{
+    BlendMode, ClipPath, ClipShape, FillRule, Inset, Isolation, MaskClip, MaskComposite,
+    MaskDimension, MaskLayer, MaskList, MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize, MaskSource,
+    Position, ShapeRadius,
+};
 /// CSS box shadows and text shadows: `iced_animate::shadow`, re-exported so a
 /// host styling [`Layer::box_shadow`] and [`Layer::text_shadow`] names the
 /// same types.

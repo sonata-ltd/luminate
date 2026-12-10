@@ -22,6 +22,7 @@ struct Parent {
     clip_map: Matrix3d,
     warps: Vec<WarpStage>,
     rounded_masks: Vec<RoundedMask>,
+    clip_path_masks: Vec<ClipPathMask>,
     clip: ClipPolygon,
     viewport: Rectangle,
     preserves: bool,
@@ -618,6 +619,63 @@ impl WarpStage {
     }
 }
 
+/// Bit-exact cache key for one source-space [`ClipPathMask`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClipPathMaskKey {
+    frame: [u32; 4],
+    clip_hash: u64,
+    to_mask: [u32; 9],
+    warp_depth: usize,
+}
+
+/// Source-space CSS `clip-path` mask carried from a layer or ancestor.
+///
+/// CSS `mask` never suppresses native overlays and is deliberately excluded.
+#[derive(Debug, Clone)]
+struct ClipPathMask {
+    frame: Rectangle,
+    clip_path: iced_animate::compositing::ClipPath,
+    to_mask: Homography,
+    warp_depth: usize,
+}
+
+impl ClipPathMask {
+    fn cache_key(&self) -> ClipPathMaskKey {
+        use std::hash::Hasher as _;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.clip_path.hash_exact(&mut hasher);
+        ClipPathMaskKey {
+            frame: [
+                self.frame.x.to_bits(),
+                self.frame.y.to_bits(),
+                self.frame.width.to_bits(),
+                self.frame.height.to_bits(),
+            ],
+            clip_hash: hasher.finish(),
+            to_mask: self.to_mask.to_array().map(f32::to_bits),
+            warp_depth: self.warp_depth,
+        }
+    }
+
+    /// Whether `rect` (in the coordinate space before `self.to_mask`) intersects
+    /// this layer's resolved `clip-path`.
+    fn intersects_local_rect(&self, rect: Rectangle) -> bool {
+        let Some(mapped) = ClipPolygon::mapped_rect(self.to_mask, rect) else {
+            return false;
+        };
+        let Some(bounds) = polygon_bounds(&mapped) else {
+            return false;
+        };
+        let rel = Rectangle::new(
+            Point::new(bounds.x - self.frame.x, bounds.y - self.frame.y),
+            bounds.size(),
+        );
+        self.clip_path
+            .resolve(self.frame.size())
+            .intersects_rect(rel)
+    }
+}
+
 /// Bit-exact cache key for one source-space [`RoundedMask`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RoundedMaskKey {
@@ -1021,6 +1079,7 @@ pub(super) struct ProjectionKey {
     map: [u32; 9],
     warps: Vec<WarpStageKey>,
     rounded_masks: Vec<RoundedMaskKey>,
+    clip_path_masks: Vec<ClipPathMaskKey>,
     shift: [u32; 2],
     outside: [u32; 2],
     clip: Option<Vec<[u32; 2]>>,
@@ -1030,6 +1089,7 @@ pub(super) struct Projection {
     map: Homography,
     warps: Vec<WarpStage>,
     rounded_masks: Vec<RoundedMask>,
+    clip_path_masks: Vec<ClipPathMask>,
     clip: Option<ClipPolygon>,
     shift: Vector,
     outside: Point,
@@ -1050,6 +1110,11 @@ impl Projection {
                 .iter()
                 .copied()
                 .map(RoundedMask::cache_key)
+                .collect(),
+            clip_path_masks: self
+                .clip_path_masks
+                .iter()
+                .map(ClipPathMask::cache_key)
                 .collect(),
             shift: [self.shift.x.to_bits(), self.shift.y.to_bits()],
             outside: [self.outside.x.to_bits(), self.outside.y.to_bits()],
@@ -1072,11 +1137,22 @@ impl Projection {
 
     /// Resolves the window-space overlay anchor for a control at `rect`,
     /// returning `None` when completely clipped out by `clip`, any enclosing
-    /// source-space [`RoundedMask`], or any GPU genie destination-space
-    /// rounded-corner mask.
+    /// CSS `clip-path`, any enclosing source-space [`RoundedMask`], or any GPU
+    /// genie destination-space rounded-corner mask.
     fn resolve_anchor(&self, rect: Rectangle, clip: &ClipPolygon) -> Option<Point> {
+        if self.warps.is_empty()
+            && !self
+                .clip_path_masks
+                .iter()
+                .all(|mask| mask.intersects_local_rect(rect))
+        {
+            return None;
+        }
         let has_warp_corners = self.warps.iter().any(|stage| stage.corners != [0.0; 4]);
-        if self.rounded_masks.is_empty() && !has_warp_corners {
+        if self.rounded_masks.is_empty()
+            && !has_warp_corners
+            && (self.warps.is_empty() || self.clip_path_masks.is_empty())
+        {
             let at = self.map_point(rect.position());
             // An origin exactly on a clip edge can belong to a control
             // entirely on the other side. Require visible area there.
@@ -1130,8 +1206,17 @@ impl Projection {
     /// Warped anchor resolution: advances through source-space masks and each
     /// GPU genie stage (including destination-space genie rounded corners),
     /// evaluating all masks at each coordinate space jointly.
+    #[allow(clippy::too_many_lines)]
     fn resolve_anchor_warped(&self, rect: Rectangle, clip: &ClipPolygon) -> Option<Point> {
         let total_warps = self.warps.len();
+        if !self
+            .clip_path_masks
+            .iter()
+            .filter(|m| m.warp_depth == total_warps)
+            .all(|mask| mask.intersects_local_rect(rect))
+        {
+            return None;
+        }
         let mut cur_poly = ClipPolygon::rect(rect)?;
         let mut cur_at = Some(rect.position());
 
@@ -1168,6 +1253,17 @@ impl Projection {
             }
 
             let stage_masks = self.masks_at_depth(remaining)?;
+            if !self
+                .clip_path_masks
+                .iter()
+                .filter(|m| m.warp_depth == remaining)
+                .all(|mask| {
+                    polygon_bounds(&stage_poly)
+                        .is_some_and(|stage_rect| mask.intersects_local_rect(stage_rect))
+                })
+            {
+                return None;
+            }
             if !stage_masks.is_empty() {
                 let (narrowed, anchor) =
                     resolve_joint_rounded_masks(&stage_poly, &stage_masks, cur_at)?;
@@ -1341,6 +1437,7 @@ struct EnteredParent {
     to_window: Matrix3d,
     warps: Vec<WarpStage>,
     rounded_masks: Vec<RoundedMask>,
+    clip_path_masks: Vec<ClipPathMask>,
     clip: ClipPolygon,
     viewport: Rectangle,
 }
@@ -1352,7 +1449,8 @@ fn enter_parent(
     translation: Vector,
 ) -> Option<EnteredParent> {
     let shift = |v: Vector| Matrix3d::with_translation(v.x, v.y, 0.0);
-    let (to_window, warps, rounded_masks, clip, viewport) = if let Some(p) = parent {
+    let (to_window, warps, rounded_masks, clip_path_masks, clip, viewport) = if let Some(p) = parent
+    {
         let mut clip = p.clip.clone();
         if let Some(rect) = node.attachment.get().clip {
             clip = clip.intersect(&map_rect_chain(p.clip_map.flatten(), &p.warps, rect)?)?;
@@ -1361,12 +1459,14 @@ fn enter_parent(
             p.members * shift(translation),
             p.warps.clone(),
             p.rounded_masks.clone(),
+            p.clip_path_masks.clone(),
             clip,
             p.viewport,
         )
     } else {
         (
             shift(translation),
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             ClipPolygon::rect(viewport)?,
@@ -1379,6 +1479,7 @@ fn enter_parent(
         to_window,
         warps,
         rounded_masks,
+        clip_path_masks,
         clip,
         viewport,
     })
@@ -1402,6 +1503,7 @@ pub(super) fn place<T>(
         to_window,
         warps: parent_warps,
         rounded_masks: parent_masks,
+        clip_path_masks: parent_clip_paths,
         mut clip,
         viewport,
     } = enter_parent(parent.as_ref(), node, viewport, translation)?;
@@ -1468,6 +1570,24 @@ pub(super) fn place<T>(
             warp_depth: projection_warps.len(),
         });
     }
+    let mut projection_clip_paths: Vec<ClipPathMask> = parent_clip_paths
+        .iter()
+        .cloned()
+        .map(|mut mask| {
+            if genie.is_none() && mask.warp_depth == parent_warps.len() {
+                mask.to_mask = mask.to_mask * local_map;
+            }
+            mask
+        })
+        .collect();
+    if picture.effects.has_clip_path() {
+        projection_clip_paths.push(ClipPathMask {
+            frame: picture.geometry.content_bounds,
+            clip_path: picture.effects.clip_path.clone(),
+            to_mask: Homography::IDENTITY,
+            warp_depth: projection_warps.len(),
+        });
+    }
     let plane = Plane {
         transform,
         bounds: plane_bounds,
@@ -1500,6 +1620,7 @@ pub(super) fn place<T>(
         map: local_map,
         warps: projection_warps.clone(),
         rounded_masks: projection_masks,
+        clip_path_masks: projection_clip_paths,
         clip: shown.as_ref().map(|_| clip.clone()),
         shift: picture.geometry.content_bounds.position() - picture.layout_origin,
         outside: viewport.position()
@@ -1536,11 +1657,30 @@ pub(super) fn place<T>(
             });
         }
     }
+    let mut child_clip_paths = parent_clip_paths;
+    if picture.effects.has_clip_path() {
+        if genie.is_some() && picture.grouped {
+            child_clip_paths.push(ClipPathMask {
+                frame: picture.geometry.content_bounds,
+                clip_path: picture.effects.clip_path.clone(),
+                to_mask: Homography::IDENTITY,
+                warp_depth: child_warps.len(),
+            });
+        } else if let Some(inv) = affine_transform.flatten().inverse() {
+            child_clip_paths.push(ClipPathMask {
+                frame: picture.geometry.content_bounds,
+                clip_path: picture.effects.clip_path.clone(),
+                to_mask: inv,
+                warp_depth: child_warps.len(),
+            });
+        }
+    }
     let parent = Parent {
         members: members * picture.perspective.unwrap_or(Matrix3d::IDENTITY),
         clip_map: members,
         warps: child_warps,
         rounded_masks: child_masks,
+        clip_path_masks: child_clip_paths,
         clip,
         viewport,
         preserves: picture.preserves,
@@ -2351,6 +2491,7 @@ mod tests {
             map: Homography::IDENTITY,
             warps: Vec::new(),
             rounded_masks: vec![mask_a, mask_b_disjoint],
+            clip_path_masks: Vec::new(),
             clip: Some(clip.clone()),
             shift: Vector::ZERO,
             outside: Point::new(-500.0, -500.0),
@@ -2373,6 +2514,7 @@ mod tests {
             map: Homography::IDENTITY,
             warps: Vec::new(),
             rounded_masks: vec![mask_a, mask_b_overlap],
+            clip_path_masks: Vec::new(),
             clip: Some(clip.clone()),
             shift: Vector::ZERO,
             outside: Point::new(-500.0, -500.0),
@@ -2428,6 +2570,7 @@ mod tests {
             map: Homography::IDENTITY,
             warps: vec![stage],
             rounded_masks: vec![src_a, src_b_disjoint],
+            clip_path_masks: Vec::new(),
             clip: Some(clip.clone()),
             shift: Vector::ZERO,
             outside: Point::new(-500.0, -500.0),
@@ -2451,6 +2594,7 @@ mod tests {
             map: Homography::IDENTITY,
             warps: vec![stage],
             rounded_masks: vec![outer_disjoint],
+            clip_path_masks: Vec::new(),
             clip: Some(clip.clone()),
             shift: Vector::ZERO,
             outside: Point::new(-500.0, -500.0),
@@ -2473,6 +2617,7 @@ mod tests {
             map: Homography::IDENTITY,
             warps: vec![stage],
             rounded_masks: vec![outer_overlap],
+            clip_path_masks: Vec::new(),
             clip: Some(clip.clone()),
             shift: Vector::ZERO,
             outside: Point::new(-500.0, -500.0),
@@ -2487,5 +2632,49 @@ mod tests {
             outer_overlap.frame,
             outer_overlap.radii
         ));
+    }
+
+    #[test]
+    fn c1_genie_clip_path_without_border_radius_suppresses_outside_overlay() {
+        use crate::warp::GenieShape;
+        use iced_animate::compositing::{ClipPath, Position, ShapeRadius};
+
+        let frame = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let clip = ClipPolygon::rect(Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0)))
+            .expect("valid viewport clip");
+        let stage = WarpStage {
+            genie: GenieWarp {
+                genie: Genie::new(0.8, GenieShape::default()),
+                frame,
+            },
+            corners: [0.0; 4],
+            after: Homography::IDENTITY,
+        };
+        let circle = ClipPath::circle(ShapeRadius::px(20.0), Position::center());
+        let projection = Projection {
+            map: Homography::IDENTITY,
+            warps: vec![stage],
+            rounded_masks: Vec::new(),
+            clip_path_masks: vec![ClipPathMask {
+                frame,
+                clip_path: circle,
+                to_mask: Homography::IDENTITY,
+                warp_depth: 1,
+            }],
+            clip: Some(clip.clone()),
+            shift: Vector::ZERO,
+            outside: Point::new(-500.0, -500.0),
+        };
+        let outside = Rectangle::new(Point::new(0.0, 0.0), Size::new(8.0, 8.0));
+        assert_eq!(
+            projection.resolve_anchor(outside, &clip),
+            None,
+            "C1: warped genie + clip_path(circle) without border_radius must suppress outside overlay"
+        );
+        let inside = Rectangle::new(Point::new(46.0, 46.0), Size::new(8.0, 8.0));
+        assert!(
+            projection.resolve_anchor(inside, &clip).is_some(),
+            "C1: warped genie + clip_path(circle) without border_radius must keep inside overlay"
+        );
     }
 }

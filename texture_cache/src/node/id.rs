@@ -176,6 +176,7 @@ pub(super) fn hash_composite(composite: &Composite, hasher: &mut impl Hasher) {
     let Composite {
         transform,
         opacity,
+        blend,
         quality,
         corners,
         warp,
@@ -191,6 +192,7 @@ pub(super) fn hash_composite(composite: &Composite, hasher: &mut impl Hasher) {
     } = composite;
     hash_transform(*transform, hasher);
     hash_f32(*opacity, hasher);
+    blend.hash(hasher);
     (*quality as u8).hash(hasher);
     hash_corners(*corners, hasher);
     warp.hash_canonical(hasher);
@@ -286,9 +288,13 @@ pub(super) fn hash_effects(effects: &VisualEffects, hasher: &mut impl Hasher) {
         backdrop,
         box_shadow,
         text_shadow,
+        isolation,
+        clip_path,
+        mask,
         ink_overflow,
         // Carried by the picture's composite (hashed with it); the morph
         // by its crop.
+        blend: _,
         corners: _,
         warp: _,
         morph: _,
@@ -305,6 +311,9 @@ pub(super) fn hash_effects(effects: &VisualEffects, hasher: &mut impl Hasher) {
     }
     box_shadow.hash_exact(hasher);
     text_shadow.hash_exact(hasher);
+    isolation.hash(hasher);
+    clip_path.hash_exact(hasher);
+    mask.hash_exact(hasher);
     ink_overflow.hash_exact(hasher);
 }
 
@@ -470,9 +479,14 @@ pub(super) fn hash_context_plane(plane: &ContextPlane, hasher: &mut impl Hasher)
     plane.block.hash(hasher);
     match plane.op {
         crate::glass_graph::RunOp::Over => hasher.write_u8(0),
-        crate::glass_graph::RunOp::Replace { opacity } => {
+        crate::glass_graph::RunOp::Replace { opacity, blend } => {
             hasher.write_u8(1);
             hash_f32(opacity, hasher);
+            blend.hash(hasher);
+        }
+        crate::glass_graph::RunOp::Blend { mode } => {
+            hasher.write_u8(2);
+            mode.hash(hasher);
         }
     }
     match &plane.glass {

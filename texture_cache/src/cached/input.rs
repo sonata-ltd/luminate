@@ -49,9 +49,10 @@ where
             Some((id, local))
                 if id == self.own_cache().id()
                     && (captured
-                        || self.is_morphing()
-                        || effects.clips_corners_in_warp_destination(backend)
-                        || effects.hit_test_local(bounds, local)) =>
+                        || (effects.hit_test_clip_path(bounds, local)
+                            && (self.is_morphing()
+                                || effects.clips_corners_in_warp_destination(backend)
+                                || effects.hit_test_local(bounds, local)))) =>
             {
                 if levitating {
                     mouse::Cursor::Levitating(local)
@@ -282,17 +283,16 @@ where
             self.warp().map_cursor(exact, bounds, cursor)
         };
 
-        if morph.is_some() || destination_warp_corners {
-            return local_cursor;
-        }
-
+        let hits = |point: Point| {
+            if morph.is_some() || destination_warp_corners {
+                effects.hit_test_clip_path(bounds, point)
+            } else {
+                effects.hit_test_local(bounds, point)
+            }
+        };
         match local_cursor {
-            mouse::Cursor::Available(point) if !effects.hit_test_local(bounds, point) => {
-                mouse::Cursor::Unavailable
-            }
-            mouse::Cursor::Levitating(point) if !effects.hit_test_local(bounds, point) => {
-                mouse::Cursor::Unavailable
-            }
+            mouse::Cursor::Available(point) if !hits(point) => mouse::Cursor::Unavailable,
+            mouse::Cursor::Levitating(point) if !hits(point) => mouse::Cursor::Unavailable,
             other => other,
         }
     }

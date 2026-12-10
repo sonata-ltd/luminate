@@ -751,6 +751,9 @@ pub struct FilterJob {
     /// Where the source's texel `(0, 0)` lies in the lattice the job runs
     /// in: see [`with_anchor`](Self::with_anchor).
     anchor: (i64, i64),
+    /// Optional single-channel alpha mask (`clip-path` and/or `mask`) fused
+    /// into the final write pass, aligned 1:1 with the job's target rectangle.
+    alpha_mask: Option<crate::mask::AlphaMaskJob>,
 }
 
 impl FilterJob {
@@ -772,7 +775,24 @@ impl FilterJob {
             corners,
             mirror: None,
             anchor: (0, 0),
+            alpha_mask: None,
         }
+    }
+
+    /// Attaches a single-channel alpha mask (`clip-path` and/or `mask`)
+    /// aligned 1:1 with this job's target rectangle, multiplied into the
+    /// premultiplied output during the final store pass.
+    #[must_use]
+    pub(crate) fn with_alpha_mask(mut self, mask: crate::mask::AlphaMaskJob) -> Self {
+        self.alpha_mask = Some(mask);
+        self
+    }
+
+    /// The single-channel alpha mask fused into this job's final store pass,
+    /// if any.
+    #[must_use]
+    pub(crate) fn alpha_mask(&self) -> Option<&crate::mask::AlphaMaskJob> {
+        self.alpha_mask.as_ref()
     }
 
     /// The job run in a lattice whose texel `anchor` is the source's texel
@@ -891,21 +911,27 @@ impl FilterJob {
         {
             return None;
         }
+        let size = Size::new(
+            rect.x1
+                .checked_sub(rect.x0)
+                .and_then(|w| u32::try_from(w).ok())?,
+            rect.y1
+                .checked_sub(rect.y0)
+                .and_then(|h| u32::try_from(h).ok())?,
+        );
+        let alpha_mask = match &self.alpha_mask {
+            Some(mask) => Some(mask.sub_window(rect.x0 - whole.x0, rect.y0 - whole.y0, size)?),
+            None => None,
+        };
         Some(Self {
             plan: Arc::clone(&self.plan),
             offset: (rect.x0, rect.y0),
-            size: Size::new(
-                rect.x1
-                    .checked_sub(rect.x0)
-                    .and_then(|w| u32::try_from(w).ok())?,
-                rect.y1
-                    .checked_sub(rect.y0)
-                    .and_then(|h| u32::try_from(h).ok())?,
-            ),
+            size,
             scale: self.scale,
             corners: self.corners,
             mirror: self.mirror,
             anchor: self.anchor,
+            alpha_mask,
         })
     }
 }
@@ -1285,17 +1311,80 @@ fn theta_minus_sine(theta: f64) -> f64 {
     }
 }
 
+/// Borrowed view of a single-channel `u8` alpha mask aligned with a
+/// [`FilterJob`]'s target rectangle, for CPU mask multiplication.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AlphaMaskSlice<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) size: Size<u32>,
+    pub(crate) origin: [i32; 2],
+}
+
+impl AlphaMaskSlice<'_> {
+    /// Returns the mask byte at target texel `(tx, ty)`, or `0` outside the
+    /// backing mask dimensions.
+    #[inline]
+    pub(crate) fn at(&self, tx: usize, ty: usize) -> u8 {
+        let Ok(mx) = i64::try_from(tx)
+            .ok()
+            .and_then(|x| x.checked_add(i64::from(self.origin[0])))
+            .and_then(|x| usize::try_from(x).ok())
+            .ok_or(())
+        else {
+            return 0;
+        };
+        let Ok(my) = i64::try_from(ty)
+            .ok()
+            .and_then(|y| y.checked_add(i64::from(self.origin[1])))
+            .and_then(|y| usize::try_from(y).ok())
+            .ok_or(())
+        else {
+            return 0;
+        };
+        let width = self.size.width as usize;
+        let height = self.size.height as usize;
+        if mx >= width || my >= height {
+            return 0;
+        }
+        self.bytes.get(my * width + mx).copied().unwrap_or(0)
+    }
+}
+
 /// The software backend's run of `job` on premultiplied BGRA8 `pixels` of
 /// `size` (`iced_tiny_skia`'s pixmaps): decoded to `f32` RGBA (`byte /
 /// 255`), cut by the corners, filtered, rounded to nearest, written as
 /// BGRA8 of the job's size. The texels hold the encoded values luminate
 /// stores, which is the space filters work in (Filter Effects 1 §5).
 #[cfg(feature = "tiny-skia")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_software(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> Vec<u8> {
+    run_software_masked(pixels, size, job, None)
+}
+
+/// [`run_software`] with an optional single-channel alpha mask multiplied
+/// into the premultiplied output before final quantisation.
+///
+/// When `job.plan` has no filter passes and no `CornerMask`, executes a fast
+/// single-pass integer premultiplied BGRA multiply directly into the output
+/// buffer without allocating an `f32` working image.
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn run_software_masked(
+    pixels: &[u8],
+    size: Size<u32>,
+    job: &FilterJob,
+    alpha_mask: Option<AlphaMaskSlice<'_>>,
+) -> Vec<u8> {
+    if let Some(mask) = alpha_mask
+        && job.plan.passes().is_empty()
+        && job.corners.is_none()
+    {
+        return run_software_mask_direct(pixels, size, job, mask);
+    }
     run_image(
         pixels,
         size,
         job,
+        alpha_mask,
         |[b, g, r, a]| decode_rgba([r, g, b, a]),
         |texel| {
             let [r, g, b, a] = encode_rgba(texel);
@@ -1304,11 +1393,74 @@ pub(crate) fn run_software(pixels: &[u8], size: Size<u32>, job: &FilterJob) -> V
     )
 }
 
+/// Fast single-pass integer premultiplied BGRA multiply for clip-path/mask-only
+/// jobs (`passes.is_empty()` and `corners.is_none()`).
+#[cfg(feature = "tiny-skia")]
+fn run_software_mask_direct(
+    pixels: &[u8],
+    size: Size<u32>,
+    job: &FilterJob,
+    mask: AlphaMaskSlice<'_>,
+) -> Vec<u8> {
+    let out_w = job.size.width as usize;
+    let out_h = job.size.height as usize;
+    let mut bytes = vec![0_u8; out_w * out_h * 4];
+    let src_w = i64::from(size.width);
+    let src_h = i64::from(size.height);
+    let (ox, oy) = job.offset;
+    for ty in 0..out_h {
+        let sy = oy.saturating_add(i64::try_from(ty).unwrap_or(i64::MAX));
+        if sy < 0 || sy >= src_h {
+            continue;
+        }
+        if let Some(bounds) = job.mirror
+            && (sy < bounds.y0 || sy >= bounds.y1)
+        {
+            continue;
+        }
+        let src_row = usize::try_from(sy * src_w).unwrap_or(0) * 4;
+        let dst_row = ty * out_w * 4;
+        for tx in 0..out_w {
+            let mask_alpha = mask.at(tx, ty);
+            if mask_alpha == 0 {
+                continue;
+            }
+            let sx = ox.saturating_add(i64::try_from(tx).unwrap_or(i64::MAX));
+            if sx < 0 || sx >= src_w {
+                continue;
+            }
+            if let Some(bounds) = job.mirror
+                && (sx < bounds.x0 || sx >= bounds.x1)
+            {
+                continue;
+            }
+            let src_at = src_row + usize::try_from(sx).unwrap_or(0) * 4;
+            let dst_at = dst_row + tx * 4;
+            let b = pixels[src_at];
+            let g = pixels[src_at + 1];
+            let r = pixels[src_at + 2];
+            let a = pixels[src_at + 3];
+            if mask_alpha == 255 {
+                bytes[dst_at..dst_at + 4].copy_from_slice(&[b, g, r, a]);
+            } else {
+                let m16 = u16::from(mask_alpha);
+                let na = ((u16::from(a) * m16 + 127) / 255) as u8;
+                let nb = (((u16::from(b) * m16 + 127) / 255) as u8).min(na);
+                let ng = (((u16::from(g) * m16 + 127) / 255) as u8).min(na);
+                let nr = (((u16::from(r) * m16 + 127) / 255) as u8).min(na);
+                bytes[dst_at..dst_at + 4].copy_from_slice(&[nb, ng, nr, na]);
+            }
+        }
+    }
+    bytes
+}
+
 #[cfg(feature = "tiny-skia")]
 fn run_image(
     pixels: &[u8],
     size: Size<u32>,
     job: &FilterJob,
+    alpha_mask: Option<AlphaMaskSlice<'_>>,
     load: impl Fn([u8; 4]) -> [f32; 4],
     store: impl Fn([f32; 4]) -> [u8; 4],
 ) -> Vec<u8> {
@@ -1337,9 +1489,28 @@ fn run_image(
         ),
         None => job.plan.run(&input, job.in_lattice(job.target_rect())),
     };
-    let mut bytes = vec![0; job.size.width as usize * job.size.height as usize * 4];
-    for (pixel, &texel) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(output.texels()) {
-        *pixel = store(texel);
+    let out_w = job.size.width as usize;
+    let mut bytes = vec![0; out_w * job.size.height as usize * 4];
+    match alpha_mask {
+        None => {
+            for (pixel, &texel) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(output.texels()) {
+                *pixel = store(texel);
+            }
+        }
+        Some(mask) => {
+            for (idx, (pixel, &texel)) in bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(output.texels())
+                .enumerate()
+            {
+                let tx = idx % out_w;
+                let ty = idx / out_w;
+                let m = f32::from(mask.at(tx, ty)) / 255.0;
+                *pixel = store(texel.map(|c| c * m));
+            }
+        }
     }
     bytes
 }
@@ -1367,6 +1538,19 @@ pub(crate) fn run_streamed_bytes(
     decode: impl Fn([u8; 4]) -> [f32; 4],
     encode: impl Fn([f32; 4]) -> [u8; 4],
 ) -> Vec<u8> {
+    run_streamed_bytes_masked(source, job, None, sample, decode, encode)
+}
+
+/// [`run_streamed_bytes`] with an optional single-channel alpha mask
+/// multiplied into the premultiplied output before `encode`.
+pub(crate) fn run_streamed_bytes_masked(
+    source: TexelRect,
+    job: &FilterJob,
+    alpha_mask: Option<AlphaMaskSlice<'_>>,
+    sample: impl Fn(i64, i64) -> [u8; 4],
+    decode: impl Fn([u8; 4]) -> [f32; 4],
+    encode: impl Fn([f32; 4]) -> [u8; 4],
+) -> Vec<u8> {
     let (ax, ay) = job.anchor;
     let input = |x: i64, y: i64| {
         let (sx, sy) = (x.saturating_sub(ax), y.saturating_sub(ay));
@@ -1380,24 +1564,51 @@ pub(crate) fn run_streamed_bytes(
             .run_mirrored_streamed(job.in_lattice(bounds), target, input),
         None => job.plan.run_streamed(job.in_lattice(source), target, input),
     };
-    output
-        .texels()
-        .iter()
-        .flat_map(|&texel| encode(texel))
-        .collect()
+    let out_w = job.size.width as usize;
+    match alpha_mask {
+        None => output
+            .texels()
+            .iter()
+            .flat_map(|&texel| encode(texel))
+            .collect(),
+        Some(mask) => output
+            .texels()
+            .iter()
+            .enumerate()
+            .flat_map(|(idx, &texel)| {
+                let tx = idx % out_w;
+                let ty = idx / out_w;
+                let m = f32::from(mask.at(tx, ty)) / 255.0;
+                encode(texel.map(|c| c * m))
+            })
+            .collect(),
+    }
 }
 
 /// The software backend's run of `job` over a finite logical source
 /// supplied texel by texel as premultiplied BGRA8 ([`run_streamed_bytes`]).
 #[cfg(feature = "tiny-skia")]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_software_streamed(
     source: TexelRect,
     job: &FilterJob,
     sample: impl Fn(i64, i64) -> [u8; 4],
 ) -> Vec<u8> {
-    run_streamed_bytes(
+    run_software_streamed_masked(source, job, None, sample)
+}
+
+/// [`run_software_streamed`] with an optional single-channel alpha mask.
+#[cfg(feature = "tiny-skia")]
+pub(crate) fn run_software_streamed_masked(
+    source: TexelRect,
+    job: &FilterJob,
+    alpha_mask: Option<AlphaMaskSlice<'_>>,
+    sample: impl Fn(i64, i64) -> [u8; 4],
+) -> Vec<u8> {
+    run_streamed_bytes_masked(
         source,
         job,
+        alpha_mask,
         sample,
         |[b, g, r, a]| decode_rgba([r, g, b, a]),
         |texel| {
@@ -1412,6 +1623,7 @@ pub(crate) fn run_software_streamed(
 /// filter input (`glass_graph::soft::filter_inputs`). A source in another
 /// encoding goes through [`run_transfer_streamed_in`].
 #[cfg(any(feature = "tiny-skia", test))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_transfer_streamed(
     source: TexelRect,
     job: &FilterJob,
@@ -1420,7 +1632,7 @@ pub(crate) fn run_transfer_streamed(
     run_streamed_bytes(source, job, sample, decode_rgba, encode_rgba)
 }
 
-/// `run_transfer_streamed` in `encoding`, for a source sampled and a
+/// [`run_transfer_streamed`] in `encoding`, for a source sampled and a
 /// result imported in that encoding: a wgpu cache's own bytes
 /// (`LinearPremultipliedEncodedSrgbRgba8`) go through the working space in
 /// `f32` (`cache_to_working`/`working_to_cache`, what the wgpu shader's
@@ -1428,19 +1640,28 @@ pub(crate) fn run_transfer_streamed(
 /// texture's would be. Converting through 8-bit premultiplied encoded sRGB
 /// instead rounds a colour to its alpha's steps: at an alpha of 3/255 that
 /// is 3 levels off once stored (red 28 where the whole run stores 25).
-pub(crate) fn run_transfer_streamed_in(
+///
+/// When `alpha_mask` is supplied, the mask is multiplied into the
+/// premultiplied working texels before encoding.
+pub(crate) fn run_transfer_streamed_in_masked(
     source: TexelRect,
     job: &FilterJob,
     encoding: crate::TransferEncoding,
+    alpha_mask: Option<AlphaMaskSlice<'_>>,
     sample: impl Fn(i64, i64) -> [u8; 4],
 ) -> Vec<u8> {
     match encoding {
         crate::TransferEncoding::EncodedSrgbPremultipliedRgba8 => {
-            run_streamed_bytes(source, job, sample, decode_rgba, encode_rgba)
+            run_streamed_bytes_masked(source, job, alpha_mask, sample, decode_rgba, encode_rgba)
         }
-        crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8 => {
-            run_streamed_bytes(source, job, sample, cache_to_working, working_to_cache)
-        }
+        crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8 => run_streamed_bytes_masked(
+            source,
+            job,
+            alpha_mask,
+            sample,
+            cache_to_working,
+            working_to_cache,
+        ),
     }
 }
 

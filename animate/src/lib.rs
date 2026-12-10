@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 pub mod color;
+pub mod compositing;
 pub mod curves;
 pub mod filter;
 pub mod gradient;

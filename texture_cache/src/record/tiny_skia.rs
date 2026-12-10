@@ -107,6 +107,18 @@ pub(crate) struct TinySkiaCacheStore {
     windows: Mutex<HashMap<Id, Window>>,
     /// The gradient snapshots drawn, for the frame boundary.
     pub(crate) grids: crate::gradient::mix::Grids,
+    /// Single-channel `u8` alpha masks (`clip-path` and/or `mask`), pruned at
+    /// `begin_frame()` when their handle drops.
+    masks: Mutex<HashMap<crate::mask::MaskId, TinySkiaMaskEntry>>,
+    /// Bounded 64 MiB LRU cache of decoded premultiplied-sRGB mask images.
+    mask_images: Mutex<crate::mask::MaskImageCache>,
+}
+
+/// An uploaded single-channel `u8` alpha mask owned by a `MaskHandle`.
+struct TinySkiaMaskEntry {
+    bytes: Arc<Vec<u8>>,
+    size: Size<u32>,
+    liveness: Weak<()>,
 }
 
 /// An area's kept hash, alive while its slot is.
@@ -297,6 +309,8 @@ impl TinySkiaCacheStore {
             hashes: Mutex::new(HashMap::new()),
             windows: Mutex::new(HashMap::new()),
             grids: crate::gradient::mix::Grids::default(),
+            masks: Mutex::new(HashMap::new()),
+            mask_images: Mutex::new(crate::mask::MaskImageCache::default()),
         }
     }
 
@@ -339,6 +353,10 @@ impl TinySkiaCacheStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, (liveness, _)| liveness.strong_count() > 0);
+        self.masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, entry| entry.liveness.strong_count() > 0);
     }
 
     pub(crate) fn new_renderer(&self) -> iced_tiny_skia::Renderer {
@@ -711,8 +729,25 @@ impl TinySkiaCacheStore {
                 Size::new(pixmap.width(), pixmap.height()),
             )
         };
+        let held_mask = match job.alpha_mask() {
+            Some(mask_job) => {
+                let Some((bytes, mask_size)) = self.alpha_mask(mask_job.handle.id()) else {
+                    return false;
+                };
+                Some((bytes, mask_size, mask_job.origin))
+            }
+            None => None,
+        };
+        let mask_slice =
+            held_mask
+                .as_ref()
+                .map(|(bytes, mask_size, origin)| crate::effect::AlphaMaskSlice {
+                    bytes: bytes.as_slice(),
+                    size: *mask_size,
+                    origin: *origin,
+                });
         // The filter itself runs without the lock held.
-        let bytes = crate::effect::run_software(&filtered.0, filtered.1, job);
+        let bytes = crate::effect::run_software_masked(&filtered.0, filtered.1, job, mask_slice);
         let mut entries = self.entries.lock();
         let entry = entries
             .entry(target.id())
@@ -1289,6 +1324,59 @@ impl TinySkiaCacheStore {
     /// Whether the store holds a texture of `id`. Diagnostics only.
     pub(crate) fn holds(&self, id: Id) -> bool {
         self.entries.lock().contains_key(&id)
+    }
+
+    /// Uploads a single-channel `u8` alpha mask (`size.width × size.height`)
+    /// under `handle`.
+    pub(crate) fn upload_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        size: Size<u32>,
+        bytes: Vec<u8>,
+    ) -> bool {
+        let Some(expected) = (size.width as usize).checked_mul(size.height as usize) else {
+            return false;
+        };
+        if size.width == 0 || size.height == 0 || !fits_cpu(size) || bytes.len() != expected {
+            return false;
+        }
+        let mut masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = masks.insert(
+            handle.id(),
+            TinySkiaMaskEntry {
+                bytes: Arc::new(bytes),
+                size,
+                liveness: handle.liveness(),
+            },
+        );
+        true
+    }
+
+    /// Whether the store holds an uploaded alpha mask for `handle`.
+    pub(crate) fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool {
+        self.masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(&handle.id())
+    }
+
+    /// Returns the stored alpha mask bytes and dimensions for `id`.
+    pub(crate) fn alpha_mask(&self, id: crate::mask::MaskId) -> Option<(Arc<Vec<u8>>, Size<u32>)> {
+        let masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = masks.get(&id)?;
+        Some((Arc::clone(&entry.bytes), entry.size))
+    }
+
+    /// Resolves and caches a CSS `mask-image` source into premultiplied
+    /// encoded-sRGB RGBA8 texels.
+    pub(crate) fn resolve_mask_image(
+        &self,
+        handle: &iced_core::image::Handle,
+    ) -> Option<Arc<crate::mask::DecodedMaskImage>> {
+        self.mask_images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .resolve(handle)
     }
 
     /// Textures the store is holding. Diagnostics only.

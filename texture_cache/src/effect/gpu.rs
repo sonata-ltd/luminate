@@ -62,7 +62,8 @@ const PASS_HALVE_R: usize = 8;
 const PASS_RECONSTRUCT_R: usize = 9;
 const PASS_SHADOW: usize = 10;
 const PASS_STORE: usize = 11;
-const PIPELINE_COUNT: usize = 12;
+const PASS_MASK_DIRECT: usize = 12;
+const PIPELINE_COUNT: usize = 13;
 
 const ENTRIES: [&str; PIPELINE_COUNT] = [
     "fs_load",
@@ -77,6 +78,7 @@ const ENTRIES: [&str; PIPELINE_COUNT] = [
     "fs_reconstruct_r",
     "fs_shadow",
     "fs_store",
+    "fs_mask_direct",
 ];
 
 const PASS_LABELS: [&str; PIPELINE_COUNT] = [
@@ -92,6 +94,7 @@ const PASS_LABELS: [&str; PIPELINE_COUNT] = [
     "filter shadow reconstruct",
     "filter shadow",
     "filter store",
+    "filter mask direct",
 ];
 
 /// Draws per batch: the uniform ring's slots. A batch's slots are uploaded
@@ -111,6 +114,19 @@ const FLAG_CLAMP: u32 = 1;
 const FLAG_GAMMA: u32 = 2;
 const FLAG_MASKED: u32 = 4;
 const FLAG_FROM_ALPHA: u32 = 8;
+const FLAG_ALPHA_MASK: u32 = 16;
+
+/// GPU single-channel `R8Unorm` alpha mask bound to `@binding(1) second`
+/// during `fs_store` or `fs_mask_direct`.
+#[derive(Clone, Copy)]
+pub(crate) struct GpuAlphaMask<'a> {
+    /// Sampled `R8Unorm` texture view.
+    pub(crate) view: &'a wgpu::TextureView,
+    /// Full physical size of `view` in texels.
+    pub(crate) size: Size<u32>,
+    /// Sub-window origin `[x, y]` added to target texel coordinates.
+    pub(crate) origin: [i32; 2],
+}
 
 /// Reads index `i` of a box `period` long mirrored at its ends (period
 /// `2·period`): `i mod 2p`, folded back past `p`.
@@ -546,7 +562,7 @@ impl FilterPipelines {
         self.passes[formats.index()][entry].get_or_init(|| {
             let started = std::time::Instant::now();
             let target = match entry {
-                PASS_STORE => self.format,
+                PASS_STORE | PASS_MASK_DIRECT => self.format,
                 PASS_TAPS_R | PASS_HALVE_R | PASS_RECONSTRUCT_R => formats.r,
                 _ => formats.rgba,
             };
@@ -815,9 +831,8 @@ impl FilterPipelines {
     }
 
     /// Filters a `ReadView` through its hardware-decoded render view into
-    /// `target` (or a newly allocated target of `job.size()`). Returns `None`
-    /// cleanly if `target` is `None` and `job.size()` exceeds the device's
-    /// texture dimension limit.
+    /// `target` (or a newly allocated target of `job.size()`).
+    #[cfg(test)]
     pub(crate) fn run_stored_read(
         &self,
         device: &wgpu::Device,
@@ -825,6 +840,25 @@ impl FilterPipelines {
         source: &crate::stored_view::ReadView,
         source_size: Size<u32>,
         job: &FilterJob,
+        target: Option<crate::stored_view::StoredView>,
+    ) -> Option<crate::stored_view::StoredView> {
+        self.run_stored_read_masked(device, queue, source, source_size, job, None, target)
+    }
+
+    /// Filters a `ReadView` through its hardware-decoded render view into
+    /// `target` (or a newly allocated target of `job.size()`), optionally
+    /// multiplying by a fused single-channel `R8Unorm` alpha mask. Returns
+    /// `None` cleanly if `target` is `None` and `job.size()` exceeds the
+    /// device's texture dimension limit.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_stored_read_masked(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &crate::stored_view::ReadView,
+        source_size: Size<u32>,
+        job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
         target: Option<crate::stored_view::StoredView>,
     ) -> Option<crate::stored_view::StoredView> {
         if target.is_none() && !Self::fits_hardware_target(device, job.size()) {
@@ -837,27 +871,30 @@ impl FilterPipelines {
             return None;
         }
         let target = target.unwrap_or_else(|| self.stored_target(device, job.size()));
-        self.run(
+        self.run_masked(
             device,
             queue,
             source.render(),
             source_size,
             job,
+            alpha_mask,
             Some(target.render().clone()),
         )?;
         Some(target)
     }
 
-    /// Same as [`run_stored_read`](Self::run_stored_read), but the source
-    /// texture represents `source_rect` in the job's lattice rather than
-    /// starting at the source's local `(0, 0)`.
-    pub(crate) fn run_stored_read_rect(
+    /// Filters a `ReadView` representing `source_rect` in the job's lattice
+    /// rather than starting at the source's local `(0, 0)`, optionally
+    /// multiplying by a fused single-channel `R8Unorm` alpha mask.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_stored_read_rect_masked(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         source: &crate::stored_view::ReadView,
         source_rect: TexelRect,
         job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
         target: Option<crate::stored_view::StoredView>,
     ) -> Option<crate::stored_view::StoredView> {
         if target.is_none() && !Self::fits_hardware_target(device, job.size()) {
@@ -876,6 +913,7 @@ impl FilterPipelines {
             source.render(),
             source_rect,
             job,
+            alpha_mask,
             Some(target.render().clone()),
         )?;
         Some(target)
@@ -912,12 +950,27 @@ impl FilterPipelines {
     /// (`sample` returns native cache RGBA bytes) on the CPU, then uploads
     /// the result into a new target. Returns `None` cleanly if `job.size()`
     /// exceeds the device's texture limit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn run_streamed_stored(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         source: TexelRect,
         job: &FilterJob,
+        sample: impl Fn(i64, i64) -> [u8; 4],
+    ) -> Option<crate::stored_view::StoredView> {
+        self.run_streamed_stored_masked(device, queue, source, job, None, sample)
+    }
+
+    /// [`run_streamed_stored`](Self::run_streamed_stored) with an optional
+    /// GPU `R8Unorm` alpha mask multiplied in a single direct pass after upload.
+    pub(crate) fn run_streamed_stored_masked(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: TexelRect,
+        job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
         sample: impl Fn(i64, i64) -> [u8; 4],
     ) -> Option<crate::stored_view::StoredView> {
         if !Self::fits_hardware_target(device, job.size()) {
@@ -940,10 +993,10 @@ impl FilterPipelines {
         } else {
             super::run_streamed_bytes(source, job, sample, super::decode_rgba, super::encode_rgba)
         };
-        let target = self.stored_target(device, job.size());
+        let uploaded = self.stored_target(device, job.size());
         if job.size().width > 0 && job.size().height > 0 {
             queue.write_texture(
-                target.render().texture().as_image_copy(),
+                uploaded.render().texture().as_image_copy(),
                 &bytes,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
@@ -957,12 +1010,47 @@ impl FilterPipelines {
                 },
             );
         }
+        let Some(mask) = alpha_mask else {
+            return Some(uploaded);
+        };
+        let target = self.stored_target(device, job.size());
+        let rect = TexelRect::new(
+            0,
+            0,
+            i64::from(job.size().width),
+            i64::from(job.size().height),
+        );
+        let identity = FilterJob::new(
+            Arc::new(Plan::default()),
+            (0, 0),
+            job.size(),
+            job.scale(),
+            None,
+        );
+        let mut run = Run::new(
+            self,
+            device,
+            queue,
+            "iced_texture_cache filter mask direct",
+            HALF,
+        );
+        run.mask_direct(
+            target.render(),
+            uploaded.render(),
+            rect,
+            &identity,
+            rect,
+            None,
+            mask,
+        );
+        run.submit();
         Some(target)
     }
 
     /// Runs `job` on `source` (of `source_size`) into `target` (or a new
     /// texture of the job's size), returning `None` cleanly if a new target
     /// would exceed the device's texture dimension limit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn run(
         &self,
         device: &wgpu::Device,
@@ -972,15 +1060,30 @@ impl FilterPipelines {
         job: &FilterJob,
         target: Option<Arc<wgpu::TextureView>>,
     ) -> Option<Arc<wgpu::TextureView>> {
+        self.run_masked(device, queue, source, source_size, job, None, target)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_masked(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::TextureView,
+        source_size: Size<u32>,
+        job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
+        target: Option<Arc<wgpu::TextureView>>,
+    ) -> Option<Arc<wgpu::TextureView>> {
         let source_rect = job.in_lattice(TexelRect::new(
             0,
             0,
             i64::from(source_size.width),
             i64::from(source_size.height),
         ));
-        self.run_input_rect(device, queue, source, source_rect, job, target)
+        self.run_input_rect(device, queue, source, source_rect, job, alpha_mask, target)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_input_rect(
         &self,
         device: &wgpu::Device,
@@ -988,6 +1091,7 @@ impl FilterPipelines {
         source: &wgpu::TextureView,
         source_rect: TexelRect,
         job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
         target: Option<Arc<wgpu::TextureView>>,
     ) -> Option<Arc<wgpu::TextureView>> {
         if target.is_none() && !Self::fits_hardware_target(device, job.size()) {
@@ -1003,13 +1107,39 @@ impl FilterPipelines {
         let formats = self.formats(plan);
         let out_rect = job.in_lattice(job.target_rect());
         let mirror = job.mirror().map(|bounds| job.in_lattice(bounds));
+        // Single-pass clip-path/mask direct path: no filter passes means zero
+        // float intermediates — read cache format + R8Unorm mask straight into
+        // the cache-format target.
+        if plan.passes().is_empty()
+            && let Some(mask) = alpha_mask
+        {
+            let target = target.unwrap_or_else(|| self.target(device, job.size()));
+            let mut run = Run::new(
+                self,
+                device,
+                queue,
+                "iced_texture_cache filter mask direct",
+                HALF,
+            );
+            run.mask_direct(&target, source, source_rect, job, out_rect, mirror, mask);
+            run.submit();
+            return Some(target);
+        }
         let limit = side_limit(device);
         if !domains_fit(plan, source_rect, out_rect, mirror, limit) {
             // Tile the output into bounded GPU tiles whose domains (including
             // mirrored blurs reflecting against `mirror`) fit `limit`.
             let Some(side) = tile_side(plan, source_rect, out_rect, mirror, limit) else {
                 crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
-                return self.through_executor(device, queue, source, source_rect, job, target);
+                return self.through_executor_masked(
+                    device,
+                    queue,
+                    source,
+                    source_rect,
+                    job,
+                    alpha_mask,
+                    target,
+                );
             };
             let target = target.unwrap_or_else(|| self.target(device, job.size()));
             for (index, tile) in tiles(out_rect, side).into_iter().enumerate() {
@@ -1020,16 +1150,17 @@ impl FilterPipelines {
                 if run.oversize {
                     crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
                     run.abandon();
-                    return self.through_executor(
+                    return self.through_executor_masked(
                         device,
                         queue,
                         source,
                         source_rect,
                         job,
+                        alpha_mask,
                         Some(target),
                     );
                 }
-                run.store_window(&target, &current, out_rect, tile, index == 0);
+                run.store_window(&target, &current, out_rect, tile, index == 0, alpha_mask);
                 run.submit();
             }
             return Some(target);
@@ -1041,12 +1172,33 @@ impl FilterPipelines {
         if run.oversize {
             crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
             run.abandon();
-            return self.through_executor(device, queue, source, source_rect, job, target);
+            return self.through_executor_masked(
+                device,
+                queue,
+                source,
+                source_rect,
+                job,
+                alpha_mask,
+                target,
+            );
         }
         let target = target.unwrap_or_else(|| self.target(device, job.size()));
-        run.store_window(&target, &current, out_rect, out_rect, true);
+        run.store_window(&target, &current, out_rect, out_rect, true, alpha_mask);
         run.submit();
         Some(target)
+    }
+
+    #[cfg(test)]
+    fn through_executor(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::TextureView,
+        source_rect: TexelRect,
+        job: &FilterJob,
+        target: Option<Arc<wgpu::TextureView>>,
+    ) -> Option<Arc<wgpu::TextureView>> {
+        self.through_executor_masked(device, queue, source, source_rect, job, None, target)
     }
 
     /// Bounded streaming fallback for a job whose intermediate exceeds
@@ -1055,14 +1207,15 @@ impl FilterPipelines {
     /// materialising the full oversized domain in host RAM), runs
     /// [`Plan::run_streamed`] / [`Plan::run_mirrored_streamed`] over bounded
     /// output tiles, and stores each tile with a scissor rect.
-    #[allow(clippy::too_many_lines)]
-    fn through_executor(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn through_executor_masked(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         source: &wgpu::TextureView,
         source_rect: TexelRect,
         job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
         target: Option<Arc<wgpu::TextureView>>,
     ) -> Option<Arc<wgpu::TextureView>> {
         const MAX_CACHED_TILES: usize = 16;
@@ -1175,7 +1328,7 @@ impl FilterPipelines {
                     },
                 );
             }
-            run.store_window(&target, &uploaded, out_rect, tile, index == 0);
+            run.store_window(&target, &uploaded, out_rect, tile, index == 0, alpha_mask);
             run.submit();
         }
         Some(target)
@@ -1906,20 +2059,37 @@ impl Run<'_> {
         out_rect: TexelRect,
         window: TexelRect,
         first: bool,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
     ) {
         let rel = if current.rect.is_empty() {
             None
         } else {
             rel(out_rect, current.rect)
         };
+        let mut flags = if self.pipelines.format.is_srgb() {
+            FLAG_GAMMA
+        } else {
+            0
+        };
+        let (second, rel2, src2_size) = if let Some(mask) = alpha_mask {
+            flags |= FLAG_ALPHA_MASK;
+            (
+                Some(mask.view),
+                mask.origin,
+                [
+                    i32::try_from(mask.size.width).unwrap_or(i32::MAX),
+                    i32::try_from(mask.size.height).unwrap_or(i32::MAX),
+                ],
+            )
+        } else {
+            (None, [0, 0], [0, 0])
+        };
         let params = Params {
             rel: rel.unwrap_or([i32::MAX / 2; 2]),
+            rel2,
             src_size: current.logical_size(),
-            flags: if self.pipelines.format.is_srgb() {
-                FLAG_GAMMA
-            } else {
-                0
-            },
+            src2_size,
+            flags,
             ..Params::default()
         };
         let scissor = if window == out_rect {
@@ -1938,7 +2108,92 @@ impl Run<'_> {
             scissor,
             first,
             &current.view,
-            None,
+            second,
+            &[],
+            params,
+        );
+    }
+
+    /// Single-pass `fs_mask_direct` directly from `source` (`CACHE_FORMAT`) +
+    /// `mask` (`R8Unorm`) into `target` (`CACHE_FORMAT`), allocating zero
+    /// float intermediates.
+    #[allow(clippy::too_many_arguments)]
+    fn mask_direct(
+        &mut self,
+        target: &wgpu::TextureView,
+        source: &wgpu::TextureView,
+        source_rect: TexelRect,
+        job: &FilterJob,
+        out_rect: TexelRect,
+        mirror: Option<TexelRect>,
+        mask: GpuAlphaMask<'_>,
+    ) {
+        let mut flags = FLAG_ALPHA_MASK
+            | if self.pipelines.format.is_srgb() {
+                FLAG_GAMMA
+            } else {
+                0
+            };
+        let out_local = job.in_source(out_rect);
+        let source_local = job.in_source(source_rect);
+        let (mask_rect, mask_radii, mask_radii_y, mask_origin) =
+            if let Some(corners) = job.corners() {
+                flags |= FLAG_MASKED;
+                let (rect, radii, origin) = corners.relative_to((out_local.x0, out_local.y0));
+                (rect, radii, corners.vertical_radii(), origin)
+            } else {
+                ([0.0; 4], [0.0; 4], [0.0; 4], [0; 2])
+            };
+        let rel = match (
+            relative_offset(out_local.x0, source_local.x0),
+            relative_offset(out_local.y0, source_local.y0),
+        ) {
+            (Some(x), Some(y)) => [x, y],
+            _ => [i32::MAX / 2; 2],
+        };
+        let src_size = [
+            i32::try_from(width(source_rect)).unwrap_or(i32::MAX),
+            i32::try_from(height(source_rect)).unwrap_or(i32::MAX),
+        ];
+        let src2_size = [
+            i32::try_from(mask.size.width).unwrap_or(i32::MAX),
+            i32::try_from(mask.size.height).unwrap_or(i32::MAX),
+        ];
+        let params = Params {
+            rel,
+            rel2: mask.origin,
+            src_size,
+            src2_size,
+            flags,
+            mask_rect,
+            mask_radii,
+            mask_radii_y,
+            mask_origin,
+            ..Params::default()
+        };
+        let scissor = match mirror {
+            None => [0, 0, target.texture().width(), target.texture().height()],
+            Some(bounds) => {
+                let clip = intersect(out_rect, bounds);
+                if clip.is_empty() {
+                    [0, 0, 0, 0]
+                } else {
+                    [
+                        u32::try_from(clip.x0 - out_rect.x0).unwrap_or(0),
+                        u32::try_from(clip.y0 - out_rect.y0).unwrap_or(0),
+                        width(clip),
+                        height(clip),
+                    ]
+                }
+            }
+        };
+        self.draw_into(
+            PASS_MASK_DIRECT,
+            target,
+            scissor,
+            true,
+            source,
+            Some(mask.view),
             &[],
             params,
         );

@@ -247,11 +247,18 @@ fn hash_plane_geometry(plane: &crate::ContextPlane, state: &mut impl Hasher) {
         hash_matrix(*map, state);
     }
     plane.block.hash(state);
+    plane.split_edges.hash(state);
+    plane.isolation.hash(state);
     match plane.op {
         crate::glass_graph::RunOp::Over => 0_u8.hash(state),
-        crate::glass_graph::RunOp::Replace { opacity } => {
+        crate::glass_graph::RunOp::Replace { opacity, blend } => {
             1_u8.hash(state);
             hash_f32(opacity, state);
+            blend.to_u32().hash(state);
+        }
+        crate::glass_graph::RunOp::Blend { mode } => {
+            2_u8.hash(state);
+            mode.to_u32().hash(state);
         }
     }
 }
@@ -758,8 +765,13 @@ pub(crate) struct PreparedGroups {
 )]
 pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveError> {
     let mut identities = Vec::new();
-    let mut specifications: Vec<(usize, u32, Option<iced_animate::transform::Matrix3d>, u32)> =
-        Vec::new();
+    let mut specifications: Vec<(
+        usize,
+        u32,
+        Option<iced_animate::transform::Matrix3d>,
+        u32,
+        iced_animate::compositing::BlendMode,
+    )> = Vec::new();
     let mut reader_families = Vec::new();
     let mut planes = Vec::new();
     let mut roles = Vec::new();
@@ -776,7 +788,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             });
             continue;
         };
-        let RunOp::Replace { opacity } = element.plane.op else {
+        let RunOp::Replace { opacity, blend } = element.plane.op else {
             return Err(ResolveError::InvalidOpacity { element: original });
         };
         if !(opacity.is_finite() && (0.0..=1.0).contains(&opacity)) {
@@ -787,10 +799,11 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             .iter()
             .position(|identity| *identity == glass.identity)
         {
-            let (_, block, support, authored) = &specifications[dense];
+            let (_, block, support, authored, authored_blend) = &specifications[dense];
             if *block != element.block
                 || *support != element.plane.support
                 || *authored != opacity_bits
+                || *authored_blend != blend
                 || glass.reader.support != element.plane.support
             {
                 return Err(ResolveError::InvalidGroup { element: original });
@@ -802,7 +815,13 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             }
             identities.push(glass.identity);
             reader_families.push(crate::sampling::fresh_family());
-            specifications.push((original, element.block, element.plane.support, opacity_bits));
+            specifications.push((
+                original,
+                element.block,
+                element.plane.support,
+                opacity_bits,
+                blend,
+            ));
             identities.len() - 1
         };
         let painting = specifications[dense].0;
@@ -812,9 +831,11 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
                 | GlassBackdrop::NamedPrepared(_)
                 | GlassBackdrop::NamedTransparent
         );
-        let mode = if glass.post_filter.is_some() {
+        let mode = if let Some(filter) = &glass.post_filter {
             if is_named {
                 GroupMode::NamedFilteredGroup
+            } else if !filter.reader_mask.is_empty() {
+                GroupMode::MaskedFilteredGroup
             } else {
                 GroupMode::FilteredGroup
             }
@@ -839,6 +860,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
             0
         };
         reader.block = element.block;
+        reader.isolation.clone_from(&element.plane.isolation);
         reader.glass = None;
         reader.op = RunOp::Over;
         reader.opacity = 1.0;
@@ -851,6 +873,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
                 role: GroupRole::Reader,
                 mode,
                 opacity,
+                blend,
             }),
             post: None,
         });
@@ -859,6 +882,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
                 for (post, output) in filter.output_planes.iter().enumerate() {
                     let mut plane = output.clone();
                     plane.block = element.block;
+                    plane.isolation.clone_from(&element.plane.isolation);
                     plane.glass = None;
                     plane.op = RunOp::Over;
                     plane.opacity = 1.0;
@@ -871,6 +895,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
                             role: GroupRole::Picture,
                             mode,
                             opacity,
+                            blend,
                         }),
                         post: Some(post),
                     });
@@ -892,6 +917,7 @@ pub(crate) fn prepare_group_planes(run: &Run) -> Result<PreparedGroups, ResolveE
                     role: GroupRole::Picture,
                     mode,
                     opacity,
+                    blend,
                 }),
                 post: None,
             });
@@ -1293,7 +1319,27 @@ fn hash_post_filter(filter: Option<&GroupFilter>, state: &mut impl Hasher) {
         hash_f32(part.job.scale(), state);
         hash_rectangle(part.source_bounds, state);
         part.streamed.hash(state);
+        part.job.alpha_mask().is_some().hash(state);
+        if let Some(mask) = part.job.alpha_mask() {
+            mask.handle.id().hash(state);
+            mask.size.width.hash(state);
+            mask.size.height.hash(state);
+            mask.origin.hash(state);
+            mask.stamp.hash(state);
+        }
         hash_plane_geometry(&part.output, state);
+    }
+    filter.reader_mask.len().hash(state);
+    for part in &filter.reader_mask {
+        part.mask.handle.id().hash(state);
+        part.mask.size.width.hash(state);
+        part.mask.size.height.hash(state);
+        part.mask.origin.hash(state);
+        part.mask.stamp.hash(state);
+        hash_rectangle(part.bounds, state);
+        part.storage.hash(state);
+        part.owned.hash(state);
+        part.split_edges.hash(state);
     }
 }
 

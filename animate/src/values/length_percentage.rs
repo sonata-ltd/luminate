@@ -6,6 +6,7 @@
 //! mix; only its weight moves. So an animated value is its pixels, its
 //! fraction and one weight per node, each a leaf of its own.
 
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use super::{Length, Offset};
@@ -175,6 +176,44 @@ impl Node {
         self.children()
             .iter()
             .fold(1_u32, |sum, child| sum.saturating_add(child.units()))
+    }
+
+    fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Min(a), Self::Min(b)) | (Self::Max(a), Self::Max(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.exact_eq(y)))
+            }
+            (Self::Clamp(a), Self::Clamp(b)) => {
+                Arc::ptr_eq(a, b) || a.iter().zip(b.iter()).all(|(x, y)| x.exact_eq(y))
+            }
+            _ => false,
+        }
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Min(items) => {
+                0_u8.hash(state);
+                items.len().hash(state);
+                for item in items.iter() {
+                    item.hash_exact(state);
+                }
+            }
+            Self::Max(items) => {
+                1_u8.hash(state);
+                items.len().hash(state);
+                for item in items.iter() {
+                    item.hash_exact(state);
+                }
+            }
+            Self::Clamp(items) => {
+                2_u8.hash(state);
+                for item in items.iter() {
+                    item.hash_exact(state);
+                }
+            }
+        }
     }
 }
 
@@ -497,6 +536,45 @@ impl LengthPercentage {
         match &self.0 {
             Repr::Affine(offset) => (*offset, &[]),
             Repr::Calc(calc) => (calc.affine, &calc.terms),
+        }
+    }
+
+    /// Whether two length-percentages are structurally and bitwise identical
+    /// (an equivalence relation suitable for cache keys; `0.0` and `-0.0`
+    /// differ).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Affine(a), Repr::Affine(b)) => a.exact_eq(b),
+            (Repr::Calc(a), Repr::Calc(b)) => {
+                Arc::ptr_eq(a, b)
+                    || (a.affine.exact_eq(&b.affine)
+                        && a.terms.len() == b.terms.len()
+                        && a.terms.iter().zip(&b.terms).all(|((wa, na), (wb, nb))| {
+                            wa.to_bits() == wb.to_bits() && na.exact_eq(nb)
+                        }))
+            }
+            _ => false,
+        }
+    }
+
+    /// Feeds this value's structure and bits to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            Repr::Affine(offset) => {
+                0_u8.hash(state);
+                offset.hash_exact(state);
+            }
+            Repr::Calc(calc) => {
+                1_u8.hash(state);
+                calc.affine.hash_exact(state);
+                calc.terms.len().hash(state);
+                for (weight, node) in &calc.terms {
+                    weight.to_bits().hash(state);
+                    node.hash_exact(state);
+                }
+            }
         }
     }
 }

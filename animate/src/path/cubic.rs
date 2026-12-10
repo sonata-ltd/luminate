@@ -2,6 +2,8 @@
 //!
 //! [`PathData`]: super::PathData
 
+use std::hash::{Hash, Hasher};
+
 use iced_core::{Point, Vector};
 
 /// How far, in path units, a flattened polyline may stray from its curve.
@@ -13,6 +15,10 @@ const RELATIVE_TOLERANCE: f32 = 0.01;
 
 /// The most straight pieces one segment is flattened into, whatever its size.
 const MAX_STEPS: u32 = 256;
+
+/// Upper bound on Wang's-formula subdivision steps for custom tolerances,
+/// preventing runaway allocation or work on extreme coordinates.
+const MAX_TOLERANCE_STEPS: u32 = 1024;
 
 /// `a·(1 − t) + b·t`. Exact at both ends, unlike `a + (b − a)·t`, so a morph
 /// at `t = 1` lands on its target bit for bit.
@@ -68,9 +74,54 @@ impl Cubic {
             .all(|p| p.x.is_finite() && p.y.is_finite())
     }
 
+    pub(crate) fn exact_eq(&self, other: &Self) -> bool {
+        let bits = |c: &Self| {
+            [
+                c.p0.x.to_bits(),
+                c.p0.y.to_bits(),
+                c.p1.x.to_bits(),
+                c.p1.y.to_bits(),
+                c.p2.x.to_bits(),
+                c.p2.y.to_bits(),
+                c.p3.x.to_bits(),
+                c.p3.y.to_bits(),
+            ]
+        };
+        bits(self) == bits(other)
+    }
+
+    pub(crate) fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        for p in [self.p0, self.p1, self.p2, self.p3] {
+            p.x.to_bits().hash(state);
+            p.y.to_bits().hash(state);
+        }
+    }
+
     /// The point at parameter `t`.
     pub(crate) fn eval(&self, t: f32) -> Point {
         self.split(t).0.p3
+    }
+
+    /// Evaluates the cubic at `t ∈ [0, 1]` in `f64` (exact at `t = 0` and
+    /// `t = 1`).
+    pub(crate) fn eval_f64(&self, t: f64) -> [f64; 2] {
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let b0 = u2 * u;
+        let b1 = 3.0 * u2 * t;
+        let b2 = 3.0 * u * t2;
+        let b3 = t2 * t;
+        [
+            b0 * f64::from(self.p0.x)
+                + b1 * f64::from(self.p1.x)
+                + b2 * f64::from(self.p2.x)
+                + b3 * f64::from(self.p3.x),
+            b0 * f64::from(self.p0.y)
+                + b1 * f64::from(self.p1.y)
+                + b2 * f64::from(self.p2.y)
+                + b3 * f64::from(self.p3.y),
+        ]
     }
 
     /// The derivative at parameter `t`.
@@ -202,6 +253,31 @@ impl Cubic {
             (steps as u32).clamp(1, MAX_STEPS)
         } else {
             MAX_STEPS
+        }
+    }
+
+    /// Wang's-formula subdivision count keeping chord error within `tolerance`
+    /// path units, safely capped so extreme coordinates cannot overflow or
+    /// hang.
+    pub(crate) fn steps_for_tolerance(&self, tolerance: f32) -> u32 {
+        let second = |a: Point, b: Point, c: Point| {
+            let x = f64::from(a.x) - 2.0 * f64::from(b.x) + f64::from(c.x);
+            let y = f64::from(a.y) - 2.0 * f64::from(b.y) + f64::from(c.y);
+            x.hypot(y)
+        };
+        let d = second(self.p0, self.p1, self.p2).max(second(self.p1, self.p2, self.p3));
+        if d == 0.0 {
+            return 1;
+        }
+        let tol = f64::from(tolerance);
+        if !tol.is_finite() || tol <= 0.0 || !d.is_finite() {
+            return MAX_TOLERANCE_STEPS;
+        }
+        let steps = (0.75 * d / tol).sqrt().ceil();
+        if steps.is_finite() && steps <= f64::from(MAX_TOLERANCE_STEPS) {
+            (steps as u32).clamp(1, MAX_TOLERANCE_STEPS)
+        } else {
+            MAX_TOLERANCE_STEPS
         }
     }
 

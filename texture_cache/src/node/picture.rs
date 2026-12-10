@@ -8,6 +8,7 @@
 
 use std::hash::Hasher;
 
+use iced_animate::compositing::{BlendMode, ClipPath, Isolation, MaskList};
 use iced_animate::filter::FilterList;
 use iced_animate::shadow::{BLUR_OUTSET_SIGMAS, BoxShadowList, TextShadowList};
 use iced_animate::transform::Matrix3d;
@@ -200,6 +201,14 @@ pub(crate) struct VisualEffects {
     pub(crate) box_shadow: BoxShadowList,
     /// CSS text shadows painted beneath the layer's recorded content alpha.
     pub(crate) text_shadow: TextShadowList,
+    /// CSS `mix-blend-mode` applied when compositing this layer over its backdrop.
+    pub(crate) blend: BlendMode,
+    /// CSS `isolation` controlling whether descendant blend modes are isolated.
+    pub(crate) isolation: Isolation,
+    /// CSS `clip-path` clipping painted pixels and pointer hit-testing.
+    pub(crate) clip_path: ClipPath,
+    /// CSS `mask` modulating painted alpha without affecting pointer hit-testing.
+    pub(crate) mask: MaskList,
     /// Host-declared ink overflow outside the layer's layout box.
     pub(crate) ink_overflow: InkOutset,
     /// Rounded corners applied to the composited layer.
@@ -219,6 +228,10 @@ impl Default for VisualEffects {
             backdrop: None,
             box_shadow: BoxShadowList::none(),
             text_shadow: TextShadowList::none(),
+            blend: BlendMode::Normal,
+            isolation: Isolation::Auto,
+            clip_path: ClipPath::none(),
+            mask: MaskList::none(),
             ink_overflow: InkOutset::ZERO,
             corners: iced_animate::Corners::ZERO,
             warp: Warp::None,
@@ -260,17 +273,35 @@ impl VisualEffects {
         !self.text_shadow.is_invisible()
     }
 
+    /// Whether a CSS `clip-path` is active on this layer.
+    pub(crate) fn has_clip_path(&self) -> bool {
+        !self.clip_path.is_none()
+    }
+
+    /// Whether a CSS `mask` is active on this layer.
+    pub(crate) fn has_mask(&self) -> bool {
+        !self.mask.is_none()
+    }
+
+    /// Whether either a CSS `clip-path` or `mask` is active on this layer.
+    pub(crate) fn has_clip_or_mask(&self) -> bool {
+        self.has_clip_path() || self.has_mask()
+    }
+
     /// The isolation scope established by these effects (CSS Filter Effects 2 §3).
     ///
-    /// Opacity below one, a non-identity filter, any backdrop filter, a live
+    /// Opacity below one, a non-identity filter, any backdrop filter, a
+    /// non-normal `mix-blend-mode`, an active `clip-path` or `mask`, a live
     /// warp, or an active morph establishes an [`IsolationScope::EffectGroup`].
     /// A non-`none` identity filter (e.g. `invert(0)`) establishes a
-    /// [`IsolationScope::PassiveRoot`]. Rounded corners do not establish a
-    /// backdrop root, matching CSS.
+    /// [`IsolationScope::PassiveRoot`]. Rounded corners and `isolation: isolate`
+    /// do not establish a backdrop root, matching CSS.
     pub(crate) fn isolation_scope(&self) -> IsolationScope {
         if self.opacity < 1.0
             || !self.filter.is_identity()
             || self.backdrop.is_some()
+            || !self.blend.is_normal()
+            || self.has_clip_or_mask()
             || self.warp.is_live()
             || self.morph
         {
@@ -287,6 +318,12 @@ impl VisualEffects {
         self.isolation_scope() != IsolationScope::None
     }
 
+    /// Whether these effects isolate descendant `mix-blend-mode` layers from
+    /// what lies behind this layer (CSS Compositing and Blending 1 §5).
+    pub(crate) fn isolates_blending(&self) -> bool {
+        self.isolation.is_isolated() || self.forces_grouped() || self.requires_isolation()
+    }
+
     /// Whether a grouping property requires this layer and its members to be
     /// composited as one picture (`Layer::grouped`).
     pub(crate) fn forces_grouped(&self) -> bool {
@@ -295,12 +332,14 @@ impl VisualEffects {
             || self.warp.is_live()
             || self.morph
             || !self.filter.is_identity()
+            || !self.blend.is_normal()
+            || self.has_clip_or_mask()
     }
 
     /// Whether these effects force `transform-style: preserve-3d` to a used
     /// style of `flat` (CSS Transforms 2 §7.1 + backdrop-filter interop).
     pub(crate) fn flattens_3d(&self) -> bool {
-        self.forces_grouped() || self.requires_isolation()
+        self.forces_grouped() || self.requires_isolation() || self.isolation.is_isolated()
     }
 
     /// Whether these effects allow the layer to be drawn live directly without
@@ -309,6 +348,9 @@ impl VisualEffects {
         self.opacity >= 1.0
             && self.filter.is_identity()
             && self.backdrop.is_none()
+            && self.blend.is_normal()
+            && !self.isolation.is_isolated()
+            && !self.has_clip_or_mask()
             && !self.warp.is_live()
             && !self.morph
             && !self.has_corners()
@@ -439,31 +481,47 @@ impl VisualEffects {
         }
     }
 
+    /// Local-space hit-test predicate for CSS `clip-path` alone.
+    ///
+    /// CSS `mask` NEVER clips pointer events and is deliberately ignored here.
+    pub(crate) fn hit_test_clip_path(&self, bounds: Rectangle, point: Point) -> bool {
+        if !self.has_clip_path() {
+            return true;
+        }
+        self.clip_path.contains_in(point, bounds)
+    }
+
     /// Local-space hit-test predicate evaluated in the layer's layout space.
     ///
     /// Rejects pointer hits outside rounded corners (normalised per CSS
     /// Backgrounds 3, matching rendering and 3D context hit-testing) and
-    /// serves as the hook for future geometric clipping effects (`clip-path`,
-    /// `mask`) across both flat and 3D layers.
+    /// outside CSS `clip-path` (CSS Masking 1 §6.1). CSS `mask` never clips
+    /// pointer hit-testing.
     pub(crate) fn hit_test_local(&self, bounds: Rectangle, point: Point) -> bool {
-        if !self.has_corners() {
-            return true;
+        if self.has_corners()
+            && !crate::geometry::point_in_corners(point, bounds, self.corners.radii())
+        {
+            return false;
         }
-        crate::geometry::point_in_corners(point, bounds, self.corners.radii())
+        self.hit_test_clip_path(bounds, point)
     }
 
     /// Whether rounded corners are cut in source space (before any composite
     /// warp) rather than in destination space by the GPU genie shader.
     ///
-    /// This holds whenever a non-identity CSS `filter`, an outer `box_shadow`,
-    /// or a `text_shadow` runs:
-    /// - CSS `filter` and fused `text_shadow` cut corners via `CornerMask`
-    ///   before filtering and clear corners on the warped output.
+    /// This holds whenever a non-identity CSS `filter`, an active `clip-path`
+    /// or `mask`, an outer `box_shadow`, or a `text_shadow` runs:
+    /// - CSS `filter`, `clip-path`/`mask`, and fused `text_shadow` cut corners
+    ///   via `CornerMask` before filtering/masking and clear corners on the
+    ///   warped output.
     /// - Outer `box_shadow` and surface `text_shadow` cut corners inside the
     ///   pre-composite surface (`corners_in_surface`) so shadows outside the
     ///   rounded box stay unclipped, and clear corners on the warped output.
     pub(crate) fn rounds_corners_before_warp(&self) -> bool {
-        !self.filter.is_identity() || self.has_outer_box_shadow() || self.has_text_shadow()
+        !self.filter.is_identity()
+            || self.has_clip_or_mask()
+            || self.has_outer_box_shadow()
+            || self.has_text_shadow()
     }
 
     /// Whether rounded corners are clipped in destination space by the GPU
@@ -499,11 +557,15 @@ impl VisualEffects {
 pub(crate) enum GroupOp {
     /// `backdrop-filter`: the backdrop under it read, filtered and painted,
     /// with it and its members (one picture, filtered by its CSS `filter`
-    /// if it has one) over it, drawn as one composition run. Groups whatever
-    /// follows.
+    /// and/or `clip-path`/`mask` if it has them) over it, drawn as one
+    /// composition run. Groups whatever follows.
     Backdrop,
-    /// Its CSS `filter`, over it and its members as one picture.
+    /// Its CSS `filter` (and fused `clip-path`/`mask` when present), over it
+    /// and its members as one picture.
     Filter,
+    /// CSS `clip-path` and/or `mask` without a CSS `filter` (fused into the
+    /// single-pass masked output).
+    ClipMask,
     /// A grouping property: it and its members as one picture.
     Group,
 }
@@ -518,7 +580,11 @@ impl VisualEffects {
             backdrop,
             box_shadow,
             text_shadow,
-            // Applied at the composite or own_cache.
+            clip_path,
+            mask,
+            // Applied at the composite, own_cache, or via `grouped`.
+            blend: _,
+            isolation: _,
             corners: _,
             warp: _,
             morph: _,
@@ -528,13 +594,18 @@ impl VisualEffects {
         let has_filter = !filter.is_identity();
         let has_box = !box_shadow.is_invisible();
         let has_text = !text_shadow.is_invisible();
+        let has_clip_mask = !clip_path.is_none() || !mask.is_none();
         // In order; no allocation, as every node asks every frame.
         let ops = if backdrop.is_some() {
-            // The run draws the group and its filter itself.
-            [Some(GroupOp::Backdrop), None]
+            // The run draws the group and its filter/mask itself.
+            [Some(GroupOp::Backdrop), None, None]
         } else {
+            let filter_stage = (has_filter || (has_text && !has_box)).then_some(GroupOp::Filter);
+            let clip_mask_stage =
+                (has_clip_mask && filter_stage.is_none()).then_some(GroupOp::ClipMask);
             [
-                (has_filter || (has_text && !has_box)).then_some(GroupOp::Filter),
+                filter_stage,
+                clip_mask_stage,
                 ((grouped && members) || has_box).then_some(GroupOp::Group),
             ]
         };
@@ -693,10 +764,14 @@ fn same_drawn_effects(a: &VisualEffects, b: &VisualEffects) -> bool {
         backdrop,
         box_shadow,
         text_shadow,
+        isolation,
+        clip_path,
+        mask,
         ink_overflow,
         // Applied at the composite (`Picture::composite`), except when
-        // box shadows bake corners into the layer's surface; the morph by the
-        // picture's crop.
+        // box shadows or clip-path/mask bake corners into the layer's surface
+        // or filter job; the morph by the picture's crop.
+        blend: _,
         corners,
         warp: _,
         morph: _,
@@ -706,8 +781,15 @@ fn same_drawn_effects(a: &VisualEffects, b: &VisualEffects) -> bool {
         && *backdrop == b.backdrop
         && box_shadow.exact_eq(&b.box_shadow)
         && text_shadow.exact_eq(&b.text_shadow)
+        && *isolation == b.isolation
+        && clip_path.exact_eq(&b.clip_path)
+        && mask.exact_eq(&b.mask)
         && ink_overflow.exact_eq(b.ink_overflow)
-        && (!(a.has_box_shadow() || b.has_box_shadow()) || *corners == b.corners)
+        && (!(a.has_box_shadow()
+            || b.has_box_shadow()
+            || a.has_clip_or_mask()
+            || b.has_clip_or_mask())
+            || *corners == b.corners)
 }
 
 #[cfg(test)]
@@ -1106,5 +1188,104 @@ mod tests {
             .iter()
             .all(|v| v.is_finite())
         );
+    }
+
+    #[test]
+    fn blend_mode_and_isolation_match_css_compositing_rules() {
+        let plain = VisualEffects::default();
+        assert_eq!(plain.isolation_scope(), IsolationScope::None);
+        assert!(!plain.isolates_blending());
+        assert!(!plain.forces_grouped());
+        assert!(!plain.flattens_3d());
+        assert!(plain.supports_live_draw());
+
+        // Non-normal mix-blend-mode establishes an EffectGroup backdrop root,
+        // isolates blending, forces grouping, flattens preserve-3d, and
+        // disallows live draw.
+        let blended = VisualEffects {
+            blend: BlendMode::Multiply,
+            ..VisualEffects::default()
+        };
+        assert_eq!(blended.isolation_scope(), IsolationScope::EffectGroup);
+        assert!(blended.requires_isolation());
+        assert!(blended.isolates_blending());
+        assert!(blended.forces_grouped());
+        assert!(blended.flattens_3d());
+        assert!(!blended.supports_live_draw());
+        // `blend` is composite-tier, so drawn effects remain equal to `plain`.
+        assert!(same_drawn_effects(&plain, &blended));
+
+        // `isolation: isolate` does NOT establish a backdrop root, does NOT
+        // unconditionally force grouping on its own, DOES isolate blending,
+        // DOES flatten preserve-3d, and disallows live draw.
+        let isolated = VisualEffects {
+            isolation: Isolation::Isolate,
+            ..VisualEffects::default()
+        };
+        assert_eq!(isolated.isolation_scope(), IsolationScope::None);
+        assert!(!isolated.requires_isolation());
+        assert!(isolated.isolates_blending());
+        assert!(!isolated.forces_grouped());
+        assert!(isolated.flattens_3d());
+        assert!(!isolated.supports_live_draw());
+        assert!(!same_drawn_effects(&plain, &isolated));
+    }
+
+    #[test]
+    fn clip_path_and_mask_match_css_masking_rules() {
+        use iced_animate::compositing::clip_path::{ClipPath, ShapeRadius};
+        use iced_animate::compositing::mask::{MaskLayer, MaskList};
+
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let plain = VisualEffects::default();
+
+        // Active `clip-path`: EffectGroup backdrop root, forces grouping,
+        // flattens 3D, disallows live draw, rounds corners before warp, emits
+        // `GroupOp::ClipMask`, and clips local hit-testing.
+        let clipped = VisualEffects {
+            clip_path: ClipPath::circle(
+                ShapeRadius::px(25.0),
+                iced_animate::compositing::Position::center(),
+            ),
+            ..VisualEffects::default()
+        };
+        assert_eq!(clipped.isolation_scope(), IsolationScope::EffectGroup);
+        assert!(clipped.requires_isolation());
+        assert!(clipped.forces_grouped());
+        assert!(clipped.flattens_3d());
+        assert!(!clipped.supports_live_draw());
+        assert!(clipped.rounds_corners_before_warp());
+        assert_eq!(
+            clipped.group_ops(true, false).collect::<Vec<_>>(),
+            vec![GroupOp::ClipMask]
+        );
+        assert!(!same_drawn_effects(&plain, &clipped));
+        assert!(clipped.hit_test_local(bounds, Point::new(50.0, 50.0)));
+        assert!(!clipped.hit_test_local(bounds, Point::new(5.0, 5.0)));
+
+        // Active `mask`: same grouping/isolation/pipeline properties, but MUST
+        // NEVER clip local hit-testing!
+        let transparent_px = vec![0_u8; 4];
+        let masked = VisualEffects {
+            mask: MaskList::from(MaskLayer::image(iced_core::image::Handle::from_rgba(
+                1,
+                1,
+                transparent_px,
+            ))),
+            ..VisualEffects::default()
+        };
+        assert_eq!(masked.isolation_scope(), IsolationScope::EffectGroup);
+        assert!(masked.forces_grouped());
+        assert!(masked.flattens_3d());
+        assert!(!masked.supports_live_draw());
+        assert!(masked.rounds_corners_before_warp());
+        assert_eq!(
+            masked.group_ops(true, false).collect::<Vec<_>>(),
+            vec![GroupOp::ClipMask]
+        );
+        assert!(!same_drawn_effects(&plain, &masked));
+        // Even with a fully transparent mask, local hit-testing passes everywhere.
+        assert!(masked.hit_test_local(bounds, Point::new(5.0, 5.0)));
+        assert!(masked.hit_test_local(bounds, Point::new(50.0, 50.0)));
     }
 }

@@ -163,7 +163,10 @@ context. `iced_luminate::texture` is `iced_texture_cache`, and the
 compositing vocabulary (`Layer`, `Frosted`, `Pager`, `Stack`, `Publishing`,
 `GradientLayer`, `TextureCache`, `Backdrop`, `RootBackdrop`, `NamedBackdrop`,
 `Corners`, CSS filters, CSS `box-shadow` and `text-shadow` (`BoxShadow`,
-`BoxShadowList`, `TextShadow`, `TextShadowList`), 2D/3D transforms, CSS
+`BoxShadowList`, `TextShadow`, `TextShadowList`), CSS compositing, clipping,
+and masking (`BlendMode`, `Isolation`, `ClipPath`, `ClipShape`, `Inset`,
+`ShapeRadius`, `FillRule`, `MaskList`, `MaskLayer`, `MaskSource`, `MaskMode`,
+`MaskComposite`, `MaskClip`, `MaskRepeat`, `MaskSize`), 2D/3D transforms, CSS
 gradients, and cross-window publication) lives under
 `iced_luminate::widget::compositing`, with widget
 type aliases defaulting to `iced_luminate::Theme` and

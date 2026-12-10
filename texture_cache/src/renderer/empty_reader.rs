@@ -153,6 +153,13 @@ fn invisible_named(pieces: &[RunElement]) -> bool {
 fn sole_picture(pieces: &[RunElement], root: crate::TextureCacheId) -> Option<RunElement> {
     let block = pieces[0].block;
     let support = pieces[0].plane.support;
+    let RunOp::Replace {
+        opacity: 1.0,
+        blend,
+    } = pieces[0].plane.op
+    else {
+        return None;
+    };
     let valid = pieces.iter().all(|element| {
         let plane = &element.plane;
         let Some(glass) = &plane.glass else {
@@ -162,7 +169,7 @@ fn sole_picture(pieces: &[RunElement], root: crate::TextureCacheId) -> Option<Ru
             && matches!(glass.backdrop, GlassBackdrop::Root)
             && glass.post_filter.is_none()
             && glass.filtered.is_none()
-            && matches!(plane.op, RunOp::Replace { opacity } if opacity == 1.0)
+            && matches!(plane.op, RunOp::Replace { opacity, blend: b } if opacity == 1.0 && b == blend)
             && element.block == block
             && plane.support == support
             && glass.reader.support == support
@@ -189,7 +196,11 @@ fn sole_picture(pieces: &[RunElement], root: crate::TextureCacheId) -> Option<Ru
     // Match the ordinary P role's selected source, recording its authored
     // evidence now, before the backend freezes the input into another cache.
     plane.set_source(glass.picture.expect("the sole P cache"));
-    plane.op = RunOp::Over;
+    plane.op = if blend.is_normal() {
+        RunOp::Over
+    } else {
+        RunOp::Blend { mode: blend }
+    };
     plane.opacity = 1.0;
     Some(RunElement { plane, block })
 }
@@ -263,7 +274,10 @@ mod tests {
         let root = crate::TextureCache::new();
         let mut plane = crate::ContextPlane::new(cache.clone(), bounds, bounds, map.into());
         plane.clip = crate::clip::ClipPolygon::rect(clip);
-        plane.op = RunOp::Replace { opacity: 1.0 };
+        plane.op = RunOp::Replace {
+            opacity: 1.0,
+            blend: iced_animate::compositing::BlendMode::Normal,
+        };
         plane.glass = Some(crate::glass_graph::GlassPlane {
             identity: cache.id(),
             root: root.id(),

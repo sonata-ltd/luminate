@@ -24,6 +24,7 @@
 //! value is settled only when every spring is.
 
 use std::cmp::Ordering as CmpOrdering;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -201,6 +202,56 @@ impl GradientMix {
         match &*self.terms {
             [(_, MixTerm::Gradient(gradient))] => Some(gradient),
             _ => None,
+        }
+    }
+
+    /// Whether two mixes have bitwise-equal weights and terms in the same order
+    /// (suitable for cache keys).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.terms, &other.terms)
+            || (self.terms.len() == other.terms.len()
+                && self
+                    .terms
+                    .iter()
+                    .zip(other.terms.iter())
+                    .all(|((wa, ta), (wb, tb))| wa.to_bits() == wb.to_bits() && ta.exact_eq(tb)))
+    }
+
+    /// Feeds every weight and term to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.terms.len().hash(state);
+        for (weight, term) in self.terms.iter() {
+            weight.to_bits().hash(state);
+            term.hash_exact(state);
+        }
+    }
+}
+
+impl MixTerm {
+    /// Whether two mix terms are bitwise identical (suitable for cache keys).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Gradient(a), Self::Gradient(b)) => a.exact_eq(b),
+            (Self::Snapshot(a), Self::Snapshot(b)) => Arc::ptr_eq(&a.0, &b.0),
+            _ => false,
+        }
+    }
+
+    /// Feeds this term to `state`, consistently with
+    /// [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Gradient(gradient) => {
+                0_u8.hash(state);
+                gradient.hash_exact(state);
+            }
+            Self::Snapshot(snapshot) => {
+                1_u8.hash(state);
+                snapshot.id().hash(state);
+            }
         }
     }
 }

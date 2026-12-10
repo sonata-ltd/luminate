@@ -502,14 +502,62 @@ expanding the recorded texture padding, `live_at_rest` clip, culling footprint,
 and damage region without shifting layout or hit-test bounds. See
 `docs/design/shadows.md`.
 
-### Z-order
+### Blend modes, isolation, clip-paths and masks
+
+`Layer::mix_blend_mode` applies any of the 16 CSS Compositing 1 §9–11
+`BlendMode`s (`Normal`, `Multiply`, `Screen`, `Overlay`, `Darken`, `Lighten`,
+`ColorDodge`, `ColorBurn`, `HardLight`, `SoftLight`, `Difference`, `Exclusion`,
+`Hue`, `Saturation`, `Color`, `Luminosity`) against what lies behind the layer.
+Non-normal blend modes always evaluate in gamma-encoded sRGB per the CSS
+specification on both backends (adapting automatically between linear
+`Rgba8UnormSrgb` and `iced/web-colors` `Rgba8Unorm` on wgpu). `Layer::isolation`
+switches between `Isolation::Auto` (descendant blend modes pass through the
+parent) and `Isolation::Isolate` (allocates a transparent group surface so
+descendants blend only with each other — even on a root-level `Layer` directly
+over stock iced widgets — without establishing a CSS Backdrop Root, so
+`Backdrop::root()` still sees through it). Non-normal `mix_blend_mode` does
+establish a Backdrop Root and flattens `TransformStyle::Preserve3d`.
+
+`Layer::clip_path` clips a layer and its members to any CSS `ClipPath`
+(`inset` with optional elliptical corners and negative-inset overflow support,
+`circle`, `ellipse`, `polygon` with `NonZero` or `EvenOdd`, and cubic Bézier
+`path`), rasterised analytically into a cached single-channel mask (`R8Unorm`
+on wgpu, `u8` buffer on tiny-skia) fused into the filter/mask pipeline with
+seamless chunking past `max_texture_size`. `clip_path` clips pointer
+hit-testing in 2D, under `Morph`, and in `Preserve3d` (clicks outside a front
+plane pass through to planes behind it), and suppresses native iced overlays
+whose anchor lies outside the clip shape.
+
+`Layer::mask` applies a CSS `MaskList` of `MaskLayer`s sourced from
+`image::Handle` (`Rgba` always; encoded `Bytes`/`Path` under the `image`
+feature), CSS `Gradient`s (linear, radial, conic, repeating), or animated
+`GradientMix`es, with `MaskMode::{Alpha, Luminance, MatchSource}` (encoded-sRGB
+Rec. 709 luminance over premultiplied bilinear samples for zero dark fringes),
+`MaskSize::{Auto, Cover, Contain, Explicit}`, `MaskRepeat::{Repeat, NoRepeat,
+Space, Round}` (preserving aspect ratio on coupled `Round` + `Auto` axes),
+`Position`, `MaskClip::{BorderBox, NoClip}` (`NoClip` masks outer shadows and
+overflow), and bottom-to-top `MaskComposite::{Add, Subtract, Intersect,
+Exclude}`. Unlike `clip_path`, `mask` modulates painted alpha only and never
+clips pointer events or suppresses native overlays.
+
+All three of `mix_blend_mode`, `clip_path`, and `mask` accept animated
+`Anim<T>` handles bound at `Tier::Composite` (never re-recording `own_cache`),
+and combine seamlessly with `backdrop_filter` (`GroupMode::MaskedFilteredGroup`
+leaves the outside backdrop untouched with zero clear-colour holes),
+`box_shadow`, `text_shadow`, `filter`, `genie`, and `Preserve3d`. See
+`docs/design/compositing.md`.
+
+### Z-order and isolation
 
 A member layer is drawn over its parent's whole plane. Anything else drawn
 *after* a `Layer` inside the same parent layer renders **beneath** the
 cached texture (iced's layer stack reopens the previous layer
 after the texture's clip; the same happens for `image`/`text` vs quads). Put
 overlapping siblings in a `stack`, which gives each child its own layer. The
-`cache_benchmark` example shows both.
+`cache_benchmark` example shows both. Under `Isolation::Auto` (the default), a
+member's `mix_blend_mode` reads through its parent to what was painted behind
+the parent; wrap the group in `.isolation(Isolation::Isolate)` to confine
+sibling blending to the group's own transparent surface.
 
 ### Pager
 

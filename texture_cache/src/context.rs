@@ -123,6 +123,15 @@ pub struct ContextPlane {
     pub(crate) block: u32,
     /// How this plane combines with the destination.
     pub(crate) op: RunOp,
+    /// Edges of `draw_rect()` (`[top, right, bottom, left]`) that lie on an
+    /// internal partition boundary (such as a disjoint `Cut` decomposition)
+    /// and must use crisp `Edge::Split` ownership rather than an anti-aliased
+    /// edge ramp.
+    pub(crate) split_edges: [bool; 4],
+    /// Active CSS `isolation: isolate` scope identifiers enclosing this plane
+    /// (outermost first) when it participates in an in-run isolated blend
+    /// group rather than an offscreen surface.
+    pub(crate) isolation: Vec<u32>,
     /// Backdrop-filter glass metadata resolved by `glass_graph`.
     pub(crate) glass: Option<crate::glass_graph::GlassPlane>,
     /// Shared slot recording the [`scene::Budget`] snapshot entering this
@@ -249,6 +258,8 @@ impl ContextPlane {
             nested_order: Vec::new(),
             block: 0,
             op: RunOp::Over,
+            split_edges: [false; 4],
+            isolation: Vec::new(),
             glass: None,
             budget_slot: None,
         }
@@ -674,21 +685,20 @@ pub(crate) fn plane_device_bbox(plane: &ContextPlane, to_device: Affine) -> Opti
 }
 
 /// Returns `[top, right, bottom, left]` indicating which edges of
-/// `plane.draw_rect()` are internal tile/chunk partition boundaries (strictly
-/// inside the whole layer's `shape`), so they use crisp `Edge::Split` ownership
-/// rather than an anti-aliased edge ramp.
+/// `plane.draw_rect()` are internal tile/chunk or disjoint-cut partition
+/// boundaries, so they use crisp `Edge::Split` ownership rather than an
+/// anti-aliased edge ramp.
 fn internal_tile_edges(plane: &ContextPlane) -> [bool; 4] {
-    if plane.sample_owned.is_none() {
-        return [false; 4];
+    let mut internal = plane.split_edges;
+    if plane.sample_owned.is_some() {
+        let rect = plane.draw_rect();
+        let whole = plane.shape();
+        internal[0] |= rect.y > whole.y;
+        internal[1] |= rect.x + rect.width < whole.x + whole.width;
+        internal[2] |= rect.y + rect.height < whole.y + whole.height;
+        internal[3] |= rect.x > whole.x;
     }
-    let rect = plane.draw_rect();
-    let whole = plane.shape();
-    [
-        rect.y > whole.y,
-        rect.x + rect.width < whole.x + whole.width,
-        rect.y + rect.height < whole.y + whole.height,
-        rect.x > whole.x,
-    ]
+    internal
 }
 
 /// Projects `rect` through `mat` in `f64`, cut where the scene cuts in front
@@ -1755,7 +1765,7 @@ pub(crate) fn sample_at(
         return [0.0; 4];
     };
     let opacity = match plane.op {
-        RunOp::Over => f64::from(plane.opacity.clamp(0.0, 1.0)),
+        RunOp::Over | RunOp::Blend { .. } => f64::from(plane.opacity.clamp(0.0, 1.0)),
         RunOp::Replace { .. } => 1.0,
     };
     let a = colour[3].clamp(0.0, 255.0);
@@ -1867,12 +1877,31 @@ pub(crate) fn rasterise(
                             dst[c] = s[c] + keep * dst[c];
                         }
                     }
-                    RunOp::Replace { opacity } => {
+                    RunOp::Replace { opacity, blend } => {
                         let o = opacity.clamp(0.0, 1.0) * cov;
-                        let keep = 1.0 - o;
-                        for c in 0..4 {
-                            dst[c] = src[c] * o + keep * dst[c];
+                        if blend.is_normal() {
+                            let keep = 1.0 - o;
+                            for c in 0..4 {
+                                dst[c] = src[c] * o + keep * dst[c];
+                            }
+                        } else {
+                            let s = src.map(|c| f64::from(c) * f64::from(o));
+                            let out = iced_animate::compositing::blend::composite_srgb_premul_f64(
+                                blend,
+                                dst.map(f64::from),
+                                s,
+                            );
+                            *dst = out.map(|v| v as f32);
                         }
+                    }
+                    RunOp::Blend { mode } => {
+                        let s = src.map(|c| f64::from(c) * f64::from(cov));
+                        let out = iced_animate::compositing::blend::composite_srgb_premul_f64(
+                            mode,
+                            dst.map(f64::from),
+                            s,
+                        );
+                        *dst = out.map(|v| v as f32);
                     }
                 }
             }
@@ -1895,6 +1924,13 @@ pub(crate) fn rasterise(
         crate::resample::write_straight(&mut out[idx * 4..idx * 4 + 4], bgra, 1.0);
     }
     out
+}
+
+#[cfg(feature = "tiny-skia")]
+struct IsoLayer {
+    id: u32,
+    accum: Vec<[f64; 4]>,
+    keep: Vec<f64>,
 }
 
 /// Premultiplied encoded RGBA8 compositing of `prepared` directly into `rgba`
@@ -1950,9 +1986,61 @@ pub(crate) fn composite_over(
         .map(|p| from_device_homography(p, prepared.to_device))
         .collect();
 
+    let mut iso_stack: Vec<IsoLayer> = Vec::new();
+    let pop_isolation = |iso_stack: &mut Vec<IsoLayer>, accum: &mut [[f64; 4]]| {
+        if let Some(layer) = iso_stack.pop() {
+            match iso_stack.last_mut() {
+                Some(parent) => {
+                    for ((d, s), (dk, sk)) in parent
+                        .accum
+                        .iter_mut()
+                        .zip(&layer.accum)
+                        .zip(parent.keep.iter_mut().zip(&layer.keep))
+                    {
+                        for c in 0..4 {
+                            d[c] = s[c] + *sk * d[c];
+                        }
+                        *dk *= *sk;
+                    }
+                }
+                None => {
+                    for ((d, s), &sk) in accum.iter_mut().zip(&layer.accum).zip(&layer.keep) {
+                        for c in 0..4 {
+                            d[c] = s[c] + sk * d[c];
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let sync_isolation = |iso_stack: &mut Vec<IsoLayer>, accum: &mut [[f64; 4]], want: &[u32]| {
+        let lcp = iso_stack
+            .iter()
+            .zip(want)
+            .take_while(|(layer, w)| layer.id == **w)
+            .count();
+        while iso_stack.len() > lcp {
+            pop_isolation(iso_stack, accum);
+        }
+        while iso_stack.len() < want.len() {
+            let id = want[iso_stack.len()];
+            iso_stack.push(IsoLayer {
+                id,
+                accum: vec![[0.0_f64; 4]; rw * rh],
+                keep: vec![1.0_f64; rw * rh],
+            });
+        }
+    };
+
     let mut idx = 0;
     while idx < prepared.fragments.len() {
         let first_plane = prepared.fragments[idx].plane;
+        sync_isolation(&mut iso_stack, &mut accum, &planes[first_plane].isolation);
+        let (target_accum, mut target_keep): (&mut [[f64; 4]], Option<&mut [f64]>) =
+            match iso_stack.last_mut() {
+                Some(layer) => (layer.accum.as_mut_slice(), Some(layer.keep.as_mut_slice())),
+                None => (accum.as_mut_slice(), None),
+            };
         if let Some(group) = groups.get(first_plane).copied().flatten() {
             // Collect all contiguous fragments belonging to this group identity.
             let start = idx;
@@ -2052,6 +2140,11 @@ pub(crate) fn composite_over(
                             let val: [f64; 4] = std::array::from_fn(|c| m * p_sample[c]);
                             (val, r + (m - r) * p_sample[3])
                         }
+                        GroupMode::MaskedFilteredGroup => {
+                            let mask = f_sample[0].clamp(0.0, 1.0);
+                            let val: [f64; 4] = std::array::from_fn(|c| m * p_sample[c]);
+                            (val, mask * r + (m - r) * p_sample[3])
+                        }
                         GroupMode::NamedFilteredGroup => {
                             let val: [f64; 4] = std::array::from_fn(|c| m * p_sample[c]);
                             (val, m * p_sample[3])
@@ -2062,11 +2155,23 @@ pub(crate) fn composite_over(
                             (val, m * p_sample[3] + r * behind * f_sample[3])
                         }
                     };
-                    let keep = 1.0 - opacity * coverage;
+                    let keep_pane = (1.0 - opacity * coverage).clamp(0.0, 1.0);
                     let source = value.map(|v| v * opacity);
-                    let dst = &mut accum[dst_row + (px - rx0) as usize];
-                    for c in 0..4 {
-                        dst[c] = source[c] + keep * dst[c];
+                    let dst_idx = dst_row + (px - rx0) as usize;
+                    let dst = &mut target_accum[dst_idx];
+                    if group.blend.is_normal() {
+                        for c in 0..4 {
+                            dst[c] = source[c] + keep_pane * dst[c];
+                        }
+                    } else {
+                        *dst = iced_animate::compositing::blend::composite_srgb_premul_f64(
+                            group.blend,
+                            *dst,
+                            source,
+                        );
+                    }
+                    if let Some(keep_buf) = target_keep.as_deref_mut() {
+                        keep_buf[dst_idx] *= keep_pane;
                     }
                 }
             }
@@ -2096,26 +2201,53 @@ pub(crate) fn composite_over(
                         continue;
                     }
                     let src = sample_rgba(frag.plane, px, py);
-                    let dst = &mut accum[dst_row + (px - rx0) as usize];
+                    let dst_idx = dst_row + (px - rx0) as usize;
+                    let dst = &mut target_accum[dst_idx];
                     match pl.op {
                         RunOp::Over => {
                             let s = src.map(|c| c * cov);
-                            let keep = 1.0 - s[3];
+                            let keep = (1.0 - s[3]).clamp(0.0, 1.0);
                             for c in 0..4 {
                                 dst[c] = s[c] + keep * dst[c];
                             }
+                            if let Some(keep_buf) = target_keep.as_deref_mut() {
+                                keep_buf[dst_idx] *= keep;
+                            }
                         }
-                        RunOp::Replace { opacity } => {
+                        RunOp::Replace { opacity, blend } => {
                             let o = f64::from(opacity.clamp(0.0, 1.0)) * cov;
-                            let keep = 1.0 - o;
-                            for c in 0..4 {
-                                dst[c] = src[c] * o + keep * dst[c];
+                            let keep_pane = (1.0 - o).clamp(0.0, 1.0);
+                            let source = src.map(|c| c * o);
+                            if blend.is_normal() {
+                                for c in 0..4 {
+                                    dst[c] = source[c] + keep_pane * dst[c];
+                                }
+                            } else {
+                                *dst = iced_animate::compositing::blend::composite_srgb_premul_f64(
+                                    blend, *dst, source,
+                                );
+                            }
+                            if let Some(keep_buf) = target_keep.as_deref_mut() {
+                                keep_buf[dst_idx] *= keep_pane;
+                            }
+                        }
+                        RunOp::Blend { mode } => {
+                            let source = src.map(|c| c * cov);
+                            *dst = iced_animate::compositing::blend::composite_srgb_premul_f64(
+                                mode, *dst, source,
+                            );
+                            if let Some(keep_buf) = target_keep.as_deref_mut() {
+                                keep_buf[dst_idx] *= (1.0 - source[3]).clamp(0.0, 1.0);
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    while !iso_stack.is_empty() {
+        pop_isolation(&mut iso_stack, &mut accum);
     }
 
     // Store, rounding once.
@@ -2232,6 +2364,10 @@ pub(crate) struct HitPlane {
     pub(crate) warp: Option<crate::warp::SampleWarp>,
     pub(crate) hit: Option<Rectangle>,
     pub(crate) hit_radii: crate::geometry::Radii,
+    /// Optional CSS `clip-path` and its reference box (`content_bounds`)
+    /// clipping hit-testing in source-local coordinates (CSS `mask` never
+    /// clips pointer events and is excluded here).
+    pub(crate) clip_path: Option<(iced_animate::compositing::ClipPath, Rectangle)>,
     pub(crate) support: Option<Matrix3d>,
     pub(crate) nested_order: Vec<(u64, Matrix3d)>,
     pub(crate) block: u32,
@@ -2252,6 +2388,7 @@ impl HitPlane {
             warp: plane.warp,
             hit: plane.hit,
             hit_radii: plane.hit_radii,
+            clip_path: None,
             support: plane.support,
             nested_order: plane.nested_order.clone(),
             block: plane.block,
@@ -2279,16 +2416,22 @@ impl HitPlane {
     }
 
     fn hits_source(&self, point: Point) -> bool {
-        let Some(bounds) = self.hit else {
-            return true;
-        };
-        if !bounds.contains(point) {
+        if let Some(bounds) = self.hit {
+            if !bounds.contains(point) {
+                return false;
+            }
+            if crate::geometry::rounds(self.hit_radii)
+                && !crate::geometry::point_in_corners(point, bounds, self.hit_radii)
+            {
+                return false;
+            }
+        }
+        if let Some((clip_path, clip_bounds)) = &self.clip_path
+            && !clip_path.contains_in(point, *clip_bounds)
+        {
             return false;
         }
-        if !crate::geometry::rounds(self.hit_radii) {
-            return true;
-        }
-        crate::geometry::point_in_corners(point, bounds, self.hit_radii)
+        true
     }
 }
 

@@ -1,6 +1,7 @@
 //! A path normalised into absolute cubic segments.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use iced_core::{Point, Rectangle, Size};
 
@@ -40,6 +41,24 @@ impl Subpath {
     #[allow(dead_code)] // only used by this module's own tests
     pub(crate) fn start(&self) -> Point {
         self.segments[0].p0
+    }
+
+    fn exact_eq(&self, other: &Self) -> bool {
+        self.closed == other.closed
+            && self.segments.len() == other.segments.len()
+            && self
+                .segments
+                .iter()
+                .zip(&other.segments)
+                .all(|(a, b)| a.exact_eq(b))
+    }
+
+    fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.closed.hash(state);
+        self.segments.len().hash(state);
+        for segment in &self.segments {
+            segment.hash_exact(state);
+        }
     }
 }
 
@@ -124,6 +143,27 @@ impl PathData {
                 })
                 .collect(),
         )
+    }
+
+    /// Whether two paths have identical subpaths and bitwise-equal cubic
+    /// control points (suitable for cache keys; `0.0` and `-0.0` differ).
+    #[must_use]
+    pub fn exact_eq(&self, other: &Self) -> bool {
+        self.subpaths.len() == other.subpaths.len()
+            && self
+                .subpaths
+                .iter()
+                .zip(&other.subpaths)
+                .all(|(a, b)| a.exact_eq(b))
+    }
+
+    /// Feeds every subpath and cubic control point's bits to `state`,
+    /// consistently with [`exact_eq`](Self::exact_eq).
+    pub fn hash_exact<H: Hasher>(&self, state: &mut H) {
+        self.subpaths.len().hash(state);
+        for subpath in &self.subpaths {
+            subpath.hash_exact(state);
+        }
     }
 }
 

@@ -15,11 +15,12 @@ pub(crate) fn backdrop_filter_executions() -> u64 {
     BACKDROP_FILTER_EXECUTIONS.with(std::cell::Cell::get)
 }
 
-/// The graph identity and replacement opacity of a nested glass element.
+/// The graph identity, replacement opacity and blend mode of a nested glass element.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Glass {
     pub(crate) identity: usize,
     pub(crate) opacity: f32,
+    pub(crate) blend: iced_animate::compositing::BlendMode,
 }
 
 /// One coherent premultiplied encoded-RGBA8 picture in a device/reader lattice.
@@ -144,9 +145,12 @@ pub(crate) fn backdrop(
         p.op = if index == marker {
             RunOp::Over
         } else if let Some(g) = glasses.get(index).and_then(|g| g.as_ref()) {
-            RunOp::Replace { opacity: g.opacity }
+            RunOp::Replace {
+                opacity: g.opacity,
+                blend: g.blend,
+            }
         } else {
-            RunOp::Over
+            plane.op
         };
         active_planes.push(p);
         active_map.push(index);
@@ -333,10 +337,12 @@ pub(crate) fn filter_inputs(
     Picture::new(pane, rgba)
 }
 
-/// Runs an authored CSS filter over one intentionally stored C picture.
-pub(crate) fn filter_job(
+/// Runs an authored CSS filter over one intentionally stored C picture, with an
+/// optional single-channel alpha mask multiplied into the filtered output.
+pub(crate) fn filter_job_masked(
     picture: &Picture,
     job: &crate::effect::FilterJob,
+    alpha_mask: Option<crate::effect::AlphaMaskSlice<'_>>,
 ) -> Result<Picture, Error> {
     let width = u32::try_from(picture.region.x1 - picture.region.x0).map_err(|_| {
         Error::InvalidPicture {
@@ -354,7 +360,8 @@ pub(crate) fn filter_job(
     for texel in bgra.as_chunks_mut::<4>().0 {
         texel.swap(0, 2);
     }
-    let mut rgba = crate::effect::run_software(&bgra, Size::new(width, height), job);
+    let mut rgba =
+        crate::effect::run_software_masked(&bgra, Size::new(width, height), job, alpha_mask);
     for texel in rgba.as_chunks_mut::<4>().0 {
         texel.swap(0, 2);
     }
@@ -400,6 +407,7 @@ mod tests {
         let split = Glass {
             identity: 3,
             opacity: 1.0,
+            blend: iced_animate::compositing::BlendMode::Normal,
         };
         let pic = backdrop(
             Tile::new(0, 0, 2, 1),

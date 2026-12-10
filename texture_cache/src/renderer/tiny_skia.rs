@@ -240,10 +240,11 @@ impl renderer::Renderer for TinySkiaRenderer {
         // clip kind before drawing those layers.
         let (kind, command) = self.core.take_layer_kind(bounds);
         // No run boundary, unless the layer would cut the run.
-        if !self
-            .core
-            .run
-            .fits_in(bounds, Affine::from(self.core.transformations.current()))
+        if !self.core.run.in_isolation()
+            && !self
+                .core
+                .run
+                .fits_in(bounds, Affine::from(self.core.transformations.current()))
         {
             self.flush_run();
         }
@@ -618,12 +619,19 @@ impl TextureRenderer for TinySkiaRenderer {
         grid: (i32, i32),
         f: impl FnOnce(&mut Self),
     ) -> Record {
-        // A texture the open run reads, recorded again: the run is stored
-        // first, with what it read; so it is when a texture it shows was
-        // invalidated since (a nested record may record it again). Any
-        // other record leaves it open.
+        // A texture the open run reads, recorded again: while inside an open
+        // isolation scope, freeze queued reads in place so the scope stays
+        // intact; otherwise store the run first. Any other record leaves it open.
         if self.core.run.reads(cache.id()) || self.core.run.stale() {
-            self.flush_run();
+            let frozen = self.core.run.in_isolation() && {
+                let store = Arc::clone(&self.store);
+                self.core
+                    .run
+                    .freeze_caches(cache.id(), |src| store.freeze_texture(src))
+            };
+            if !frozen {
+                self.flush_run();
+            }
         }
         // A simulated device limit refuses what the device would.
         if past_simulated_limit(size) {
@@ -928,6 +936,35 @@ impl TextureRenderer for TinySkiaRenderer {
             bounds,
             own_logical(self.core.grid, self.core.scale_factor, placed.to_root),
         );
+        if !composite.blend.is_normal() || self.core.run.in_isolation() {
+            let Some(run_clip) = self.core.run_clip(clip, composite.viewport_clip) else {
+                return;
+            };
+            let block = self.core.run.next_block();
+            let to_root = Affine::from(self.core.transformations.current());
+            let soft_composite = composite.clone().warp(crate::warp::Warp::None);
+            for mut plane in crate::glass_graph::planes_of(
+                cache,
+                bounds,
+                content,
+                &soft_composite,
+                transform.to_matrix(),
+                opacity,
+            ) {
+                if !plane.sample_only && !composite.blend.is_normal() {
+                    plane.op = crate::glass_graph::RunOp::Blend {
+                        mode: composite.blend,
+                    };
+                }
+                plane.block = block;
+                self.core.run.push(
+                    crate::glass_graph::RunElement { plane, block },
+                    run_clip,
+                    to_root,
+                );
+            }
+            return;
+        }
         // Flat composites draw directly through `Resample`.
         let large_cut = composite
             .cut
@@ -1122,7 +1159,9 @@ impl TextureRenderer for TinySkiaRenderer {
         {
             return;
         }
-        self.flush_run();
+        if !self.core.run.in_isolation() {
+            self.flush_run();
+        }
         let viewport_clip = self.core.frosted_viewport_clip;
         if self.core.keep(&mut self.capture, || {
             crate::display_list::Command::Frosted(
@@ -1240,6 +1279,18 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
 
     fn end_run(&mut self) {
         self.flush_run();
+    }
+
+    fn begin_isolation(&mut self) {
+        self.core.run.begin_isolation();
+    }
+
+    fn end_isolation(&mut self) {
+        self.core.run.end_isolation();
+    }
+
+    fn in_isolation(&self) -> bool {
+        self.core.run.in_isolation()
     }
 
     fn draw_frosted_in_viewport(
@@ -1405,7 +1456,9 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         if frost.radius == 0.0 && frost.filter.filters().is_empty() {
             return;
         }
-        self.flush_run();
+        if !self.core.run.in_isolation() {
+            self.flush_run();
+        }
         if self.core.keep(&mut self.capture, || {
             crate::display_list::Command::FrostedSnapshot(
                 input.clone(),
@@ -1594,9 +1647,12 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         if !self.core.draws() || !self.core.bounded() {
             return;
         }
-        self.flush_run();
-        let (scale, offset) =
-            device_map(self.core.transformations.current(), self.core.scale_factor);
+        let in_iso = self.core.run.in_isolation();
+        if !in_iso {
+            self.flush_run();
+        }
+        let transformation = self.core.transformations.current();
+        let (scale, offset) = device_map(transformation, self.core.scale_factor);
         let Some(device) = paint.device(scale, offset) else {
             return;
         };
@@ -1614,6 +1670,45 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         ) else {
             return;
         };
+        if in_iso {
+            let width = pixels[2].saturating_sub(pixels[0]).max(0).cast_unsigned();
+            let height = pixels[3].saturating_sub(pixels[1]).max(0).cast_unsigned();
+            if width == 0 || height == 0 {
+                return;
+            }
+            let t = transformation.translation();
+            let k = transformation.scale_factor();
+            let root = crate::gradient::logical(pixels, self.core.scale_factor, [0.0, 0.0]);
+            let bounds = Rectangle {
+                x: (root.x - t.x) / k,
+                y: (root.y - t.y) / k,
+                width: root.width / k,
+                height: root.height / k,
+            };
+            let temp = crate::node::quietly(TextureCache::new);
+            let grid = (pixels[0], pixels[1]);
+            let rec = self.record_in_grid(
+                &temp,
+                Size::new(width, height),
+                self.core.scale_factor,
+                grid,
+                |nested| {
+                    nested.with_transformation(transformation, |r| {
+                        r.draw_box_shadow(paint, cache);
+                    });
+                },
+            );
+            if !matches!(rec, Record::Uncacheable) {
+                self.draw_cached(
+                    &temp,
+                    bounds,
+                    bounds,
+                    bounds,
+                    Composite::new(FilterQuality::Bilinear),
+                );
+            }
+            return;
+        }
         for (handle, rect) in cache.strips(paint, device, pixels) {
             // 1:1 on whole device pixels: nearest sampling copies the bytes.
             let bounds = crate::gradient::logical(rect, scale, offset);
@@ -1631,6 +1726,26 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
                 bounds,
             );
         }
+    }
+
+    fn upload_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        size: Size<u32>,
+        bytes: Vec<u8>,
+    ) -> bool {
+        self.store.upload_alpha_mask(handle, size, bytes)
+    }
+
+    fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool {
+        self.store.holds_alpha_mask(handle)
+    }
+
+    fn resolve_mask_image(
+        &self,
+        handle: &iced_core::image::Handle,
+    ) -> Option<std::sync::Arc<crate::mask::DecodedMaskImage>> {
+        self.store.resolve_mask_image(handle)
     }
 }
 

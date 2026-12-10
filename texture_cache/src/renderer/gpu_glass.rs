@@ -55,6 +55,7 @@ impl GlassRender<'_> {
                 if matches!(
                     group.mode,
                     crate::glass_graph::GroupMode::FilteredGroup
+                        | crate::glass_graph::GroupMode::MaskedFilteredGroup
                         | crate::glass_graph::GroupMode::NamedFilteredGroup
                 ) && group.role == crate::glass_graph::GroupRole::Picture
                 {
@@ -128,6 +129,28 @@ impl GlassRender<'_> {
             .glass
             .as_ref()
             .expect("reader payload");
+        let group = role.group.as_ref().expect("expanded Reader role");
+        if group.mode == crate::glass_graph::GroupMode::MaskedFilteredGroup {
+            let reader_mask = glass
+                .post_filter
+                .as_ref()
+                .map(|filter| filter.reader_mask.as_slice())
+                .unwrap_or_default();
+            let (mask_planes, mask_samples) = crate::glass_graph::gpu::expand_reader_alpha_mask(
+                reader_mask,
+                &prepared.planes[index],
+                self.deferred.to_device,
+                &self.deferred.frozen,
+                index,
+                self.deferred.grid,
+            )?;
+            for (mask_plane, mask_sample) in mask_planes.into_iter().zip(mask_samples) {
+                expanded.planes.push(mask_plane);
+                expanded.roles.push(role.clone());
+                expanded.samples.push(mask_sample);
+            }
+            return Ok(());
+        }
         let picture = self
             .pictures
             .iter()
@@ -149,8 +172,8 @@ impl GlassRender<'_> {
         // complete F as an ordinary Over sample. The named group fold
         // applies any fractional authored opacity to F and its alpha.
         // Check every role because the Reader and Picture may be separate.
-        let group = role.group.as_ref().expect("expanded Reader role");
         let standalone_named = group.opacity == 1.0
+            && group.blend.is_normal()
             && glass.picture.is_none()
             && glass.post_filter.is_none()
             && matches!(
@@ -245,6 +268,7 @@ impl GlassRender<'_> {
                     matches!(
                         group.mode,
                         crate::glass_graph::GroupMode::FilteredGroup
+                            | crate::glass_graph::GroupMode::MaskedFilteredGroup
                             | crate::glass_graph::GroupMode::NamedFilteredGroup
                     ) && group.role == crate::glass_graph::GroupRole::Picture
                 }) {
@@ -367,6 +391,59 @@ impl WgpuRenderer {
         }
     }
 
+    /// Resolves pooled mip windows on non-glass deferred planes carrying a
+    /// version-owned snapshot (matching `draw_context_gpu`).
+    fn resolve_plane_mips(
+        &mut self,
+        run: &mut crate::glass_graph::Run,
+        to_device: Affine,
+        shown: Rectangle,
+    ) {
+        for element in &mut run.elements {
+            let plane = &mut element.plane;
+            if plane.glass.is_some() {
+                continue;
+            }
+            let Some(sampling) = plane.snapshot.clone() else {
+                continue;
+            };
+            let Some((_, texture_size)) = self.store.read_view_and_size(plane.cache.id()) else {
+                continue;
+            };
+            let Some(current_read) =
+                crate::sampling::WindowRead::new(plane, to_device, texture_size)
+            else {
+                continue;
+            };
+            let projected = (iced_animate::transform::Homography::from(to_device)
+                * plane.transform.flatten())
+            .map_bounds(plane.layer());
+            let Some(raster) = projected.and_then(|projected| projected.intersection(&shown))
+            else {
+                continue;
+            };
+            let centre = (
+                raster.x + raster.width * 0.5,
+                raster.y + raster.height * 0.5,
+            );
+            if let Some((mip, mip_bounds)) = sampling.resolve_mip_window(
+                self,
+                &current_read.read,
+                current_read.domain,
+                current_read.grid,
+                raster,
+                centre,
+                plane.layer(),
+            ) {
+                plane.bounds = mip_bounds;
+                plane.window = None;
+                plane.sample_grid = None;
+                plane.mip_window = Some((mip.origin, mip.level_size));
+                plane.cache = mip.cache;
+            }
+        }
+    }
+
     pub(super) fn enqueue_gpu_glass(
         &mut self,
         mut run: crate::glass_graph::Run,
@@ -383,6 +460,7 @@ impl WgpuRenderer {
             return;
         };
         self.resolve_named_mips(&mut run, to_device);
+        self.resolve_plane_mips(&mut run, to_device, shown);
         let named_keys =
             crate::glass_graph::gpu::named_cache::Keys::new(&self.store, &run, to_device);
         let mut frozen = FrozenSources::default();
@@ -399,6 +477,21 @@ impl WgpuRenderer {
                             .iter()
                             .map(|plane| plane.cache.clone()),
                     );
+                    for part in &filter.parts {
+                        if let Some(mask) = part.job.alpha_mask()
+                            && let Some((view, size)) =
+                                self.store.alpha_mask_stored(mask.handle.id())
+                        {
+                            frozen.capture_mask(mask.handle.id(), view, size);
+                        }
+                    }
+                    for part in &filter.reader_mask {
+                        if let Some((view, size)) =
+                            self.store.alpha_mask_stored(part.mask.handle.id())
+                        {
+                            frozen.capture_mask(part.mask.handle.id(), view, size);
+                        }
+                    }
                 }
                 if let crate::glass_graph::GlassBackdrop::Named(read) = &glass.backdrop {
                     caches.push(read.cache.clone());
@@ -601,6 +694,19 @@ impl DeferredGlass {
         budget: &mut iced_animate::transform::scene::Budget,
     ) -> Result<(Tile, ExpandedGlass), ReaderFailure> {
         let size = Size::new(target.texture().width(), target.texture().height());
+        if !self.run.has_glass() {
+            let region = self.output_region(size);
+            let expanded = if region.x1 > region.x0 && region.y1 > region.y0 {
+                GlassRender {
+                    deferred: self,
+                    pictures: &[],
+                }
+                .expand()?
+            } else {
+                ExpandedGlass::default()
+            };
+            return Ok((region, expanded));
+        }
         let whole = Tile::from_grid(self.grid, size)?;
         let scene =
             crate::glass_graph::gpu::prepare_scene(&self.run, self.to_device, whole, &self.frozen)?;
@@ -740,7 +846,10 @@ mod tests {
         let bounds = Rectangle::new(Point::ORIGIN, Size::new(16.0, 16.0));
         let mut plane =
             crate::ContextPlane::new(source.clone(), bounds, bounds, Matrix3d::IDENTITY);
-        plane.op = RunOp::Replace { opacity: 1.0 };
+        plane.op = RunOp::Replace {
+            opacity: 1.0,
+            blend: iced_animate::compositing::BlendMode::Normal,
+        };
         plane.glass = Some(GlassPlane {
             identity,
             root,
@@ -857,7 +966,7 @@ mod tests {
         let phys = Size::new(40, 40);
 
         let solid_cache = |r: &mut WgpuRenderer, size: Size<u32>, color: Color| {
-            let cache = TextureCache::new();
+            let cache = crate::TextureCache::new();
             let _ = r.record(&cache, size, 1.0, |rec| {
                 renderer::Renderer::fill_quad(
                     rec,
@@ -897,7 +1006,10 @@ mod tests {
         let root = renderer.core.root.id();
         let rect = Rectangle::new(Point::new(5.0, 5.0), Size::new(30.0, 30.0));
         let mut plane = crate::ContextPlane::new(solid_red.clone(), rect, rect, Matrix3d::IDENTITY);
-        plane.op = RunOp::Replace { opacity: 1.0 };
+        plane.op = RunOp::Replace {
+            opacity: 1.0,
+            blend: iced_animate::compositing::BlendMode::Normal,
+        };
         plane.glass = Some(GlassPlane {
             identity: TextureCache::new().id(),
             root,
@@ -924,6 +1036,261 @@ mod tests {
         assert!(
             px[0] < 10 && px[1] > 240 && px[2] < 10,
             "wgpu degraded pane with invalid frost must still render its green foreground P, got {px:?}"
+        );
+    }
+
+    /// I2 (real GPU `wgpu`): `record_in_grid` on a cache already read by the
+    /// open run, `draw_frosted`, and `draw_box_shadow` inside an active
+    /// `begin_isolation()..end_isolation()` scope must NEVER wipe
+    /// `isolation_stack` or prematurely flush queued isolated planes.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    #[allow(clippy::too_many_lines)]
+    fn i2_mid_scope_record_frosted_and_shadow_preserve_isolation_wgpu() {
+        use crate::record::{InternalRenderer as _, TextureRenderer as _};
+        use crate::renderer::wgpu::WgpuRenderer;
+        use iced_core::renderer::{self, Headless};
+        use iced_core::{Color, Font, Pixels, Size, Vector};
+
+        let _permit = crate::gpu_permit::acquire();
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            WgpuRenderer::headless_new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("an adapter is available");
+        let canvas = Rectangle::with_size(Size::new(160.0, 60.0));
+        let phys = Size::new(160, 60);
+
+        let solid_cache = |r: &mut WgpuRenderer, size: Size<u32>, color: Color| {
+            let cache = crate::TextureCache::new();
+            let _ = r.record(&cache, size, 1.0, |rec| {
+                renderer::Renderer::fill_quad(
+                    rec,
+                    renderer::Quad {
+                        bounds: Rectangle::with_size(Size::new(
+                            size.width as f32,
+                            size.height as f32,
+                        )),
+                        ..renderer::Quad::default()
+                    },
+                    color,
+                );
+            });
+            cache
+        };
+
+        let shared = solid_cache(
+            &mut renderer,
+            Size::new(20, 20),
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+        let solid_red = solid_cache(
+            &mut renderer,
+            Size::new(20, 20),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        let frost_src = solid_cache(
+            &mut renderer,
+            Size::new(160, 60),
+            Color::from_rgb(0.0, 1.0, 1.0),
+        );
+        let shadow_cache = crate::shadow_paint::ShadowCache::default();
+        let shadow_paint = crate::shadow_paint::ShadowPaint::new(
+            iced_animate::shadow::BoxShadowList::from(iced_animate::shadow::BoxShadow::new(
+                Vector::new(10.0, 0.0),
+                Color::from_rgb(1.0, 1.0, 0.0),
+            )),
+            Rectangle::new(Point::new(70.0, 10.0), Size::new(20.0, 20.0)),
+            crate::shadow_paint::ShadowMode::Outer,
+        );
+
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer.note_placed(
+            &frost_src,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+        );
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            renderer::Quad {
+                bounds: canvas,
+                ..renderer::Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+
+        renderer.begin_isolation();
+        assert!(renderer.in_isolation());
+
+        let r1 = Rectangle::new(Point::new(5.0, 10.0), Size::new(20.0, 20.0));
+        renderer.draw_cached(
+            &shared,
+            r1,
+            r1,
+            canvas,
+            crate::Composite::new(crate::FilterQuality::Bilinear),
+        );
+        shared.invalidate();
+        let _ = renderer.record(&shared, Size::new(20, 20), 1.0, |r| {
+            renderer::Renderer::fill_quad(
+                r,
+                renderer::Quad {
+                    bounds: Rectangle::with_size(Size::new(20.0, 20.0)),
+                    ..renderer::Quad::default()
+                },
+                Color::from_rgb(0.0, 1.0, 0.0),
+            );
+        });
+        assert!(
+            renderer.in_isolation(),
+            "record_in_grid must preserve isolation_stack"
+        );
+
+        let r_frost = Rectangle::new(Point::new(35.0, 10.0), Size::new(20.0, 20.0));
+        renderer.draw_frosted(
+            &frost_src,
+            r_frost,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+            1.0,
+            crate::Frost {
+                radius: 2.0,
+                corners: iced_animate::Corners::ZERO,
+                filter: FilterList::none(),
+            },
+        );
+        assert!(
+            renderer.in_isolation(),
+            "draw_frosted must preserve isolation_stack"
+        );
+
+        renderer.draw_box_shadow(&shadow_paint, &shadow_cache);
+        assert!(
+            renderer.in_isolation(),
+            "draw_box_shadow must preserve isolation_stack"
+        );
+
+        let r_diff = Rectangle::new(Point::new(110.0, 10.0), Size::new(20.0, 20.0));
+        renderer.draw_cached(
+            &solid_red,
+            r_diff,
+            r_diff,
+            canvas,
+            crate::Composite::new(crate::FilterQuality::Bilinear)
+                .blend(iced_animate::compositing::BlendMode::Difference),
+        );
+        renderer.end_isolation();
+        assert!(!renderer.in_isolation());
+
+        let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::BLACK);
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = (y as usize * 160 + x as usize) * 4;
+            shot[i..i + 4].try_into().unwrap()
+        };
+        let px_blue = px(15, 20);
+        let px_frost = px(45, 20);
+        let px_shadow = px(95, 20);
+        let px_diff = px(120, 20);
+        assert!(
+            px_blue[0] < 5 && px_blue[1] < 5 && px_blue[2] > 250,
+            "wgpu frozen blue draw before mid-scope re-record must stay blue, got {px_blue:?}"
+        );
+        assert!(
+            px_frost[0] < 5 && px_frost[1] > 250 && px_frost[2] > 250,
+            "wgpu mid-scope draw_frosted must render cyan, got {px_frost:?}"
+        );
+        assert!(
+            px_shadow[0] > 250 && px_shadow[1] > 250 && px_shadow[2] < 5,
+            "wgpu mid-scope draw_box_shadow must render yellow shadow, got {px_shadow:?}"
+        );
+        assert!(
+            px_diff[0] > 250 && px_diff[1] < 5 && px_diff[2] < 5,
+            "wgpu Difference after mid-scope record/frosted/shadow must remain isolated -> red, not black: got {px_diff:?}"
+        );
+    }
+
+    /// I4 (real GPU `wgpu`): invalidating and re-recording a `draw_frosted`
+    /// source cache mid-isolation must freeze `GlassBackdrop::Named(named).cache`
+    /// so the frosted pane renders the pre-overwrite cyan pixels, not green.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn i4_mid_scope_rerecord_frosted_source_preserves_frozen_backdrop_wgpu() {
+        use crate::record::{InternalRenderer as _, TextureRenderer as _};
+        use crate::renderer::wgpu::WgpuRenderer;
+        use iced_core::renderer::{self, Headless};
+        use iced_core::{Color, Font, Pixels, Size};
+
+        let _permit = crate::gpu_permit::acquire();
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            WgpuRenderer::headless_new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("an adapter is available");
+        let canvas = Rectangle::with_size(Size::new(100.0, 60.0));
+        let phys = Size::new(100, 60);
+
+        let frost_src = crate::TextureCache::new();
+        let _ = renderer.record(&frost_src, Size::new(100, 60), 1.0, |r| {
+            renderer::Renderer::fill_quad(
+                r,
+                renderer::Quad {
+                    bounds: canvas,
+                    ..renderer::Quad::default()
+                },
+                Color::from_rgb(0.0, 1.0, 1.0),
+            );
+        });
+
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer.note_placed(
+            &frost_src,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+        );
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            renderer::Quad {
+                bounds: canvas,
+                ..renderer::Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+
+        renderer.begin_isolation();
+        let pane = Rectangle::new(Point::new(20.0, 10.0), Size::new(40.0, 40.0));
+        renderer.draw_frosted(
+            &frost_src,
+            pane,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+            1.0,
+            crate::Frost {
+                radius: 2.0,
+                corners: iced_animate::Corners::ZERO,
+                filter: FilterList::none(),
+            },
+        );
+        frost_src.invalidate();
+        let _ = renderer.record(&frost_src, Size::new(100, 60), 1.0, |r| {
+            renderer::Renderer::fill_quad(
+                r,
+                renderer::Quad {
+                    bounds: canvas,
+                    ..renderer::Quad::default()
+                },
+                Color::from_rgb(0.0, 1.0, 0.0),
+            );
+        });
+        assert!(
+            renderer.in_isolation(),
+            "wgpu re-recording frost_src mid-isolation must preserve isolation_stack"
+        );
+        renderer.end_isolation();
+
+        let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::BLACK);
+        let i = (30 * 100 + 40) * 4;
+        let px = [shot[i], shot[i + 1], shot[i + 2], shot[i + 3]];
+        assert!(
+            px[0] < 5 && px[1] > 250 && px[2] > 250,
+            "wgpu frosted pane must render frozen cyan, NOT overwritten green: got {px:?}"
         );
     }
 }

@@ -14,10 +14,11 @@ that applications could depend on through git was `2b25b50`, "document header
 and button customization"). Each crate's README describes what it provides as a
 whole.
 
-The headline features are the first five items of the CSS work: general 2D
+The headline features are the first six items of the CSS work: general 2D
 transforms, 3D transforms with preserve-3d contexts, CSS gradients, CSS filters
-with `backdrop-filter`, and CSS `box-shadow` / `text-shadow` with host
-`ink_overflow`, all on both the wgpu and the tiny-skia backends, all animatable.
+with `backdrop-filter`, CSS `box-shadow` / `text-shadow` with host
+`ink_overflow`, and CSS `mix-blend-mode` / `isolation` / `clip-path` / `mask`,
+all on both the wgpu and the tiny-skia backends, all animatable.
 
 ### Added
 
@@ -64,6 +65,18 @@ with `backdrop-filter`, and CSS `box-shadow` / `text-shadow` with host
   `Interpolate`, `Target`, and `Playable` (padding shorter lists with
   transparent zero shadows; inset vs outer switching discretely at 0.5;
   `Motion::to_with` accepts `ColorAnimation`).
+- **Compositing, clipping and masking** (`compositing`, item 6): CSS
+  Compositing 1 §9–11 (`BlendMode` with all 16 modes, `Isolation`, exact `f64`
+  premultiplied encoded-sRGB `composite_srgb_premul_f64`), CSS Masking 1 §5 &
+  CSS Shapes 1 (`ClipPath`, `ClipShape`, `Inset`, `ShapeRadius`, `FillRule`,
+  `ResolvedClipPath`, exact point-in-shape hit-testing plus
+  `Transform::hits_clipped`, and a zero-dependency 24-bit fixed-point analytic
+  scanline rasteriser), and CSS Masking 1 §7 (`MaskList`, `MaskLayer`,
+  `MaskSource`, `MaskMode`, `MaskComposite`, `MaskClip`, `MaskRepeat`,
+  `MaskRepeatAxis`, `MaskSize`, `MaskDimension`, `ResolvedMaskTile`,
+  encoded-sRGB Rec. 709 luminance, and bottom-to-top mask stack folding).
+  `BlendMode` / `Isolation` implement discrete `Interpolate`; `ClipPath` and
+  `MaskList` implement `Interpolate`, `Target`, and `Playable`.
 - **CSS values** (`values`): `Length` and `LengthPercentage`
   (`calc(px + %)` and `min()`/`max()`/`clamp()` expressions), resolved against
   a reference length and blended as CSS Values 4 §10.14 says.
@@ -130,6 +143,17 @@ with `backdrop-filter`, and CSS `box-shadow` / `text-shadow` with host
     alpha via `Pass::TextShadows`, and host-declared `ink_overflow(Padding)`
     feeding extent, culling, damage, and live/cached recording without
     flattening `Preserve3d`, isolating backdrops, or capturing pointer hits.
+  - `mix_blend_mode`, `isolation`, `clip_path`, and `mask` (item 6): all 16
+    W3C `BlendMode`s evaluated in gamma-encoded sRGB on both backends (with
+    exact IEC 61966-2-1 linear/sRGB transfer on wgpu and `iced/web-colors`
+    parity), `Isolation::{Auto, Isolate}` (isolating nested and root-level
+    layers without blocking `Backdrop::root()`), analytic single-channel
+    `R8Unorm` / `u8` alpha masks cached by semantic stamp with seamless
+    chunking and 64 MiB LRU premultiplied mask-image decoding,
+    `GroupMode::MaskedFilteredGroup` (`op == 6`) for hole-free
+    `backdrop_filter` + `clip_path`/`mask` compositing, `clip_path` 2D/morph/3D
+    hit-testing and native-overlay suppression, and transparent-mask pointer
+    pass-through.
   - `border_radius` takes `impl Into<Anim<Corners>>`: elliptical and animated
     corner radii (an animated radius redraws the composite and never
     re-records). Overlapping radii scale down together as CSS Backgrounds 3
@@ -174,7 +198,10 @@ with `backdrop-filter`, and CSS `box-shadow` / `text-shadow` with host
   `AnimatedText`/`animated_text`, `Header`/`header`, `Sidebar`/`sidebar`,
   `ProgressBar`/`progress_bar`), and `widget::compositing` holds the
   compositing vocabulary (including `BoxShadow`, `BoxShadowList`, `TextShadow`,
-  and `TextShadowList`) with Luminate's default `Theme` and `Renderer`.
+  `TextShadowList`, `BlendMode`, `Isolation`, `ClipPath`, `ClipShape`, `Inset`,
+  `ShapeRadius`, `FillRule`, `MaskList`, `MaskLayer`, `MaskSource`, `MaskMode`,
+  `MaskComposite`, `MaskClip`, `MaskRepeat`, `MaskRepeatAxis`, `MaskSize`, and
+  `MaskDimension`) with Luminate's default `Theme` and `Renderer`.
 - `iced_luminate::application` and `daemon` put every window's view in its
   publication scope.
 - `Tabs`: `id(..)`; the bar is focusable, and Left/Right/Home/End select.

@@ -192,6 +192,35 @@ pub type Renderer = WgpuRenderer;
 pub type Renderer = TinySkiaRenderer;
 
 #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+fn prepare_record_run(renderer: &mut Renderer, cache: crate::TextureCacheId) {
+    let needs_flush = match renderer {
+        Renderer::Primary(renderer) => {
+            (renderer.core.run.reads(cache) || renderer.core.run.stale())
+                && !(renderer.core.run.in_isolation() && {
+                    let store = Arc::clone(&renderer.store);
+                    renderer
+                        .core
+                        .run
+                        .freeze_caches(cache, |src| store.freeze_texture(src))
+                })
+        }
+        Renderer::Secondary(renderer) => {
+            (renderer.core.run.reads(cache) || renderer.core.run.stale())
+                && !(renderer.core.run.in_isolation() && {
+                    let store = Arc::clone(&renderer.store);
+                    renderer
+                        .core
+                        .run
+                        .freeze_caches(cache, |src| store.freeze_texture(src))
+                })
+        }
+    };
+    if needs_flush {
+        renderer.end_run();
+    }
+}
+
+#[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
 impl TextureRenderer for Renderer {
     fn backend(&self) -> Backend {
         match self {
@@ -254,19 +283,10 @@ impl TextureRenderer for Renderer {
         if past_simulated_limit(size) {
             return Record::Uncacheable;
         }
-        // A texture the open run reads, recorded again: the run is stored
-        // first (see the halves).
-        let reads = match self {
-            Self::Primary(renderer) => {
-                renderer.core.run.reads(cache.id()) || renderer.core.run.stale()
-            }
-            Self::Secondary(renderer) => {
-                renderer.core.run.reads(cache.id()) || renderer.core.run.stale()
-            }
-        };
-        if reads {
-            self.end_run();
-        }
+        // A texture the open run reads, recorded again: freeze queued reads in
+        // place while inside an open isolation scope so we never split it, or
+        // flush the run otherwise.
+        prepare_record_run(self, cache.id());
         // Glass inside is recorded again once what it read changes (G5).
         let _running = match self {
             Self::Primary(renderer) => crate::node::glass_recording(
@@ -738,6 +758,27 @@ impl crate::record::InternalRenderer for Renderer {
         }
     }
 
+    fn begin_isolation(&mut self) {
+        match self {
+            Self::Primary(renderer) => renderer.begin_isolation(),
+            Self::Secondary(renderer) => renderer.begin_isolation(),
+        }
+    }
+
+    fn end_isolation(&mut self) {
+        match self {
+            Self::Primary(renderer) => renderer.end_isolation(),
+            Self::Secondary(renderer) => renderer.end_isolation(),
+        }
+    }
+
+    fn in_isolation(&self) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.in_isolation(),
+            Self::Secondary(renderer) => renderer.in_isolation(),
+        }
+    }
+
     fn snapshot_reduce(
         &mut self,
         source: &TextureCache,
@@ -980,6 +1021,35 @@ impl crate::record::InternalRenderer for Renderer {
         match self {
             Self::Primary(renderer) => renderer.draw_box_shadow(paint, cache),
             Self::Secondary(renderer) => renderer.draw_box_shadow(paint, cache),
+        }
+    }
+
+    fn upload_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        size: Size<u32>,
+        bytes: Vec<u8>,
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.upload_alpha_mask(handle, size, bytes),
+            Self::Secondary(renderer) => renderer.upload_alpha_mask(handle, size, bytes),
+        }
+    }
+
+    fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.holds_alpha_mask(handle),
+            Self::Secondary(renderer) => renderer.holds_alpha_mask(handle),
+        }
+    }
+
+    fn resolve_mask_image(
+        &self,
+        handle: &iced_core::image::Handle,
+    ) -> Option<std::sync::Arc<crate::mask::DecodedMaskImage>> {
+        match self {
+            Self::Primary(renderer) => renderer.resolve_mask_image(handle),
+            Self::Secondary(renderer) => renderer.resolve_mask_image(handle),
         }
     }
 

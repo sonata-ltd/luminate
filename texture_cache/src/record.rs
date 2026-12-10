@@ -18,6 +18,7 @@
 //! so the pool holds one renderer per nesting depth and nothing per cache
 //! except the texture itself.
 
+use iced_animate::compositing::BlendMode;
 use iced_animate::transform::{Affine as TransformAffine, Homography, Transform};
 use iced_core::{Rectangle, Size};
 
@@ -98,6 +99,10 @@ pub(crate) struct GroupedGlassFilter {
     /// half-open ownership while each part stores only its required C input
     /// and filtered output (including reconstruction gutters).
     pub(crate) parts: Vec<GroupedGlassFilterPart>,
+    /// Bounded, mutually-disjoint alpha mask tiles (`clip-path` and/or `mask`)
+    /// retained on the `Reader` role plane for `GroupMode::MaskedFilteredGroup`
+    /// (`op == 6`). Empty when no reader mask is active.
+    pub(crate) reader_mask: Vec<crate::mask::ReaderMaskPart>,
 }
 
 #[doc(hidden)]
@@ -301,6 +306,12 @@ pub struct Composite {
     /// Group opacity, clamped to `0.0..=1.0` by the implementation; `NaN`
     /// or `<= 0` draws nothing.
     pub opacity: f32,
+    /// CSS `mix-blend-mode` applied when compositing this texture over the
+    /// destination (default [`BlendMode::Normal`]).
+    ///
+    /// Non-normal modes blend in gamma-encoded sRGB per CSS Compositing and
+    /// Blending Level 1 (§9–11) on both backends.
+    pub blend: BlendMode,
     /// The reconstruction kernel for a sub-pixel composite. It only affects
     /// the composite, never the recorded texture, so switching it does not
     /// invalidate a cache. [`FilterQuality::Snap`] expects the transform to
@@ -380,6 +391,7 @@ impl Composite {
         Self {
             transform: Transform::IDENTITY,
             opacity: 1.0,
+            blend: BlendMode::Normal,
             quality,
             corners: iced_animate::Corners::ZERO,
             warp: Warp::None,
@@ -436,6 +448,13 @@ impl Composite {
     #[must_use]
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
+        self
+    }
+
+    /// Sets the [`blend`](Self::blend) mode.
+    #[must_use]
+    pub fn blend(mut self, mode: BlendMode) -> Self {
+        self.blend = mode;
         self
     }
 
@@ -1000,6 +1019,19 @@ pub(crate) trait InternalRenderer: TextureRenderer {
     #[cfg_attr(not(any(test, feature = "internal-testing")), allow(dead_code))]
     fn end_run(&mut self) {}
 
+    /// Opens an in-run CSS `isolation: isolate` scope so descendant blended
+    /// layers isolate against a transparent scratch buffer while allowing
+    /// `Backdrop::root()` descendants to read through to the outer backdrop.
+    fn begin_isolation(&mut self) {}
+
+    /// Closes the innermost open in-run CSS `isolation: isolate` scope.
+    fn end_isolation(&mut self) {}
+
+    /// Whether an in-run CSS `isolation: isolate` scope is currently open.
+    fn in_isolation(&self) -> bool {
+        false
+    }
+
     /// Prepares the exact pieces, reader tiles and spatial
     /// dependencies of every glass plane in one composition run.
     fn prepare_glass_scene(
@@ -1147,6 +1179,28 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         paint: &crate::shadow_paint::ShadowPaint,
         cache: &crate::shadow_paint::ShadowCache,
     );
+
+    /// Uploads a single-channel `u8` alpha mask (`size.width × size.height`)
+    /// into the backend store under `handle`. Returns `false` if the size is
+    /// invalid, exceeds backend limits, or `bytes.len()` does not match.
+    fn upload_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        size: Size<u32>,
+        bytes: Vec<u8>,
+    ) -> bool;
+
+    /// Whether the backend store currently holds an uploaded alpha mask for
+    /// `handle`.
+    fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool;
+
+    /// Resolves and caches a CSS `mask-image` source into premultiplied
+    /// encoded-sRGB RGBA8 texels, returning `None` if decoding fails or the
+    /// `image` feature is disabled for encoded handles.
+    fn resolve_mask_image(
+        &self,
+        handle: &iced_core::image::Handle,
+    ) -> Option<std::sync::Arc<crate::mask::DecodedMaskImage>>;
 
     /// Completes and publishes one coherent source snapshot.
     fn complete_source_transfer(

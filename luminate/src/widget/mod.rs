@@ -282,6 +282,14 @@ pub mod compositing {
     //! [`Stack`], [`Publishing`]) default to Luminate's [`Theme`](crate::Theme)
     //! and [`Renderer`](crate::Renderer) so they convert directly into
     //! [`crate::Element`].
+    /// CSS compositing, blending, clipping, and masking for
+    /// [`Layer::mix_blend_mode`], [`Layer::isolation`], [`Layer::clip_path`],
+    /// and [`Layer::mask`].
+    pub use iced_animate::compositing::{
+        BlendMode, ClipPath, ClipShape, FillRule, Inset, Isolation, MaskClip, MaskComposite,
+        MaskDimension, MaskLayer, MaskList, MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize,
+        MaskSource, Position, ShapeRadius,
+    };
     /// CSS filters for [`Layer::filter`] and [`Layer::backdrop_filter`].
     pub use iced_animate::filter::{DropShadow, Filter, FilterList};
     /// CSS gradients for [`GradientLayer`].
@@ -347,3 +355,33 @@ pub use iced::widget::{Image, image};
 
 #[cfg(feature = "canvas")]
 pub use iced::widget::{Canvas, canvas};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn compositing_reexports_are_accessible() {
+        use super::compositing::{
+            BlendMode, ClipPath, ClipShape, FillRule, Inset, Isolation, Length, MaskClip,
+            MaskComposite, MaskDimension, MaskLayer, MaskList, MaskMode, MaskRepeat,
+            MaskRepeatAxis, MaskSize, MaskSource, Position, ShapeRadius,
+        };
+
+        let _ = BlendMode::Normal;
+        let _ = Isolation::Auto;
+        let _ = ClipPath::none();
+        let _ = ClipShape::Inset(Inset::uniform(Length::px(0.0)));
+        let _ = FillRule::NonZero;
+        let _ = ShapeRadius::ClosestSide;
+        let _ = Position::center();
+        let _ = MaskList::none();
+        let _ = MaskLayer::none();
+        let _ = MaskSource::None;
+        let _ = MaskMode::MatchSource;
+        let _ = MaskComposite::Add;
+        let _ = MaskClip::BorderBox;
+        let _ = MaskRepeat::REPEAT;
+        let _ = MaskRepeatAxis::Repeat;
+        let _ = MaskSize::Auto;
+        let _ = MaskDimension::Auto;
+    }
+}

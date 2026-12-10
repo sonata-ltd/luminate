@@ -12,6 +12,126 @@ use super::placement::grid_of;
 use super::tiny_skia::TinySkiaRenderer;
 use super::{Backend, FrameEnd as _};
 
+/// Bilinearly samples a single-channel `u8` alpha mask at texel coordinates
+/// `(x, y)` (clamped to `[0.5, dim - 0.5]`, matching GPU `sample_bilinear`).
+fn sample_alpha_mask_bilinear(bytes: &[u8], size: Size<u32>, x: f32, y: f32) -> f64 {
+    let w = size.width as usize;
+    let h = size.height as usize;
+    if w == 0 || h == 0 || bytes.len() < w * h {
+        return 0.0;
+    }
+    let cx = f64::from(x).clamp(0.5, (w as f64 - 0.5).max(0.5)) - 0.5;
+    let cy = f64::from(y).clamp(0.5, (h as f64 - 0.5).max(0.5)) - 0.5;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let x0 = (cx.floor() as usize).min(w - 1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y0 = (cy.floor() as usize).min(h - 1);
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = (cx - x0 as f64).clamp(0.0, 1.0);
+    let ty = (cy - y0 as f64).clamp(0.0, 1.0);
+    let at = |px: usize, py: usize| f64::from(bytes[py * w + px]) / 255.0;
+    let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+    let bot = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+    (top * (1.0 - ty) + bot * ty).clamp(0.0, 1.0)
+}
+
+/// One bounded, guttered tile of a software `MaskedFilteredGroup` reader mask.
+#[derive(Clone)]
+struct SoftReaderMaskTile {
+    bytes: Arc<Vec<u8>>,
+    size: Size<u32>,
+    storage: [i64; 4],
+    owned: [i64; 4],
+}
+
+/// Software bilinear sampler for single- or multi-tile `Reader`-role alpha
+/// masks (`GroupMode::MaskedFilteredGroup`).
+#[derive(Clone)]
+struct SoftReaderMask {
+    full: [i64; 4],
+    read: crate::read::ReadMap,
+    tiles: Vec<SoftReaderMaskTile>,
+}
+
+impl SoftReaderMask {
+    fn build(
+        parts: &[crate::mask::ReaderMaskPart],
+        plane: &crate::ContextPlane,
+        to_device: Affine,
+        alpha_mask: impl Fn(crate::mask::MaskId) -> Option<(Arc<Vec<u8>>, Size<u32>)>,
+    ) -> Option<Self> {
+        if parts.is_empty() {
+            return None;
+        }
+        let mut full = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+        let mut full_bounds: Option<Rectangle> = None;
+        for part in parts {
+            full[0] = full[0].min(part.storage.x0);
+            full[1] = full[1].min(part.storage.y0);
+            full[2] = full[2].max(part.storage.x1);
+            full[3] = full[3].max(part.storage.y1);
+            full_bounds = Some(full_bounds.map_or(part.bounds, |acc| acc.union(&part.bounds)));
+        }
+        let full_bounds = full_bounds?;
+        let full_w = (full[2] - full[0]) as f32;
+        let full_h = (full[3] - full[1]) as f32;
+        if !(full_w > 0.0 && full_h > 0.0 && full_w.is_finite() && full_h.is_finite()) {
+            return None;
+        }
+        let final_to_device = crate::read::Map64::from_affine(to_device)
+            .then_after(crate::read::Map64::from_plane(plane.transform));
+        let read = crate::read::ReadMap::new(final_to_device, full_bounds, (full_w, full_h))?;
+        let open =
+            |edge: i64, outer: i64, unbounded: i64| if edge == outer { unbounded } else { edge };
+        let mut tiles = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (bytes, size) = alpha_mask(part.mask.handle.id())?;
+            let owned_raw = part.owned.unwrap_or(part.storage);
+            let owned = [
+                open(owned_raw.x0, full[0], i64::MIN),
+                open(owned_raw.y0, full[1], i64::MIN),
+                open(owned_raw.x1, full[2], i64::MAX),
+                open(owned_raw.y1, full[3], i64::MAX),
+            ];
+            tiles.push(SoftReaderMaskTile {
+                bytes,
+                size,
+                storage: [
+                    part.storage.x0,
+                    part.storage.y0,
+                    part.storage.x1,
+                    part.storage.y1,
+                ],
+                owned,
+            });
+        }
+        Some(Self { full, read, tiles })
+    }
+
+    fn sample(&self, px: i32, py: i32) -> f64 {
+        let Some((x, y)) = self.read.eval((i64::from(px), i64::from(py))) else {
+            return 0.0;
+        };
+        if let [single] = self.tiles.as_slice() {
+            return sample_alpha_mask_bilinear(&single.bytes, single.size, x, y);
+        }
+        let gx = f64::from(x) + self.full[0] as f64;
+        let gy = f64::from(y) + self.full[1] as f64;
+        let Some(tile) = self.tiles.iter().find(|tile| {
+            gx >= tile.owned[0] as f64
+                && gx < tile.owned[2] as f64
+                && gy >= tile.owned[1] as f64
+                && gy < tile.owned[3] as f64
+        }) else {
+            return 0.0;
+        };
+        let local_x = (gx - tile.storage[0] as f64) as f32;
+        let local_y = (gy - tile.storage[1] as f64) as f32;
+        sample_alpha_mask_bilinear(&tile.bytes, tile.size, local_x, local_y)
+    }
+}
+
 impl TinySkiaRenderer {
     pub(super) fn prepare_glass_scene_soft(
         &mut self,
@@ -483,14 +603,26 @@ impl TinySkiaRenderer {
                                         .glasses
                                         .iter()
                                         .position(|prepared| prepared.identity == glass.identity)
-                                        .map(|identity| soft::Glass {
-                                            identity,
-                                            opacity: match run.elements[plane_idx].plane.op {
-                                                crate::glass_graph::RunOp::Replace { opacity } => {
-                                                    opacity.clamp(0.0, 1.0)
-                                                }
-                                                crate::glass_graph::RunOp::Over => 1.0,
-                                            },
+                                        .map(|identity| {
+                                            let (opacity, blend) = match run.elements[plane_idx]
+                                                .plane
+                                                .op
+                                            {
+                                                crate::glass_graph::RunOp::Replace {
+                                                    opacity,
+                                                    blend,
+                                                } => (opacity.clamp(0.0, 1.0), blend),
+                                                crate::glass_graph::RunOp::Over
+                                                | crate::glass_graph::RunOp::Blend { .. } => (
+                                                    1.0,
+                                                    iced_animate::compositing::BlendMode::Normal,
+                                                ),
+                                            };
+                                            soft::Glass {
+                                                identity,
+                                                opacity,
+                                                blend,
+                                            }
                                         })
                                 });
                         active_planes.push(plane.clone());
@@ -939,28 +1071,22 @@ impl TinySkiaRenderer {
                 clip: deferred.run.clip,
             };
             // Copy only the part of the target the run's root backdrops read.
-            let window = if candidate
-                .elements
-                .iter()
-                .any(|element| element.plane.glass.is_some())
-            {
+            if candidate.has_glass() {
                 let scene = crate::glass_graph::prepare_run_scene_attributed(
                     &candidate,
                     deferred.to_device,
                     target,
                     |source| self.store.glass_source_scale(source),
                 )?;
-                crate::glass_graph::root_input_region(&candidate, &scene)
-                    .and_then(|window| window.intersect(target))
-            } else {
-                None
-            };
-            self.soft_segments.prefix =
-                Some(soft_prefix_window(prefix, physical, deferred.grid, window));
-            let resolved =
-                crate::glass_graph::resolve_run(self, &mut candidate, deferred.to_device);
-            self.soft_segments.prefix = None;
-            resolved?;
+                let window = crate::glass_graph::root_input_region(&candidate, &scene)
+                    .and_then(|window| window.intersect(target));
+                self.soft_segments.prefix =
+                    Some(soft_prefix_window(prefix, physical, deferred.grid, window));
+                let resolved =
+                    crate::glass_graph::resolve_run(self, &mut candidate, deferred.to_device);
+                self.soft_segments.prefix = None;
+                resolved?;
+            }
             let _ = crate::glass_graph::prepare_group_planes(&candidate)
                 .map_err(|error| crate::glass_graph::attribute_run_error(&candidate, error))?;
             Ok(candidate)
@@ -1044,8 +1170,10 @@ impl TinySkiaRenderer {
 
         // A nested post-filter group contributes its retained G picture as
         // the Picture role. Its Reader role is the independently retained F
-        // lattice, mapped through the role's canonical pre-warp geometry.
+        // lattice, mapped through the role's canonical pre-warp geometry (or
+        // the single-channel alpha mask for `MaskedFilteredGroup`).
         let mut reader_pictures = vec![None; planes.len()];
+        let mut reader_alpha_masks = vec![None; planes.len()];
         let mut available = vec![true; planes.len()];
         for (plane, role) in grouped.roles.iter().enumerate() {
             let Some(group) = &role.group else { continue };
@@ -1055,6 +1183,29 @@ impl TinySkiaRenderer {
                 .find(|(glass, _)| *glass == group.identity)
                 .map(|(_, child)| *child);
             match group.role {
+                GroupRole::Reader if group.mode == GroupMode::MaskedFilteredGroup => {
+                    let glass = run.elements[role.original].plane.glass.as_ref().ok_or(
+                        ResolveError::MissingNested {
+                            glass: group.identity,
+                            px: region.x0,
+                            py: region.y0,
+                        },
+                    )?;
+                    let parts = glass
+                        .post_filter
+                        .as_ref()
+                        .map(|filter| filter.reader_mask.as_slice())
+                        .unwrap_or_default();
+                    let mask = SoftReaderMask::build(parts, &planes[plane], to_device, |id| {
+                        self.store.alpha_mask(id)
+                    })
+                    .ok_or(ResolveError::MissingNested {
+                        glass: group.identity,
+                        px: region.x0,
+                        py: region.y0,
+                    })?;
+                    reader_alpha_masks[plane] = Some(mask);
+                }
                 GroupRole::Reader => {
                     let Some(child) = child else {
                         available[plane] = false;
@@ -1073,7 +1224,9 @@ impl TinySkiaRenderer {
                 GroupRole::Picture
                     if matches!(
                         group.mode,
-                        GroupMode::FilteredGroup | GroupMode::NamedFilteredGroup
+                        GroupMode::FilteredGroup
+                            | GroupMode::MaskedFilteredGroup
+                            | GroupMode::NamedFilteredGroup
                     ) =>
                 {
                     let Some(child) = child else {
@@ -1226,6 +1379,10 @@ impl TinySkiaRenderer {
                     if plane >= planes.len() {
                         return [0.0; 4];
                     }
+                    if let Some(mask) = &reader_alpha_masks[plane] {
+                        let m = mask.sample(px, py);
+                        return [m, 0.0, 0.0, 1.0];
+                    }
                     if let Some(parts) = &reader_maps[plane] {
                         let Some((texture, _read, size, _storage, _owned, x, y)) = parts
                             .iter()
@@ -1366,6 +1523,7 @@ impl TinySkiaRenderer {
                     },
                     mode: GroupMode::BackdropPicture,
                     opacity: 1.0,
+                    blend: iced_animate::compositing::BlendMode::Normal,
                 })
             })
             .collect();
@@ -1444,6 +1602,23 @@ impl TinySkiaRenderer {
                     f64::from(bgra[3]) / 255.0,
                 ]
             };
+            let held_mask = match job.alpha_mask() {
+                Some(mask_job) => {
+                    let (bytes, mask_size) = self
+                        .store
+                        .alpha_mask(mask_job.handle.id())
+                        .ok_or(soft::Error::InvalidPicture { region, bytes: 0 })?;
+                    Some((bytes, mask_size, mask_job.origin))
+                }
+                None => None,
+            };
+            let mask_slice = held_mask.as_ref().map(|(bytes, mask_size, origin)| {
+                crate::effect::AlphaMaskSlice {
+                    bytes: bytes.as_slice(),
+                    size: *mask_size,
+                    origin: *origin,
+                }
+            });
             if !part.streamed {
                 let mut rgba =
                     vec![0_u8; source_size.width as usize * source_size.height as usize * 4];
@@ -1456,7 +1631,11 @@ impl TinySkiaRenderer {
                     source_size,
                     (0, 0),
                 );
-                return soft::filter_job(&soft::Picture::new(region, rgba)?, job);
+                return soft::filter_job_masked(
+                    &soft::Picture::new(region, rgba)?,
+                    job,
+                    mask_slice,
+                );
             }
 
             let source = crate::effect::TexelRect::new(
@@ -1465,24 +1644,25 @@ impl TinySkiaRenderer {
                 i64::from(source_size.width),
                 i64::from(source_size.height),
             );
-            let mut bgra = crate::effect::run_software_streamed(source, job, |x, y| {
-                let Ok(px) = i32::try_from(x) else {
-                    return [0; 4];
-                };
-                let Ok(py) = i32::try_from(y) else {
-                    return [0; 4];
-                };
-                let mut rgba = crate::context::composite_pixel_rgba(
-                    &prepared,
-                    &planes,
-                    &groups,
-                    &sample_rgba,
-                    px,
-                    py,
-                );
-                rgba.swap(0, 2);
-                rgba
-            });
+            let mut bgra =
+                crate::effect::run_software_streamed_masked(source, job, mask_slice, |x, y| {
+                    let Ok(px) = i32::try_from(x) else {
+                        return [0; 4];
+                    };
+                    let Ok(py) = i32::try_from(y) else {
+                        return [0; 4];
+                    };
+                    let mut rgba = crate::context::composite_pixel_rgba(
+                        &prepared,
+                        &planes,
+                        &groups,
+                        &sample_rgba,
+                        px,
+                        py,
+                    );
+                    rgba.swap(0, 2);
+                    rgba
+                });
             for texel in bgra.as_chunks_mut::<4>().0 {
                 texel.swap(0, 2);
             }
@@ -1561,7 +1741,9 @@ impl TinySkiaRenderer {
                 let post = role.group.as_ref().is_some_and(|group| {
                     matches!(
                         group.mode,
-                        GroupMode::FilteredGroup | GroupMode::NamedFilteredGroup
+                        GroupMode::FilteredGroup
+                            | GroupMode::MaskedFilteredGroup
+                            | GroupMode::NamedFilteredGroup
                     ) && group.role == GroupRole::Picture
                 });
                 if post {
@@ -1586,13 +1768,29 @@ impl TinySkiaRenderer {
                 }
             })
             .collect();
+        let reader_alpha_masks: Vec<_> = grouped
+            .roles
+            .iter()
+            .enumerate()
+            .map(|(plane, role)| {
+                let group = role.group.as_ref()?;
+                if group.role != GroupRole::Reader || group.mode != GroupMode::MaskedFilteredGroup {
+                    return None;
+                }
+                let glass = run.elements[role.original].plane.glass.as_ref()?;
+                let parts = glass.post_filter.as_ref()?.reader_mask.as_slice();
+                SoftReaderMask::build(parts, &planes[plane], to_device, |id| {
+                    self.store.alpha_mask(id)
+                })
+            })
+            .collect();
         let reader_maps: Vec<_> = grouped
             .roles
             .iter()
             .enumerate()
             .map(|(plane, role)| {
                 let group = role.group.as_ref()?;
-                if group.role != GroupRole::Reader {
+                if group.role != GroupRole::Reader || group.mode == GroupMode::MaskedFilteredGroup {
                     return None;
                 }
                 let glass = run.elements[role.original].plane.glass.as_ref()?;
@@ -1630,6 +1828,10 @@ impl TinySkiaRenderer {
                 &planes,
                 &groups,
                 &|plane, px, py| {
+                    if let Some(mask) = reader_alpha_masks[plane].as_ref() {
+                        let m = mask.sample(px, py);
+                        return [m, 0.0, 0.0, 1.0];
+                    }
                     if let Some((filtered, read, fx0, fy0, first_texture)) =
                         reader_maps[plane].as_ref()
                     {
@@ -1852,6 +2054,60 @@ impl TinySkiaRenderer {
         }
     }
 
+    /// Resolves pooled mip windows on non-glass deferred planes carrying a
+    /// version-owned snapshot (matching `draw_context_soft`).
+    fn resolve_plane_mips_soft(&mut self, run: &mut crate::glass_graph::Run, to_device: Affine) {
+        let Some(shown) = self
+            .core
+            .shown_device()
+            .and_then(|shown| to_device.map_bounds(run.clip)?.intersection(&shown))
+        else {
+            return;
+        };
+        for element in &mut run.elements {
+            let plane = &mut element.plane;
+            if plane.glass.is_some() {
+                continue;
+            }
+            let Some(sampling) = plane.snapshot.clone() else {
+                continue;
+            };
+            let Some(texture_size) = self.store.texture_size(plane.cache.id()) else {
+                continue;
+            };
+            let Some(current_read) =
+                crate::sampling::WindowRead::new(plane, to_device, texture_size)
+            else {
+                continue;
+            };
+            let Some(raster) = (iced_animate::transform::Homography::from(to_device)
+                * plane.transform.flatten())
+            .map_bounds(plane.content)
+            .and_then(|projected| projected.intersection(&shown)) else {
+                continue;
+            };
+            let centre = (
+                raster.x + raster.width * 0.5,
+                raster.y + raster.height * 0.5,
+            );
+            if let Some((mip, mip_bounds)) = sampling.resolve_mip_window(
+                self,
+                &current_read.read,
+                current_read.domain,
+                current_read.grid,
+                raster,
+                centre,
+                plane.layer(),
+            ) {
+                plane.bounds = mip_bounds;
+                plane.window = None;
+                plane.sample_grid = None;
+                plane.mip_window = Some((mip.origin, mip.level_size));
+                plane.cache = mip.cache;
+            }
+        }
+    }
+
     /// Stores the open run, if any, as one evaluation.
     pub(super) fn flush_run(&mut self) {
         // Stored under the layers and transformations opened since but not
@@ -1875,22 +2131,23 @@ impl TinySkiaRenderer {
                 // store and an extra rounding, just as it would for
                 // glass. Freeze all accepted source versions now, before
                 // frame cleanup or a same-handle re-record can mutate them.
-                if run.elements.iter().any(|e| e.plane.glass.is_some()) {
+                if run.has_glass() {
                     super::empty_reader::lower(&mut run);
                     if run.elements.is_empty() {
                         let _ = renderer.core.primitives.pop();
                         return;
                     }
                 }
-                if run.elements.iter().any(|e| e.plane.glass.is_some()) {
+                if run.has_glass() {
                     renderer.store.mark_reader();
-                } else {
+                } else if !run.needs_deferred() {
                     if let Some(planes) = run.planes() {
                         renderer.draw_context_soft(&planes, run.clip);
                     }
                     let _ = renderer.core.primitives.pop();
                     return;
                 }
+                renderer.resolve_plane_mips_soft(&mut run, to_device);
                 let clip = run.clip;
                 let frozen_elements = match crate::glass_graph::admit_run_with(&run, |elements| {
                     let mut candidate = elements.to_vec();
@@ -1912,7 +2169,7 @@ impl TinySkiaRenderer {
                     }
                 };
                 run.elements = frozen_elements;
-                if !run.elements.iter().any(|e| e.plane.glass.is_some()) {
+                if !run.needs_deferred() {
                     if let Some(planes) = run.planes() {
                         renderer.draw_context_soft(&planes, run.clip);
                     }
@@ -2045,7 +2302,10 @@ mod tests {
             let rect_a = Rectangle::new(Point::new(0.0, 0.0), Size::new(30.0, 30.0));
             let mut plane_a =
                 crate::ContextPlane::new(solid_red.clone(), rect_a, rect_a, Matrix3d::IDENTITY);
-            plane_a.op = RunOp::Replace { opacity: 1.0 };
+            plane_a.op = RunOp::Replace {
+                opacity: 1.0,
+                blend: iced_animate::compositing::BlendMode::Normal,
+            };
             plane_a.glass = Some(GlassPlane {
                 identity: bad_id,
                 root,
@@ -2078,7 +2338,10 @@ mod tests {
             let rect_b = Rectangle::new(Point::new(30.0, 0.0), Size::new(30.0, 30.0));
             let mut plane_b =
                 crate::ContextPlane::new(solid_red.clone(), rect_b, rect_b, Matrix3d::IDENTITY);
-            plane_b.op = RunOp::Replace { opacity: 1.0 };
+            plane_b.op = RunOp::Replace {
+                opacity: 1.0,
+                blend: iced_animate::compositing::BlendMode::Normal,
+            };
             plane_b.glass = Some(GlassPlane {
                 identity: good_id,
                 root,
@@ -2155,7 +2418,10 @@ mod tests {
                 rect_a,
                 Matrix3d::IDENTITY,
             );
-            plane_a.op = RunOp::Replace { opacity: 1.0 };
+            plane_a.op = RunOp::Replace {
+                opacity: 1.0,
+                blend: iced_animate::compositing::BlendMode::Normal,
+            };
             plane_a.glass = Some(GlassPlane {
                 identity: bad_id,
                 root,
@@ -2186,7 +2452,10 @@ mod tests {
             let rect_b = Rectangle::new(Point::new(30.0, 0.0), Size::new(30.0, 30.0));
             let mut plane_b =
                 crate::ContextPlane::new(solid_red.clone(), rect_b, rect_b, Matrix3d::IDENTITY);
-            plane_b.op = RunOp::Replace { opacity: 1.0 };
+            plane_b.op = RunOp::Replace {
+                opacity: 1.0,
+                blend: iced_animate::compositing::BlendMode::Normal,
+            };
             plane_b.glass = Some(GlassPlane {
                 identity: good_id,
                 root,
@@ -2424,7 +2693,10 @@ mod tests {
             Matrix3d::with_translation(0.0, 0.0, 50.0),
         );
         p_glass.budget_slot = Some(slot.clone());
-        p_glass.op = RunOp::Replace { opacity: 1.0 };
+        p_glass.op = RunOp::Replace {
+            opacity: 1.0,
+            blend: iced_animate::compositing::BlendMode::Normal,
+        };
         p_glass.glass = Some(GlassPlane {
             identity: TextureCache::new().id(),
             root,
@@ -2504,7 +2776,10 @@ mod tests {
         let root = renderer.core.root.id();
         let rect = Rectangle::new(Point::new(5.0, 5.0), Size::new(30.0, 30.0));
         let mut plane = crate::ContextPlane::new(solid_red.clone(), rect, rect, Matrix3d::IDENTITY);
-        plane.op = RunOp::Replace { opacity: 1.0 };
+        plane.op = RunOp::Replace {
+            opacity: 1.0,
+            blend: iced_animate::compositing::BlendMode::Normal,
+        };
         plane.glass = Some(GlassPlane {
             identity: TextureCache::new().id(),
             root,
@@ -2530,6 +2805,219 @@ mod tests {
         assert!(
             px[0] < 10 && px[1] > 240 && px[2] < 10,
             "degraded pane with invalid frost must still render its green foreground P, got {px:?}"
+        );
+    }
+
+    /// I2 (tiny-skia): `record_in_grid` on a cache already read by the open
+    /// run, `draw_frosted`, and `draw_box_shadow` inside an active
+    /// `begin_isolation()..end_isolation()` scope must NEVER wipe
+    /// `isolation_stack` or prematurely flush queued isolated planes.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn i2_mid_scope_record_frosted_and_shadow_preserve_isolation_soft() {
+        let mut renderer = TinySkiaRenderer::headless(Font::DEFAULT, Pixels(16.0));
+        let canvas = Rectangle::with_size(Size::new(160.0, 60.0));
+        let phys = Size::new(160, 60);
+
+        let shared = solid_cache(
+            &mut renderer,
+            Size::new(20, 20),
+            Color::from_rgb(0.0, 0.0, 1.0),
+        );
+        let solid_red = solid_cache(
+            &mut renderer,
+            Size::new(20, 20),
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+        let frost_src = solid_cache(
+            &mut renderer,
+            Size::new(160, 60),
+            Color::from_rgb(0.0, 1.0, 1.0),
+        );
+        let shadow_cache = crate::shadow_paint::ShadowCache::default();
+        let shadow_paint = crate::shadow_paint::ShadowPaint::new(
+            iced_animate::shadow::BoxShadowList::from(iced_animate::shadow::BoxShadow::new(
+                Vector::new(10.0, 0.0),
+                Color::from_rgb(1.0, 1.0, 0.0),
+            )),
+            Rectangle::new(Point::new(70.0, 10.0), Size::new(20.0, 20.0)),
+            crate::shadow_paint::ShadowMode::Outer,
+        );
+
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer.note_placed(
+            &frost_src,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+        );
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            renderer::Quad {
+                bounds: canvas,
+                ..renderer::Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+
+        renderer.begin_isolation();
+        assert!(renderer.in_isolation());
+
+        // 1. Draw `shared` (blue) at x=5..25, then immediately re-record `shared`
+        //    with green via `record_in_grid` while `reads(shared.id()) == true`!
+        let r1 = Rectangle::new(Point::new(5.0, 10.0), Size::new(20.0, 20.0));
+        renderer.draw_cached(
+            &shared,
+            r1,
+            r1,
+            canvas,
+            crate::Composite::new(crate::FilterQuality::Bilinear),
+        );
+        shared.invalidate();
+        let _ = renderer.record(&shared, Size::new(20, 20), 1.0, |r| {
+            renderer::Renderer::fill_quad(
+                r,
+                renderer::Quad {
+                    bounds: Rectangle::with_size(Size::new(20.0, 20.0)),
+                    ..renderer::Quad::default()
+                },
+                Color::from_rgb(0.0, 1.0, 0.0),
+            );
+        });
+        assert!(
+            renderer.in_isolation(),
+            "record_in_grid must preserve isolation_stack"
+        );
+
+        // 2. Call `draw_frosted` mid-isolation at x=35..55.
+        let r_frost = Rectangle::new(Point::new(35.0, 10.0), Size::new(20.0, 20.0));
+        renderer.draw_frosted(
+            &frost_src,
+            r_frost,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+            1.0,
+            crate::Frost {
+                radius: 2.0,
+                corners: iced_animate::Corners::ZERO,
+                filter: FilterList::none(),
+            },
+        );
+        assert!(
+            renderer.in_isolation(),
+            "draw_frosted must preserve isolation_stack"
+        );
+
+        // 3. Call `draw_box_shadow` mid-isolation (yellow shadow at x=80..100).
+        renderer.draw_box_shadow(&shadow_paint, &shadow_cache);
+        assert!(
+            renderer.in_isolation(),
+            "draw_box_shadow must preserve isolation_stack"
+        );
+
+        // 4. Draw `BlendMode::Difference` red at x=110..130 AFTER all three!
+        //    If isolation was kept intact, it blends against transparent -> solid red!
+        let r_diff = Rectangle::new(Point::new(110.0, 10.0), Size::new(20.0, 20.0));
+        renderer.draw_cached(
+            &solid_red,
+            r_diff,
+            r_diff,
+            canvas,
+            crate::Composite::new(crate::FilterQuality::Bilinear)
+                .blend(iced_animate::compositing::BlendMode::Difference),
+        );
+        renderer.end_isolation();
+        assert!(!renderer.in_isolation());
+
+        let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::BLACK);
+        let px_blue = pixel_at(&shot, 160, 15, 20);
+        let px_frost = pixel_at(&shot, 160, 45, 20);
+        let px_shadow = pixel_at(&shot, 160, 95, 20);
+        let px_diff = pixel_at(&shot, 160, 120, 20);
+        assert!(
+            px_blue[0] < 5 && px_blue[1] < 5 && px_blue[2] > 250,
+            "frozen blue draw before mid-scope re-record must stay blue, got {px_blue:?}"
+        );
+        assert!(
+            px_frost[0] < 5 && px_frost[1] > 250 && px_frost[2] > 250,
+            "mid-scope draw_frosted must render cyan, got {px_frost:?}"
+        );
+        assert!(
+            px_shadow[0] > 250 && px_shadow[1] > 250 && px_shadow[2] < 5,
+            "mid-scope draw_box_shadow must render yellow shadow, got {px_shadow:?}"
+        );
+        assert!(
+            px_diff[0] > 250 && px_diff[1] < 5 && px_diff[2] < 5,
+            "Difference after mid-scope record/frosted/shadow must remain isolated -> red, not black: got {px_diff:?}"
+        );
+    }
+
+    /// I4 (tiny-skia): invalidating and re-recording a `draw_frosted` source
+    /// cache mid-isolation must freeze `GlassBackdrop::Named(named).cache` (not
+    /// only `plane.cache` / `glass.source` / `glass.reader.cache`), so the
+    /// frosted pane renders the pre-overwrite cyan pixels instead of green.
+    #[test]
+    fn i4_mid_scope_rerecord_frosted_source_preserves_frozen_backdrop_soft() {
+        let mut renderer = TinySkiaRenderer::headless(Font::DEFAULT, Pixels(16.0));
+        let canvas = Rectangle::with_size(Size::new(100.0, 60.0));
+        let phys = Size::new(100, 60);
+
+        let frost_src = solid_cache(
+            &mut renderer,
+            Size::new(100, 60),
+            Color::from_rgb(0.0, 1.0, 1.0),
+        );
+
+        renderer::Renderer::reset(&mut renderer, canvas);
+        renderer.note_placed(
+            &frost_src,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+        );
+        renderer::Renderer::fill_quad(
+            &mut renderer,
+            renderer::Quad {
+                bounds: canvas,
+                ..renderer::Quad::default()
+            },
+            Color::from_rgb(1.0, 0.0, 0.0),
+        );
+
+        renderer.begin_isolation();
+        let pane = Rectangle::new(Point::new(20.0, 10.0), Size::new(40.0, 40.0));
+        renderer.draw_frosted(
+            &frost_src,
+            pane,
+            canvas,
+            iced_animate::transform::Transform::IDENTITY,
+            1.0,
+            crate::Frost {
+                radius: 2.0,
+                corners: iced_animate::Corners::ZERO,
+                filter: FilterList::none(),
+            },
+        );
+        frost_src.invalidate();
+        let _ = renderer.record(&frost_src, Size::new(100, 60), 1.0, |r| {
+            renderer::Renderer::fill_quad(
+                r,
+                renderer::Quad {
+                    bounds: canvas,
+                    ..renderer::Quad::default()
+                },
+                Color::from_rgb(0.0, 1.0, 0.0),
+            );
+        });
+        assert!(
+            renderer.in_isolation(),
+            "re-recording frost_src mid-isolation must preserve isolation_stack"
+        );
+        renderer.end_isolation();
+
+        let shot = Headless::screenshot(&mut renderer, phys, 1.0, Color::BLACK);
+        let px = pixel_at(&shot, 100, 40, 30);
+        assert!(
+            px[0] < 5 && px[1] > 250 && px[2] > 250,
+            "frosted pane must render frozen cyan, NOT overwritten green: got {px:?}"
         );
     }
 }

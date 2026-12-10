@@ -207,12 +207,66 @@ pub(crate) fn render<R: SnapshotRenderer>(
     // order (`GroupOps`): the first stage that can draw them as one picture
     // does, and the composite applies to that picture. With none, the own
     // plane and the members are drawn each on its own.
-    let grouped = picture.grouped || (!run_group && isolates_backdrop_reads(node, &picture));
+    //
+    // `isolation: isolate` isolates descendant `mix-blend-mode` without
+    // establishing a CSS Backdrop Root (Filter Effects 2 §3). When an
+    // `isolation: isolate` layer has both a blended descendant and a
+    // `Backdrop::root()` descendant, it cannot flatten into an offscreen
+    // surface (which would hide the backdrop behind it); instead it opens an
+    // in-run isolation scope so blended descendants isolate against a
+    // transparent scratch layer while `Backdrop::root()` descendants still
+    // read through to the outer backdrop.
+    let blend_isolated = !run_group
+        && !picture.grouped
+        && !isolates_backdrop_reads(node, &picture)
+        && isolates_blend_reads(node, &picture);
+    let run_isolated = blend_isolated && has_root_backdrop_descendant(node);
+    let grouped = picture.grouped
+        || (!run_group && isolates_backdrop_reads(node, &picture))
+        || (blend_isolated && !run_isolated);
+    if run_isolated {
+        if !planning() {
+            renderer.begin_isolation();
+        }
+        if picture.effects.has_box_shadow() {
+            // Paint `node`'s own plane + own outer/inset `box_shadow` (and own
+            // `text_shadow` when present) without flattening `members` into
+            // `node.surface()`, keeping `Backdrop::root()` descendants intact.
+            if let Some(drawn) = drawn_here.clone() {
+                draw_own_shadowed_surface(node, &picture, renderer, drawn, viewport, &own);
+            }
+        } else if picture.effects.has_text_shadow() {
+            // Apply `text_shadow` to `node`'s own plane only (never flattening
+            // `members` into the filtered surface).
+            if let Some(drawn) = &drawn_here
+                && !draw_filtered(node, &picture, renderer, drawn, viewport, &[])
+            {
+                draw_own_plane(node, &picture, renderer, drawn_here, viewport);
+            }
+        } else {
+            draw_own_plane(node, &picture, renderer, drawn_here, viewport);
+        }
+        render_members(
+            node,
+            renderer,
+            Some(then(to_current, picture.children)),
+            picture.perspective,
+            clip,
+            viewport,
+        );
+        if !planning() {
+            renderer.end_isolation();
+        }
+        return;
+    }
     let direct_shadow = picture.effects.has_box_shadow()
         && !run_group
+        && !renderer.in_isolation()
         && (!grouped || members.is_empty())
         && picture.effects.opacity >= 1.0
+        && picture.effects.blend.is_normal()
         && picture.effects.filter.is_identity()
+        && !picture.effects.has_clip_or_mask()
         && !picture.effects.has_text_shadow()
         && !picture.effects.warp.is_live()
         && picture.crop.is_none()
@@ -269,10 +323,10 @@ pub(crate) fn render<R: SnapshotRenderer>(
     let surface_grouped = grouped || picture.effects.has_box_shadow();
     for op in picture.effects.group_ops(grouped, !members.is_empty()) {
         match op {
-            // Through its CSS filter: one picture of it and its members,
-            // filtered, then composited (`draw_filtered`); past what one
-            // filter run can hold, as a group.
-            GroupOp::Filter => {
+            // Through its CSS filter and/or clip-path/mask: one picture of it
+            // and its members, filtered/masked, then composited (`draw_filtered`);
+            // past what one run can hold, windowed in chunks or as a group.
+            GroupOp::Filter | GroupOp::ClipMask => {
                 let Some(drawn) = &drawn_here else {
                     return;
                 };
@@ -309,6 +363,55 @@ pub(crate) fn render<R: SnapshotRenderer>(
         clip,
         viewport,
     );
+}
+
+/// Paints `node`'s own plane together with its own outer/inset `box_shadow`
+/// (and own `text_shadow` when present) using `keeps = true`, never flattening
+/// `members` into `node.surface()`. Used for `run_isolated` layers so
+/// `Backdrop::root()` descendants still read the outer backdrop while shadows
+/// render identically across single-surface and tiled strategies.
+fn draw_own_shadowed_surface<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    drawn: Composite,
+    viewport: Rectangle,
+    own: &TextureCache,
+) {
+    let tiled = node.lifecycle_state.strategy.get() == Strategy::Tiled;
+    if tiled
+        || surface_tiles_forced()
+        || surface_minified(node, picture, renderer, &drawn, viewport, true)
+    {
+        draw_surface_tiles_with_keeps(node, picture, renderer, &drawn, viewport, true);
+        return;
+    }
+    if let Some(region) = build_surface_with_keeps(node, picture, renderer, &drawn, false, true) {
+        let surface = node.surface();
+        let _ = renderer.note_flattened(own, Some(&surface));
+        let shown = if picture.crop.is_none()
+            && (shadow_expands_surface(picture)
+                || (!picture.effects.has_corners()
+                    && !contains(picture.geometry.cache_bounds, region)))
+        {
+            picture.content.union(&region)
+        } else {
+            picture.content
+        };
+        let shape = own_painted_shape(picture);
+        let mut composite = drawn.cut(cut_for(shape.as_ref(), region));
+        if corners_in_surface(picture) {
+            composite = composite.corners(iced_animate::Corners::ZERO);
+        }
+        composite.sample_grid = Some(recorded_grid(
+            picture.geometry.cache_bounds.position(),
+            region.position(),
+            picture.geometry.texture_scale,
+        ));
+        renderer.draw_cached_in_viewport(&surface, region, shown, viewport, composite);
+        return;
+    }
+    draw_surface_tiles_with_keeps(node, picture, renderer, &drawn, viewport, true);
 }
 
 /// Draws `node` and its members as one picture (a group's surface, a
@@ -424,7 +527,9 @@ fn draw_group<R: SnapshotRenderer>(
                     picture.geometry.texture_scale,
                 ));
                 if run_group {
-                    let post_filter = if picture.effects.filter.is_identity() || planning() {
+                    let needs_post_filter =
+                        !picture.effects.filter.is_identity() || picture.effects.has_clip_or_mask();
+                    let post_filter = if !needs_post_filter || planning() {
                         None
                     } else {
                         let demand = output_demand(
@@ -433,7 +538,14 @@ fn draw_group<R: SnapshotRenderer>(
                             region,
                             picture.geometry.texture_scale,
                         );
-                        match bounded_group_filter(picture, renderer, region, shown, demand) {
+                        match bounded_group_filter_for(
+                            Some(node),
+                            picture,
+                            renderer,
+                            region,
+                            shown,
+                            demand,
+                        ) {
                             Ok(planned) => Some(crate::record::GroupedGlassFilter {
                                 filter: picture.effects.filter.clone(),
                                 source_bounds: planned.source_bounds,
@@ -474,16 +586,26 @@ fn draw_group<R: SnapshotRenderer>(
                                         region_index: part.region_index,
                                     })
                                     .collect(),
+                                reader_mask: planned.reader_mask,
                             }),
                             // A valid alpha-zero/no-ink filter still
                             // performs transparent Replace wherever the
-                            // original Reader consumed the backdrop.
+                            // original Reader consumed the backdrop. Preserve
+                            // the reader alpha mask when `clip_path`/`mask` is
+                            // active on a root backdrop so `MaskedFilteredGroup`
+                            // (`op == 6`) leaves outside pixels untouched.
                             Err(Filtered::Nothing) => Some(crate::record::GroupedGlassFilter {
                                 filter: picture.effects.filter.clone(),
                                 source_bounds: region,
                                 output_bounds: Rectangle::new(region.position(), Size::ZERO),
                                 output_content: shown,
                                 parts: Vec::new(),
+                                reader_mask: reader_mask_for_nothing(
+                                    Some(node),
+                                    picture,
+                                    renderer,
+                                    region,
+                                ),
                             }),
                             Err(Filtered::PastOneTexture) => {
                                 panic!(
@@ -555,26 +677,50 @@ pub(super) fn is_backdrop_root(picture: &Picture) -> bool {
     picture.effects.requires_isolation()
 }
 
+/// Whether any non-hidden descendant reads the backdrop root through `node`
+/// (without an intervening [`is_backdrop_root`] stopping the read).
+pub(crate) fn has_root_backdrop_descendant(node: &Node) -> bool {
+    node.members.borrow().iter().any(|child| {
+        child.picture.get().is_some_and(|picture| {
+            !picture.hidden
+                && (picture
+                    .effects
+                    .backdrop
+                    .as_ref()
+                    .is_some_and(|(_, b)| b.source().is_none())
+                    || (!is_backdrop_root(&picture) && has_root_backdrop_descendant(child)))
+        })
+    })
+}
+
 /// A deferred root reader samples the destination prefix. If its root is
 /// nested and has no group surface of its own, start the prefix on a
 /// transparent surface only when a descendant actually reads that root.
 pub(crate) fn isolates_backdrop_reads(node: &Node, picture: &Picture) -> bool {
-    fn reads_parent(node: &Node) -> bool {
+    (!picture.effects.filter.is_none() || picture.effects.backdrop.is_some())
+        && node.parent().is_some()
+        && has_root_backdrop_descendant(node)
+}
+
+/// Whether this layer must composite into a transparent group surface to
+/// isolate a descendant's non-normal `mix-blend-mode` from what lies behind
+/// this layer (CSS Compositing and Blending 1 §5).
+///
+/// Unlike [`isolates_backdrop_reads`], this does not require a parent layer:
+/// a root-level `Layer::isolation(Isolation::Isolate)` sitting over stock iced
+/// widgets must still create a transparent surface so blended descendants do
+/// not blend against the widgets beneath.
+pub(crate) fn isolates_blend_reads(node: &Node, picture: &Picture) -> bool {
+    fn blends_against_parent(node: &Node) -> bool {
         node.members.borrow().iter().any(|child| {
             child.picture.get().is_some_and(|picture| {
                 !picture.hidden
-                    && (picture
-                        .effects
-                        .backdrop
-                        .as_ref()
-                        .is_some_and(|(_, b)| b.source().is_none())
-                        || (!is_backdrop_root(&picture) && reads_parent(child)))
+                    && (!picture.effects.blend.is_normal()
+                        || (!picture.effects.isolates_blending() && blends_against_parent(child)))
             })
         })
     }
-    (!picture.effects.filter.is_none() || picture.effects.backdrop.is_some())
-        && node.parent().is_some()
-        && reads_parent(node)
+    picture.effects.isolates_blending() && blends_against_parent(node)
 }
 
 /// The layers from `node`'s nearest backdrop root (or, without one, its
@@ -670,7 +816,9 @@ pub(super) fn render_prefix<R: SnapshotRenderer>(
     }
     let mut own = picture.composite.clone();
     if depth == 0 {
-        own = own.opacity(1.0);
+        own = own
+            .opacity(1.0)
+            .blend(iced_animate::compositing::BlendMode::Normal);
     }
     let map = then(to_current, own.transform.to_matrix());
     let drawn = own.transform(Transform::from(map)).clip(clip.cloned());
@@ -1022,7 +1170,10 @@ pub(super) fn grouped_surface_picture_planes(
                 continue;
             }
             plane.opacity = 1.0;
-            plane.op = crate::glass_graph::RunOp::Replace { opacity };
+            plane.op = crate::glass_graph::RunOp::Replace {
+                opacity,
+                blend: picture.effects.blend,
+            };
             pictures.push(planes.len());
             planes.push(plane);
         }
@@ -1120,6 +1271,7 @@ fn push_grouped_surface_readers(
     reader_bounds: Rectangle,
     frost_corners: iced_animate::Corners,
     opacity: f32,
+    blend: iced_animate::compositing::BlendMode,
     mut glass_plane: impl FnMut(
         crate::glass_graph::GlassBackdrop,
         ContextPlane,
@@ -1148,7 +1300,7 @@ fn push_grouped_surface_readers(
         // Only the first carries the pane's final Reader role; the rest are
         // data witnesses, never duplicate full-pane draws.
         outer.sample_only = index != 0;
-        outer.op = crate::glass_graph::RunOp::Replace { opacity };
+        outer.op = crate::glass_graph::RunOp::Replace { opacity, blend };
         outer.opacity = 1.0;
         outer.glass = Some(glass_plane(backdrop, reader.clone(), source));
         planes.push(outer);
@@ -1215,6 +1367,7 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
     // `planes_of`: they own source texels even though they paint no role.
     let source_pictures: Vec<_> = (0..planes.len()).collect();
     let post_filter = context_group_filter(
+        Some(node),
         picture,
         renderer,
         &planes,
@@ -1266,6 +1419,7 @@ pub(super) fn draw_grouped_surface_tiles<R: SnapshotRenderer>(
             picture.content,
             frost.corners,
             opacity,
+            picture.effects.blend,
             |backdrop, reader, source| glass_plane(backdrop, reader, source, None),
         );
     }
@@ -1576,10 +1730,14 @@ pub(super) fn draw_own_plane_checked<R: SnapshotRenderer>(
         Strategy::Live => {
             // Live, members or not: its list keeps its place among the
             // composites (no empty layer reaches the backend: see
-            // `renderer::Opening`).
-            if !draw_live(node, picture, renderer, drawn.as_ref(), viewport) {
-                // Not expressible by iced here (turned, or clipped by a
-                // polygon): the list recorded into the texture instead.
+            // `renderer::Opening`). Inside an in-run isolation scope, record
+            // into its own texture so it stays inside the isolated run.
+            if renderer.in_isolation()
+                || !draw_live(node, picture, renderer, drawn.as_ref(), viewport)
+            {
+                // Not expressible by iced here (turned, clipped by a polygon,
+                // or inside an in-run isolation scope): the list recorded into
+                // the texture instead.
                 if record_list(node, picture, renderer)
                     && let Some(composite) = drawn
                 {
@@ -2299,6 +2457,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
             &|member| total_records(member),
         )
         .hash(&mut hasher);
+        keeps.hash(&mut hasher);
         placed_bits.hash(&mut hasher);
         if tiled {
             for (texture, part) in &own {
@@ -2349,6 +2508,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             surface_stamp(node, picture, damage_rect, owned, &|_| 0).hash(&mut hasher);
+            keeps.hash(&mut hasher);
             placed_bits.hash(&mut hasher);
             // Where it lies: a surface's grid moves with a window over a far
             // overflow (`surface_picture`), and a key then names another
@@ -2431,13 +2591,24 @@ pub(super) fn draw_surface_tiles<R: SnapshotRenderer>(
     drawn: &Composite,
     viewport: Rectangle,
 ) {
+    draw_surface_tiles_with_keeps(node, picture, renderer, drawn, viewport, false);
+}
+
+fn draw_surface_tiles_with_keeps<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    drawn: &Composite,
+    viewport: Rectangle,
+    keeps: bool,
+) {
     let (shown, surface) = surface_tiles(
         node,
         picture,
         renderer,
         drawn,
         viewport,
-        false,
+        keeps,
         crate::warp::Warp::None,
     );
     let content = if picture.crop.is_none()
@@ -2451,7 +2622,11 @@ pub(super) fn draw_surface_tiles<R: SnapshotRenderer>(
     };
     // What the group paints, the same for every tile and whatever the
     // tiles are: each tile's composite is cut to it (`draw_tile`).
-    let shape = painted_shape(node, picture);
+    let shape = if keeps {
+        own_painted_shape(picture)
+    } else {
+        painted_shape(node, picture)
+    };
     let mut tile_drawn = if corners_in_surface(picture) {
         drawn.clone().corners(iced_animate::Corners::ZERO)
     } else {
@@ -2868,6 +3043,7 @@ pub(super) fn surface_region<R: SnapshotRenderer>(
 /// walk it anyway and check that); otherwise it is walked and compared.
 fn unchanged_since_evidence(
     node: &Rc<Node>,
+    keeps: bool,
     include_backdrop: bool,
     placed: Option<Homography>,
 ) -> bool {
@@ -2875,14 +3051,14 @@ fn unchanged_since_evidence(
     if node.surface_state.evidence.taken_at(epoch) {
         debug_assert!(
             node.surface_state.evidence.borrow().as_ref()
-                == Some(&surface_evidence(node, false, include_backdrop, placed)),
+                == Some(&surface_evidence(node, keeps, include_backdrop, placed)),
             "the scene epoch held still across a change of a group surface's evidence"
         );
         return true;
     }
     crate::diagnostics::add(|local| &local.surface_evidence_walks, 1);
     let same = node.surface_state.evidence.borrow().as_ref()
-        == Some(&surface_evidence(node, false, include_backdrop, placed));
+        == Some(&surface_evidence(node, keeps, include_backdrop, placed));
     if same {
         node.surface_state.evidence.confirm_at(epoch);
     }
@@ -2896,13 +3072,34 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
     drawn: &Composite,
     include_backdrop: bool,
 ) -> Option<Rectangle> {
+    build_surface_with_keeps(node, picture, renderer, drawn, include_backdrop, false)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_surface_with_keeps<R: SnapshotRenderer>(
+    node: &Rc<Node>,
+    picture: &Picture,
+    renderer: &mut R,
+    drawn: &Composite,
+    include_backdrop: bool,
+    keeps: bool,
+) -> Option<Rectangle> {
     let geometry = picture.geometry;
     let extent = geometry.cache_bounds;
     let scale = geometry.texture_scale;
-    // The whole layer and whatever of its members overflows it (overflow is
-    // visible), on its texel grid; past one texture, `None`: the caller
-    // draws the group in surface tiles instead.
-    let region = surface_region(node, picture, renderer)?;
+    // The whole layer and (when `!keeps`) whatever of its members overflows it
+    // (overflow is visible), on its texel grid; past one texture, `None`: the
+    // caller draws the surface in tiles instead.
+    let region = if keeps {
+        let own_region = own_with_ink(picture);
+        let own_physical = Size::new(
+            (own_region.width * scale).round().max(1.0) as u32,
+            (own_region.height * scale).round().max(1.0) as u32,
+        );
+        renderer.fits(own_physical).then_some(own_region)?
+    } else {
+        surface_region(node, picture, renderer)?
+    };
     let physical = Size::new(
         (region.width * scale).round().max(1.0) as u32,
         (region.height * scale).round().max(1.0) as u32,
@@ -2938,7 +3135,9 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
     if planning() {
         // What the surface will show, as it will draw it.
         draw_own(renderer, Composite::new(FilterQuality::Bilinear));
-        render_members(node, renderer, None, picture.perspective, None, region);
+        if !keeps {
+            render_members(node, renderer, None, picture.perspective, None, region);
+        }
         return Some(region);
     }
     let version = if include_backdrop {
@@ -2954,14 +3153,14 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
     // and the scene changed since it was taken.
     let cheap = node.surface_state.built.get() == version
         && node.surface_state.region.get() == region
-        && node.surface_state.keeps.get() == Some(false)
+        && node.surface_state.keeps.get() == Some(keeps)
         && node.surface_state.has_backdrop.get() == include_backdrop
         && node.surface_state.placed.get() == placed_bits;
-    let still = cheap && unchanged_since_evidence(node, include_backdrop, placed);
+    let still = cheap && unchanged_since_evidence(node, keeps, include_backdrop, placed);
     if !still {
         node.surface().invalidate();
     }
-    node.surface_state.keeps.set(Some(false));
+    node.surface_state.keeps.set(Some(keeps));
     node.surface_state.has_backdrop.set(include_backdrop);
     node.surface_state.placed.set(placed_bits);
     // A live layer may hold its content only as a display list: into its
@@ -2986,7 +3185,7 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
                 kept = false;
                 return;
             }
-            draw_surface_layers(node, picture, r, region, false, placed, version, &draw_own);
+            draw_surface_layers(node, picture, r, region, keeps, placed, version, &draw_own);
         },
     );
     if !kept {
@@ -3002,7 +3201,7 @@ pub(super) fn build_surface<R: SnapshotRenderer>(
     if !(still && node.surface_state.evidence.taken_at(epoch)) {
         crate::diagnostics::add(|local| &local.surface_evidence_walks, 1);
         node.surface_state.evidence.set_at(
-            surface_evidence(node, false, include_backdrop, placed),
+            surface_evidence(node, keeps, include_backdrop, placed),
             epoch,
         );
     }
@@ -3077,6 +3276,288 @@ pub(super) fn filter_demand_decision<R: SnapshotRenderer>(
     FilterDemand::Full
 }
 
+/// Semantic cache stamp for a rasterised single-channel alpha mask
+/// (`clip-path` and/or `mask`) over `target_rect` on `region`'s texel grid.
+///
+/// Deliberately excludes content generation, transform, opacity, filter, and
+/// box-shadow so repaints and unrelated animations reuse the uploaded mask.
+fn alpha_mask_stamp(
+    picture: &Picture,
+    region: Rectangle,
+    target_rect: crate::effect::TexelRect,
+    scale: f32,
+) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    picture.effects.clip_path.hash_exact(&mut hasher);
+    picture.effects.mask.hash_exact(&mut hasher);
+    hash_rect(picture.geometry.content_bounds, &mut hasher);
+    hash_rect(region, &mut hasher);
+    hash_texel_rect(target_rect, &mut hasher);
+    hash_f32(scale, &mut hasher);
+    hasher.finish()
+}
+
+/// Rasterises and uploads (or reuses) `node`'s whole-layer alpha mask over
+/// `target_rect` on `region`'s texel grid.
+fn prepare_whole_alpha_mask<R: SnapshotRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &R,
+    region: Rectangle,
+    target_rect: crate::effect::TexelRect,
+    size: Size<u32>,
+) -> Option<crate::mask::AlphaMaskJob> {
+    let scale = picture.geometry.texture_scale;
+    let stamp = alpha_mask_stamp(picture, region, target_rect, scale);
+    let handle = node.mask_state.whole.borrow().clone();
+    if node.mask_state.whole_stamp.get() == Some(stamp) && renderer.holds_alpha_mask(&handle) {
+        return Some(crate::mask::AlphaMaskJob::new(handle, size, stamp));
+    }
+    let bytes = crate::mask::rasterise_combined_mask(
+        &picture.effects.clip_path,
+        &picture.effects.mask,
+        picture.geometry.content_bounds,
+        [f64::from(region.x), f64::from(region.y)],
+        target_rect,
+        scale,
+        &|img| renderer.resolve_mask_image(img),
+    );
+    if !renderer.upload_alpha_mask(&handle, size, bytes) {
+        node.mask_state.whole_stamp.set(None);
+        return None;
+    }
+    node.mask_state.whole_stamp.set(Some(stamp));
+    Some(crate::mask::AlphaMaskJob::new(handle, size, stamp))
+}
+
+/// Rasterises and uploads (or reuses) a per-chunk alpha mask keyed by `key`.
+fn prepare_chunk_alpha_mask<R: SnapshotRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &R,
+    key: [i64; 4],
+    region: Rectangle,
+    target_rect: crate::effect::TexelRect,
+    size: Size<u32>,
+) -> Option<crate::mask::AlphaMaskJob> {
+    let scale = picture.geometry.texture_scale;
+    let stamp = alpha_mask_stamp(picture, region, target_rect, scale);
+    let existing = node.mask_state.chunks.borrow().get(&key).cloned();
+    if let Some((handle, cached_stamp)) = existing.as_ref()
+        && *cached_stamp == stamp
+        && renderer.holds_alpha_mask(handle)
+    {
+        return Some(crate::mask::AlphaMaskJob::new(handle.clone(), size, stamp));
+    }
+    let handle = existing.map_or_else(crate::mask::MaskHandle::new, |(handle, _)| handle);
+    let bytes = crate::mask::rasterise_combined_mask(
+        &picture.effects.clip_path,
+        &picture.effects.mask,
+        picture.geometry.content_bounds,
+        [f64::from(region.x), f64::from(region.y)],
+        target_rect,
+        scale,
+        &|img| renderer.resolve_mask_image(img),
+    );
+    if !renderer.upload_alpha_mask(&handle, size, bytes) {
+        return None;
+    }
+    let _ = node
+        .mask_state
+        .chunks
+        .borrow_mut()
+        .insert(key, (handle.clone(), stamp));
+    Some(crate::mask::AlphaMaskJob::new(handle, size, stamp))
+}
+
+/// Rasterises and uploads (or reuses) bounded, mutually-disjoint `Reader`-role
+/// alpha mask tiles covering `picture.content` for `GroupMode::MaskedFilteredGroup`
+/// (`op == 6`).
+///
+/// Uses the single-tile fast path via `node.mask_state.reader` when
+/// `picture.content` fits one backend texture; otherwise partitions
+/// `picture.content` via [`bounded_group_windows`] into guttered tiles cached
+/// in `node.mask_state.chunks` and appends every active tile key to
+/// `active_keys` so stale tiles prune cleanly.
+#[allow(clippy::too_many_lines)]
+fn prepare_reader_alpha_masks<R: SnapshotRenderer>(
+    node: Option<&Node>,
+    picture: &Picture,
+    renderer: &R,
+    region: Rectangle,
+    active_keys: &mut Vec<[i64; 4]>,
+) -> Vec<crate::mask::ReaderMaskPart> {
+    use crate::effect::TexelRect;
+
+    let scale = picture.geometry.texture_scale;
+    // Include the layer's cache bleed around `picture.content` so bilinear
+    // sampling of the reader alpha mask at the exact border of `pane_bounds`
+    // (e.g. along a live GPU genie edge) matches `part_0`'s alpha mask bleed
+    // instead of clamping to opaque interior texels.
+    let content = picture.content.union(&picture.geometry.cache_bounds);
+    let x0 = ((f64::from(content.x) - f64::from(region.x)) * f64::from(scale)).floor() as i64;
+    let y0 = ((f64::from(content.y) - f64::from(region.y)) * f64::from(scale)).floor() as i64;
+    let x1 = ((f64::from(content.x) + f64::from(content.width) - f64::from(region.x))
+        * f64::from(scale))
+    .ceil() as i64;
+    let y1 = ((f64::from(content.y) + f64::from(content.height) - f64::from(region.y))
+        * f64::from(scale))
+    .ceil() as i64;
+    let full = TexelRect::new(x0, y0, x1.max(x0 + 1), y1.max(y0 + 1));
+    let local = |rect: TexelRect| Rectangle {
+        x: (f64::from(region.x) + rect.x0 as f64 / f64::from(scale)) as f32,
+        y: (f64::from(region.y) + rect.y0 as f64 / f64::from(scale)) as f32,
+        width: ((rect.x1 as f64 - rect.x0 as f64) / f64::from(scale)) as f32,
+        height: ((rect.y1 as f64 - rect.y0 as f64) / f64::from(scale)) as f32,
+    };
+    let fits = |rect: TexelRect| {
+        rect.x1
+            .checked_sub(rect.x0)
+            .and_then(|width| u32::try_from(width).ok())
+            .zip(
+                rect.y1
+                    .checked_sub(rect.y0)
+                    .and_then(|height| u32::try_from(height).ok()),
+            )
+            .is_some_and(|(width, height)| renderer.fits(Size::new(width, height)))
+    };
+
+    if fits(full) {
+        let Ok(w) = u32::try_from(full.x1 - full.x0) else {
+            return Vec::new();
+        };
+        let Ok(h) = u32::try_from(full.y1 - full.y0) else {
+            return Vec::new();
+        };
+        let size = Size::new(w, h);
+        let mask_bounds = local(full);
+        let stamp = alpha_mask_stamp(picture, region, full, scale);
+        let handle = if let Some(node) = node {
+            let handle = node.mask_state.reader.borrow().clone();
+            if node.mask_state.reader_stamp.get() == Some(stamp)
+                && renderer.holds_alpha_mask(&handle)
+            {
+                return vec![crate::mask::ReaderMaskPart {
+                    mask: crate::mask::AlphaMaskJob::new(handle, size, stamp),
+                    bounds: mask_bounds,
+                    storage: full,
+                    owned: None,
+                    split_edges: [false; 4],
+                }];
+            }
+            handle
+        } else {
+            crate::mask::MaskHandle::new()
+        };
+        let bytes = crate::mask::rasterise_combined_mask(
+            &picture.effects.clip_path,
+            &picture.effects.mask,
+            picture.geometry.content_bounds,
+            [f64::from(region.x), f64::from(region.y)],
+            full,
+            scale,
+            &|img| renderer.resolve_mask_image(img),
+        );
+        if !renderer.upload_alpha_mask(&handle, size, bytes) {
+            if let Some(node) = node {
+                node.mask_state.reader_stamp.set(None);
+            }
+            return Vec::new();
+        }
+        if let Some(node) = node {
+            node.mask_state.reader_stamp.set(Some(stamp));
+        }
+        return vec![crate::mask::ReaderMaskPart {
+            mask: crate::mask::AlphaMaskJob::new(handle, size, stamp),
+            bounds: mask_bounds,
+            storage: full,
+            owned: None,
+            split_edges: [false; 4],
+        }];
+    }
+
+    let Ok(owned_windows) = bounded_group_windows(full, full, fits) else {
+        return Vec::new();
+    };
+    let mut parts = Vec::with_capacity(owned_windows.len());
+    for owned in owned_windows {
+        let storage = with_gutter(owned, full);
+        let (Ok(w), Ok(h)) = (
+            u32::try_from(storage.x1 - storage.x0),
+            u32::try_from(storage.y1 - storage.y0),
+        ) else {
+            return Vec::new();
+        };
+        let size = Size::new(w, h);
+        let key = [storage.x0, storage.y0, storage.x1, storage.y1];
+        let mask_job = if let Some(node) = node {
+            active_keys.push(key);
+            prepare_chunk_alpha_mask(node, picture, renderer, key, region, storage, size)
+        } else {
+            let stamp = alpha_mask_stamp(picture, region, storage, scale);
+            let handle = crate::mask::MaskHandle::new();
+            let bytes = crate::mask::rasterise_combined_mask(
+                &picture.effects.clip_path,
+                &picture.effects.mask,
+                picture.geometry.content_bounds,
+                [f64::from(region.x), f64::from(region.y)],
+                storage,
+                scale,
+                &|img| renderer.resolve_mask_image(img),
+            );
+            renderer
+                .upload_alpha_mask(&handle, size, bytes)
+                .then(|| crate::mask::AlphaMaskJob::new(handle, size, stamp))
+        };
+        let Some(mask) = mask_job else {
+            return Vec::new();
+        };
+        parts.push(crate::mask::ReaderMaskPart {
+            mask,
+            bounds: local(storage),
+            storage,
+            owned: Some(owned),
+            split_edges: [
+                owned.y0 > full.y0,
+                owned.x1 < full.x1,
+                owned.y1 < full.y1,
+                owned.x0 > full.x0,
+            ],
+        });
+    }
+    parts
+}
+
+/// Builds the `Reader`-role alpha mask tiles when `bounded_group_filter_for`
+/// returns [`Filtered::Nothing`] (e.g. an alpha-zero/no-ink filter or empty
+/// post-filter demand), and prunes stale per-chunk masks on `node`.
+pub(super) fn reader_mask_for_nothing<R: SnapshotRenderer>(
+    node: Option<&Node>,
+    picture: &Picture,
+    renderer: &R,
+    region: Rectangle,
+) -> Vec<crate::mask::ReaderMaskPart> {
+    let is_root_backdrop = picture
+        .effects
+        .backdrop
+        .as_ref()
+        .is_some_and(|(_, b)| b.source().is_none());
+    let mut active_keys = Vec::new();
+    let mask = if picture.effects.has_clip_or_mask() && is_root_backdrop {
+        prepare_reader_alpha_masks(node, picture, renderer, region, &mut active_keys)
+    } else {
+        Vec::new()
+    };
+    if let Some(node) = node {
+        node.mask_state
+            .chunks
+            .borrow_mut()
+            .retain(|key, _| active_keys.contains(key));
+    }
+    mask
+}
+
 /// What [`plan_filtered`] plans and [`run_planned`] makes: the filtered
 /// texture, where it lies and its texels, the stamp of what it is made
 /// from, and the job making it.
@@ -3084,6 +3565,7 @@ pub(super) fn filter_demand_decision<R: SnapshotRenderer>(
 pub(super) struct Planned {
     pub(super) filtered: TextureCache,
     pub(super) bounds: Rectangle,
+    pub(super) region: Rectangle,
     pub(super) extent: crate::effect::TexelRect,
     pub(super) size: Size<u32>,
     pub(super) stamp: u64,
@@ -3127,6 +3609,12 @@ pub(super) fn plan_filtered<R: SnapshotRenderer>(
         if picture.effects.has_text_shadow() && !surface_runs_text_shadow(picture) {
             picture.effects.text_shadow.hash_exact(&mut hasher);
         }
+        if picture.effects.has_clip_or_mask() {
+            1_u8.hash(&mut hasher);
+            alpha_mask_stamp(picture, region, extent, scale).hash(&mut hasher);
+        } else {
+            0_u8.hash(&mut hasher);
+        }
         hash_rect(region, &mut hasher);
         hash_rect(shown, &mut hasher);
         match &mask {
@@ -3147,6 +3635,7 @@ pub(super) fn plan_filtered<R: SnapshotRenderer>(
             width: w as f32 / scale,
             height: h as f32 / scale,
         },
+        region,
         extent,
         size,
         stamp,
@@ -3157,12 +3646,27 @@ pub(super) fn plan_filtered<R: SnapshotRenderer>(
 /// Runs `planned` unless the filtered texture holds it already.
 pub(super) fn run_planned<R: SnapshotRenderer>(
     node: &Node,
+    picture: &Picture,
     renderer: &mut R,
     source: &TextureCache,
-    planned: Planned,
+    mut planned: Planned,
     prepare: &mut dyn FnMut(&mut R) -> bool,
 ) -> Filtered {
     if !planned.is_current(node, renderer) {
+        if picture.effects.has_clip_or_mask() {
+            let Some(alpha_mask) = prepare_whole_alpha_mask(
+                node,
+                picture,
+                renderer,
+                planned.region,
+                planned.extent,
+                planned.size,
+            ) else {
+                node.filter_state.stamp.set(None);
+                return Filtered::Failed;
+            };
+            planned.job = planned.job.with_alpha_mask(alpha_mask);
+        }
         // The source, recorded now if it is not current (a group surface
         // is recorded only when the filter reads it).
         if !prepare(renderer) {
@@ -3398,7 +3902,7 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
         .flatten()
         .and_then(|(level, _, _)| kept_mip(&node.filter_state.mip, renderer, level, stamp));
     if reduced_kept.is_none() || glass {
-        match run_planned(node, renderer, &source, planned, &mut prepare) {
+        match run_planned(node, picture, renderer, &source, planned, &mut prepare) {
             Filtered::Done { .. } => {}
             Filtered::Unprepared | Filtered::PastOneTexture => {
                 return draw_filtered_windowed(node, picture, renderer, drawn, viewport, members);
@@ -3508,6 +4012,9 @@ pub(super) struct BoundedGroupFilter {
     pub(super) output_bounds: Rectangle,
     pub(super) output_content: Rectangle,
     pub(super) parts: Vec<BoundedGroupFilterPart>,
+    /// Bounded, mutually-disjoint alpha mask tiles retained on the `Reader`
+    /// role plane for `GroupMode::MaskedFilteredGroup` (`op == 6`).
+    pub(super) reader_mask: Vec<crate::mask::ReaderMaskPart>,
 }
 
 /// Expands `owned` by [`CHUNK_GUTTER`] on every side and clamps to `region`.
@@ -3661,8 +4168,27 @@ pub(super) fn bounded_group_windows(
 /// tiling, output gutters may overlap within a region, `owned` partitions the
 /// visible non-empty support without overlap, and tiles whose mathematical
 /// reach misses finite C support are skipped.
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
+    picture: &Picture,
+    renderer: &R,
+    source_bounds: Rectangle,
+    output_content: Rectangle,
+    demand: OutputDemand,
+) -> Result<BoundedGroupFilter, Filtered> {
+    bounded_group_filter_for(
+        None,
+        picture,
+        renderer,
+        source_bounds,
+        output_content,
+        demand,
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn bounded_group_filter_for<R: SnapshotRenderer>(
+    node: Option<&Node>,
     picture: &Picture,
     renderer: &R,
     source_bounds: Rectangle,
@@ -3796,6 +4322,91 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
     let Some(whole_output) = bounding_texels(parts.iter().map(|part| part.output)) else {
         return Err(Filtered::Nothing);
     };
+    let mut reader_mask = Vec::new();
+    let mut active_mask_keys = Vec::new();
+    if picture.effects.has_clip_or_mask() {
+        let single_part = parts.len() == 1;
+        for part in &mut parts {
+            let part_size = part.job.size();
+            let part_out = part.output;
+            let mask_job = if let Some(node) = node {
+                if single_part {
+                    prepare_whole_alpha_mask(
+                        node,
+                        picture,
+                        renderer,
+                        source_bounds,
+                        part_out,
+                        part_size,
+                    )
+                } else {
+                    let key = [part_out.x0, part_out.y0, part_out.x1, part_out.y1];
+                    active_mask_keys.push(key);
+                    prepare_chunk_alpha_mask(
+                        node,
+                        picture,
+                        renderer,
+                        key,
+                        source_bounds,
+                        part_out,
+                        part_size,
+                    )
+                }
+            } else {
+                let stamp = alpha_mask_stamp(picture, source_bounds, part_out, scale);
+                let handle = crate::mask::MaskHandle::new();
+                let bytes = crate::mask::rasterise_combined_mask(
+                    &picture.effects.clip_path,
+                    &picture.effects.mask,
+                    picture.geometry.content_bounds,
+                    [f64::from(source_bounds.x), f64::from(source_bounds.y)],
+                    part_out,
+                    scale,
+                    &|img| renderer.resolve_mask_image(img),
+                );
+                renderer
+                    .upload_alpha_mask(&handle, part_size, bytes)
+                    .then(|| crate::mask::AlphaMaskJob::new(handle, part_size, stamp))
+            };
+            let Some(mask_job) = mask_job else {
+                return Err(Filtered::Failed);
+            };
+            part.job = part.job.clone().with_alpha_mask(mask_job);
+        }
+        let is_root_backdrop = picture
+            .effects
+            .backdrop
+            .as_ref()
+            .is_some_and(|(_, b)| b.source().is_none());
+        if is_root_backdrop {
+            reader_mask = if single_part
+                && let Some(part) = parts.first()
+                && let Some(mask_job) = part.job.alpha_mask()
+            {
+                vec![crate::mask::ReaderMaskPart {
+                    mask: mask_job.clone(),
+                    bounds: local(part.output),
+                    storage: part.output,
+                    owned: None,
+                    split_edges: [false; 4],
+                }]
+            } else {
+                prepare_reader_alpha_masks(
+                    node,
+                    picture,
+                    renderer,
+                    source_bounds,
+                    &mut active_mask_keys,
+                )
+            };
+        }
+    }
+    if let Some(node) = node {
+        node.mask_state
+            .chunks
+            .borrow_mut()
+            .retain(|key, _| active_mask_keys.contains(key));
+    }
     let output_bounds = local(whole_output);
     crate::diagnostics::add(
         |local| &local.planned_group_filter_parts,
@@ -3810,6 +4421,7 @@ pub(super) fn bounded_group_filter<R: SnapshotRenderer>(
         output_bounds,
         output_content,
         parts,
+        reader_mask,
     })
 }
 
@@ -4176,6 +4788,12 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
         .chunks
         .borrow_mut()
         .retain(|key, _| keys.contains(key));
+    if picture.effects.has_clip_or_mask() {
+        node.mask_state
+            .chunks
+            .borrow_mut()
+            .retain(|key, _| keys.contains(key));
+    }
     let own = node.own.borrow().clone();
     for (&(part, out, input, streamed), key) in jobs.iter().zip(keys) {
         let input_local = local(input);
@@ -4209,6 +4827,12 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
             hash_filter_list(&picture.effects.filter, &mut hasher);
             picture.effects.box_shadow.hash_exact(&mut hasher);
             picture.effects.text_shadow.hash_exact(&mut hasher);
+            if picture.effects.has_clip_or_mask() {
+                1_u8.hash(&mut hasher);
+                alpha_mask_stamp(picture, region, out, scale).hash(&mut hasher);
+            } else {
+                0_u8.hash(&mut hasher);
+            }
             skip_mask.hash(&mut hasher);
             if skip_mask {
                 super::hash_corners(picture.effects.corners, &mut hasher);
@@ -4240,7 +4864,7 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                 u32::try_from(out.x1 - out.x0).unwrap_or(1),
                 u32::try_from(out.y1 - out.y0).unwrap_or(1),
             );
-            let job = crate::effect::FilterJob::new(
+            let mut job = crate::effect::FilterJob::new(
                 std::sync::Arc::clone(&plan),
                 (out.x0 - input.x0, out.y0 - input.y0),
                 target,
@@ -4253,6 +4877,25 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
             // wide blur can differ by one stored byte between partitions.
             .with_anchor((input.x0, input.y0));
             if streamed {
+                let streamed_mask_bytes = picture.effects.has_clip_or_mask().then(|| {
+                    crate::mask::rasterise_combined_mask(
+                        &picture.effects.clip_path,
+                        &picture.effects.mask,
+                        picture.geometry.content_bounds,
+                        [f64::from(region.x), f64::from(region.y)],
+                        out,
+                        scale,
+                        &|img| renderer.resolve_mask_image(img),
+                    )
+                });
+                let streamed_mask_slice =
+                    streamed_mask_bytes
+                        .as_deref()
+                        .map(|bytes| crate::effect::AlphaMaskSlice {
+                            bytes,
+                            size: target,
+                            origin: [0, 0],
+                        });
                 let input_width = input.x1 - input.x0;
                 let input_height = input.y1 - input.y0;
                 let mut side = CHUNK_TEXELS;
@@ -4295,10 +4938,11 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                     }
                 };
                 let renderer_cell = RefCell::new(&mut *renderer);
-                let output = crate::effect::run_transfer_streamed_in(
+                let output = crate::effect::run_transfer_streamed_in_masked(
                     TexelRect::new(0, 0, input_width, input_height),
                     &job,
                     encoding,
+                    streamed_mask_slice,
                     |x, y| {
                         if x < 0 || y < 0 || x >= input_width || y >= input_height {
                             return [0; 4];
@@ -4438,6 +5082,14 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
                         node,
                         "a filtered chunk's window could not be recorded",
                     ));
+                }
+                if picture.effects.has_clip_or_mask() {
+                    let Some(alpha_mask) =
+                        prepare_chunk_alpha_mask(node, picture, renderer, key, region, out, target)
+                    else {
+                        return Err(false);
+                    };
+                    job = job.with_alpha_mask(alpha_mask);
                 }
                 if !renderer.filter_texture(&source, &filtered, &job) {
                     return Err(false);
@@ -4919,6 +5571,14 @@ pub(super) fn overflowing_without_ink(node: &Node, picture: &Picture) -> Rectang
 /// surface composited through it shows the same pixels however it is
 /// allocated (`tests/overflow_cut.rs`, `far_edges`). See [`cut_for`] for
 /// when a composite takes it.
+fn own_painted_shape(picture: &Picture) -> Option<Cut> {
+    let own = picture.effects.painted_bounds(
+        picture.geometry.content_bounds,
+        picture.geometry.cache_bounds,
+    );
+    Cut::new(vec![Cut::edges_of(own)])
+}
+
 pub(super) fn painted_shape(node: &Node, picture: &Picture) -> Option<Cut> {
     let own = picture.effects.painted_bounds(
         picture.geometry.content_bounds,
@@ -5753,6 +6413,139 @@ mod reader_chunk_tests {
         };
         assert!(chunks.reader_sampling(&renderer).is_none());
     }
+
+    #[test]
+    fn c6_bounded_group_filter_prunes_stale_chunk_alpha_masks() {
+        use iced_animate::compositing::{ClipPath, Position, ShapeRadius};
+        use iced_animate::filter::{DropShadow, Filter, FilterList};
+        use iced_animate::transform::scene::BackfaceVisibility;
+        use iced_animate::values::Length;
+        use iced_core::{Color, Vector};
+
+        let renderer = crate::testing::headless_tiny_skia();
+        let node = Node::new(TextureCache::new());
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(80.0, 80.0));
+        let circle = ClipPath::circle(ShapeRadius::px(25.0), Position::center());
+
+        let mut picture = Picture {
+            layout_origin: bounds.position(),
+            geometry: crate::geometry::CompositeGeometry {
+                physical: Size::new(80, 80),
+                texture_scale: 1.0,
+                cache_bounds: bounds,
+                content_bounds: bounds,
+                inset_x: 0.0,
+                inset_y: 0.0,
+            },
+            content: bounds,
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            preserves: false,
+            grouped: true,
+            backface: BackfaceVisibility::default(),
+            hidden: false,
+            grown_from: None,
+            effects: crate::node::VisualEffects::default(),
+        };
+        picture.effects.clip_path = circle;
+        picture.effects.backdrop = Some((
+            FilterList::from(Filter::Blur(Length::px(4.0))),
+            crate::effect::Backdrop::root().into(),
+        ));
+
+        for frame in 0..5_u32 {
+            let offset_x = 120.0 + (frame as f32) * 10.0;
+            picture.effects.filter = FilterList::from(Filter::DropShadow(DropShadow::new(
+                Vector::new(offset_x, 0.0),
+                Color::BLACK,
+            )));
+            let Ok(planned) = bounded_group_filter_for(
+                Some(&node),
+                &picture,
+                &renderer,
+                bounds,
+                bounds,
+                OutputDemand::Unbounded,
+            ) else {
+                panic!("multi-part drop_shadow group filter must plan");
+            };
+            assert!(
+                planned.parts.len() >= 2,
+                "fixture must exercise multi-part chunk alpha masks"
+            );
+            let cached = node.mask_state.chunks.borrow().len();
+            assert_eq!(
+                cached,
+                planned.parts.len(),
+                "C6: frame {frame} must prune stale chunk alpha masks (expected {}, got {cached})",
+                planned.parts.len()
+            );
+        }
+    }
+
+    #[test]
+    fn c2_filtered_nothing_root_backdrop_with_clip_path_retains_reader_mask() {
+        use iced_animate::compositing::{ClipPath, Position, ShapeRadius};
+        use iced_animate::filter::{Filter, FilterList};
+        use iced_animate::transform::scene::BackfaceVisibility;
+        use iced_animate::values::Length;
+
+        let renderer = crate::testing::headless_tiny_skia();
+        let cache = TextureCache::new();
+        let node = Node::new(cache.clone());
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let mut picture = Picture {
+            layout_origin: bounds.position(),
+            geometry: crate::geometry::CompositeGeometry {
+                physical: Size::new(100, 100),
+                texture_scale: 1.0,
+                cache_bounds: bounds,
+                content_bounds: bounds,
+                inset_x: 0.0,
+                inset_y: 0.0,
+            },
+            content: bounds,
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            preserves: false,
+            grouped: true,
+            backface: BackfaceVisibility::default(),
+            hidden: false,
+            grown_from: None,
+            effects: crate::node::VisualEffects::default(),
+        };
+        picture.effects.clip_path = ClipPath::circle(ShapeRadius::px(20.0), Position::center());
+        picture.effects.filter = FilterList::from(Filter::Opacity(0.0));
+        picture.effects.backdrop = Some((
+            FilterList::from(Filter::Blur(Length::px(4.0))),
+            crate::effect::Backdrop::root().into(),
+        ));
+        let plane = ContextPlane::new(cache, bounds, bounds, Matrix3d::IDENTITY);
+        // Empty viewport forces `output_demand == OutputDemand::Empty` -> `Err(Filtered::Nothing)`.
+        let empty_viewport = Rectangle::new(Point::ORIGIN, Size::ZERO);
+        let group_filter = super::super::context3d::context_group_filter(
+            Some(&node),
+            &picture,
+            &renderer,
+            &[plane],
+            &[0],
+            &[0],
+            empty_viewport,
+        )
+        .expect("Err(Filtered::Nothing) still builds a GroupFilter");
+        assert!(
+            group_filter.parts.is_empty(),
+            "fixture must hit the Err(Filtered::Nothing) branch"
+        );
+        assert!(
+            !group_filter.reader_mask.is_empty(),
+            "C2: Err(Filtered::Nothing) on Backdrop::root() + clip_path must still populate reader_mask"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5782,6 +6575,7 @@ mod outer_reader_tests {
             bounds,
             iced_animate::Corners::ZERO,
             1.0,
+            iced_animate::compositing::BlendMode::Normal,
             |backdrop, inner_reader, source| GlassPlane {
                 identity: cache.id(),
                 root: cache.id(),

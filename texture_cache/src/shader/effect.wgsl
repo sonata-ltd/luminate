@@ -10,6 +10,7 @@ const FLAG_CLAMP: u32 = 1u;
 const FLAG_GAMMA: u32 = 2u;
 const FLAG_MASKED: u32 = 4u;
 const FLAG_FROM_ALPHA: u32 = 8u;
+const FLAG_ALPHA_MASK: u32 = 16u;
 const DIAGONAL: f32 = 0.70710677;
 
 struct Params {
@@ -418,9 +419,35 @@ fn fs_shadow(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_store(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let texel = texel_in(input, slot.params.src_size, out_texel(position) + slot.params.rel);
+    let at = out_texel(position);
+    var texel = texel_in(input, slot.params.src_size, at + slot.params.rel);
+    if ((slot.params.flags & FLAG_ALPHA_MASK) != 0u) {
+        let mask = texel_in(second, slot.params.src2_size, at + slot.params.rel2).r;
+        texel *= mask;
+    }
     if ((slot.params.flags & FLAG_GAMMA) != 0u) {
         return to_cache(texel);
+    }
+    return clamp(texel, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
+// Single-pass clip-path/mask (and optional corner-cut) directly from cache
+// format into cache format with zero float intermediates. Premultiplied scalar
+// multiplication commutes identically in both hardware-decoded linear sRGB and
+// encoded sRGB (`web-colors`).
+@fragment
+fn fs_mask_direct(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let at = out_texel(position);
+    var texel = texel_in(input, slot.params.src_size, at + slot.params.rel);
+    if ((slot.params.flags & FLAG_MASKED) != 0u) {
+        texel *= corner_mask(at);
+    }
+    if ((slot.params.flags & FLAG_ALPHA_MASK) != 0u) {
+        let mask = texel_in(second, slot.params.src2_size, at + slot.params.rel2).r;
+        texel *= mask;
+    }
+    if ((slot.params.flags & FLAG_GAMMA) != 0u && texel.a < 0.5 / 255.0) {
+        return vec4<f32>(0.0);
     }
     return clamp(texel, vec4<f32>(0.0), vec4<f32>(1.0));
 }

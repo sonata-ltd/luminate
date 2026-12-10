@@ -29,6 +29,9 @@ pub(crate) struct RootPrefix {
 pub(crate) struct FrozenSources {
     pub(crate) views: HashMap<crate::TextureCacheId, (crate::stored_view::StoredView, Size<u32>)>,
     pub(crate) scales: HashMap<crate::TextureCacheId, f32>,
+    /// Single-channel `R8Unorm` alpha masks held immutable for deferred post-filter
+    /// and `MaskedFilteredGroup` draws.
+    pub(crate) masks: HashMap<crate::mask::MaskId, (crate::stored_view::StoredView, Size<u32>)>,
 }
 
 impl FrozenSources {
@@ -41,6 +44,16 @@ impl FrozenSources {
         size: Size<u32>,
     ) {
         let _ = self.views.entry(id).or_insert_with(|| (view.clone(), size));
+    }
+
+    /// Holds `id`'s current `R8Unorm` alpha mask texture for the run.
+    pub(crate) fn capture_mask(
+        &mut self,
+        id: crate::mask::MaskId,
+        view: crate::stored_view::StoredView,
+        size: Size<u32>,
+    ) {
+        let _ = self.masks.entry(id).or_insert((view, size));
     }
 }
 

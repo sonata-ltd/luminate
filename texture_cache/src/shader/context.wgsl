@@ -30,18 +30,20 @@ struct FragmentUniform {
     shape: vec4<f32>,
     // Clamped corner radii [tl, tr, br, bl].
     radii: vec4<f32>,
-    // [filter_mode (0=CatmullRom, 1=Bilinear, 2=Nearest), opacity, _unused, edge_count]
+    // [filter_mode (0=CatmullRom, 1=Bilinear, 2=Nearest), opacity, blend_flags, edge_count]
+    // blend_flags packs `blend_mode (0..=15) | (is_linear ? 64 : 0)`.
     flags: vec4<f32>,
     // [op_mode, group_opacity, warp_lattice_read, has_warp]
     // op_mode:
     //   0 = Over (unused in fs_over)
-    //   1 = Standalone Replace
+    //   1 = Standalone Replace (optional blend_mode in flags.z)
     //   2 = Group BackdropPicture
     //   3 = Group FilteredGroup
     //   4 = Group NamedFilteredGroup
     //   5 = Group NamedBackdropPicture
-    //   7 = Mask Role Reader (writes cov to R)
-    //   8 = Mask Role Picture (writes cov to G)
+    //   6 = Group MaskedFilteredGroup
+    //   7 = Standalone Blend (in fs_replace) / Mask Role Reader (in fs_mask)
+    //   8 = Mask Role Picture (in fs_mask)
     op_info: vec4<f32>,
     // Genie warp uniforms (matching `warp.wgsl`).
     warp_phases: vec4<f32>,
@@ -513,6 +515,9 @@ fn evaluate_unmasked(centre: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_over(in: VertexOutput) -> @location(0) vec4<f32> {
+    if (u.op_info.x > 8.5) {
+        return textureLoad(src_tex, vec2<i32>(floor(in.position.xy)), 0);
+    }
     let centre = in.position.xy + u.viewport.xy;
     let cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
     if (cov <= 0.0) {
@@ -570,16 +575,245 @@ fn fs_mask(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(0.0, cov, 0.0, 0.0);
 }
 
+// --- Analytic IEC 61966-2-1 sRGB transfer & CSS Compositing 1 §9–11 blending ---
+
+fn linear_to_srgb_channel(l: f32) -> f32 {
+    let c = clamp(l, 0.0, 1.0);
+    if (c >= 1.0) {
+        return 1.0;
+    }
+    let hi = 1.055 * pow(max(c, 0.0031308), 1.0 / 2.4) - 0.055;
+    return clamp(select(hi, c * 12.92, c <= 0.0031308), 0.0, 1.0);
+}
+
+fn srgb_to_linear_channel(e: f32) -> f32 {
+    let c = clamp(e, 0.0, 1.0);
+    if (c >= 1.0) {
+        return 1.0;
+    }
+    let hi = pow((c + 0.055) / 1.055, 2.4);
+    return clamp(select(hi, c / 12.92, c <= 0.04045), 0.0, 1.0);
+}
+
+fn linear_to_srgb_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_channel(v.r),
+        linear_to_srgb_channel(v.g),
+        linear_to_srgb_channel(v.b),
+    );
+}
+
+fn srgb_to_linear_vec3(v: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(v.r),
+        srgb_to_linear_channel(v.g),
+        srgb_to_linear_channel(v.b),
+    );
+}
+
+fn blend_hard_light_ch(cb: f32, cs: f32) -> f32 {
+    if (cs <= 0.5) {
+        return cb * (2.0 * cs);
+    }
+    let s2 = 2.0 * cs - 1.0;
+    return cb + s2 - cb * s2;
+}
+
+fn blend_separable_ch(mode: u32, cb: f32, cs: f32) -> f32 {
+    switch mode {
+        case 1u: { return cb * cs; }
+        case 2u: { return cb + cs - cb * cs; }
+        case 3u: { return blend_hard_light_ch(cs, cb); }
+        case 4u: { return min(cb, cs); }
+        case 5u: { return max(cb, cs); }
+        case 6u: {
+            if (cb == 0.0) { return 0.0; }
+            if (cs == 1.0) { return 1.0; }
+            return min(1.0, cb / (1.0 - cs));
+        }
+        case 7u: {
+            if (cb == 1.0) { return 1.0; }
+            if (cs == 0.0) { return 0.0; }
+            return 1.0 - min(1.0, (1.0 - cb) / cs);
+        }
+        case 8u: { return blend_hard_light_ch(cb, cs); }
+        case 9u: {
+            if (cs <= 0.5) {
+                return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+            }
+            var d: f32;
+            if (cb <= 0.25) {
+                d = ((16.0 * cb - 12.0) * cb + 4.0) * cb;
+            } else {
+                d = sqrt(cb);
+            }
+            return cb + (2.0 * cs - 1.0) * (d - cb);
+        }
+        case 10u: { return abs(cb - cs); }
+        case 11u: { return cb + cs - 2.0 * cb * cs; }
+        default: { return cs; }
+    }
+}
+
+fn blend_lum(c: vec3<f32>) -> f32 {
+    return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b;
+}
+
+fn blend_sat(c: vec3<f32>) -> f32 {
+    return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b);
+}
+
+fn blend_clip_color(c_in: vec3<f32>) -> vec3<f32> {
+    var c = c_in;
+    let l = blend_lum(c);
+    let n = min(min(c.r, c.g), c.b);
+    let x = max(max(c.r, c.g), c.b);
+    if (n < 0.0) {
+        let denom = l - n;
+        if (denom > 0.0) {
+            c = vec3<f32>(l) + ((c - vec3<f32>(l)) * l) / denom;
+        } else {
+            c = vec3<f32>(l);
+        }
+    }
+    if (x > 1.0) {
+        let denom = x - l;
+        if (denom > 0.0) {
+            c = vec3<f32>(l) + ((c - vec3<f32>(l)) * (1.0 - l)) / denom;
+        } else {
+            c = vec3<f32>(l);
+        }
+    }
+    return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn blend_set_lum(c: vec3<f32>, l: f32) -> vec3<f32> {
+    let d = l - blend_lum(c);
+    return blend_clip_color(c + vec3<f32>(d));
+}
+
+fn blend_set_sat(c: vec3<f32>, s: f32) -> vec3<f32> {
+    var v = array<f32, 3>(c.r, c.g, c.b);
+    var i0 = 0u;
+    var i1 = 1u;
+    var i2 = 2u;
+    if (v[i0] > v[i1]) { let t = i0; i0 = i1; i1 = t; }
+    if (v[i1] > v[i2]) { let t = i1; i1 = i2; i2 = t; }
+    if (v[i0] > v[i1]) { let t = i0; i0 = i1; i1 = t; }
+    var out = array<f32, 3>(0.0, 0.0, 0.0);
+    if (v[i2] > v[i0]) {
+        out[i1] = ((v[i1] - v[i0]) * s) / (v[i2] - v[i0]);
+        out[i2] = s;
+    }
+    out[i0] = 0.0;
+    return vec3<f32>(out[0], out[1], out[2]);
+}
+
+fn blend_rgb(mode: u32, cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
+    if (mode == 12u) {
+        return blend_set_lum(blend_set_sat(cs, blend_sat(cb)), blend_lum(cb));
+    }
+    if (mode == 13u) {
+        return blend_set_lum(blend_set_sat(cb, blend_sat(cs)), blend_lum(cb));
+    }
+    if (mode == 14u) {
+        return blend_set_lum(cs, blend_lum(cb));
+    }
+    if (mode == 15u) {
+        return blend_set_lum(cb, blend_lum(cs));
+    }
+    return clamp(
+        vec3<f32>(
+            blend_separable_ch(mode, cb.r, cs.r),
+            blend_separable_ch(mode, cb.g, cs.g),
+            blend_separable_ch(mode, cb.b, cs.b),
+        ),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+// Composites premultiplied `src_raw` (scaled by `eff_cov`) over premultiplied
+// `dst` under W3C CSS Compositing 1 §9–11 `blend_mode` in encoded sRGB.
+// Unpremultiplies `src_raw` before applying `eff_cov` to avoid precision loss
+// at low coverage/opacity.
+fn blend_composite(
+    dst: vec4<f32>,
+    src_raw: vec4<f32>,
+    eff_cov: f32,
+    blend_mode: u32,
+    is_linear: bool,
+) -> vec4<f32> {
+    let a_raw = clamp(src_raw.a, 0.0, 1.0);
+    let as_ = clamp(a_raw * clamp(eff_cov, 0.0, 1.0), 0.0, 1.0);
+    if (a_raw <= 0.0 || as_ <= 0.0) {
+        return dst;
+    }
+    let cs_raw = clamp(src_raw.rgb / a_raw, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ab = clamp(dst.a, 0.0, 1.0);
+    if (ab <= 0.0) {
+        if (is_linear && as_ < 0.5 / 255.0) {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(cs_raw * as_, as_);
+    }
+    let cb_raw = clamp(dst.rgb / ab, vec3<f32>(0.0), vec3<f32>(1.0));
+    let cs = select(cs_raw, linear_to_srgb_vec3(cs_raw), is_linear);
+    let cb = select(cb_raw, linear_to_srgb_vec3(cb_raw), is_linear);
+    let blended = blend_rgb(blend_mode, cb, cs);
+    let ao = clamp(as_ + ab - as_ * ab, 0.0, 1.0);
+    let rs = cs * as_;
+    let rb = cb * ab;
+    let ro = clamp(
+        (1.0 - ab) * rs + (1.0 - as_) * rb + (as_ * ab) * blended,
+        vec3<f32>(0.0),
+        vec3<f32>(ao),
+    );
+    if (is_linear) {
+        if (ao < 0.5 / 255.0) {
+            return vec4<f32>(0.0);
+        }
+        let co = clamp(ro / ao, vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(srgb_to_linear_vec3(co) * ao, ao);
+    }
+    return vec4<f32>(ro, ao);
+}
+
 @fragment
 fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
     let local_px = vec2<i32>(floor(in.position.xy));
     let centre = in.position.xy + u.viewport.xy;
     let op = i32(u.op_info.x + 0.5);
+    let blend_bits = u32(max(u.flags.z, 0.0) + 0.5);
+    let blend_mode = blend_bits & 63u;
+    let is_linear = (blend_bits & 64u) != 0u;
 
     let dst = textureLoad(dst_tex, local_px, 0);
 
+    if (op == 9) {
+        // Pop isolation layer `(C_top, K_top)` onto parent destination `dst`:
+        // `C_out = C_top + K_top * dst`.
+        let iso_c = textureLoad(src_tex, local_px, 0);
+        let keep = clamp(textureLoad(mask_tex, local_px, 0).r, 0.0, 1.0);
+        return iso_c + keep * dst;
+    }
+
+    if (op == 7) {
+        // Standalone RunOp::Blend { mode }.
+        let cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
+        if (cov <= 0.0) {
+            discard;
+        }
+        let colour = evaluate_unmasked(centre);
+        let eff_cov = cov * sample_mask * clamp(u.flags.y, 0.0, 1.0);
+        if (eff_cov <= 0.0 || !sample_owned_hit) {
+            discard;
+        }
+        return blend_composite(dst, colour, eff_cov, blend_mode, is_linear);
+    }
+
     if (op == 1) {
-        // Standalone Replace: o * cov * F + (1 - o * cov) * dst.
+        // Standalone Replace: o * cov * F + (1 - o * cov) * dst (or blended).
         let cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
         if (cov <= 0.0) {
             return dst;
@@ -591,11 +825,22 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
             discard;
         }
         let o = cov * sample_mask * clamp(u.op_info.y, 0.0, 1.0);
-        return o * colour + (1.0 - o) * dst + o * (1.0 - colour.a) * u.clear;
+        let under = o * max(1.0 - colour.a, 0.0);
+        if (blend_mode != 0u) {
+            if (o <= 0.0) {
+                return dst;
+            }
+            if (under > 0.0 && u.clear.a > 0.0) {
+                let src = o * colour + under * u.clear;
+                return blend_composite(dst, src, 1.0, blend_mode, is_linear);
+            }
+            return blend_composite(dst, colour, o, blend_mode, is_linear);
+        }
+        return o * colour + (1.0 - o) * dst + under * u.clear;
     }
 
-    // Grouped glass combine (op == 2..=5):
-    // src_tex = F (reader sample, unmasked or premultiplied)
+    // Grouped glass combine (op == 2..=6):
+    // src_tex = F (reader sample, unmasked or premultiplied; or R8Unorm mask M for op == 6)
     // aux_tex = P (picture/G sample)
     // mask_tex = (r_cov, m_cov, 0, 0) in target-relative bbox coords
     let mask_local = vec2<i32>(floor(centre - u.rect.xy));
@@ -625,6 +870,11 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
         // NamedFilteredGroup
         value = m * p;
         coverage = m * p.a;
+    } else if (op == 6) {
+        // MaskedFilteredGroup
+        let mask = clamp(f.r, 0.0, 1.0);
+        value = m * p;
+        coverage = mask * r + (m - r) * p.a;
     } else {
         // NamedBackdropPicture (op == 5)
         value = m * p + r * behind * f;
@@ -635,5 +885,74 @@ fn fs_replace(in: VertexOutput) -> @location(0) vec4<f32> {
     // The clear under what the group replaced (zero for the named modes,
     // whose coverage is the value's alpha).
     let under = opacity * max(coverage - value.a, 0.0);
+    if (blend_mode != 0u) {
+        if (under > 0.0 && u.clear.a > 0.0) {
+            let src = value * opacity + under * u.clear;
+            return blend_composite(dst, src, 1.0, blend_mode, is_linear);
+        }
+        return blend_composite(dst, value, opacity, blend_mode, is_linear);
+    }
+
     return value * opacity + keep * dst + under * u.clear;
+}
+
+// Outputs per-pixel destination keep factor `k` in `[0, 1]` to be multiplied
+// into an isolation layer's `keep_tex` via hardware blend (`dst * src`).
+@fragment
+fn fs_keep(in: VertexOutput) -> @location(0) vec4<f32> {
+    let local_px = vec2<i32>(floor(in.position.xy));
+    let centre = in.position.xy + u.viewport.xy;
+    let op = i32(u.op_info.x + 0.5);
+
+    if (op == 9) {
+        let k = clamp(textureLoad(src_tex, local_px, 0).r, 0.0, 1.0);
+        return vec4<f32>(k, k, k, k);
+    }
+
+    if (op == 1) {
+        let cov = fragment_edge_coverage(centre) * rounded_coverage(centre);
+        if (cov <= 0.0) {
+            discard;
+        }
+        let _colour = evaluate_unmasked(centre);
+        if (!sample_owned_hit) {
+            discard;
+        }
+        let o = cov * sample_mask * clamp(u.op_info.y, 0.0, 1.0);
+        let k = clamp(1.0 - o, 0.0, 1.0);
+        return vec4<f32>(k, k, k, k);
+    }
+
+    // Grouped glass combine (op == 2..=6):
+    let mask_local = vec2<i32>(floor(centre - u.rect.xy));
+    let masks = textureLoad(mask_tex, mask_local, 0);
+    let r = clamp(masks.r, 0.0, 1.0);
+    let m_raw = clamp(masks.g, 0.0, 1.0);
+    if (r <= 0.0 && m_raw <= 0.0) {
+        discard;
+    }
+    let m = max(m_raw, r);
+    let f = textureLoad(src_tex, mask_local, 0);
+    let p = textureLoad(aux_tex, mask_local, 0);
+    let behind = max(1.0 - p.a, 0.0);
+    let opacity = clamp(u.op_info.y, 0.0, 1.0);
+
+    var coverage = 0.0;
+    if (op == 2 || op == 3) {
+        // BackdropPicture / FilteredGroup
+        coverage = r + (m - r) * p.a;
+    } else if (op == 4) {
+        // NamedFilteredGroup
+        coverage = m * p.a;
+    } else if (op == 6) {
+        // MaskedFilteredGroup
+        let mask = clamp(f.r, 0.0, 1.0);
+        coverage = mask * r + (m - r) * p.a;
+    } else {
+        // NamedBackdropPicture (op == 5)
+        coverage = m * p.a + r * behind * f.a;
+    }
+
+    let k = clamp(1.0 - opacity * coverage, 0.0, 1.0);
+    return vec4<f32>(k, k, k, k);
 }

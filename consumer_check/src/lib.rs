@@ -64,12 +64,12 @@ pub fn inferred<'a>() -> Element<'a, Message> {
 pub fn filtered<'a>() -> Element<'a, Message> {
     use lum::iced::{Color, Vector};
     use widget::compositing::{
-        Anchor, Backdrop, BackdropEdge, BackfaceVisibility, Corner, Corners, DesktopOrigins,
-        DropShadow, Filter, FilterList, FilterQuality, Fit, FitAlign, Frosted, GenieShape,
-        Gradient, GradientLayer, Layer, Length, LengthPercentage, Mapping, Morph, NamedBackdrop,
-        Pager, PixelSnap, PublicationScope, Publisher, Publishing, RootBackdrop, SourceMapping,
-        Stack, TextureCache, TransformList, TransformOrigin, TransformStyle, Warp, frosted,
-        gradient, layer, pager, publishing, stack,
+        Anchor, Backdrop, BackdropEdge, BackfaceVisibility, BlendMode, ClipPath, Corner, Corners,
+        DesktopOrigins, DropShadow, Filter, FilterList, FilterQuality, Fit, FitAlign, Frosted,
+        GenieShape, Gradient, GradientLayer, Inset, Isolation, Layer, Length, LengthPercentage,
+        Mapping, MaskLayer, MaskList, Morph, NamedBackdrop, Pager, PixelSnap, PublicationScope,
+        Publisher, Publishing, RootBackdrop, SourceMapping, Stack, TextureCache, TransformList,
+        TransformOrigin, TransformStyle, Warp, frosted, gradient, layer, pager, publishing, stack,
     };
     let source = TextureCache::new();
     let chain = FilterList::new([
@@ -121,6 +121,10 @@ pub fn filtered<'a>() -> Element<'a, Message> {
     // convert directly into `lum::Element<'_, Message>`.
     let typed_layer: Layer<'a, Message> = Layer::new(text("filtered"))
         .filter(chain)
+        .mix_blend_mode(BlendMode::Multiply)
+        .isolation(Isolation::Isolate)
+        .clip_path(ClipPath::inset(Inset::uniform(Length::px(2.0))))
+        .mask(MaskList::from(MaskLayer::none()))
         .transform(TransformList::new());
     let typed_cached: Layer<'a, Message> = Layer::with_cache(source.clone(), text("source"));
     let typed_frosted: Frosted<Message> = frosted(source.clone())

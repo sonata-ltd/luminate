@@ -16,9 +16,10 @@ use super::frame::planning;
 use super::{
     BoundedGroupFilter, Chunks, ContextPart, ContextSource, DemandRegion, FilterDemand, Filtered,
     Node, OutputDemand, Picture, Strategy, addressed, backdrop_path, backdrop_rect,
-    bounded_group_filter, contains, corners_in_surface, draw_surface_layers, empty_group_reader,
-    filter_demand_decision, filtered_chunks, forget_context, forget_for_glass, grouped_backdrops,
-    grouped_frost, in_own_pixels, is_sparse_disconnected, isolates_backdrop_reads, matrix_of,
+    bounded_group_filter_for, contains, corners_in_surface, draw_surface_layers,
+    empty_group_reader, filter_demand_decision, filtered_chunks, forget_context, forget_for_glass,
+    grouped_backdrops, grouped_frost, has_root_backdrop_descendant, in_own_pixels,
+    is_sparse_disconnected, isolates_backdrop_reads, isolates_blend_reads, matrix_of,
     note_for_glass, note_reader, output_demand, overflowing, overflowing_without_ink, own_depth,
     own_with_ink, owned_rect, pane_from_root, plan_filtered, prepare_grouped_glass_read,
     reader_tile_sampling, record_at, record_list, recorded_grid, refuse, render_members,
@@ -144,6 +145,7 @@ pub(super) fn context_group_reader(output: &ContextPlane, picture: &Picture) -> 
 /// composition-run graph. The enclosing context remains one painting block;
 /// every role keeps the plane's support and nested-context provenance, so
 /// depth still selects the prefix independently at every partition region.
+#[allow(clippy::too_many_lines)]
 pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
     context: &Rc<Node>,
     renderer: &mut R,
@@ -185,9 +187,17 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
             .enumerate()
             .filter_map(|(index, id)| (*id == pane.own.borrow().id()).then_some(index))
             .collect();
-        let post_filter =
-            context_group_filter(&picture, renderer, planes, &indices, &indices, viewport);
+        let post_filter = context_group_filter(
+            Some(&pane),
+            &picture,
+            renderer,
+            planes,
+            &indices,
+            &indices,
+            viewport,
+        );
         let opacity = picture.composite.opacity.clamp(0.0, 1.0);
+        let blend = picture.effects.blend;
         let frost = grouped_frost(&picture, list);
         let mut reader_template = None;
         let mut outer_warp = None;
@@ -223,7 +233,7 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
             reader.sample_only = false;
 
             output.opacity = 1.0;
-            output.op = crate::glass_graph::RunOp::Replace { opacity };
+            output.op = crate::glass_graph::RunOp::Replace { opacity, blend };
             output.glass = Some(glass_plane(
                 backdrops[0].clone(),
                 reader,
@@ -254,7 +264,7 @@ pub(super) fn context_grouped_backdrops<R: SnapshotRenderer>(
                 // data witnesses, never duplicate full-pane draws.
                 outer.sample_only = index != 0;
                 outer.opacity = 1.0;
-                outer.op = crate::glass_graph::RunOp::Replace { opacity };
+                outer.op = crate::glass_graph::RunOp::Replace { opacity, blend };
                 outer.glass = Some(glass_plane(backdrop, reader.clone(), source, None));
                 planes.push(outer);
                 ids.push(pane.own.borrow().id());
@@ -344,7 +354,9 @@ pub(super) fn context_filter_outputs(
 /// roles live in the pane's local lattice; its G coverage is carried by the
 /// original context support/nested-order geometry, so no context surface is
 /// introduced merely to apply the filter.
+#[allow(clippy::too_many_lines)]
 pub(super) fn context_group_filter<R: SnapshotRenderer>(
+    node: Option<&Node>,
     picture: &Picture,
     renderer: &R,
     planes: &[ContextPlane],
@@ -352,7 +364,7 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
     source_indices: &[usize],
     viewport: Rectangle,
 ) -> Option<std::sync::Arc<crate::glass_graph::GroupFilter>> {
-    if picture.effects.filter.is_identity() {
+    if picture.effects.filter.is_identity() && !picture.effects.has_clip_or_mask() {
         return None;
     }
     let first = *role_indices.first()?;
@@ -371,32 +383,44 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
         plane_composite(plane).warp(plane.warp.map_or(crate::warp::Warp::None, |w| w.warp));
     drawn.warp_frame = plane.warp.map(|w| w.content);
     let demand = output_demand(&drawn, viewport, source_bounds, scale);
-    let planned =
-        match bounded_group_filter(picture, renderer, source_bounds, output_content, demand) {
-            Ok(planned) => planned,
-            Err(Filtered::Nothing) => {
-                return Some(std::sync::Arc::new(crate::glass_graph::GroupFilter {
-                    filter: picture.effects.filter.clone(),
+    let planned = match bounded_group_filter_for(
+        node,
+        picture,
+        renderer,
+        source_bounds,
+        output_content,
+        demand,
+    ) {
+        Ok(planned) => planned,
+        Err(Filtered::Nothing) => {
+            return Some(std::sync::Arc::new(crate::glass_graph::GroupFilter {
+                filter: picture.effects.filter.clone(),
+                source_bounds,
+                output_bounds: Rectangle::new(source_bounds.position(), Size::ZERO),
+                output_content,
+                local_to_run: plane.transform,
+                local_reader: plane.clone(),
+                local_pictures: Vec::new(),
+                output_planes: Vec::new(),
+                parts: Vec::new(),
+                reader_mask: super::render::reader_mask_for_nothing(
+                    node,
+                    picture,
+                    renderer,
                     source_bounds,
-                    output_bounds: Rectangle::new(source_bounds.position(), Size::ZERO),
-                    output_content,
-                    local_to_run: plane.transform,
-                    local_reader: plane.clone(),
-                    local_pictures: Vec::new(),
-                    output_planes: Vec::new(),
-                    parts: Vec::new(),
-                }));
-            }
-            Err(Filtered::PastOneTexture) => {
-                panic!(
-                    "the device limit cannot hold one post-C output texel plus its exact \
+                ),
+            }));
+        }
+        Err(Filtered::PastOneTexture) => {
+            panic!(
+                "the device limit cannot hold one post-C output texel plus its exact \
                  reconstruction gutter"
-                )
-            }
-            Err(Filtered::Done { .. } | Filtered::Failed | Filtered::Unprepared) => {
-                panic!("unexpected post-C planning result")
-            }
-        };
+            )
+        }
+        Err(Filtered::Done { .. } | Filtered::Failed | Filtered::Unprepared) => {
+            panic!("unexpected post-C planning result")
+        }
+    };
     let output_bounds = planned.output_bounds;
     let localise = |mut plane: ContextPlane| {
         plane.transform = Matrix3d::IDENTITY;
@@ -451,6 +475,7 @@ pub(super) fn context_group_filter<R: SnapshotRenderer>(
         local_pictures,
         output_planes,
         parts,
+        reader_mask: planned.reader_mask,
     }))
 }
 
@@ -632,8 +657,16 @@ pub(super) fn collect<R: SnapshotRenderer>(
     let warped = picture.composite.warp.is_live();
     let to_plane = then(to_current, picture.composite.transform.to_matrix());
     let culled = is_culled(&picture, to_plane, facing);
-    let flattens =
-        !members.is_empty() && (picture.grouped || isolates_backdrop_reads(node, &picture));
+    let start_planes = planes.len();
+    let blend_isolated = !picture.grouped
+        && !isolates_backdrop_reads(node, &picture)
+        && isolates_blend_reads(node, &picture);
+    let run_isolated = !members.is_empty() && blend_isolated && has_root_backdrop_descendant(node);
+    let flattens = !members.is_empty()
+        && (picture.grouped
+            || isolates_backdrop_reads(node, &picture)
+            || (blend_isolated && !run_isolated));
+    let surface_keeps = keeps || run_isolated;
     let needs_surface =
         flattens || picture.effects.has_box_shadow() || surface_runs_text_shadow(&picture);
     let mut order = order.to_vec();
@@ -680,14 +713,14 @@ pub(super) fn collect<R: SnapshotRenderer>(
     // fits one never changes how it is minified.
     let oversized = needs_surface
         && !tiled
-        && (!flat_surface_fits(node, &picture, renderer, keeps)
+        && (!flat_surface_fits(node, &picture, renderer, surface_keeps)
             || surface_minified(
                 node,
                 &picture,
                 renderer,
                 &placed.clone().warp(picture.composite.warp),
                 viewport,
-                keeps,
+                surface_keeps,
             ));
     let in_tiles = tiled || oversized;
     // Composition-run context glass retains canonical P here; its authored
@@ -695,6 +728,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
     // filter of P followed by another grouped filter.
     let context_run_group = picture.effects.backdrop.is_some() && !root;
     let filtered = (!picture.effects.filter.is_identity()
+        || picture.effects.has_clip_or_mask()
         || (picture.effects.has_text_shadow() && !surface_runs_text_shadow(&picture)))
         && !context_run_group;
     let deferred_flat = needs_surface && !in_tiles && filtered && !planning();
@@ -702,19 +736,19 @@ pub(super) fn collect<R: SnapshotRenderer>(
         if deferred_flat {
             // As in the flat renderer, a current G does not need P to be
             // allocated or recorded merely to discover its source extent.
-            Some(if keeps {
+            Some(if surface_keeps {
                 own_with_ink(&picture)
             } else {
                 overflowing(node, &picture)
             })
         } else {
-            build_flat_surface(node, &picture, renderer, keeps, false)
+            build_flat_surface(node, &picture, renderer, surface_keeps, false)
         }
     } else {
         None
     };
     let hit_box = if flattens && picture.crop.is_none() && !picture.effects.has_corners() {
-        let member_region = if keeps {
+        let member_region = if surface_keeps {
             picture.geometry.cache_bounds
         } else {
             overflowing_without_ink(node, &picture)
@@ -757,7 +791,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
     // In tiles: filtered in chunks as a layer drawn flat is
     // (`filtered_chunks`), each chunk a piece of the plane.
     let mut chunked = None;
-    let filter_members: &[Rc<Node>] = if keeps { &[] } else { &members };
+    let filter_members: &[Rc<Node>] = if surface_keeps { &[] } else { &members };
     let run_chunks = |renderer: &mut R,
                       hit: &mut Option<Rectangle>,
                       corners_cut: &mut bool,
@@ -837,9 +871,10 @@ pub(super) fn collect<R: SnapshotRenderer>(
                             (shown, bounds, content)
                         }
                         FilterDemand::Full => {
-                            match run_planned(node, renderer, &shown, planned, &mut |r| {
+                            match run_planned(node, &picture, renderer, &shown, planned, &mut |r| {
                                 !deferred_flat
-                                    || build_flat_surface(node, &picture, r, keeps, false).is_some()
+                                    || build_flat_surface(node, &picture, r, surface_keeps, false)
+                                        .is_some()
                             }) {
                                 Filtered::Done { filtered, bounds } => {
                                     hit = Some(hit_box);
@@ -915,6 +950,11 @@ pub(super) fn collect<R: SnapshotRenderer>(
         picture.backface
     };
     plane.opacity = picture.composite.opacity.clamp(0.0, 1.0);
+    if !picture.effects.blend.is_normal() {
+        plane.op = crate::glass_graph::RunOp::Blend {
+            mode: picture.effects.blend,
+        };
+    }
     plane.corners = if corners_cut {
         iced_animate::Corners::ZERO
     } else {
@@ -979,7 +1019,7 @@ pub(super) fn collect<R: SnapshotRenderer>(
             renderer,
             &placed.warp(picture.composite.warp),
             viewport,
-            keeps,
+            surface_keeps,
             crate::warp::Warp::None,
         )),
         (true, false) => {
@@ -1066,38 +1106,43 @@ pub(super) fn collect<R: SnapshotRenderer>(
             }
         }
     }
-    if flattens || (culled && !keeps) {
-        return;
+    if !flattens && (keeps || !culled) {
+        for member in &members {
+            let Some(place) = place_member(
+                &picture,
+                keeps,
+                to_current,
+                frame,
+                &order,
+                &supports,
+                facing,
+                clip,
+                member.attachment.get(),
+                member,
+            ) else {
+                continue;
+            };
+            let member_clip = ClipPolygon::reuse(place.clip, &member.lifecycle_state.clips[0]);
+            collect(
+                member,
+                renderer,
+                Some(place.to_member),
+                place.frame,
+                place.facing,
+                &place.order,
+                member_clip.as_ref(),
+                false,
+                viewport,
+                planes,
+                ids,
+            );
+        }
     }
-    for member in &members {
-        let Some(place) = place_member(
-            &picture,
-            keeps,
-            to_current,
-            frame,
-            &order,
-            &supports,
-            facing,
-            clip,
-            member.attachment.get(),
-            member,
-        ) else {
-            continue;
-        };
-        let member_clip = ClipPolygon::reuse(place.clip, &member.lifecycle_state.clips[0]);
-        collect(
-            member,
-            renderer,
-            Some(place.to_member),
-            place.frame,
-            place.facing,
-            &place.order,
-            member_clip.as_ref(),
-            false,
-            viewport,
-            planes,
-            ids,
-        );
+    if run_isolated && planes.len() > start_planes {
+        let iso_id = crate::glass_graph::fresh_isolation_id();
+        for plane in &mut planes[start_planes..] {
+            plane.isolation.insert(0, iso_id);
+        }
     }
 }
 
@@ -1435,8 +1480,14 @@ pub(super) fn collect_hit_planes(
     let warped = picture.composite.warp.is_live();
     let to_plane = then(to_current, picture.composite.transform.to_matrix());
     let culled = is_culled(&picture, to_plane, facing);
-    let flattens =
-        !members.is_empty() && (picture.grouped || isolates_backdrop_reads(node, &picture));
+    let blend_isolated = !picture.grouped
+        && !isolates_backdrop_reads(node, &picture)
+        && isolates_blend_reads(node, &picture);
+    let run_isolated = !members.is_empty() && blend_isolated && has_root_backdrop_descendant(node);
+    let flattens = !members.is_empty()
+        && (picture.grouped
+            || isolates_backdrop_reads(node, &picture)
+            || (blend_isolated && !run_isolated));
     let mut order = order.to_vec();
     if root || (keeps && order.last().is_some_and(|o| o.flat.is_some())) {
         let map = own_depth(to_current).unwrap_or(Matrix3d::IDENTITY);
@@ -1555,6 +1606,12 @@ pub(super) fn collect_hit_planes(
             warp,
             hit: Some(content),
             hit_radii,
+            clip_path: picture.effects.has_clip_path().then(|| {
+                (
+                    picture.effects.clip_path.clone(),
+                    picture.geometry.content_bounds,
+                )
+            }),
             support: supports.first().map(|(_, support)| *support),
             nested_order: supports.iter().skip(1).copied().collect(),
             block: 0,
@@ -1666,6 +1723,7 @@ mod tests {
             source_bounds: bounds,
             output_bounds,
             output_content: bounds,
+            reader_mask: Vec::new(),
             parts: vec![crate::node::render::BoundedGroupFilterPart {
                 job: crate::effect::FilterJob::new(
                     crate::effect::plan(&iced_animate::filter::FilterList::none(), 1.0),

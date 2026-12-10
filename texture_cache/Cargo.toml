@@ -107,7 +107,7 @@ x11 = ["iced_renderer/x11", "softbuffer?/x11", "softbuffer?/x11-dlopen"]
 wayland = ["iced_renderer/wayland", "softbuffer?/wayland", "softbuffer?/wayland-dlopen"]
 # Images, SVG and canvas geometry inside layers (iced's features of the same
 # name; `canvas` also enables `iced_animate`'s path widget).
-image = ["iced_renderer/image"]
+image = ["iced_renderer/image", "iced_graphics/image"]
 svg = ["iced_renderer/svg"]
 canvas = ["iced_renderer/geometry", "iced_animate/geometry"]
 # Enables wgpu's validation layers (`InstanceFlags::debugging()`), like iced's

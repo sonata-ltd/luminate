@@ -30,9 +30,11 @@
 
 pub(crate) mod length_percentage;
 mod offset;
+mod position;
 
 pub use length_percentage::{LengthPercentage, MAX_CALC_DEPTH, MAX_CALC_NODES};
 pub use offset::Offset;
+pub use position::Position;
 
 /// An absolute length in logical pixels: CSS `<length>` once the host has
 /// resolved its relative units.
