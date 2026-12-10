@@ -15,7 +15,8 @@ use super::blend::{
     assert_isolation_with_blend_and_root_backdrop,
 };
 use super::clip_path::{
-    assert_animated_clip_path, assert_chunked_clipped_layer, assert_clip_path_shapes,
+    assert_abutting_and_overlapping_clip_path_pixels, assert_animated_clip_path,
+    assert_chunked_clipped_layer, assert_clip_path_shapes,
     assert_clip_path_with_genie_and_named_backdrop, assert_degenerate_empty_clip_paths,
 };
 use super::interactions::{
@@ -68,6 +69,12 @@ fn wgpu_clip_path_shapes_degenerate_and_animated() {
 fn wgpu_clip_path_chunked_genie_and_named_backdrop() {
     assert_chunked_clipped_layer(luminate_testkit::gpu::wgpu_default, "wgpu");
     assert_clip_path_with_genie_and_named_backdrop(luminate_testkit::gpu::wgpu_default, "wgpu");
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn wgpu_clip_path_abutting_and_overlapping_no_seams_or_phantom_bars() {
+    assert_abutting_and_overlapping_clip_path_pixels(luminate_testkit::gpu::wgpu_default, "wgpu");
 }
 
 #[test]

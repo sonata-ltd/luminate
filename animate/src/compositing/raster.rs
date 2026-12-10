@@ -4,10 +4,10 @@
 //! - Rounded rectangles (covering CSS `inset()`, `circle()`, and `ellipse()`)
 //!   use [`crate::geometry::coverage`] with fast outer-AABB reject and
 //!   inner-cross accept.
-//! - Polygons and cubic Bézier paths use an exact analytic trapezoidal
-//!   scanline rasteriser with 24-bit fixed-point (`i64`) telescoping
-//!   accumulation, guaranteeing bit-identical results across arbitrary tile
-//!   subdivisions.
+//! - Polygons and cubic Bézier paths use an exact analytic Y-slab scanline
+//!   rasteriser with per-slab fill-rule transitions (`NonZero` and `EvenOdd`)
+//!   and 24-bit fixed-point (`i64`) telescoping accumulation, guaranteeing
+//!   bit-identical results across arbitrary tile subdivisions.
 
 use crate::geometry::{RoundedRect, coverage, normalise_radii_f64};
 
@@ -296,6 +296,15 @@ pub(crate) fn coverage_rounded_rect(
     unit_box_coverage_rounded_rect(edges, dev_radii, ox, oy)
 }
 
+/// Maximum exact interior crossings collected per slab before falling back to
+/// uniform vertical subdivision, keeping pathological starburst inputs bounded
+/// at `O(k log k)` while remaining bit-exact tile-invariant.
+const MAX_SLAB_CROSSINGS: usize = 256;
+
+/// Uniform vertical sub-slab count used when a single slab exceeds
+/// [`MAX_SLAB_CROSSINGS`].
+const STARBURST_SUBSLABS: usize = 16;
+
 /// A non-horizontal monotonic edge oriented top-to-bottom (`y_top < y_bot`)
 /// in device coordinates.
 #[derive(Debug, Clone, Copy)]
@@ -305,8 +314,8 @@ struct Edge {
     x_bot: f64,
     y_bot: f64,
     dx_dy: f64,
-    /// `+1.0` if the authored edge ran downward (`ay < by`), `-1.0` if upward.
-    dir: f64,
+    /// `+1` if the authored edge ran downward (`ay < by`), `-1` if upward.
+    dir: i32,
 }
 
 impl Edge {
@@ -320,9 +329,9 @@ impl Edge {
             return;
         }
         let (x_top, y_top, x_bot, y_bot, dir) = if a[1] < b[1] {
-            (a[0], a[1], b[0], b[1], 1.0)
+            (a[0], a[1], b[0], b[1], 1_i32)
         } else {
-            (b[0], b[1], a[0], a[1], -1.0)
+            (b[0], b[1], a[0], a[1], -1_i32)
         };
         if y_bot <= clip_y0 || y_top >= clip_y1 {
             return;
@@ -343,6 +352,19 @@ impl Edge {
             dx_dy,
             dir,
         });
+    }
+
+    /// Evaluates the edge's horizontal coordinate at `y ∈ [y_top, y_bot]`,
+    /// preserving exact endpoint equality.
+    #[inline]
+    fn x_at(&self, y: f64) -> f64 {
+        if y == self.y_top {
+            self.x_top
+        } else if y == self.y_bot {
+            self.x_bot
+        } else {
+            self.x_top + (y - self.y_top) * self.dx_dy
+        }
     }
 }
 
@@ -409,48 +431,53 @@ fn collect_edges(
     edges
 }
 
-/// Accumulates one active edge's exact analytic signed area contribution into
-/// scanline `py` (`[py, py + 1]`) for tile columns `[x0, x1)`.
+/// A single edge evaluated across a vertical sub-slab `[s_0, s_1]`.
+#[derive(Debug, Clone, Copy)]
+struct SlabEdge {
+    x_a: f64,
+    x_b: f64,
+    x_mid: f64,
+    dir: i32,
+}
+
+/// Reusable per-row scratch buffers so [`rasterise_path`] performs zero
+/// per-row heap allocations after warmup.
+#[derive(Default)]
+struct RowScratch {
+    y_events: Vec<f64>,
+    row_active: Vec<usize>,
+    slab_active: Vec<usize>,
+    slab_edges: Vec<SlabEdge>,
+    sub_edges: Vec<SlabEdge>,
+    cross_ys: Vec<f64>,
+    sub_ys: Vec<f64>,
+}
+
+/// Row-local column bounds and telescoping 24-bit fixed-point accumulators.
+struct RowAccum<'a> {
+    x0: i64,
+    x1: i64,
+    area: &'a mut [i64],
+    delta: &'a mut [i64],
+}
+
+/// Accumulates one fill-transitioning edge segment `(x_0, x_1)` with signed
+/// 24-bit fixed-point slab height `total_fp` into tile columns `[x0, x1)`.
 ///
 /// Uses telescoping 24-bit fixed-point `i64` heights at integer column
 /// boundaries so the accumulated coverage at every pixel `(px, py)` is
-/// bit-for-bit independent of `[x0, x1)` and edge ordering.
-fn accumulate_edge_row(
-    edge: &Edge,
-    py: i64,
-    x0: i64,
-    x1: i64,
-    area: &mut [i64],
-    delta: &mut [i64],
-) {
-    let sy0 = edge.y_top.max(py as f64);
-    let sy1 = edge.y_bot.min((py + 1) as f64);
-    let h = sy1 - sy0;
-    if h <= 0.0 {
+/// bit-for-bit independent of `[x0, x1)`.
+fn accumulate_slab_edge(x_0: f64, x_1: f64, total_fp: i64, out: &mut RowAccum<'_>) {
+    if total_fp == 0 || !x_0.is_finite() || !x_1.is_finite() {
         return;
     }
 
-    let sx0 = if sy0 == edge.y_top {
-        edge.x_top
-    } else {
-        edge.x_top + (sy0 - edge.y_top) * edge.dx_dy
-    };
-    let sx1 = if sy1 == edge.y_bot {
-        edge.x_bot
-    } else {
-        edge.x_top + (sy1 - edge.y_top) * edge.dx_dy
-    };
-    let (lx, rx) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
-    let total_fp = (edge.dir * h * FP_F64).round() as i64;
-    if total_fp == 0 {
-        return;
-    }
-
-    let x0_f = x0 as f64;
-    let x1_f = x1 as f64;
+    let (lx, rx) = if x_0 <= x_1 { (x_0, x_1) } else { (x_1, x_0) };
+    let x0_f = out.x0 as f64;
+    let x1_f = out.x1 as f64;
 
     if rx <= x0_f {
-        delta[0] = delta[0].wrapping_add(total_fp);
+        out.delta[0] = out.delta[0].wrapping_add(total_fp);
         return;
     }
     if lx >= x1_f {
@@ -466,16 +493,17 @@ fn accumulate_edge_row(
 
     if col_l == col_r {
         // Segment lies wholly within one in-bounds column `col_l ∈ [x0, x1)`.
-        let ci = (col_l - x0) as usize;
+        let ci = (col_l - out.x0) as usize;
         let xm = f64::midpoint(lx, rx);
         let cover_frac = ((col_l + 1) as f64 - xm).clamp(0.0, 1.0);
         let contrib = (total_fp as f64 * cover_frac).round() as i64;
-        area[ci] = area[ci].wrapping_add(contrib);
-        delta[ci + 1] = delta[ci + 1].wrapping_add(total_fp);
+        out.area[ci] = out.area[ci].wrapping_add(contrib);
+        out.delta[ci + 1] = out.delta[ci + 1].wrapping_add(total_fp);
         return;
     }
 
     let span = rx - lx;
+    let total_f64 = total_fp as f64;
     let cum_fp = |x: f64| -> i64 {
         if x <= lx {
             0
@@ -483,20 +511,20 @@ fn accumulate_edge_row(
             total_fp
         } else if span.is_finite() && span > 0.0 {
             let frac = ((x - lx) / span).clamp(0.0, 1.0);
-            (edge.dir * h * frac * FP_F64).round() as i64
+            (total_f64 * frac).round() as i64
         } else {
             let half_span = 0.5 * rx - 0.5 * lx;
             let frac = ((0.5 * x - 0.5 * lx) / half_span).clamp(0.0, 1.0);
-            (edge.dir * h * frac * FP_F64).round() as i64
+            (total_f64 * frac).round() as i64
         }
     };
 
-    if col_l < x0 {
-        delta[0] = delta[0].wrapping_add(cum_fp(x0_f));
+    if col_l < out.x0 {
+        out.delta[0] = out.delta[0].wrapping_add(cum_fp(x0_f));
     }
 
-    let c_start = col_l.max(x0);
-    let c_end = col_r.min(x1 - 1);
+    let c_start = col_l.max(out.x0);
+    let c_end = col_r.min(out.x1 - 1);
     let mut y_prev = cum_fp(lx.max(c_start as f64));
     for col in c_start..=c_end {
         let xa = lx.max(col as f64);
@@ -508,28 +536,266 @@ fn accumulate_edge_row(
         if sub_fp != 0 {
             let xm = f64::midpoint(xa, xb);
             let cover_frac = ((col + 1) as f64 - xm).clamp(0.0, 1.0);
-            let ci = (col - x0) as usize;
+            let ci = (col - out.x0) as usize;
             let contrib = (sub_fp as f64 * cover_frac).round() as i64;
-            area[ci] = area[ci].wrapping_add(contrib);
-            delta[ci + 1] = delta[ci + 1].wrapping_add(sub_fp);
+            out.area[ci] = out.area[ci].wrapping_add(contrib);
+            out.delta[ci + 1] = out.delta[ci + 1].wrapping_add(sub_fp);
         }
     }
 }
 
-/// Converts a fixed-point signed winding value to unit coverage `[0.0, 1.0]`
-/// according to `fill_rule`.
-#[inline]
-fn signed_to_coverage(signed: i64, fill_rule: FillRule) -> f64 {
-    let abs = signed.unsigned_abs();
-    let unit = FP_I64 as u64;
-    match fill_rule {
-        FillRule::NonZero => (abs.min(unit) as f64) / FP_F64,
-        FillRule::EvenOdd => {
-            let period = 2 * unit;
-            let m = abs % period;
-            let tri = if m <= unit { m } else { period - m };
-            (tri as f64) / FP_F64
+/// Walks a crossing-free sub-slab's left-to-right ordered edges, grouping
+/// coincident `(x_a, x_b)` edges, evaluating per-slab fill-rule transitions,
+/// and accumulating only edges where inside/outside parity actually flips.
+fn integrate_ordered_slab(
+    fill_rule: FillRule,
+    ordered: &[SlabEdge],
+    slab_h_fp: i64,
+    out: &mut RowAccum<'_>,
+) {
+    let mut winding: i32 = 0;
+    let mut inside = false;
+    let mut i = 0;
+    while i < ordered.len() {
+        let x_0 = ordered[i].x_a;
+        let x_1 = ordered[i].x_b;
+        let mut group_dir = ordered[i].dir;
+        i += 1;
+        while i < ordered.len() && ordered[i].x_a == x_0 && ordered[i].x_b == x_1 {
+            group_dir = group_dir.wrapping_add(ordered[i].dir);
+            i += 1;
         }
+        if group_dir == 0 {
+            continue;
+        }
+        winding = winding.wrapping_add(group_dir);
+        let next_inside = match fill_rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => (winding & 1) != 0,
+        };
+        let delta_f = i64::from(next_inside) - i64::from(inside);
+        inside = next_inside;
+        if delta_f != 0 {
+            accumulate_slab_edge(x_0, x_1, delta_f * slab_h_fp, out);
+        }
+    }
+}
+
+/// Finds interior edge crossing heights within `[y_a, y_b]` via insertion sort
+/// on `x_b` (assuming `slab_edges` starts sorted by `(x_a, x_b)`), writing the
+/// resulting sorted sub-slab boundaries `[y_a, ..., y_b]` into `sub_ys`.
+///
+/// If more than [`MAX_SLAB_CROSSINGS`] inversions occur in one slab, falls back
+/// to [`STARBURST_SUBSLABS`] uniform vertical subdivisions.
+fn collect_slab_subdivisions(
+    y_a: f64,
+    y_b: f64,
+    slab_edges: &mut [SlabEdge],
+    cross_ys: &mut Vec<f64>,
+    sub_ys: &mut Vec<f64>,
+) {
+    cross_ys.clear();
+    let dy = y_b - y_a;
+    let mut overflowed = false;
+
+    for i in 1..slab_edges.len() {
+        let v = slab_edges[i];
+        let mut j = i;
+        while j > 0 && slab_edges[j - 1].x_b > v.x_b {
+            let u = slab_edges[j - 1];
+            if cross_ys.len() >= MAX_SLAB_CROSSINGS {
+                overflowed = true;
+                break;
+            }
+            let d_a = v.x_a - u.x_a;
+            let d_b = u.x_b - v.x_b;
+            let denom = d_a + d_b;
+            let t = if denom > 0.0 && denom.is_finite() {
+                Some(d_a / denom)
+            } else if d_a > 0.0 && d_b > 0.0 {
+                let ha = 0.5 * v.x_a - 0.5 * u.x_a;
+                let hb = 0.5 * u.x_b - 0.5 * v.x_b;
+                let hdenom = ha + hb;
+                (hdenom > 0.0 && hdenom.is_finite()).then(|| ha / hdenom)
+            } else {
+                None
+            };
+            if let Some(t) = t {
+                let y_star = y_a + t * dy;
+                if y_star > y_a && y_star < y_b {
+                    cross_ys.push(y_star);
+                }
+            }
+            slab_edges[j] = u;
+            j -= 1;
+        }
+        slab_edges[j] = v;
+        if overflowed {
+            break;
+        }
+    }
+
+    sub_ys.clear();
+    sub_ys.push(y_a);
+    if overflowed {
+        for step in 1..STARBURST_SUBSLABS {
+            let s = y_a + (step as f64 / STARBURST_SUBSLABS as f64) * dy;
+            if s > y_a && s < y_b {
+                sub_ys.push(s);
+            }
+        }
+    } else {
+        cross_ys.sort_by(f64::total_cmp);
+        cross_ys.dedup();
+        sub_ys.extend_from_slice(cross_ys);
+    }
+    sub_ys.push(y_b);
+}
+
+/// Integrates a single vertical slab `[y_a, y_b]` whose active edge set is
+/// stored in `scratch.slab_active`, taking the `O(k)` fast path when no edges
+/// cross inside `(y_a, y_b)` and subdividing at exact crossings otherwise.
+fn integrate_slab(
+    fill_rule: FillRule,
+    edges: &[Edge],
+    py_f: f64,
+    y_a: f64,
+    y_b: f64,
+    out: &mut RowAccum<'_>,
+    scratch: &mut RowScratch,
+) {
+    let y_fp = |y: f64| -> i64 { ((y - py_f) * FP_F64).round() as i64 };
+
+    scratch.slab_edges.clear();
+    for &idx in &scratch.slab_active {
+        let e = &edges[idx];
+        let x_a = e.x_at(y_a) + 0.0;
+        let x_b = e.x_at(y_b) + 0.0;
+        scratch.slab_edges.push(SlabEdge {
+            x_a,
+            x_b,
+            x_mid: 0.0,
+            dir: e.dir,
+        });
+    }
+    scratch.slab_edges.sort_unstable_by(|a, b| {
+        a.x_a
+            .total_cmp(&b.x_a)
+            .then_with(|| a.x_b.total_cmp(&b.x_b))
+    });
+
+    let has_crossing = scratch.slab_edges.windows(2).any(|w| w[0].x_b > w[1].x_b);
+    if !has_crossing {
+        let slab_h_fp = y_fp(y_b) - y_fp(y_a);
+        if slab_h_fp > 0 {
+            integrate_ordered_slab(fill_rule, &scratch.slab_edges, slab_h_fp, out);
+        }
+        return;
+    }
+
+    collect_slab_subdivisions(
+        y_a,
+        y_b,
+        &mut scratch.slab_edges,
+        &mut scratch.cross_ys,
+        &mut scratch.sub_ys,
+    );
+
+    let sub_count = scratch.sub_ys.len();
+    for si in 0..sub_count.saturating_sub(1) {
+        let s_0 = scratch.sub_ys[si];
+        let s_1 = scratch.sub_ys[si + 1];
+        let slab_h_fp = y_fp(s_1) - y_fp(s_0);
+        if slab_h_fp <= 0 {
+            continue;
+        }
+
+        scratch.sub_edges.clear();
+        for &idx in &scratch.slab_active {
+            let e = &edges[idx];
+            let x_0 = e.x_at(s_0) + 0.0;
+            let x_1 = e.x_at(s_1) + 0.0;
+            scratch.sub_edges.push(SlabEdge {
+                x_a: x_0,
+                x_b: x_1,
+                x_mid: f64::midpoint(x_0, x_1) + 0.0,
+                dir: e.dir,
+            });
+        }
+        scratch.sub_edges.sort_unstable_by(|a, b| {
+            a.x_mid
+                .total_cmp(&b.x_mid)
+                .then_with(|| a.x_a.total_cmp(&b.x_a))
+                .then_with(|| a.x_b.total_cmp(&b.x_b))
+        });
+
+        integrate_ordered_slab(fill_rule, &scratch.sub_edges, slab_h_fp, out);
+    }
+}
+
+/// Integrates all active edges on scanline `py` (`[py, py + 1]`) by decomposing
+/// the row into crossing-free vertical slabs and applying `fill_rule` per slab.
+///
+/// Shared by both [`rasterise_path`] and [`coverage_path`].
+fn rasterise_row_slabs(
+    fill_rule: FillRule,
+    edges: &[Edge],
+    active: impl IntoIterator<Item = usize>,
+    py: i64,
+    out: &mut RowAccum<'_>,
+    scratch: &mut RowScratch,
+) {
+    let py_f = py as f64;
+    let py_next_f = (py + 1) as f64;
+
+    scratch.row_active.clear();
+    scratch.row_active.extend(active);
+    if scratch.row_active.is_empty() {
+        return;
+    }
+    scratch
+        .row_active
+        .sort_by(|&a, &b| edges[a].y_top.total_cmp(&edges[b].y_top));
+
+    scratch.y_events.clear();
+    scratch.y_events.push(py_f);
+    scratch.y_events.push(py_next_f);
+    for &idx in &scratch.row_active {
+        let e = &edges[idx];
+        if e.y_top > py_f && e.y_top < py_next_f {
+            scratch.y_events.push(e.y_top);
+        }
+        if e.y_bot > py_f && e.y_bot < py_next_f {
+            scratch.y_events.push(e.y_bot);
+        }
+    }
+    scratch.y_events.sort_by(f64::total_cmp);
+    scratch.y_events.dedup();
+
+    scratch.slab_active.clear();
+    let mut cursor = 0_usize;
+    let y_count = scratch.y_events.len();
+
+    for yi in 0..y_count.saturating_sub(1) {
+        let y_a = scratch.y_events[yi];
+        let y_b = scratch.y_events[yi + 1];
+        if y_b <= y_a {
+            continue;
+        }
+
+        while cursor < scratch.row_active.len() && edges[scratch.row_active[cursor]].y_top < y_b {
+            let idx = scratch.row_active[cursor];
+            if edges[idx].y_bot > y_a {
+                scratch.slab_active.push(idx);
+            }
+            cursor += 1;
+        }
+        scratch.slab_active.retain(|&idx| edges[idx].y_bot > y_a);
+        if scratch.slab_active.is_empty() {
+            continue;
+        }
+
+        integrate_slab(fill_rule, edges, py_f, y_a, y_b, out, scratch);
     }
 }
 
@@ -559,6 +825,7 @@ pub(crate) fn rasterise_path(
     let mut next_edge = 0_usize;
     let mut area = vec![0_i64; width];
     let mut delta = vec![0_i64; width + 1];
+    let mut scratch = RowScratch::default();
 
     for (row_idx, py) in (i64::from(y0)..i64::from(y1)).enumerate() {
         let py_f = py as f64;
@@ -580,15 +847,26 @@ pub(crate) fn rasterise_path(
 
         area.fill(0);
         delta.fill(0);
-        for &idx in &active {
-            accumulate_edge_row(&edges[idx], py, x0_i64, x1_i64, &mut area, &mut delta);
-        }
+        let mut row_accum = RowAccum {
+            x0: x0_i64,
+            x1: x1_i64,
+            area: &mut area,
+            delta: &mut delta,
+        };
+        rasterise_row_slabs(
+            fill_rule,
+            &edges,
+            active.iter().copied(),
+            py,
+            &mut row_accum,
+            &mut scratch,
+        );
 
         let mut acc: i64 = 0;
         for col in 0..width {
             acc = acc.wrapping_add(delta[col]);
-            let signed = acc.wrapping_add(area[col]);
-            row_out[col] = quantise_u8(signed_to_coverage(signed, fill_rule));
+            let cov_fp = acc.wrapping_add(area[col]).clamp(0, FP_I64);
+            row_out[col] = quantise_u8((cov_fp as f64) / FP_F64);
         }
     }
 }
@@ -614,9 +892,21 @@ pub(crate) fn coverage_path(
     }
     let mut area = [0_i64; 1];
     let mut delta = [0_i64; 2];
-    for edge in &edges {
-        accumulate_edge_row(edge, 0, 0, 1, &mut area, &mut delta);
-    }
-    let signed = delta[0].wrapping_add(area[0]);
-    signed_to_coverage(signed, fill_rule) as f32
+    let mut scratch = RowScratch::default();
+    let mut row_accum = RowAccum {
+        x0: 0,
+        x1: 1,
+        area: &mut area,
+        delta: &mut delta,
+    };
+    rasterise_row_slabs(
+        fill_rule,
+        &edges,
+        0..edges.len(),
+        0,
+        &mut row_accum,
+        &mut scratch,
+    );
+    let cov_fp = delta[0].wrapping_add(area[0]).clamp(0, FP_I64);
+    ((cov_fp as f64) / FP_F64) as f32
 }

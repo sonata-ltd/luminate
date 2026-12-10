@@ -1202,6 +1202,357 @@ fn clip_path_suppresses_native_overlay_while_transparent_mask_does_not() {
 }
 
 // ---------------------------------------------------------------------------
+// 8. Abutting, coincident, and overlapping subpaths: zero seams, zero phantom
+//    bars, and exact render / hit-testing agreement
+// ---------------------------------------------------------------------------
+
+/// Builds a multi-subpath [`PathData`] from axis-aligned rectangles
+/// `([x0, y0, x1, y1], clockwise)`.
+fn multi_rect_path(rects: &[([f32; 4], bool)]) -> PathData {
+    let mut b = PathData::builder();
+    for &([x0, y0, x1, y1], cw) in rects {
+        b = if cw {
+            b.move_to(Point::new(x0, y0))
+                .line_to(Point::new(x1, y0))
+                .line_to(Point::new(x1, y1))
+                .line_to(Point::new(x0, y1))
+                .close()
+        } else {
+            b.move_to(Point::new(x0, y0))
+                .line_to(Point::new(x0, y1))
+                .line_to(Point::new(x1, y1))
+                .line_to(Point::new(x1, y0))
+                .close()
+        };
+    }
+    b.build().expect("valid multi-rect path")
+}
+
+/// Builds two abutting opposite-winding triangles covering `[10..70]²` along
+/// the main diagonal `x = y`.
+fn abutting_opposite_diagonal_triangles() -> PathData {
+    PathData::builder()
+        // Upper-right triangle (CW)
+        .move_to(Point::new(10.0, 10.0))
+        .line_to(Point::new(70.0, 10.0))
+        .line_to(Point::new(70.0, 70.0))
+        .close()
+        // Lower-left triangle (CCW — opposite winding)
+        .move_to(Point::new(10.0, 10.0))
+        .line_to(Point::new(10.0, 70.0))
+        .line_to(Point::new(70.0, 70.0))
+        .close()
+        .build()
+        .expect("valid abutting diagonal triangles")
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn assert_abutting_and_overlapping_clip_path_pixels(
+    mut make_renderer: impl FnMut() -> Renderer,
+    backend: &str,
+) {
+    let size = Size::new(80.0, 80.0);
+    let bg = Color::from_rgb(1.0, 0.0, 0.0);
+    let fg = Color::from_rgb(0.0, 0.0, 1.0);
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+
+    // 8a. Abutting opposite-winding diagonal triangles (integer 1× coords):
+    //     zero transparent seam along the diagonal under both NonZero and EvenOdd.
+    let diag_path = abutting_opposite_diagonal_triangles();
+    for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        let mut win = Window::new(make_renderer(), size, Color::BLACK);
+        let shot = win.frame(stack![
+            solid(bg, 80.0, 80.0),
+            layer(solid(fg, 80.0, 80.0)).clip_path(ClipPath::path(rule, diag_path.clone())),
+        ]);
+        for d in 14..=66_u32 {
+            assert_pixel_near(
+                pixel(&shot, 80, d, d),
+                blue,
+                2,
+                &format!("{backend} abutting diagonal ({rule:?}) pixel ({d}, {d})"),
+            );
+        }
+        assert_pixel_near(
+            pixel(&shot, 80, 5, 5),
+            red,
+            2,
+            &format!("{backend} abutting diagonal ({rule:?}) exterior"),
+        );
+    }
+
+    // 8b. Abutting vertical and horizontal opposite-winding subpaths at
+    //     fractional (1×) and HiDPI (1.5×) scales: zero transparent seams.
+    {
+        let v_frac = multi_rect_path(&[
+            ([10.0, 10.0, 40.5, 70.0], true),
+            ([40.5, 10.0, 70.0, 70.0], false),
+        ]);
+        let mut win = Window::new(make_renderer(), size, Color::BLACK);
+        let shot = win.frame(stack![
+            solid(bg, 80.0, 80.0),
+            layer(solid(fg, 80.0, 80.0)).clip_path(ClipPath::path(FillRule::NonZero, v_frac)),
+        ]);
+        for y in 14..=66_u32 {
+            assert_pixel_near(
+                pixel(&shot, 80, 40, y),
+                blue,
+                2,
+                &format!("{backend} vertical fractional seam at (40, {y})"),
+            );
+        }
+
+        let h_frac = multi_rect_path(&[
+            ([10.0, 10.0, 70.0, 40.5], true),
+            ([10.0, 40.5, 70.0, 70.0], false),
+        ]);
+        let mut win = Window::new(make_renderer(), size, Color::BLACK);
+        let shot = win.frame(stack![
+            solid(bg, 80.0, 80.0),
+            layer(solid(fg, 80.0, 80.0)).clip_path(ClipPath::path(FillRule::NonZero, h_frac)),
+        ]);
+        for x in 14..=66_u32 {
+            assert_pixel_near(
+                pixel(&shot, 80, x, 40),
+                blue,
+                2,
+                &format!("{backend} horizontal fractional seam at ({x}, 40)"),
+            );
+        }
+
+        // Integer logical seam x = 41 at HiDPI 1.5× -> device x = 61.5 (pixel 61).
+        let v_int = multi_rect_path(&[
+            ([10.0, 10.0, 41.0, 70.0], true),
+            ([41.0, 10.0, 70.0, 70.0], false),
+        ]);
+        let mut win = Window::new(make_renderer(), size, Color::BLACK);
+        let shot = win.frame_scaled(
+            1.5,
+            stack![
+                solid(bg, 80.0, 80.0),
+                layer(solid(fg, 80.0, 80.0)).clip_path(ClipPath::path(FillRule::NonZero, v_int)),
+            ],
+        );
+        for dy in 20..=100_u32 {
+            assert_pixel_near(
+                pixel(&shot, 120, 61, dy),
+                blue,
+                2,
+                &format!("{backend} HiDPI 1.5x vertical seam at (61, {dy})"),
+            );
+        }
+    }
+
+    // 8c. Coincident same-winding subpaths under EvenOdd: zero phantom opaque bar.
+    {
+        let coinc_eo = multi_rect_path(&[
+            ([14.5, 14.0, 65.5, 66.0], true),
+            ([14.5, 14.0, 65.5, 66.0], true),
+        ]);
+        let mut win = Window::new(make_renderer(), size, Color::BLACK);
+        let shot = win.frame(stack![
+            solid(bg, 80.0, 80.0),
+            layer(solid(fg, 80.0, 80.0)).clip_path(ClipPath::path(FillRule::EvenOdd, coinc_eo)),
+        ]);
+        for y in (10..=70_u32).step_by(4) {
+            for x in [14_u32, 15, 40, 65, 66] {
+                assert_pixel_near(
+                    pixel(&shot, 80, x, y),
+                    red,
+                    2,
+                    &format!("{backend} coincident EvenOdd zero phantom bar at ({x}, {y})"),
+                );
+            }
+        }
+    }
+
+    // 8d. Overlapping subpaths under NonZero vs EvenOdd.
+    {
+        let overlap = multi_rect_path(&[
+            ([10.0, 10.0, 50.0, 70.0], true),
+            ([30.0, 10.0, 70.0, 70.0], true),
+        ]);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let mut win = Window::new(make_renderer(), size, Color::BLACK);
+            let shot = win.frame(stack![
+                solid(bg, 80.0, 80.0),
+                layer(solid(fg, 80.0, 80.0)).clip_path(ClipPath::path(rule, overlap.clone())),
+            ]);
+            assert_pixel_near(
+                pixel(&shot, 80, 20, 40),
+                blue,
+                2,
+                &format!("{backend} overlap ({rule:?}) left single-cover"),
+            );
+            assert_pixel_near(
+                pixel(&shot, 80, 60, 40),
+                blue,
+                2,
+                &format!("{backend} overlap ({rule:?}) right single-cover"),
+            );
+            assert_pixel_near(
+                pixel(&shot, 80, 40, 40),
+                if rule == FillRule::NonZero { blue } else { red },
+                2,
+                &format!("{backend} overlap ({rule:?}) double-cover centre"),
+            );
+            assert_pixel_near(
+                pixel(&shot, 80, 5, 5),
+                red,
+                2,
+                &format!("{backend} overlap ({rule:?}) exterior"),
+            );
+        }
+    }
+}
+
+#[cfg(feature = "tiny-skia")]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn clip_path_abutting_and_overlapping_render_matches_hit_testing() {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Msg {
+        Back,
+        Front,
+    }
+
+    let size = Size::new(80.0, 80.0);
+    let bg = Color::from_rgb(1.0, 0.0, 0.0);
+    let fg = Color::from_rgb(0.0, 0.0, 1.0);
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+
+    let check_case = |label: &str, clip: ClipPath, probes: &[(Point, Msg, [u8; 4])]| {
+        let mut win: InteractiveWindow<Msg> =
+            InteractiveWindow::new(luminate_testkit::gpu::tiny_skia(), size, Color::BLACK);
+        let back_cache = TextureCache::new();
+        let front_cache = TextureCache::new();
+        let solid_box = |colour: Color| {
+            container(space())
+                .width(80.0)
+                .height(80.0)
+                .style(move |_| container::Style::default().background(colour))
+        };
+        let view = || {
+            stack![
+                Layer::with_cache(
+                    back_cache.clone(),
+                    button(solid_box(bg)).padding(0).on_press(Msg::Back),
+                ),
+                Layer::with_cache(
+                    front_cache.clone(),
+                    button(solid_box(fg)).padding(0).on_press(Msg::Front),
+                )
+                .clip_path(clip.clone()),
+            ]
+        };
+        let shot = win.frame(view());
+        for &(pt, ref want_msg, want_px) in probes {
+            let px = pixel(&shot, 80, pt.x.floor() as u32, pt.y.floor() as u32);
+            assert_pixel_near(
+                px,
+                want_px,
+                2,
+                &format!("{label}: rendered pixel at ({}, {})", pt.x, pt.y),
+            );
+            let (_, msgs) = win.run(view(), mouse::Cursor::Available(pt), &click_events(pt));
+            assert_eq!(
+                msgs,
+                vec![want_msg.clone()],
+                "{label}: pointer hit at ({}, {})",
+                pt.x,
+                pt.y
+            );
+        }
+    };
+
+    // 1. Abutting opposite-winding diagonal triangles: seam renders foreground & clicks hit Front.
+    check_case(
+        "abutting_diagonal_nonzero",
+        ClipPath::path(FillRule::NonZero, abutting_opposite_diagonal_triangles()),
+        &[
+            (Point::new(40.0, 40.0), Msg::Front, blue),
+            (Point::new(25.5, 25.5), Msg::Front, blue),
+            (Point::new(5.0, 5.0), Msg::Back, red),
+        ],
+    );
+
+    // 2. Abutting fractional vertical and horizontal opposite-winding subpaths.
+    check_case(
+        "abutting_vertical_fractional",
+        ClipPath::path(
+            FillRule::NonZero,
+            multi_rect_path(&[
+                ([10.0, 10.0, 40.5, 70.0], true),
+                ([40.5, 10.0, 70.0, 70.0], false),
+            ]),
+        ),
+        &[
+            (Point::new(40.5, 40.0), Msg::Front, blue),
+            (Point::new(5.0, 40.0), Msg::Back, red),
+        ],
+    );
+    check_case(
+        "abutting_horizontal_fractional",
+        ClipPath::path(
+            FillRule::NonZero,
+            multi_rect_path(&[
+                ([10.0, 10.0, 70.0, 40.5], true),
+                ([10.0, 40.5, 70.0, 70.0], false),
+            ]),
+        ),
+        &[
+            (Point::new(40.0, 40.5), Msg::Front, blue),
+            (Point::new(40.0, 5.0), Msg::Back, red),
+        ],
+    );
+
+    // 3. Coincident same-winding subpaths under EvenOdd: zero phantom bar & clicks pass to Back.
+    check_case(
+        "coincident_evenodd",
+        ClipPath::path(
+            FillRule::EvenOdd,
+            multi_rect_path(&[
+                ([14.5, 14.0, 65.5, 66.0], true),
+                ([14.5, 14.0, 65.5, 66.0], true),
+            ]),
+        ),
+        &[
+            (Point::new(14.5, 40.0), Msg::Back, red),
+            (Point::new(40.0, 40.0), Msg::Back, red),
+            (Point::new(65.5, 40.0), Msg::Back, red),
+        ],
+    );
+
+    // 4. Overlapping subpaths under NonZero and EvenOdd: overlap, single-cover, and exterior agree.
+    let overlap = multi_rect_path(&[
+        ([10.0, 10.0, 50.0, 70.0], true),
+        ([30.0, 10.0, 70.0, 70.0], true),
+    ]);
+    check_case(
+        "overlapping_nonzero",
+        ClipPath::path(FillRule::NonZero, overlap.clone()),
+        &[
+            (Point::new(20.0, 40.0), Msg::Front, blue),
+            (Point::new(40.0, 40.0), Msg::Front, blue),
+            (Point::new(60.0, 40.0), Msg::Front, blue),
+            (Point::new(5.0, 5.0), Msg::Back, red),
+        ],
+    );
+    check_case(
+        "overlapping_evenodd",
+        ClipPath::path(FillRule::EvenOdd, overlap),
+        &[
+            (Point::new(20.0, 40.0), Msg::Front, blue),
+            (Point::new(40.0, 40.0), Msg::Back, red),
+            (Point::new(60.0, 40.0), Msg::Front, blue),
+            (Point::new(5.0, 5.0), Msg::Back, red),
+        ],
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Fast tier (tiny-skia)
 // ---------------------------------------------------------------------------
 
@@ -1209,6 +1560,12 @@ fn clip_path_suppresses_native_overlay_while_transparent_mask_does_not() {
 #[test]
 fn tiny_skia_clip_path_shapes() {
     assert_clip_path_shapes(luminate_testkit::gpu::tiny_skia, "tiny-skia");
+}
+
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn tiny_skia_abutting_and_overlapping_clip_path_pixels() {
+    assert_abutting_and_overlapping_clip_path_pixels(luminate_testkit::gpu::tiny_skia, "tiny-skia");
 }
 
 #[cfg(feature = "tiny-skia")]

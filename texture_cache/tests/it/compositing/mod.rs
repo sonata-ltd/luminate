@@ -44,7 +44,7 @@ use iced_texture_cache::testing::{
     force_surface_tiles, force_surface_tiles_setting, force_tiles, force_tiles_setting,
     simulate_max_texture_size, simulated_max_texture_size,
 };
-use iced_texture_cache::{BlendMode, Renderer};
+use iced_texture_cache::{BlendMode, FrameTarget, Renderer, TextureRenderer as _};
 use luminate_testkit::space::Space;
 
 mod blend;
@@ -84,7 +84,21 @@ impl Window {
         self.frame_at(next, root)
     }
 
+    pub(super) fn frame_scaled<'a>(&mut self, scale: f32, root: impl Into<El<'a>>) -> Vec<u8> {
+        let next = self.now + FRAME;
+        self.frame_at_scaled(next, scale, root)
+    }
+
     pub(super) fn frame_at<'a>(&mut self, at: Instant, root: impl Into<El<'a>>) -> Vec<u8> {
+        self.frame_at_scaled(at, 1.0, root)
+    }
+
+    pub(super) fn frame_at_scaled<'a>(
+        &mut self,
+        at: Instant,
+        scale: f32,
+        root: impl Into<El<'a>>,
+    ) -> Vec<u8> {
         self.now = at;
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
@@ -97,6 +111,14 @@ impl Window {
             &mut clipboard::Null,
             &mut self.messages,
         );
+        let physical = Size::new(
+            (self.size.width * scale).round() as u32,
+            (self.size.height * scale).round() as u32,
+        );
+        let target = FrameTarget::new(physical, scale).expect("valid frame target");
+        self.renderer
+            .begin_frame(target)
+            .expect("begin scaled frame");
         self.renderer.reset(Rectangle::with_size(self.size));
         ui.draw(
             &mut self.renderer,
@@ -107,11 +129,9 @@ impl Window {
             mouse::Cursor::Unavailable,
         );
         self.cache = Some(ui.into_cache());
-        let physical = Size::new(
-            self.size.width.round() as u32,
-            self.size.height.round() as u32,
-        );
-        self.renderer.screenshot(physical, 1.0, self.bg)
+        self.renderer
+            .screenshot_frame(target, self.bg)
+            .expect("capture scaled frame")
     }
 }
 

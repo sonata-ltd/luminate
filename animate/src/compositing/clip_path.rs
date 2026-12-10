@@ -1456,9 +1456,9 @@ mod tests {
         h.finish()
     }
 
-    /// 32×32 supersampled `f64` reference coverage over `[x0, y0, x1, y1]`.
+    /// 60×60 supersampled `f64` reference coverage over `[x0, y0, x1, y1]`.
     fn reference_alpha(resolved: &ResolvedClipPath, rect: [i32; 4], scale: f32) -> Vec<u8> {
-        const N: usize = 32;
+        const N: usize = 60;
         let [x0, y0, x1, y1] = rect;
         let w = (x1 - x0) as usize;
         let h = (y1 - y0) as usize;
@@ -1744,27 +1744,22 @@ mod tests {
             2,
         );
 
-        // Self-intersecting 5-vertex pentagram: tile-invariant everywhere and
-        // exact on interior (255 for NonZero, 0 for EvenOdd) + non-crossing edges.
-        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+        // Self-intersecting 5-vertex pentagram: exact analytic Y-slab
+        // rasterisation matches 32×32 reference within 2/255 everywhere and is
+        // bit-exact tile-invariant under both NonZero and EvenOdd.
+        for (label, rule) in [
+            ("pentagram_nz", FillRule::NonZero),
+            ("pentagram_eo", FillRule::EvenOdd),
+        ] {
             let pent = pentagram_polygon(rule).resolve(size);
+            assert_raster_matches_reference_and_is_tile_invariant(label, &pent, rect, 1.0, 2);
             let mut full = vec![0_u8; 40 * 40];
             pent.rasterise_alpha(rect, 1.0, &mut full);
-            let centre = full[22 * 40 + 20];
             assert_eq!(
-                centre,
+                full[22 * 40 + 20],
                 if rule == FillRule::NonZero { 255 } else { 0 },
                 "pentagram centre for {rule:?}"
             );
-            // Bit-exact tile invariance even on self-intersecting contours.
-            let mut sub = vec![0_u8; 20 * 20];
-            pent.rasterise_alpha([10, 10, 30, 30], 1.0, &mut sub);
-            for r in 0..20 {
-                assert_eq!(
-                    &sub[r * 20..(r + 1) * 20],
-                    &full[(10 + r) * 40 + 10..(10 + r) * 40 + 30]
-                );
-            }
         }
 
         // Cubic Bézier lens shape
@@ -2128,5 +2123,466 @@ mod tests {
         let ellipse = ClipPath::ellipse(10.0, 10.0, Position::new(1e20_f32, 50.0)).resolve(size);
         assert!(ellipse.is_empty());
         assert!(!ellipse.contains(Point::new(1e20_f32, 40.0)));
+    }
+
+    /// Builds a multi-subpath [`PathData`] from axis-aligned rectangles
+    /// `([x0, y0, x1, y1], clockwise)`.
+    fn path_from_rects(rects: &[([f32; 4], bool)]) -> PathData {
+        let mut b = PathData::builder();
+        for &([x0, y0, x1, y1], cw) in rects {
+            b = if cw {
+                b.move_to(Point::new(x0, y0))
+                    .line_to(Point::new(x1, y0))
+                    .line_to(Point::new(x1, y1))
+                    .line_to(Point::new(x0, y1))
+                    .close()
+            } else {
+                b.move_to(Point::new(x0, y0))
+                    .line_to(Point::new(x0, y1))
+                    .line_to(Point::new(x1, y1))
+                    .line_to(Point::new(x1, y0))
+                    .close()
+            };
+        }
+        b.build().expect("valid multi-rect path")
+    }
+
+    /// Builds a multi-subpath [`PathData`] from polygonal point slices.
+    fn path_from_polys(polys: &[&[[f32; 2]]]) -> PathData {
+        let mut b = PathData::builder();
+        for &poly in polys {
+            let Some(&first) = poly.first() else {
+                continue;
+            };
+            b = b.move_to(Point::new(first[0], first[1]));
+            for &pt in &poly[1..] {
+                b = b.line_to(Point::new(pt[0], pt[1]));
+            }
+            b = b.close();
+        }
+        b.build().expect("valid multi-polygon path")
+    }
+
+    #[test]
+    fn abutting_vertical_and_horizontal_subpaths_have_no_seams() {
+        let size = Size::new(24.0, 24.0);
+        let rect = [0, 0, 20, 20];
+
+        // 1. Vertical subpixel seam at x = 10.5 (opposite and same winding, both rules).
+        for second_cw in [false, true] {
+            let path = path_from_rects(&[
+                ([2.0, 2.0, 10.5, 18.0], true),
+                ([10.5, 2.0, 18.0, 18.0], second_cw),
+            ]);
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let res = ClipPath::path(rule, path.clone()).resolve(size);
+                assert_raster_matches_reference_and_is_tile_invariant(
+                    "vertical_subpixel_seam",
+                    &res,
+                    rect,
+                    1.0,
+                    2,
+                );
+                let mut buf = vec![0_u8; 20 * 20];
+                res.rasterise_alpha(rect, 1.0, &mut buf);
+                for y in 2..18_usize {
+                    assert_eq!(
+                        buf[y * 20 + 10],
+                        255,
+                        "vertical subpixel seam at y={y} (second_cw={second_cw}, {rule:?})"
+                    );
+                    assert_eq!(res.coverage_at([10.5, y as f32 + 0.5], 1.0), 1.0);
+                    assert!(res.contains(Point::new(10.5, y as f32 + 0.5)));
+                }
+            }
+        }
+
+        // 2. Vertical integer logical seam at x = 11 under HiDPI scale = 1.5 (device x = 16.5).
+        for second_cw in [false, true] {
+            let path = path_from_rects(&[
+                ([2.0, 2.0, 11.0, 18.0], true),
+                ([11.0, 2.0, 20.0, 18.0], second_cw),
+            ]);
+            let dev_rect = [0, 0, 36, 30];
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let res = ClipPath::path(rule, path.clone()).resolve(size);
+                assert_raster_matches_reference_and_is_tile_invariant(
+                    "vertical_hidpi_1_5x_seam",
+                    &res,
+                    dev_rect,
+                    1.5,
+                    2,
+                );
+                let mut buf = vec![0_u8; 36 * 30];
+                res.rasterise_alpha(dev_rect, 1.5, &mut buf);
+                for dy in 3..27_usize {
+                    assert_eq!(
+                        buf[dy * 36 + 16],
+                        255,
+                        "HiDPI 1.5x seam at dy={dy} (second_cw={second_cw}, {rule:?})"
+                    );
+                    assert_eq!(res.coverage_at([16.5, dy as f32 + 0.5], 1.5), 1.0);
+                }
+                assert!(res.contains(Point::new(11.0, 10.0)));
+            }
+        }
+
+        // 3. Horizontal subpixel seam at y = 10.5 (opposite and same winding, both rules).
+        for second_cw in [false, true] {
+            let path = path_from_rects(&[
+                ([2.0, 2.0, 18.0, 10.5], true),
+                ([2.0, 10.5, 18.0, 18.0], second_cw),
+            ]);
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let res = ClipPath::path(rule, path.clone()).resolve(size);
+                assert_raster_matches_reference_and_is_tile_invariant(
+                    "horizontal_subpixel_seam",
+                    &res,
+                    rect,
+                    1.0,
+                    2,
+                );
+                let mut buf = vec![0_u8; 20 * 20];
+                res.rasterise_alpha(rect, 1.0, &mut buf);
+                for x in 2..18_usize {
+                    assert_eq!(
+                        buf[10 * 20 + x],
+                        255,
+                        "horizontal subpixel seam at x={x} (second_cw={second_cw}, {rule:?})"
+                    );
+                    assert_eq!(res.coverage_at([x as f32 + 0.5, 10.5], 1.0), 1.0);
+                    assert!(res.contains(Point::new(x as f32 + 0.5, 10.5)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn abutting_diagonal_and_grid_subpaths_have_no_seams() {
+        let size = Size::new(24.0, 24.0);
+        let rect = [0, 0, 20, 20];
+
+        // 1. Diagonal seam at integer 1x coords (opposite and same winding, both rules).
+        let tri_upper: [[f32; 2]; 3] = [[2.0, 2.0], [18.0, 2.0], [18.0, 18.0]];
+        let tri_lower_opp: [[f32; 2]; 3] = [[2.0, 2.0], [2.0, 18.0], [18.0, 18.0]];
+        let tri_lower_same: [[f32; 2]; 3] = [[2.0, 2.0], [18.0, 18.0], [2.0, 18.0]];
+        for (label, lower) in [
+            ("diagonal_opposite", &tri_lower_opp),
+            ("diagonal_same", &tri_lower_same),
+        ] {
+            let path = path_from_polys(&[&tri_upper, lower]);
+            for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+                let res = ClipPath::path(rule, path.clone()).resolve(size);
+                assert_raster_matches_reference_and_is_tile_invariant(label, &res, rect, 1.0, 2);
+                let mut buf = vec![0_u8; 20 * 20];
+                res.rasterise_alpha(rect, 1.0, &mut buf);
+                for d in 2..18_usize {
+                    assert_eq!(
+                        buf[d * 20 + d],
+                        255,
+                        "{label} diagonal pixel ({d}, {d}) for {rule:?}"
+                    );
+                    assert_eq!(res.coverage_at([d as f32 + 0.5, d as f32 + 0.5], 1.0), 1.0);
+                    assert!(res.contains(Point::new(d as f32 + 0.5, d as f32 + 0.5)));
+                }
+                assert!(res.contains(Point::new(10.0, 10.0)));
+            }
+        }
+
+        // 2. 2×2 grid of 4 abutting squares with alternating CW/CCW winding meeting at (10.5, 10.5).
+        let grid_path = path_from_rects(&[
+            ([2.0, 2.0, 10.5, 10.5], true),
+            ([10.5, 2.0, 18.0, 10.5], false),
+            ([2.0, 10.5, 10.5, 18.0], false),
+            ([10.5, 10.5, 18.0, 18.0], true),
+        ]);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let res = ClipPath::path(rule, grid_path.clone()).resolve(size);
+            assert_raster_matches_reference_and_is_tile_invariant(
+                "grid_2x2_alternating",
+                &res,
+                rect,
+                1.0,
+                2,
+            );
+            let mut buf = vec![0_u8; 20 * 20];
+            res.rasterise_alpha(rect, 1.0, &mut buf);
+            for y in 2..18_usize {
+                for x in 2..18_usize {
+                    assert_eq!(
+                        buf[y * 20 + x],
+                        255,
+                        "2x2 alternating grid pixel ({x}, {y}) for {rule:?}"
+                    );
+                }
+            }
+            assert_eq!(res.coverage_at([10.5, 10.5], 1.0), 1.0);
+            assert!(res.contains(Point::new(10.5, 10.5)));
+            assert!(res.contains(Point::new(10.5, 6.0)));
+            assert!(res.contains(Point::new(6.0, 10.5)));
+        }
+    }
+
+    #[test]
+    fn overlapping_and_coincident_subpaths() {
+        let size = Size::new(40.0, 40.0);
+        let rect = [0, 0, 20, 20];
+
+        // 1. Overlapping opposite-winding subpaths: [2..10.75] CW + [10.25..18] CCW.
+        //    Overlap strip [10.25..10.75] has net winding 0 (outside under both rules),
+        //    so pixel x = 10 has 50% coverage (128).
+        let opp_overlap = path_from_rects(&[
+            ([2.0, 2.0, 10.75, 18.0], true),
+            ([10.25, 2.0, 18.0, 18.0], false),
+        ]);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let res = ClipPath::path(rule, opp_overlap.clone()).resolve(size);
+            assert_raster_matches_reference_and_is_tile_invariant(
+                "opp_overlap",
+                &res,
+                rect,
+                1.0,
+                2,
+            );
+            let mut buf = vec![0_u8; 20 * 20];
+            res.rasterise_alpha(rect, 1.0, &mut buf);
+            assert_eq!(buf[10 * 20 + 10], 128);
+            assert!((res.coverage_at([10.5, 10.5], 1.0) - 0.5).abs() < 1e-4);
+            assert!(res.contains(Point::new(10.1, 10.0)));
+            assert!(!res.contains(Point::new(10.5, 10.0)));
+            assert!(res.contains(Point::new(10.9, 10.0)));
+        }
+
+        // 2. Coincident ×2 same-winding subpaths [4.5..16.5] × [4..16].
+        let coinc2 = path_from_rects(&[
+            ([4.5, 4.0, 16.5, 16.0], true),
+            ([4.5, 4.0, 16.5, 16.0], true),
+        ]);
+        let res_eo = ClipPath::path(FillRule::EvenOdd, coinc2.clone()).resolve(size);
+        let mut buf = vec![99_u8; 20 * 20];
+        res_eo.rasterise_alpha(rect, 1.0, &mut buf);
+        assert!(
+            buf.iter().all(|&a| a == 0),
+            "coincident x2 EvenOdd must produce zero phantom bar"
+        );
+        assert_eq!(res_eo.coverage_at([4.5, 10.5], 1.0), 0.0);
+        assert_eq!(res_eo.coverage_at([10.5, 10.5], 1.0), 0.0);
+        assert!(!res_eo.contains(Point::new(10.0, 10.0)));
+
+        let res_nz = ClipPath::path(FillRule::NonZero, coinc2).resolve(size);
+        assert_raster_matches_reference_and_is_tile_invariant("coinc2_nz", &res_nz, rect, 1.0, 2);
+        res_nz.rasterise_alpha(rect, 1.0, &mut buf);
+        assert_eq!(buf[10 * 20 + 4], 128);
+        assert_eq!(buf[10 * 20 + 10], 255);
+        assert!((res_nz.coverage_at([4.5, 10.5], 1.0) - 0.5).abs() < 1e-4);
+        assert!(res_nz.contains(Point::new(10.0, 10.0)));
+    }
+
+    #[test]
+    fn staggered_and_triple_overlapping_subpaths() {
+        let size = Size::new(40.0, 40.0);
+        let rect = [0, 0, 20, 20];
+        let mut buf = vec![0_u8; 20 * 20];
+
+        // 1. Staggered ×2 same-winding subpaths: [4.2..16] + [4.4..16].
+        //    Pixel x = 4: EvenOdd covers [4.2..4.4] = 0.2 (51); NonZero covers [4.2..5.0] = 0.8 (204).
+        let staggered = path_from_rects(&[
+            ([4.2, 4.0, 16.0, 16.0], true),
+            ([4.4, 4.0, 16.0, 16.0], true),
+        ]);
+        let res_eo = ClipPath::path(FillRule::EvenOdd, staggered.clone()).resolve(size);
+        assert_raster_matches_reference_and_is_tile_invariant(
+            "staggered_eo",
+            &res_eo,
+            rect,
+            1.0,
+            2,
+        );
+        res_eo.rasterise_alpha(rect, 1.0, &mut buf);
+        assert_eq!(buf[10 * 20 + 4], 51);
+        assert_eq!(buf[10 * 20 + 10], 0);
+        assert!(res_eo.contains(Point::new(4.3, 10.0)));
+        assert!(!res_eo.contains(Point::new(10.0, 10.0)));
+
+        let res_nz = ClipPath::path(FillRule::NonZero, staggered).resolve(size);
+        assert_raster_matches_reference_and_is_tile_invariant(
+            "staggered_nz",
+            &res_nz,
+            rect,
+            1.0,
+            2,
+        );
+        res_nz.rasterise_alpha(rect, 1.0, &mut buf);
+        assert_eq!(buf[10 * 20 + 4], 204);
+        assert_eq!(buf[10 * 20 + 10], 255);
+        assert!(res_nz.contains(Point::new(4.3, 10.0)));
+        assert!(res_nz.contains(Point::new(10.0, 10.0)));
+
+        // 2. Staggered ×3 and coincident ×3 same-winding subpaths under EvenOdd & NonZero.
+        //    Staggered ×3 at [4.0, 4 + 1/3, 4 + 2/3]: EvenOdd covers 2/3 of pixel 4 (170).
+        let triple_stagger = path_from_rects(&[
+            ([4.0, 4.0, 16.0, 16.0], true),
+            ([4.0 + 1.0 / 3.0, 4.0, 16.0, 16.0], true),
+            ([4.0 + 2.0 / 3.0, 4.0, 16.0, 16.0], true),
+        ]);
+        let res_eo = ClipPath::path(FillRule::EvenOdd, triple_stagger.clone()).resolve(size);
+        assert_raster_matches_reference_and_is_tile_invariant(
+            "triple_stagger_eo",
+            &res_eo,
+            rect,
+            1.0,
+            2,
+        );
+        res_eo.rasterise_alpha(rect, 1.0, &mut buf);
+        assert_eq!(buf[10 * 20 + 4], 170);
+        assert_eq!(buf[10 * 20 + 10], 255);
+        assert!((res_eo.coverage_at([4.5, 10.5], 1.0) - (2.0 / 3.0)).abs() < 1e-3);
+        assert!(res_eo.contains(Point::new(10.0, 10.0)));
+
+        let res_nz = ClipPath::path(FillRule::NonZero, triple_stagger).resolve(size);
+        res_nz.rasterise_alpha(rect, 1.0, &mut buf);
+        assert_eq!(buf[10 * 20 + 4], 255);
+        assert_eq!(buf[10 * 20 + 10], 255);
+
+        let coinc3 = path_from_rects(&[
+            ([4.5, 4.0, 16.5, 16.0], true),
+            ([4.5, 4.0, 16.5, 16.0], true),
+            ([4.5, 4.0, 16.5, 16.0], true),
+        ]);
+        for rule in [FillRule::NonZero, FillRule::EvenOdd] {
+            let res = ClipPath::path(rule, coinc3.clone()).resolve(size);
+            res.rasterise_alpha(rect, 1.0, &mut buf);
+            assert_eq!(buf[10 * 20 + 4], 128);
+            assert_eq!(buf[10 * 20 + 10], 255);
+            assert!(res.contains(Point::new(10.0, 10.0)));
+        }
+    }
+
+    #[test]
+    fn overlapping_cubic_bezier_circles() {
+        let size = Size::new(40.0, 40.0);
+        let r = 12.0_f32;
+        let k = 0.552_284_8 * r;
+        let mut cb = PathData::builder();
+        for cx in [14.0_f32, 26.0_f32] {
+            let cy = 20.0_f32;
+            cb = cb
+                .move_to(Point::new(cx, cy - r))
+                .cubic_to(
+                    Point::new(cx + k, cy - r),
+                    Point::new(cx + r, cy - k),
+                    Point::new(cx + r, cy),
+                )
+                .cubic_to(
+                    Point::new(cx + r, cy + k),
+                    Point::new(cx + k, cy + r),
+                    Point::new(cx, cy + r),
+                )
+                .cubic_to(
+                    Point::new(cx - k, cy + r),
+                    Point::new(cx - r, cy + k),
+                    Point::new(cx - r, cy),
+                )
+                .cubic_to(
+                    Point::new(cx - r, cy - k),
+                    Point::new(cx - k, cy - r),
+                    Point::new(cx, cy - r),
+                )
+                .close();
+        }
+        let two_circles = cb.build().expect("valid two cubic circles");
+        let full_rect = [0, 0, 40, 40];
+        for (label, rule) in [
+            ("two_cubic_circles_nz", FillRule::NonZero),
+            ("two_cubic_circles_eo", FillRule::EvenOdd),
+        ] {
+            let res = ClipPath::path(rule, two_circles.clone()).resolve(size);
+            assert_raster_matches_reference_and_is_tile_invariant(label, &res, full_rect, 1.0, 2);
+            let mut buf = vec![0_u8; 40 * 40];
+            res.rasterise_alpha(full_rect, 1.0, &mut buf);
+            let want_overlap = if rule == FillRule::NonZero { 255 } else { 0 };
+            assert_eq!(buf[20 * 40 + 20], want_overlap, "{label} overlap centre");
+            assert_eq!(
+                res.contains(Point::new(20.0, 20.0)),
+                rule == FillRule::NonZero
+            );
+            assert_eq!(buf[20 * 40 + 8], 255, "{label} left lobe");
+            assert_eq!(buf[20 * 40 + 32], 255, "{label} right lobe");
+        }
+    }
+
+    #[test]
+    fn starburst_crossing_cap_is_bounded_tile_invariant_and_accurate() {
+        // 28 thin hourglass bows crossing inside scanline y = 20 (> 256 crossings
+        // in one slab, triggering the uniform 16-sub-slab starburst fallback).
+        let mut b = PathData::builder();
+        let n = 28_usize;
+        for i in 0..n {
+            let t = i as f32 / (n - 1) as f32;
+            let x_top = 4.0 + t * 32.0;
+            let x_bot = 36.0 - t * 32.0;
+            // Slightly perturb the vertical midpoint so edges cross inside (20.0, 21.0).
+            let y_top = 4.0;
+            let y_bot = 37.0 + (i as f32) * 0.01;
+            b = b
+                .move_to(Point::new(x_top - 1.0, y_top))
+                .line_to(Point::new(x_top + 1.0, y_top))
+                .line_to(Point::new(x_bot + 1.0, y_bot))
+                .line_to(Point::new(x_bot - 1.0, y_bot))
+                .close();
+        }
+        let starburst = b.build().expect("valid starburst path");
+        let size = Size::new(40.0, 40.0);
+        let rect = [0, 0, 40, 40];
+
+        for (label, rule) in [
+            ("starburst_nz", FillRule::NonZero),
+            ("starburst_eo", FillRule::EvenOdd),
+        ] {
+            let res = ClipPath::path(rule, starburst.clone()).resolve(size);
+            let mut full = vec![0_u8; 40 * 40];
+            res.rasterise_alpha(rect, 1.0, &mut full);
+
+            // Bit-exact tile invariance even when the crossing cap triggers.
+            let xs = [0, 13, 27, 40];
+            let ys = [0, 19, 22, 40];
+            for ty in ys.windows(2) {
+                for tx in xs.windows(2) {
+                    let sub = [tx[0], ty[0], tx[1], ty[1]];
+                    let sw = (sub[2] - sub[0]) as usize;
+                    let sh = (sub[3] - sub[1]) as usize;
+                    let mut tile = vec![0_u8; sw * sh];
+                    res.rasterise_alpha(sub, 1.0, &mut tile);
+                    for r in 0..sh {
+                        let fy = sub[1] as usize + r;
+                        let fx = sub[0] as usize;
+                        assert_eq!(
+                            &tile[r * sw..(r + 1) * sw],
+                            &full[fy * 40 + fx..fy * 40 + fx + sw],
+                            "{label}: tile {sub:?} row {r} diverged"
+                        );
+                    }
+                }
+            }
+
+            // Away from the pinch row (rows 6..14), exact crossing subdivision holds
+            // and matches 32×32 reference within 2/255.
+            assert_raster_matches_reference_and_is_tile_invariant(
+                label,
+                &res,
+                [0, 6, 40, 14],
+                1.0,
+                2,
+            );
+            // Exterior corner is 0.
+            assert_eq!(full[0], 0);
+            // Pinch centre (20, 20) has non-zero coverage under NonZero.
+            if rule == FillRule::NonZero {
+                assert!(
+                    full[20 * 40 + 20] > 200,
+                    "starburst centre should be covered"
+                );
+            }
+        }
     }
 }
