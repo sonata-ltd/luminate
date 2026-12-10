@@ -1226,3 +1226,160 @@ fn gpu_text_shadows_are_independent_respect_order_and_match_cpu() {
         "B shows beyond A on GPU"
     );
 }
+
+/// `FilterPipelines::through_executor` and `run_streamed_stored` must handle
+/// mirrored jobs whose `mirror` box only partially overlaps or is completely
+/// disjoint from the job's output rectangle without panicking in
+/// `queue.write_texture`, leaving exterior pixels transparent and matching
+/// the CPU reference inside `mirror`.
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn through_executor_and_streamed_stored_handle_partial_and_disjoint_mirror() {
+    use iced_animate::filter::Filter;
+    use iced_animate::values::Length;
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+
+    let (src_w, src_h) = (24_u32, 20_u32);
+    let source_rect = TexelRect::new(0, 0, i64::from(src_w), i64::from(src_h));
+    let mut src_bytes = vec![0_u8; (src_w * src_h * 4) as usize];
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let at = ((y * src_w + x) * 4) as usize;
+            src_bytes[at] = if x < src_w / 2 { 230 } else { 40 };
+            src_bytes[at + 1] = ((y * 11 + 20) % 240) as u8;
+            src_bytes[at + 2] = if x < src_w / 2 { 30 } else { 220 };
+            src_bytes[at + 3] = 255;
+        }
+    }
+    let src_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mirror overlap test source"),
+        size: wgpu::Extent3d {
+            width: src_w,
+            height: src_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::CACHE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        src_tex.as_image_copy(),
+        &src_bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(src_w * 4),
+            rows_per_image: Some(src_h),
+        },
+        wgpu::Extent3d {
+            width: src_w,
+            height: src_h,
+            depth_or_array_layers: 1,
+        },
+    );
+    let src_view = src_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let sample_source = |x: i64, y: i64| -> [u8; 4] {
+        if x < 0 || y < 0 || x >= i64::from(src_w) || y >= i64::from(src_h) {
+            return [0; 4];
+        }
+        let at = (usize::try_from(y).unwrap() * src_w as usize + usize::try_from(x).unwrap()) * 4;
+        src_bytes[at..at + 4].try_into().unwrap()
+    };
+
+    let plan = Arc::new(FilterList::new([Filter::Blur(Length::px(3.0))]).plan(1.0));
+    let mirror = TexelRect::new(0, 0, i64::from(src_w), i64::from(src_h));
+    let cases = [
+        ("partial_right", (0_i64, 0_i64), Size::new(64, 20)),
+        ("partial_all_sides", (-8_i64, -4_i64), Size::new(48, 32)),
+        ("disjoint_right", (40_i64, 0_i64), Size::new(32, 20)),
+        ("disjoint_below", (0_i64, 30_i64), Size::new(24, 16)),
+    ];
+
+    for (label, offset, out_size) in cases {
+        let job = FilterJob::new(Arc::clone(&plan), offset, out_size, 1.0, None)
+            .with_anchor((5, -3))
+            .with_mirror(mirror);
+
+        let expected = if crate::CACHE_FORMAT.is_srgb() {
+            crate::effect::run_streamed_bytes(
+                source_rect,
+                &job,
+                sample_source,
+                crate::effect::cache_to_working,
+                crate::effect::working_to_cache,
+            )
+        } else {
+            crate::effect::run_streamed_bytes(
+                source_rect,
+                &job,
+                sample_source,
+                crate::effect::decode_rgba,
+                crate::effect::encode_rgba,
+            )
+        };
+
+        // 1. `run_streamed_stored` (the path hit by `glass_graph/gpu.rs`).
+        let streamed_view = pipelines
+            .run_streamed_stored(&gpu.device, &gpu.queue, source_rect, &job, sample_source)
+            .expect("run_streamed_stored must succeed");
+        let streamed = crate::renderer::read_back(gpu, streamed_view.render(), out_size);
+        assert_eq!(
+            streamed, expected,
+            "{label}: run_streamed_stored output must match CPU reference byte for byte"
+        );
+
+        // 2. `through_executor` (the GPU executor fallback path).
+        let exec_view = pipelines
+            .through_executor(
+                &gpu.device,
+                &gpu.queue,
+                &src_view,
+                job.in_lattice(source_rect),
+                &job,
+                None,
+            )
+            .expect("through_executor must succeed");
+        let exec = crate::renderer::read_back(gpu, &exec_view, out_size);
+        let worst = exec
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            worst <= 2,
+            "{label}: through_executor differed from CPU reference by {worst} levels"
+        );
+
+        // Verify exterior pixels outside `mirror` are transparent in both outputs.
+        for ty in 0..out_size.height {
+            for tx in 0..out_size.width {
+                let sx = offset.0 + i64::from(tx);
+                let sy = offset.1 + i64::from(ty);
+                if sx < mirror.x0 || sx >= mirror.x1 || sy < mirror.y0 || sy >= mirror.y1 {
+                    let at = ((ty * out_size.width + tx) * 4) as usize;
+                    assert_eq!(
+                        &streamed[at..at + 4],
+                        &[0, 0, 0, 0],
+                        "{label}: streamed exterior ({sx}, {sy}) must be transparent"
+                    );
+                    assert_eq!(
+                        &exec[at..at + 4],
+                        &[0, 0, 0, 0],
+                        "{label}: through_executor exterior ({sx}, {sy}) must be transparent"
+                    );
+                }
+            }
+        }
+    }
+}

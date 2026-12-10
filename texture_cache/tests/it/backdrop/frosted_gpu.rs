@@ -1744,3 +1744,127 @@ fn idle_root_glass_layer_does_not_advance_scene_epoch_wgpu() {
         );
     });
 }
+
+/// Regression: a `Backdrop::root()` pane wider than `max_texture_dimension_2d`
+/// (8192 device pixels on default wgpu limits) falls through to multipart
+/// filtering where windows past the clamped `mirror_box` stream through
+/// `Plan::run_mirrored_streamed`. It must render without panicking and match
+/// a viewport-sized `Backdrop::root()` pane inside the viewport.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn root_backdrop_pane_wider_than_max_texture_dimension_renders_without_panic() {
+    use iced_animate::values::Length;
+
+    let window = Size::new(200.0, 60.0);
+    let blue = Color::from_rgb(0.0, 0.0, 1.0);
+    let scene = |pane_width: f32| -> El<'static> {
+        let backdrop_scene = row![
+            shape().width(100.0).height(60.0).fill(RED),
+            shape().width(100.0).height(60.0).fill(blue),
+        ];
+        let pane = layer(
+            shape()
+                .width(pane_width)
+                .height(60.0)
+                .fill(Color::TRANSPARENT),
+        )
+        .backdrop_filter(FilterList::new([Filter::Blur(Length::px(8.0))]))
+        .backdrop(Backdrop::root());
+        stack![backdrop_scene, pane].into()
+    };
+
+    let expected = Harness::new(window).frame(scene(200.0));
+    for pane_width in [8193.0_f32, 9000.0] {
+        let actual = Harness::new(window).frame(scene(pane_width));
+        let (worst, diff_count, first) = frame_diff(&actual, &expected, window.width as u32);
+        assert!(
+            worst <= GPU_VS_REFERENCE.levels,
+            "width={pane_width}: oversized Backdrop::root() pane differed from 200x60 reference \
+             by {worst} levels across {diff_count} px ({first}; {})",
+            GPU_VS_REFERENCE.reason
+        );
+    }
+}
+
+/// Regression: a `Backdrop::root()` pane taller than `max_texture_dimension_2d`
+/// (8192 device pixels on default wgpu limits) must also render without
+/// panicking and match a viewport-sized `Backdrop::root()` pane inside the
+/// viewport.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn root_backdrop_pane_taller_than_max_texture_dimension_renders_without_panic() {
+    use iced::widget::column;
+    use iced_animate::values::Length;
+
+    let window = Size::new(60.0, 200.0);
+    let blue = Color::from_rgb(0.0, 0.0, 1.0);
+    let scene = |pane_height: f32| -> El<'static> {
+        let backdrop_scene = column![
+            shape().width(60.0).height(100.0).fill(RED),
+            shape().width(60.0).height(100.0).fill(blue),
+        ];
+        let pane = layer(
+            shape()
+                .width(60.0)
+                .height(pane_height)
+                .fill(Color::TRANSPARENT),
+        )
+        .backdrop_filter(FilterList::new([Filter::Blur(Length::px(8.0))]))
+        .backdrop(Backdrop::root());
+        stack![backdrop_scene, pane].into()
+    };
+
+    let expected = Harness::new(window).frame(scene(200.0));
+    let actual = Harness::new(window).frame(scene(9000.0));
+    let (worst, diff_count, first) = frame_diff(&actual, &expected, window.width as u32);
+    assert!(
+        worst <= GPU_VS_REFERENCE.levels,
+        "height=9000: oversized Backdrop::root() pane differed from 60x200 reference \
+         by {worst} levels across {diff_count} px ({first}; {})",
+        GPU_VS_REFERENCE.reason
+    );
+}
+
+/// Regression: an overhanging `Backdrop::root()` pane under a simulated 64-px
+/// max texture limit exercises multipart windows that both straddle the
+/// clamped `mirror_box` edge and sit completely outside it (including streamed
+/// CPU fallback when intermediates exceed 64 px). It must render cleanly and
+/// match the un-simulated GPU render.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn overhanging_root_backdrop_straddling_mirror_boundary_matches_unsimulated() {
+    use iced_animate::values::Length;
+
+    let _restore = RestoreTiling::new();
+    let window = Size::new(100.0, 60.0);
+    let blue = Color::from_rgb(0.0, 0.0, 1.0);
+
+    for (label, radius) in [
+        ("gpu_window_straddle r=8", 8.0_f32),
+        ("streamed_straddle r=40", 40.0),
+    ] {
+        let scene = || -> El<'static> {
+            let backdrop_scene = row![
+                shape().width(50.0).height(60.0).fill(RED),
+                shape().width(50.0).height(60.0).fill(blue),
+            ];
+            let pane = layer(shape().width(220.0).height(60.0).fill(Color::TRANSPARENT))
+                .backdrop_filter(FilterList::new([Filter::Blur(Length::px(radius))]))
+                .backdrop(Backdrop::root());
+            stack![backdrop_scene, pane].into()
+        };
+
+        iced_texture_cache::testing::simulate_max_texture_size(None);
+        let expected = Harness::new(window).frame(scene());
+
+        iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+        let actual = Harness::new(window).frame(scene());
+        let (worst, diff_count, first) = frame_diff(&actual, &expected, window.width as u32);
+        assert!(
+            worst <= GPU_VS_REFERENCE.levels,
+            "{label}: overhanging Backdrop::root() under 64-px simulated limit differed from \
+             un-simulated GPU render by {worst} levels across {diff_count} px ({first}; {})",
+            GPU_VS_REFERENCE.reason
+        );
+    }
+}

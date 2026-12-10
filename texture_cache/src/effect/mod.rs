@@ -1938,4 +1938,105 @@ mod tests {
         // The rectangle starts within a texel of the shader's origin.
         assert!((0.0..1.0).contains(&whole_rect[0]) && (0.0..1.0).contains(&whole_rect[1]));
     }
+
+    /// `run_streamed_bytes_masked` with a `mirror` box partially overlapping or
+    /// disjoint from `job.target_rect()` must always return `w * h * 4` bytes,
+    /// index `alpha_mask` by the full un-shrunk target stride, keep pixels
+    /// outside `mirror` transparent, and match `Plan::run_mirrored_over`.
+    #[test]
+    fn run_streamed_bytes_masked_preserves_size_and_mask_alignment_with_mirror() {
+        use iced_animate::filter::Filter;
+        use iced_animate::values::Length;
+
+        let source = TexelRect::new(0, 0, 20, 12);
+        let mirror = TexelRect::new(0, 0, 12, 10);
+        let plan = Arc::new(Plan::new(
+            &FilterList::new([Filter::Blur(Length::px(2.5))]),
+            1.0,
+        ));
+        let source_px = |x: i64, y: i64| -> [u8; 4] {
+            if x < source.x0 || x >= source.x1 || y < source.y0 || y >= source.y1 {
+                return [0; 4];
+            }
+            let r = ((x * 19 + 40).rem_euclid(200) + 40) as u8;
+            let g = ((y * 23 + 30).rem_euclid(200) + 30) as u8;
+            [r, g, 180, 255]
+        };
+
+        let mut source_image = Image::new(TexelRect::new(3, -2, 23, 10));
+        for y in source.y0..source.y1 {
+            for x in source.x0..source.x1 {
+                source_image.set(x + 3, y - 2, decode_rgba(source_px(x, y)));
+            }
+        }
+
+        let cases = [
+            // Partially overlapping mirror on both axes.
+            ("partial", (-4_i64, -2_i64), Size::new(24, 16)),
+            // Disjoint mirror on the right.
+            ("disjoint_right", (20_i64, 0_i64), Size::new(16, 10)),
+            // Disjoint mirror below.
+            ("disjoint_below", (0_i64, 15_i64), Size::new(12, 8)),
+        ];
+
+        for (label, offset, size) in cases {
+            let job = FilterJob::new(Arc::clone(&plan), offset, size, 1.0, None)
+                .with_anchor((3, -2))
+                .with_mirror(mirror);
+            let out_w = size.width as usize;
+            let out_h = size.height as usize;
+            let expected_len = out_w * out_h * 4;
+
+            let expected_img = job.plan.run_mirrored_over(
+                &source_image,
+                job.in_lattice(mirror),
+                job.in_lattice(job.target_rect()),
+            );
+
+            // Unmasked.
+            let unmasked =
+                run_streamed_bytes_masked(source, &job, None, source_px, decode_rgba, encode_rgba);
+            assert_eq!(unmasked.len(), expected_len, "{label} unmasked byte length");
+            let expected_unmasked: Vec<u8> = expected_img
+                .texels()
+                .iter()
+                .flat_map(|&t| encode_rgba(t))
+                .collect();
+            assert_eq!(unmasked, expected_unmasked, "{label} unmasked pixels");
+
+            // Spatially varying mask whose non-uniform stride immediately
+            // exposes any target-width truncation.
+            let mask_bytes: Vec<u8> = (0..out_w * out_h)
+                .map(|i| {
+                    let tx = i % out_w;
+                    let ty = i / out_w;
+                    ((tx * 17 + ty * 31 + 11) % 256) as u8
+                })
+                .collect();
+            let mask = AlphaMaskSlice {
+                bytes: &mask_bytes,
+                size,
+                origin: [0, 0],
+            };
+            let masked = run_streamed_bytes_masked(
+                source,
+                &job,
+                Some(mask),
+                source_px,
+                decode_rgba,
+                encode_rgba,
+            );
+            assert_eq!(masked.len(), expected_len, "{label} masked byte length");
+            let expected_masked: Vec<u8> = expected_img
+                .texels()
+                .iter()
+                .enumerate()
+                .flat_map(|(idx, &t)| {
+                    let m = f32::from(mask.at(idx % out_w, idx / out_w)) / 255.0;
+                    encode_rgba(t.map(|c| c * m))
+                })
+                .collect();
+            assert_eq!(masked, expected_masked, "{label} masked pixels");
+        }
+    }
 }

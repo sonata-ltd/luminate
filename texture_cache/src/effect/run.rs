@@ -380,12 +380,14 @@ impl Plan {
     /// absolute-index reduction lattice and in-order tap sums as the image
     /// executor. Adjacent output windows are therefore storage partitions
     /// of one mirrored operation, not independent filters.
+    ///
+    /// The returned [`Image`] always covers `output`; texels outside `bounds`
+    /// are transparent, matching [`run_mirrored_over`](Self::run_mirrored_over).
     #[must_use]
     pub fn run_mirrored_streamed<F>(&self, bounds: TexelRect, output: TexelRect, sample: F) -> Image
     where
         F: Fn(i64, i64) -> [f32; 4],
     {
-        let output = intersect(output, bounds);
         let supports = vec![bounds; self.passes().len() + 1];
         stream::run(self.passes(), &supports, output, &sample, true)
     }

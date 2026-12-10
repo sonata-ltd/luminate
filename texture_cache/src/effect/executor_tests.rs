@@ -1601,3 +1601,107 @@ fn damage_simplification_handles_twenty_thousand_rects_in_n_log_n() {
         .collect();
     assert_eq!(plan.damage(&touching), vec![TexelRect::new(0, 0, 600, 600)]);
 }
+
+/// `Plan::run_mirrored_streamed` must always return an `Image` covering the
+/// full requested `output` rectangle — never shrunk to `output ∩ bounds` —
+/// with texels outside `bounds` transparent `[0.0; 4]`, texels inside
+/// `bounds` bit-identical to `run_mirrored_over`, and source sampling strictly
+/// confined to `bounds` (zero reads when disjoint).
+#[test]
+fn run_mirrored_streamed_preserves_output_rect_beyond_bounds() {
+    let bounds = TexelRect::new(-5, 2, 12, 11);
+    let mut input = super::Image::new(bounds);
+    for y in bounds.y0..bounds.y1 {
+        for x in bounds.x0..bounds.x1 {
+            let alpha = ((x * 29 + y * 13).rem_euclid(239) as f32 + 1.0) / 240.0;
+            input.set(
+                x,
+                y,
+                [
+                    alpha * 0.25,
+                    alpha * ((x - bounds.x0) as f32 / (bounds.x1 - bounds.x0) as f32),
+                    alpha * ((y - bounds.y0) as f32 / (bounds.y1 - bounds.y0) as f32),
+                    alpha,
+                ],
+            );
+        }
+    }
+
+    let plans = [
+        ("identity", FilterList::none().plan(1.0)),
+        ("unreduced blur", FilterList::new([blur(4.0)]).plan(1.0)),
+        ("reduced blur", FilterList::new([blur(18.0)]).plan(1.0)),
+        ("mirrored mean", FilterList::new([blur(500.0)]).plan(1.0)),
+        (
+            "multi-pass",
+            FilterList::new([
+                Filter::Brightness(0.8),
+                blur(5.5),
+                shadow(-1.25, 2.5, 3.0, Color::from_rgba(0.2, 0.7, 0.3, 0.6)),
+            ])
+            .plan(1.0),
+        ),
+    ];
+
+    let disjoint_outputs = [
+        TexelRect::new(20, 2, 30, 11),
+        TexelRect::new(-5, 20, 12, 28),
+        TexelRect::new(-25, -15, -10, -5),
+    ];
+    let partial_outputs = [
+        TexelRect::new(6, 2, 20, 11),
+        TexelRect::new(-10, -2, 4, 8),
+        TexelRect::new(-8, 0, 16, 15),
+    ];
+
+    let bits = |image: &super::Image| -> Vec<u32> {
+        image
+            .texels()
+            .iter()
+            .flatten()
+            .map(|c| c.to_bits())
+            .collect()
+    };
+
+    for (name, plan) in &plans {
+        for output in disjoint_outputs {
+            let reads = std::cell::Cell::new(0_usize);
+            let actual = plan.run_mirrored_streamed(bounds, output, |x, y| {
+                reads.set(reads.get() + 1);
+                input.at(x, y)
+            });
+            let expected = plan.run_mirrored_over(&input, bounds, output);
+            assert_eq!(actual.rect(), output, "{name} disjoint {output:?} rect");
+            assert_eq!(reads.get(), 0, "{name} disjoint {output:?} must not read");
+            assert_eq!(bits(&actual), bits(&expected), "{name} disjoint {output:?}");
+            assert!(
+                actual.texels().iter().all(|&t| t == [0.0; 4]),
+                "{name} disjoint {output:?} must be transparent"
+            );
+        }
+
+        for output in partial_outputs {
+            let actual = plan.run_mirrored_streamed(bounds, output, |x, y| {
+                assert!(
+                    x >= bounds.x0 && x < bounds.x1 && y >= bounds.y0 && y < bounds.y1,
+                    "{name} partial {output:?} sampled outside bounds at ({x}, {y})"
+                );
+                input.at(x, y)
+            });
+            let expected = plan.run_mirrored_over(&input, bounds, output);
+            assert_eq!(actual.rect(), output, "{name} partial {output:?} rect");
+            assert_eq!(bits(&actual), bits(&expected), "{name} partial {output:?}");
+            for y in output.y0..output.y1 {
+                for x in output.x0..output.x1 {
+                    if x < bounds.x0 || x >= bounds.x1 || y < bounds.y0 || y >= bounds.y1 {
+                        assert_eq!(
+                            actual.at(x, y),
+                            [0.0; 4],
+                            "{name} exterior texel ({x}, {y}) must be transparent"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
