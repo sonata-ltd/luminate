@@ -153,6 +153,30 @@ pub fn filtered<'a>() -> Element<'a, Message> {
     .into()
 }
 
+/// Analytic decorative strokes through the namespace's compositing module.
+#[must_use]
+pub fn decorated<'a>() -> Element<'a, Message> {
+    use lum::iced::{Color, Point};
+    use widget::compositing::{
+        DashPattern, DecorationCache, DecorationLayer, DecorationLine, DecorationPaint,
+        DecorationRenderer, DecorationStyle, StrokeCap, Wave, decoration,
+    };
+    fn assert_decoration_renderer<R: DecorationRenderer>() {}
+
+    assert_decoration_renderer::<lum::Renderer>();
+    let line = DecorationLine::wavy(2.0, Color::BLACK)
+        .with_style(DecorationStyle::wavy_with(Wave::new(12.0, 3.0)))
+        .with_cap(StrokeCap::Round);
+    let _ = (
+        DashPattern::dashed(6.0, 4.0),
+        DecorationCache::new(),
+        DecorationPaint::horizontal(line.clone(), Point::ORIGIN, 80.0),
+        decoration as fn(DecorationLine) -> DecorationLayer,
+    );
+    let typed: DecorationLayer = decoration(line).width(120);
+    typed.into()
+}
+
 /// Iced's style types and Catalogs, through the namespace's module paths.
 #[must_use]
 pub fn styled<'a>() -> Element<'a, Message> {
@@ -275,6 +299,7 @@ mod tests {
         let _ = empty();
         let _ = inferred();
         let _ = filtered();
+        let _ = decorated();
         let _ = styled();
         let _ = custom_theme();
     }

@@ -2123,6 +2123,8 @@ playable_by_blend!(
     crate::shadow::TextShadowList,
     crate::compositing::ClipPath,
     crate::compositing::MaskList,
+    crate::path::DashPattern,
+    crate::decoration::DecorationLine,
 );
 
 #[cfg(test)]

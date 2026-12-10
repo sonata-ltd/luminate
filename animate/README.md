@@ -82,8 +82,8 @@ makes exit animations possible.
 
 | Call | Meaning |
 |---|---|
-| `to(key, curve, target)` | Animate any `Target` (`Animatable` values, `TransformList`, `LengthPercentage`, `TransformOrigin`, `Gradient`, `FilterList`, `BoxShadowList`, `TextShadowList`, `ClipPath`, `MaskList`) towards `target`; idempotent per rebuild. |
-| `to_with(key, curve, target, options)` | Same with explicit per-target options (`Option<Size>` for `TransformList`, `GradientAnimation` for `Gradient`, `FilterAnimation` for `FilterList`, `ColorAnimation` for `BoxShadowList` / `TextShadowList`). |
+| `to(key, curve, target)` | Animate any `Target` (`Animatable` values, `TransformList`, `LengthPercentage`, `TransformOrigin`, `Gradient`, `FilterList`, `BoxShadowList`, `TextShadowList`, `ClipPath`, `MaskList`, `DashPattern`, `DecorationLine`) towards `target`; idempotent per rebuild. |
+| `to_with(key, curve, target, options)` | Same with explicit per-target options (`Option<Size>` for `TransformList`, `GradientAnimation` for `Gradient`, `FilterAnimation` for `FilterList`, `ColorAnimation` for `BoxShadowList` / `TextShadowList` / `DecorationLine`). |
 | `to_set(key, curve, set)` | Same for a `motion_set!` struct: every field gets its own track under one curve. |
 | `play(key, curve, from, to)` | One-shot: restart from `from` every time it is called. |
 | `enter(key, curve, from, to)` | Like `play`, but replays only the first time the key is seen. |
@@ -235,8 +235,12 @@ what moves is a scalar and the geometry follows it where it is drawn
 | `morphTo` | `path(Arc<Morph>).progress(Anim<f32>)`, or `path(&target).morph(params)` to morph whenever the target changes |
 | `createMotionPath` | `MotionPath::pose_at` / `offset_at`, fed a progress through `Anim::map` |
 
-`PathData::parse` reads SVG path data (feature `svg-path`); the `path()`
-widget needs the `geometry` feature and a renderer with iced's `canvas`.
+`PathData::parse` reads SVG path data (feature `svg-path`); `PathData::dashed(&DashPattern)`
+slices cubic Béziers in pure Rust with SVG/Canvas 2D odd-length doubling, negative/large
+offsets, zero-length dots, and closed-loop seam merging; `PathData::wavy(start, end, Wave)`
+builds $G^2$ curvature-matched quarter-wave cubic Béziers (`< 0.06%` vertical error); and
+the `path()` / `decoration()` widgets (`path().line_dash(..).dash_offset(..)`,
+`widget::Decoration`) need the `geometry` feature and a renderer with iced's `canvas`.
 
 ### Transforms
 
@@ -311,11 +315,17 @@ hit-testing (`Transform::hits_clipped`) and a zero-dependency 24-bit
 fixed-point analytic scanline rasteriser, and `MaskList` / `MaskLayer`
 (images, gradients, animated `GradientMix`, `Alpha`/`Luminance`/`MatchSource`,
 `MaskSize`, `MaskRepeat`, `MaskClip`, and bottom-to-top `MaskComposite`).
+`decoration` is CSS decorative strokes (`DecorationLine`, `DecorationStyle::{Solid,
+Double, Dotted, Dashed, Wavy}`, `Wave`, `StrokeCap`) paired with `path::DashPattern`:
+backend-free geometry, `to_path` / `ink_bounds`, structured animation (`Interpolate`,
+`Target` with `ColorAnimation`, `Playable`), and optional `geometry::Frame` helpers
+(`DecorationLine::draw`, `widget::decoration`).
 `iced_texture_cache` paints gradients, filters, shadows, blend modes,
-clip-paths, and masks on both its wgpu and software backends, with shared
-evaluators. `docs/design/gradient.md`, `docs/design/filter.md`,
-`docs/design/shadows.md`, and `docs/design/compositing.md` pin the CSS drafts
-the semantics follow and list every extension and departure.
+clip-paths, masks, and analytic decorative strokes on both its wgpu and software
+backends, with shared evaluators. `docs/design/gradient.md`,
+`docs/design/filter.md`, `docs/design/shadows.md`, `docs/design/compositing.md`,
+and `docs/design/decorative-strokes.md` pin the CSS drafts the semantics follow
+and list every extension and departure.
 
 `color` (CSS Color 4 colour spaces, interpolation and Ray Trace gamut mapping)
 and `TimingFunction` / `StepPosition` (CSS Easing Functions Levels 1 & 2) are

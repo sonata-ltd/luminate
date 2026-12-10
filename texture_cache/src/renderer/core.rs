@@ -769,6 +769,48 @@ pub(super) fn device_map(transformation: Transformation, scale_factor: f32) -> (
     )
 }
 
+/// Exact `f64` device mapping `(scale, offset)` for `transformation` at
+/// `scale_factor`, preserving sub-pixel precision at far scrolled coordinates.
+pub(super) fn device_map_f64(transformation: Transformation, scale_factor: f32) -> (f64, [f64; 2]) {
+    let sf = f64::from(scale_factor);
+    let translation = transformation.translation();
+    (
+        f64::from(transformation.scale_factor()) * sf,
+        [f64::from(translation.x) * sf, f64::from(translation.y) * sf],
+    )
+}
+
+/// Computes `(device, visible_pixels)` for `paint` under `transformation` in
+/// full `f64` precision, clipping against `paint.visible()`, open renderer
+/// clips, the recording target, and the viewport.
+pub(super) fn decoration_visible_pixels(
+    core: &RendererCore,
+    paint: &crate::DecorationPaint,
+    transformation: Transformation,
+) -> Option<(crate::decoration_paint::Device, [i32; 4])> {
+    let (scale64, offset64) = device_map_f64(transformation, core.scale_factor);
+    let device = paint.device_f64(scale64, offset64)?;
+    let mut device_pixels = device.pixels;
+    if let Some(visible) = paint.visible() {
+        let vis_pixels =
+            crate::decoration_paint::visible_rect_to_pixels(visible, scale64, offset64)?;
+        device_pixels = crate::gradient::intersect(device_pixels, vis_pixels)?;
+    }
+    let target = core.target.as_ref().map(|target| target.size);
+    let pixels = visible_device_pixels(
+        device_pixels,
+        None,
+        &core.clips,
+        target,
+        core.viewport,
+        core.grid,
+        scale64 as f32,
+        [offset64[0] as f32, offset64[1] as f32],
+        core.scale_factor,
+    )?;
+    Some((device, pixels))
+}
+
 /// The device pixels a paint may touch: its own pixels within every open
 /// clip, the recording target, the viewport the renderer was reset to and
 /// the widget's visible area. The viewport bounds what is drawn directly
@@ -849,6 +891,7 @@ pub(super) trait ReplayTarget:
     + TextureRenderer
     + SnapshotRenderer
     + crate::GradientRenderer
+    + crate::DecorationRenderer
 where
     <Self as text::Renderer>::Paragraph: Clone + 'static,
     <Self as text::Renderer>::Font: Clone + 'static,
@@ -935,6 +978,9 @@ where
                     Command::Context(planes, clip) => renderer.draw_context(&planes, clip),
                     Command::Gradient(paint, cache) => {
                         crate::GradientRenderer::draw_gradient(renderer, &paint, &cache);
+                    }
+                    Command::Decoration(paint, cache) => {
+                        crate::DecorationRenderer::draw_decoration(renderer, &paint, &cache);
                     }
                     Command::BoxShadow(paint, cache) => {
                         renderer.draw_box_shadow(&paint, &cache);

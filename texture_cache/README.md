@@ -547,6 +547,36 @@ leaves the outside backdrop untouched with zero clear-colour holes),
 `box_shadow`, `text_shadow`, `filter`, `genie`, and `Preserve3d`. See
 `docs/design/compositing.md`.
 
+### Decorative strokes
+
+`DecorationLayer` / `decoration(..)` paints CSS-style decorative lines
+(`DecorationLine`: `Solid`, `Double`, `Dotted`, `Dashed`, and $G^2$ `Wavy`,
+with `StrokeCap::{Butt, Round, Square}`, `Wave`, `DashPattern`, and
+`clip_ends`) using one shared analytic device-space SDF across both backends:
+
+- On **`wgpu`**, `shader/decoration.wgsl` runs directly inside iced's active
+  render pass with hardware premultiplied alpha blending and a single 176-byte
+  dynamic uniform buffer (zero storage buffers, zero textures — compatible with
+  WebGL2 / GLES 3.0 downlevel limits), adapting automatically to
+  `iced/web-colors`. Overflow dash arrays exceeding 16 even-expanded segments
+  fall back transparently to cached CPU-rasterised strip textures on
+  `DecorationCache`.
+- On **`tiny-skia`**, the same Rust evaluator rasterises visible pixels into
+  retained strip images cached on `DecorationCache` and drawn 1:1 with nearest
+  sampling.
+
+Both backends rebase endpoints and fold wave/dash/dot phases in `f64` relative
+to a local reference pixel (preventing `f32` precision collapse even at far
+scrolled coordinates), conserve energy on sub-pixel hairlines (`thickness < 1`
+device pixel), preserve open `Isolation::Isolate` scopes, and capture/replay
+losslessly in `DisplayList`s (`Layer::live_at_rest(true)`). `DecorationLayer`
+binds its line and opacity at `Tier::Paint` and selectively invalidates only
+its own region of an enclosing `Layer` when animated or dropped. Custom widgets
+(such as rich-text or CSS layout engines) can call
+`DecorationRenderer::draw_decoration(&paint, &cache)` directly under nested
+clips without wrapping each span in a widget. See
+`docs/design/decorative-strokes.md`.
+
 ### Z-order and isolation
 
 A member layer is drawn over its parent's whole plane. Anything else drawn

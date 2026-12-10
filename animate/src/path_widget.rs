@@ -19,7 +19,8 @@ pub use iced_graphics::geometry::{LineCap, LineJoin};
 
 use crate::SpringParams;
 use crate::path::{
-    ArcLength, DrawRange, Fit, Morph, MorphDriver, PathData, Perspective, Placement, Pose, Subpath,
+    ArcLength, DashPattern, DrawRange, Fit, Morph, MorphDriver, PathData, Perspective, Placement,
+    Pose, Subpath, dash_subpaths_clipped,
 };
 use crate::path_render::{self, MeshSupport, Op, Pen};
 use crate::shape::clamped_color;
@@ -116,6 +117,8 @@ pub struct PathShape {
     stroke: Option<(Anim<Color>, Anim<f32>)>,
     line_cap: LineCap,
     line_join: LineJoin,
+    line_dash: Option<Anim<DashPattern>>,
+    dash_offset: Option<Anim<f32>>,
     fill: Option<Anim<Color>>,
     fill_rule: FillRule,
     draw: Anim<DrawRange>,
@@ -137,6 +140,8 @@ impl PathShape {
             stroke: None,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
+            line_dash: None,
+            dash_offset: None,
             fill: None,
             fill_rule: FillRule::NonZero,
             draw: Anim::constant(DrawRange::FULL),
@@ -198,6 +203,28 @@ impl PathShape {
     #[must_use]
     pub fn line_join(mut self, join: LineJoin) -> Self {
         self.line_join = join;
+        self
+    }
+
+    /// Sets the stroke dash pattern (in logical pixels), which may be animated.
+    ///
+    /// Dashing is performed in pure Rust on the cubic subpaths so curves stay
+    /// exact cubics, odd-length arrays double, `[0.0, gap]` round dots render
+    /// cleanly, and both flat and perspective paths dash identically on every
+    /// backend.
+    #[must_use]
+    pub fn line_dash(mut self, pattern: impl Into<Anim<DashPattern>>) -> Self {
+        self.line_dash = Some(pattern.into());
+        self
+    }
+
+    /// Adds a phase offset (in logical pixels) to [`line_dash`](Self::line_dash),
+    /// which may be animated independently (e.g. marching ants).
+    ///
+    /// Has no effect when no dash pattern is set or the pattern is solid.
+    #[must_use]
+    pub fn dash_offset(mut self, offset: impl Into<Anim<f32>>) -> Self {
+        self.dash_offset = Some(offset.into());
         self
     }
 
@@ -327,6 +354,8 @@ impl PathShape {
                 .stroke
                 .as_ref()
                 .is_some_and(|(color, width)| color.is_animating() || width.is_animating())
+            || self.line_dash.as_ref().is_some_and(Anim::is_animating)
+            || self.dash_offset.as_ref().is_some_and(Anim::is_animating)
             || self.pose.as_ref().is_some_and(Anim::is_animating)
             || self.perspective.as_ref().is_some_and(Anim::is_animating)
             || matches!(&self.source, Source::Morph { progress, .. } if progress.is_animating())
@@ -343,6 +372,12 @@ impl PathShape {
         if let Some((color, width)) = &self.stroke {
             color.mark_tier(Tier::Paint);
             width.mark_tier(Tier::Paint);
+        }
+        if let Some(dash) = &self.line_dash {
+            dash.mark_tier(Tier::Paint);
+        }
+        if let Some(offset) = &self.dash_offset {
+            offset.mark_tier(Tier::Paint);
         }
         if let Some(pose) = &self.pose {
             pose.mark_tier(Tier::Paint);
@@ -371,12 +406,29 @@ impl PathShape {
             Source::Static(_) => 0.0,
         };
 
+        let dash = self
+            .line_dash
+            .as_ref()
+            .map(|pat| {
+                let mut p = pat.get();
+                if let Some(off) = &self.dash_offset {
+                    let extra = off.get();
+                    if extra.is_finite() {
+                        let combined = p.offset() + extra;
+                        p = p.with_offset(combined);
+                    }
+                }
+                p
+            })
+            .filter(|p| !p.is_solid());
+
         Resolved {
             range: self.draw.get(),
             stroke: self
                 .stroke
                 .as_ref()
                 .map(|(color, width)| (clamped_color(color.get()), width.get().max(0.0))),
+            dash,
             fill: self.fill.as_ref().map(|fill| clamped_color(fill.get())),
             pose: self.pose.as_ref().map(Anim::get),
             perspective: self
@@ -396,6 +448,7 @@ impl PathShape {
             size: [size.width.to_bits(), size.height.to_bits()],
             source: self.source_id(),
             values: resolved.bits(),
+            dash: resolved.dash.clone(),
             generation: resolved.generation,
             view_box: self.view_box.map(|r| {
                 [
@@ -527,6 +580,19 @@ impl PathShape {
             join: self.line_join,
         };
 
+        if let Some(dash) = &resolved.dash {
+            let placed = place(&shape.subpaths);
+            let range_arg = (!full).then_some((start, end, wraps));
+            let dashed = dash_subpaths_clipped(&placed, dash, range_arg);
+            if !dashed.is_empty() {
+                ops.push(Op::Stroke {
+                    subpaths: dashed,
+                    pen,
+                });
+            }
+            return ops;
+        }
+
         if full {
             ops.push(Op::Stroke {
                 subpaths: place(&shape.subpaths),
@@ -628,10 +694,11 @@ fn plan_trimmed(
 }
 
 /// The values one frame draws with.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Resolved {
     range: DrawRange,
     stroke: Option<(Color, f32)>,
+    dash: Option<DashPattern>,
     fill: Option<Color>,
     pose: Option<Pose>,
     perspective: Option<Perspective>,
@@ -683,25 +750,27 @@ impl Resolved {
     /// triangles of the mesh path depend on.
     #[cfg(feature = "wgpu")]
     fn flat_bits(&self) -> [u32; VALUES] {
-        Self {
-            perspective: None,
-            ..*self
-        }
-        .bits()
+        let mut bits = self.bits();
+        bits[16] = 0.0_f32.to_bits();
+        bits[17] = 0.0_f32.to_bits();
+        bits[18] = f32::NAN.to_bits();
+        bits
     }
 }
 
 /// What the cached geometry was built from.
 ///
 /// Besides the resolved animated values, this must cover every non-animated
-/// setting `paint` reads: `view_box`, `fit`, the line cap and join, the fill
-/// rule and whether the fill follows the drawn range. Leaving one out means
-/// a rebuild that only changes it would draw the old geometry unchanged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// setting `paint` reads: `view_box`, `fit`, the line cap and join, the dash
+/// pattern, the fill rule and whether the fill follows the drawn range. Leaving
+/// one out means a rebuild that only changes it would draw the old geometry
+/// unchanged.
+#[derive(Debug, Clone)]
 struct Key {
     size: [u32; 2],
     source: usize,
     values: [u32; VALUES],
+    dash: Option<DashPattern>,
     /// The driver's generation: a morph mid-flight changes shape every frame
     /// without any of `values` moving, since progress lives in the spring,
     /// not in a value the view rebuilds with.
@@ -718,6 +787,29 @@ struct Key {
     fill_rule: FillRule,
     fill_follows_draw: bool,
 }
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        let dash_eq = match (&self.dash, &other.dash) {
+            (Some(a), Some(b)) => a.exact_eq(b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.size == other.size
+            && self.source == other.source
+            && self.values == other.values
+            && dash_eq
+            && self.generation == other.generation
+            && self.view_box == other.view_box
+            && self.fit == other.fit
+            && self.line_cap == other.line_cap
+            && self.line_join == other.line_join
+            && self.fill_rule == other.fill_rule
+            && self.fill_follows_draw == other.fill_follows_draw
+    }
+}
+
+impl Eq for Key {}
 
 /// A `LineCap`'s variant, since the type itself has no `PartialEq`.
 fn line_cap_key(cap: LineCap) -> u8 {
@@ -764,7 +856,7 @@ struct MeshCache {
 
 struct State<Renderer: geometry::Renderer> {
     cache: geometry::Cache<Renderer>,
-    key: Cell<Option<Key>>,
+    key: RefCell<Option<Key>>,
     /// The geometry cache's [`Retained`] source, refreshed whenever `key`
     /// changes.
     held: RefCell<Option<Retained>>,
@@ -784,7 +876,7 @@ impl<Renderer: geometry::Renderer> State<Renderer> {
     fn new(driver: Option<MorphDriver>) -> Self {
         Self {
             cache: geometry::Cache::new(),
-            key: Cell::new(None),
+            key: RefCell::new(None),
             held: RefCell::new(None),
             table: RefCell::new(None),
             driver: RefCell::new(driver),
@@ -806,6 +898,16 @@ impl<Renderer: geometry::Renderer> State<Renderer> {
             .as_ref()
             .map(|(_, table)| table.clone())
             .expect("filled above")
+    }
+
+    fn invalidate_if_changed(&self, key: Key, retained: impl FnOnce() -> Retained) {
+        let mut cached = self.key.borrow_mut();
+        if cached.as_ref() != Some(&key) {
+            *cached = Some(key);
+            self.cache.clear();
+            // The retained source moves with the key that names its address.
+            *self.held.borrow_mut() = Some(retained());
+        }
     }
 }
 
@@ -953,10 +1055,10 @@ where
         {
             let flat_key = Key {
                 values: resolved.flat_bits(),
-                ..key
+                ..key.clone()
             };
             let mut mesh = state.mesh.borrow_mut();
-            if mesh.as_ref().map(|cache| cache.key) != Some(flat_key) {
+            if mesh.as_ref().map(|cache| &cache.key) != Some(&flat_key) {
                 #[cfg(any(test, feature = "testing"))]
                 crate::testing::note_path_geometry_build();
                 *mesh = Some(MeshCache {
@@ -967,7 +1069,7 @@ where
                 });
             }
             if let Some(cache) = mesh.as_mut() {
-                if cache.projected.as_ref().map(|(key, _)| *key) != Some(key) {
+                if cache.projected.as_ref().map(|(k, _)| k) != Some(&key) {
                     #[cfg(any(test, feature = "testing"))]
                     crate::testing::note_path_mesh_projection();
                     cache.projected = Some((
@@ -984,11 +1086,7 @@ where
             return;
         }
 
-        if state.key.replace(Some(key)) != Some(key) {
-            state.cache.clear();
-            // The retained source moves with the key that names its address.
-            *state.held.borrow_mut() = Some(self.retained());
-        }
+        state.invalidate_if_changed(key, || self.retained());
 
         // The near side of a tilted plane grows past the widget's box; give
         // a projected frame a margin of the box's own size to grow into.

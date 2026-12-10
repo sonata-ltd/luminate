@@ -11,6 +11,8 @@ mod compositor;
 mod context;
 #[cfg(feature = "wgpu")]
 mod context_gpu;
+#[path = "decoration/mod.rs"]
+pub(crate) mod decoration_paint;
 mod diagnostics;
 mod discovery;
 mod display_list;
@@ -116,6 +118,11 @@ pub use iced_animate::compositing::{
     MaskDimension, MaskLayer, MaskList, MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize, MaskSource,
     Position, ShapeRadius,
 };
+/// Decorative strokes: `iced_animate::decoration`, re-exported so a host
+/// styling [`DecorationLayer`] names the same types.
+pub use iced_animate::decoration;
+pub use iced_animate::decoration::{DecorationLine, DecorationStyle, StrokeCap, Wave};
+pub use iced_animate::path::DashPattern;
 /// CSS box shadows and text shadows: `iced_animate::shadow`, re-exported so a
 /// host styling [`Layer::box_shadow`] and [`Layer::text_shadow`] names the
 /// same types.
@@ -128,6 +135,9 @@ pub use iced_animate::transform;
 pub use cached::{Layer, PixelSnap, layer};
 pub use compositor::Compositor;
 pub use context::ContextPlane;
+pub use decoration_paint::{
+    DecorationCache, DecorationLayer, DecorationPaint, DecorationRenderer, decoration,
+};
 pub use display_list::DisplayList;
 pub use filter::{FilterQuality, filter_quality, set_filter_quality};
 pub use frame::{FrameError, FrameTarget};

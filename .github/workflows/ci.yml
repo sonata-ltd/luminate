@@ -233,11 +233,11 @@ jobs:
         run: >-
           cargo nextest run --profile gpu --workspace --all-features
           -E "not $NIGHTLY and ($SIMULATORS)"
-      - name: Run GPU gradient, shadow, and compositing tests under iced/web-colors
+      - name: Run GPU gradient, shadow, compositing, and decoration tests under iced/web-colors
         run: >-
           cargo nextest run --profile gpu -p iced_texture_cache -p workspace_tests
           --features iced_wgpu/web-colors --run-ignored only
-          -E "not $NIGHTLY and (test(/^gradients::storage::/) or test(/^sampling::cache_format::/) or test(/^gradients::first_frame::/) or test(/^shadows::gpu::/) or test(/^compositing::gpu::/))"
+          -E "not $NIGHTLY and (test(/^gradients::storage::/) or test(/^sampling::cache_format::/) or test(/^gradients::first_frame::/) or test(/^shadows::gpu::/) or test(/^compositing::gpu::/) or test(/^decorations::gpu::/))"
 
   nightly:
     # The long sweeps and measurements in release (CPU, then lavapipe), and

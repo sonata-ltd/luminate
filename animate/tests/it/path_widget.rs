@@ -1058,3 +1058,272 @@ fn on_wgpu_a_still_perspective_reuses_the_projected_mesh() {
         "still frames reuse the projection"
     );
 }
+
+#[test]
+fn wavy_path_draws_crests_troughs_zero_crossings_and_clips_trailing_wave() {
+    use iced_animate::decoration::Wave;
+
+    // 3.5 wavelengths from x = 10 to x = 80, λ = 20, A = 12 (crest at 15,y=62;
+    // zero at 20,y=50; trough at 25,y=38; ends cleanly at x = 80).
+    let wavy = PathData::wavy(
+        Point::new(10.0, 50.0),
+        Point::new(80.0, 50.0),
+        Wave::new(20.0, 12.0),
+    )
+    .unwrap();
+
+    let mut backend = backend();
+    let root = path(wavy)
+        .width(100.0)
+        .height(100.0)
+        .view_box(one_to_one())
+        .fit(Fit::None)
+        .stroke(Color::BLACK, 4.0)
+        .line_cap(LineCap::Round)
+        .into();
+    let mut ui = build(root, &mut backend);
+    let rgba = draw(&mut ui, &mut backend);
+
+    assert!(pixel(&rgba, 15, 62)[0] < DRAWN_MAX, "crest at (15, 62)");
+    assert!(
+        pixel(&rgba, 20, 50)[0] < DRAWN_MAX,
+        "zero crossing at (20, 50)"
+    );
+    assert!(pixel(&rgba, 25, 38)[0] < DRAWN_MAX, "trough at (25, 38)");
+    assert!(
+        pixel(&rgba, 15, 50)[0] >= CLEAR_MIN,
+        "centreline clear beneath crest"
+    );
+    assert!(
+        pixel(&rgba, 88, 50)[0] >= CLEAR_MIN && pixel(&rgba, 88, 62)[0] >= CLEAR_MIN,
+        "trailing partial wavelength clipped cleanly at x = 80"
+    );
+}
+
+fn check_dotted_bar(backend: &mut iced::Renderer) {
+    use iced_animate::path::DashPattern;
+
+    // 80 px horizontal bar (10..90) with [0.0, 20.0] dots -> centres at 10, 30, 50, 70, 90.
+    let root = path(bar())
+        .width(100.0)
+        .height(100.0)
+        .view_box(one_to_one())
+        .fit(Fit::None)
+        .stroke(Color::BLACK, 8.0)
+        .line_cap(LineCap::Round)
+        .line_dash(DashPattern::dotted(20.0))
+        .into();
+    let mut ui = build(root, backend);
+    let rgba = draw(&mut ui, backend);
+
+    for dot_x in [10, 30, 50, 70, 90] {
+        let [v, ..] = pixel(&rgba, dot_x, 50);
+        assert!(v < DRAWN_MAX, "round dot missing at x = {dot_x}: {v}");
+    }
+    for gap_x in [20, 40, 60, 80] {
+        let [v, ..] = pixel(&rgba, gap_x, 50);
+        assert!(v >= CLEAR_MIN, "gap not clear at x = {gap_x}: {v}");
+    }
+}
+
+#[test]
+fn dotted_path_draws_round_dots_separated_by_gaps() {
+    let mut backend = backend();
+    check_dotted_bar(&mut backend);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn on_wgpu_dotted_path_draws_round_dots_separated_by_gaps() {
+    let mut backend = wgpu_backend();
+    check_dotted_bar(&mut backend);
+}
+
+fn check_dashed_curved_path(backend: &mut iced::Renderer) {
+    use iced_animate::path::DashPattern;
+
+    // Arch peaking at (50, 27.5); straight chord lies along y = 80.
+    let arch = Arc::new(
+        PathData::builder()
+            .move_to(Point::new(10.0, 80.0))
+            .cubic_to(
+                Point::new(10.0, 10.0),
+                Point::new(90.0, 10.0),
+                Point::new(90.0, 80.0),
+            )
+            .build()
+            .unwrap(),
+    );
+
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let offset = m.play(
+        key!(),
+        Curve::ease(TimingFunction::Linear, Duration::from_millis(200)),
+        0.0_f32,
+        12.0_f32,
+    );
+
+    let root = path(arch)
+        .width(100.0)
+        .height(100.0)
+        .view_box(one_to_one())
+        .fit(Fit::None)
+        .stroke(Color::BLACK, 6.0)
+        .line_cap(LineCap::Butt)
+        .line_dash(DashPattern::dashed(12.0, 12.0))
+        .dash_offset(&offset)
+        .into();
+    let mut ui = build(root, backend);
+
+    let frame0 = draw(&mut ui, backend);
+    // Straight chord at (50, 80) stays clear: dashing preserves the curve.
+    assert!(
+        pixel(&frame0, 50, 80)[0] >= CLEAR_MIN,
+        "straight chord stays white"
+    );
+    // Curve arch band (y in 20..40) has both drawn dashes and clear gaps.
+    let arch_band: Vec<u8> = (25..75)
+        .map(|x| {
+            (20..45)
+                .map(|y| pixel(&frame0, x, y)[0])
+                .min()
+                .unwrap_or(255)
+        })
+        .collect();
+    assert!(
+        arch_band.iter().any(|&v| v < DRAWN_MAX),
+        "dashes appear along the curved arch"
+    );
+    assert!(
+        arch_band.iter().any(|&v| v >= CLEAR_MIN),
+        "gaps appear along the curved arch"
+    );
+
+    let _ = clock.run_until_settled();
+    let frame1 = draw(&mut ui, backend);
+    assert_ne!(frame0, frame1, "animated dash_offset moves the dashes");
+}
+
+#[test]
+fn dashed_curved_path_follows_curve_and_animates_dash_offset() {
+    let mut backend = backend();
+    check_dashed_curved_path(&mut backend);
+}
+
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn on_wgpu_dashed_curved_path_follows_curve_and_animates_dash_offset() {
+    let mut backend = wgpu_backend();
+    check_dashed_curved_path(&mut backend);
+}
+
+#[test]
+fn decoration_widget_renders_all_five_styles_and_animates() {
+    use iced_animate::decoration::{DecorationLine, DecorationStyle, Wave};
+    use iced_animate::path::DashPattern;
+    use iced_animate::widget::decoration;
+
+    let mut backend = backend();
+
+    // 1. Solid
+    let solid = decoration(DecorationLine::solid(6.0, Color::BLACK))
+        .width(100.0)
+        .height(100.0)
+        .into();
+    let mut ui = build(solid, &mut backend);
+    let rgba = draw(&mut ui, &mut backend);
+    assert!(pixel(&rgba, 10, 50)[0] < DRAWN_MAX);
+    assert!(pixel(&rgba, 50, 50)[0] < DRAWN_MAX);
+    assert!(pixel(&rgba, 90, 50)[0] < DRAWN_MAX);
+
+    // 2. Double: thickness 6, gap 8 -> parallel strokes centred at y = 43 and y = 57,
+    //    leaving y = 50 clear.
+    let dbl = decoration(
+        DecorationLine::double(6.0, Color::BLACK).with_style(DecorationStyle::double_with_gap(8.0)),
+    )
+    .width(100.0)
+    .height(100.0)
+    .into();
+    let mut ui = build(dbl, &mut backend);
+    let rgba = draw(&mut ui, &mut backend);
+    assert!(pixel(&rgba, 50, 43)[0] < DRAWN_MAX, "top stroke drawn");
+    assert!(pixel(&rgba, 50, 57)[0] < DRAWN_MAX, "bottom stroke drawn");
+    assert!(pixel(&rgba, 50, 50)[0] >= CLEAR_MIN, "centre gap clear");
+
+    // 3. Dotted: thickness 8, gap 12 (pitch 20), edge-flush inset [4..96] -> dots at 4, 24, 44, 64, 84.
+    let dotted = decoration(
+        DecorationLine::dotted(8.0, Color::BLACK)
+            .with_style(DecorationStyle::dotted_with_gap(12.0)),
+    )
+    .width(100.0)
+    .height(100.0)
+    .into();
+    let mut ui = build(dotted, &mut backend);
+    let rgba = draw(&mut ui, &mut backend);
+    assert!(pixel(&rgba, 24, 50)[0] < DRAWN_MAX, "dot at x = 24");
+    assert!(pixel(&rgba, 34, 50)[0] >= CLEAR_MIN, "gap at x = 34");
+    assert!(pixel(&rgba, 44, 50)[0] < DRAWN_MAX, "dot at x = 44");
+
+    // 4. Dashed: [12, 12] -> dash [0..12], gap [12..24], dash [24..36].
+    let dashed = decoration(DecorationLine::dashed(6.0, Color::BLACK).with_style(
+        DecorationStyle::dashed_with_pattern(DashPattern::dashed(12.0, 12.0)),
+    ))
+    .width(100.0)
+    .height(100.0)
+    .into();
+    let mut ui = build(dashed, &mut backend);
+    let rgba = draw(&mut ui, &mut backend);
+    assert!(pixel(&rgba, 6, 50)[0] < DRAWN_MAX, "first dash");
+    assert!(pixel(&rgba, 18, 50)[0] >= CLEAR_MIN, "first gap");
+    assert!(pixel(&rgba, 30, 50)[0] < DRAWN_MAX, "second dash");
+
+    // 5. Wavy: λ = 20, A = 12 -> crest at (5, 62), trough at (15, 38).
+    let wavy = decoration(
+        DecorationLine::wavy(4.0, Color::BLACK)
+            .with_style(DecorationStyle::wavy_with(Wave::new(20.0, 12.0))),
+    )
+    .width(100.0)
+    .height(100.0)
+    .into();
+    let mut ui = build(wavy, &mut backend);
+    let rgba = draw(&mut ui, &mut backend);
+    assert!(pixel(&rgba, 5, 62)[0] < DRAWN_MAX, "wavy crest");
+    assert!(pixel(&rgba, 15, 38)[0] < DRAWN_MAX, "wavy trough");
+    assert!(
+        pixel(&rgba, 5, 50)[0] >= CLEAR_MIN,
+        "centre clear under crest"
+    );
+
+    // 6. Animated DecorationLine stays paint-tier and updates rendered pixels.
+    let motion = Motion::new();
+    let mut clock = FrameClock::new(&motion);
+    let motion_key = key!();
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(200));
+    let start_line = DecorationLine::wavy(2.0, Color::BLACK)
+        .with_style(DecorationStyle::wavy_with(Wave::new(20.0, 2.0)));
+    let end_line = DecorationLine::wavy(6.0, Color::from_rgb(1.0, 0.0, 0.0))
+        .with_style(DecorationStyle::wavy_with(Wave::new(20.0, 16.0)));
+    let _ = motion.to(motion_key, &curve, start_line);
+    let anim = motion.to(motion_key, &curve, end_line);
+    let widget = decoration(&anim).width(100.0).height(100.0);
+    assert!(widget.is_animating());
+
+    let mut ui = build(widget.into(), &mut backend);
+    let before = draw(&mut ui, &mut backend);
+    let status = clock.run(6);
+    assert!(status.animating);
+    assert!(
+        !status.layout_invalid,
+        "DecorationLine animation is Tier::Paint and must not invalidate layout"
+    );
+    let _ = clock.run_until_settled();
+    let after = draw(&mut ui, &mut backend);
+    assert_ne!(before, after);
+    // Settled red crest at (5, 66): high red, low green/blue.
+    let [red, green, blue] = pixel(&after, 5, 66);
+    assert!(
+        red > 200 && green < 80 && blue < 80,
+        "settled red crest: [{red}, {green}, {blue}]"
+    );
+}

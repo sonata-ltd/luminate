@@ -9,6 +9,7 @@
 //! once per frame.
 
 mod cubic;
+mod dash;
 mod data;
 mod fit;
 mod length;
@@ -19,6 +20,7 @@ mod values;
 #[cfg(feature = "svg-path")]
 mod parse;
 
+pub use dash::DashPattern;
 pub use data::{MAX_PATH_SEGMENTS, PathBuilder, PathData, PathError};
 pub use fit::{Fit, Placement};
 pub use morph::Morph;
@@ -27,6 +29,8 @@ pub use values::{DrawRange, Perspective, Pose, Projector};
 
 #[allow(unused_imports)] // not yet used outside `path`
 pub(crate) use cubic::Cubic;
+#[allow(unused_imports)] // used by the path widget (feature `geometry`)
+pub(crate) use dash::dash_subpaths_clipped;
 #[allow(unused_imports)] // used by the path widget (feature `geometry`)
 pub(crate) use data::Subpath;
 pub(crate) use length::ArcLength;

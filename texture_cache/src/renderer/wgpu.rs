@@ -19,9 +19,9 @@ use crate::record::{
 use crate::texture_cache::TextureCache;
 
 use super::core::{
-    RecordingTarget, RendererCore, ReplayTarget, device_clip, device_map, frame_mismatch,
-    note_primitive, past_simulated_limit, replay_display_list, tiles_forced, visible_device_pixels,
-    visible_pixels,
+    RecordingTarget, RendererCore, ReplayTarget, decoration_visible_pixels, device_clip,
+    device_map, frame_mismatch, note_primitive, past_simulated_limit, replay_display_list,
+    tiles_forced, visible_device_pixels, visible_pixels,
 };
 use super::placement::{
     Placed, append_grouped_reader_backdrops, frosted_live_element, frosted_snapshot_elements,
@@ -114,6 +114,114 @@ impl WgpuRenderer {
                 layer,
                 Composite::new(FilterQuality::Bilinear),
             );
+        }
+    }
+
+    /// Records a decorative stroke into a private offscreen texture and
+    /// enqueues it into the active isolation run so `draw_decoration` never
+    /// flushes an open isolation scope.
+    fn draw_decoration_isolated(
+        &mut self,
+        paint: &crate::DecorationPaint,
+        cache: &crate::DecorationCache,
+        pixels: [i32; 4],
+        transformation: Transformation,
+        root_bounds: Rectangle,
+        root_layer: Rectangle,
+    ) {
+        let width = pixels[2].saturating_sub(pixels[0]).max(0).cast_unsigned();
+        let height = pixels[3].saturating_sub(pixels[1]).max(0).cast_unsigned();
+        if width == 0 || height == 0 {
+            return;
+        }
+        let temp = crate::node::quietly(TextureCache::new);
+        let grid = (pixels[0], pixels[1]);
+        let rec = self.record_in_grid(
+            &temp,
+            Size::new(width, height),
+            self.core.scale_factor,
+            grid,
+            |nested| {
+                nested.with_transformation(transformation, |r| {
+                    crate::DecorationRenderer::draw_decoration(r, paint, cache);
+                });
+            },
+        );
+        if !matches!(rec, Record::Uncacheable) {
+            if transformation == Transformation::IDENTITY {
+                self.draw_cached(
+                    &temp,
+                    root_bounds,
+                    root_bounds,
+                    root_layer,
+                    Composite::new(FilterQuality::Bilinear),
+                );
+            } else {
+                self.with_transformation(transformation.inverse(), |r| {
+                    r.draw_cached(
+                        &temp,
+                        root_bounds,
+                        root_bounds,
+                        root_layer,
+                        Composite::new(FilterQuality::Bilinear),
+                    );
+                });
+            }
+        }
+    }
+
+    /// Draws an overflow dashed decoration (`dash_segments.len() > 16`) by
+    /// uploading cached CPU-rasterised strip tiles into the renderer's texture
+    /// store and compositing them 1:1 in root logical space.
+    fn draw_decoration_ext_dash(
+        &mut self,
+        paint: &crate::DecorationPaint,
+        cache: &crate::DecorationCache,
+        device: crate::decoration_paint::Device,
+        pixels: [i32; 4],
+        transformation: Transformation,
+    ) {
+        let max_dim = self.store.gpu().max_texture_dimension;
+        let store = Arc::clone(&self.store);
+        let sf = self.core.scale_factor;
+        let tiles = cache.gpu_ext_dash_tiles(
+            paint,
+            device,
+            pixels,
+            sf,
+            max_dim,
+            |tex| store.holds(tex.id()),
+            |transfer| crate::node::quietly(|| store.import_transfer_image(transfer)),
+        );
+        let draw_tiles = |renderer: &mut Self| {
+            for (tex, rect) in tiles {
+                let tile_bounds = crate::gradient::logical(rect, sf, [0.0, 0.0]);
+                let tile_layer = if renderer.core.clips.is_empty() {
+                    tile_bounds
+                } else {
+                    let Some(cut) = renderer
+                        .core
+                        .clips
+                        .iter()
+                        .try_fold(tile_bounds, |acc, (clip, _)| acc.intersection(clip))
+                    else {
+                        continue;
+                    };
+                    cut
+                };
+                renderer.draw_cached(
+                    &tex,
+                    tile_bounds,
+                    tile_bounds,
+                    tile_layer,
+                    Composite::new(FilterQuality::Bilinear),
+                );
+            }
+        };
+        if transformation == Transformation::IDENTITY {
+            draw_tiles(self);
+        } else {
+            self.with_transformation(transformation.inverse(), draw_tiles);
         }
     }
 
@@ -2094,5 +2202,95 @@ impl crate::GradientRenderer for WgpuRenderer {
         self.with_layer(layer, |renderer| {
             renderer.drawing().draw_primitive(bounds, primitive);
         });
+    }
+}
+
+impl crate::DecorationRenderer for WgpuRenderer {
+    fn to_layer(&self) -> Option<iced_core::Transformation> {
+        crate::layer_context::to_layer(self)
+    }
+
+    fn draw_decoration(&mut self, paint: &crate::DecorationPaint, cache: &crate::DecorationCache) {
+        use iced_wgpu::primitive::Renderer as _;
+
+        if self.core.keep(&mut self.capture, || {
+            crate::display_list::Command::Decoration(paint.clone(), cache.clone())
+        }) {
+            return;
+        }
+        if !self.core.draws() || !self.core.bounded() {
+            return;
+        }
+        let in_iso = self.core.run.in_isolation();
+        if !in_iso && !paint.has_ext_dash() {
+            self.flush_run();
+        }
+        let transformation = self.core.transformations.current();
+        let Some((device, pixels)) = decoration_visible_pixels(&self.core, paint, transformation)
+        else {
+            return;
+        };
+        if paint.has_ext_dash() {
+            self.draw_decoration_ext_dash(paint, cache, device, pixels, transformation);
+            return;
+        }
+        let root_full = crate::gradient::logical(pixels, self.core.scale_factor, [0.0, 0.0]);
+        let safe = viewport_safe(
+            Rectangle::with_size(Size::new(
+                pixels[2].saturating_sub(pixels[0]) as f32,
+                pixels[3].saturating_sub(pixels[1]) as f32,
+            )),
+            self.store.gpu().max_texture_dimension,
+        );
+        let root = if safe.x == 0.0 && safe.y == 0.0 {
+            root_full
+        } else {
+            let (sx, sy) = (
+                safe.x / self.core.scale_factor,
+                safe.y / self.core.scale_factor,
+            );
+            Rectangle {
+                x: root_full.x + sx,
+                y: root_full.y + sy,
+                width: root_full.width - 2.0 * sx,
+                height: root_full.height - 2.0 * sy,
+            }
+        };
+        let root_layer = if self.core.clips.is_empty() {
+            root
+        } else {
+            let Some(cut) = self
+                .core
+                .clips
+                .iter()
+                .try_fold(root, |acc, (clip, _)| acc.intersection(clip))
+            else {
+                return;
+            };
+            cut
+        };
+        if in_iso {
+            self.draw_decoration_isolated(
+                paint,
+                cache,
+                pixels,
+                transformation,
+                root_full,
+                root_layer,
+            );
+            return;
+        }
+        let primitive =
+            crate::decoration_paint::gpu::DecorationPrimitive::new(paint, root, transformation);
+        let submit = |renderer: &mut Self| {
+            renderer.with_layer(root_layer, |r| {
+                r.drawing().draw_primitive(root, primitive);
+            });
+        };
+        if transformation == Transformation::IDENTITY {
+            submit(self);
+        } else {
+            self.with_transformation(transformation.inverse(), submit);
+        }
     }
 }

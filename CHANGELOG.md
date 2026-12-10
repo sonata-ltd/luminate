@@ -14,11 +14,13 @@ that applications could depend on through git was `2b25b50`, "document header
 and button customization"). Each crate's README describes what it provides as a
 whole.
 
-The headline features are the first six items of the CSS work: general 2D
+The headline features are the first seven items of the CSS work: general 2D
 transforms, 3D transforms with preserve-3d contexts, CSS gradients, CSS filters
 with `backdrop-filter`, CSS `box-shadow` / `text-shadow` with host
-`ink_overflow`, and CSS `mix-blend-mode` / `isolation` / `clip-path` / `mask`,
-all on both the wgpu and the tiny-skia backends, all animatable.
+`ink_overflow`, CSS `mix-blend-mode` / `isolation` / `clip-path` / `mask`, and
+decorative strokes (`solid`, `double`, `dotted`, `dashed`, and $G^2$ `wavy`
+lines plus pure-Rust cubic Bézier dashing), all on both the wgpu and the
+tiny-skia backends, all animatable.
 
 ### Added
 
@@ -77,6 +79,20 @@ all on both the wgpu and the tiny-skia backends, all animatable.
   encoded-sRGB Rec. 709 luminance, and bottom-to-top mask stack folding).
   `BlendMode` / `Isolation` implement discrete `Interpolate`; `ClipPath` and
   `MaskList` implement `Interpolate`, `Target`, and `Playable`.
+- **Decorative strokes and pure-Rust path dashing** (`decoration`, `path::DashPattern`,
+  item 7): backend-free cubic Bézier stroke dashing (`DashPattern`,
+  `PathData::dashed`, `Path::line_dash` / `Path::dash_offset`) following SVG /
+  Canvas 2D odd-length doubling, negative/large phase wrapping, zero-length
+  dots, and closed-loop seam merging (bypassing iced 0.14's divergent
+  `Stroke::line_dash` implementations); $G^2$ curvature-matched quarter-wave
+  cubic Bézier wavy generator (`PathData::wavy`, `< 0.06%` vertical error,
+  exact `f64` leading/trailing clipping); `StrokeCap`, `Wave` (`Animatable`),
+  `DecorationStyle::{Solid, Double, Dotted, Dashed, Wavy}`, `DecorationLine`
+  (`Interpolate`, `Target` with `ColorAnimation`, `Playable`, `to_path`,
+  `ink_bounds`, `perpendicular_extent`, `exact_eq`/`hash_exact`), plus
+  `geometry`-feature helpers (`DecorationLine::draw`, `PathData::to_geometry`,
+  `PathData::stroke_into`, and the `widget::Decoration` / `widget::decoration`
+  widget).
 - **CSS values** (`values`): `Length` and `LengthPercentage`
   (`calc(px + %)` and `min()`/`max()`/`clamp()` expressions), resolved against
   a reference length and blended as CSS Values 4 §10.14 says.
@@ -164,6 +180,17 @@ all on both the wgpu and the tiny-skia backends, all animatable.
   rounded rectangle, with `corners`, `gradient_box`, `opacity` and `dither`;
   `GradientPaint` for renderers, taking a `Gradient`, `GradientMix` or
   `Resolved` (`impl Into<PaintSource>`).
+- `DecorationLayer` / `decoration(..)`, `DecorationPaint`, `DecorationCache`,
+  and `DecorationRenderer` (item 7): analytic device-space SDF renderer for
+  `Solid`, `Double`, `Dotted`, `Dashed`, and $G^2$ `Wavy` decorative strokes on
+  both backends (`shader/decoration.wgsl` 176-byte WebGL2-safe UBO directly in
+  iced's render pass on wgpu, with cached CPU-tile fallback for overflow dash
+  arrays exceeding 16 segments; retained strip rasters on tiny-skia), featuring
+  `f64` endpoint rebasing and phase folding (zero drift past `33_554_436` px),
+  energy-conserving sub-pixel hairlines, exact tangent/normal caps, `clip_ends`,
+  `iced/web-colors` parity, `DisplayList` capture/replay, `Isolation::Isolate`
+  preservation, and `Tier::Paint` selective `Layer` region invalidation on
+  animation and `Drop`.
 - `Stack` / `stack`: `iced::widget::Stack` whose layers only stack, so nested
   layers keep their overflow.
 - Cross-window publication: `publishing`, `Publishing`, `PublicationScope`,
@@ -200,8 +227,11 @@ all on both the wgpu and the tiny-skia backends, all animatable.
   compositing vocabulary (including `BoxShadow`, `BoxShadowList`, `TextShadow`,
   `TextShadowList`, `BlendMode`, `Isolation`, `ClipPath`, `ClipShape`, `Inset`,
   `ShapeRadius`, `FillRule`, `MaskList`, `MaskLayer`, `MaskSource`, `MaskMode`,
-  `MaskComposite`, `MaskClip`, `MaskRepeat`, `MaskRepeatAxis`, `MaskSize`, and
-  `MaskDimension`) with Luminate's default `Theme` and `Renderer`.
+  `MaskComposite`, `MaskClip`, `MaskRepeat`, `MaskRepeatAxis`, `MaskSize`,
+  `MaskDimension`, `DecorationLayer`, `decoration`, `DecorationPaint`,
+  `DecorationCache`, `DecorationRenderer`, `DecorationLine`, `DecorationStyle`,
+  `StrokeCap`, `Wave`, and `DashPattern`) with Luminate's default `Theme` and
+  `Renderer`.
 - `iced_luminate::application` and `daemon` put every window's view in its
   publication scope.
 - `Tabs`: `id(..)`; the bar is focusable, and Left/Right/Home/End select.

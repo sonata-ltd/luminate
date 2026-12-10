@@ -20,9 +20,9 @@ use crate::tape::TapeRenderer;
 use crate::texture_cache::TextureCache;
 
 use super::core::{
-    RecordingTarget, RendererCore, ReplayTarget, device_clip, device_map, frame_mismatch,
-    oversized_raster, past_simulated_limit, replay_display_list, tiles_forced,
-    visible_device_pixels, visible_pixels, whole_pixels,
+    RecordingTarget, RendererCore, ReplayTarget, decoration_visible_pixels, device_clip,
+    device_map, frame_mismatch, oversized_raster, past_simulated_limit, replay_display_list,
+    tiles_forced, visible_device_pixels, visible_pixels, whole_pixels,
 };
 use super::placement::{
     Placed, append_grouped_reader_backdrops, frosted_live_element, frosted_snapshot_elements,
@@ -1803,6 +1803,182 @@ impl crate::GradientRenderer for TinySkiaRenderer {
                 bounds,
                 bounds,
             );
+        }
+    }
+}
+
+/// Computes root-logical bounds for a whole-device-pixel strip `rect` at `sf`,
+/// nudging `x`/`y` by a quarter device pixel away from `grid` (the target's
+/// pixel origin) so `iced_tiny_skia`'s `(bounds.x / width_scale) as i32`
+/// truncation towards zero never drops a pixel at non-power-of-two scales,
+/// non-zero recording grids, or `T * T.inverse()` round-trip residuals.
+fn exact_strip_bounds(rect: [i32; 4], grid: iced_core::Vector, sf: f32) -> Rectangle {
+    let nudge = |origin: i32, grid_axis: f32| -> f32 {
+        let v = origin as f32;
+        v + 0.25_f32.copysign(v - grid_axis)
+    };
+    let w = (i64::from(rect[2]) - i64::from(rect[0])) as f32;
+    let h = (i64::from(rect[3]) - i64::from(rect[1])) as f32;
+    Rectangle {
+        x: nudge(rect[0], grid.x) / sf,
+        y: nudge(rect[1], grid.y) / sf,
+        width: w / sf,
+        height: h / sf,
+    }
+}
+
+impl TinySkiaRenderer {
+    fn draw_decoration_isolated(
+        &mut self,
+        paint: &crate::DecorationPaint,
+        cache: &crate::DecorationCache,
+        pixels: [i32; 4],
+        transformation: Transformation,
+    ) {
+        let width = pixels[2].saturating_sub(pixels[0]).max(0).cast_unsigned();
+        let height = pixels[3].saturating_sub(pixels[1]).max(0).cast_unsigned();
+        if width == 0 || height == 0 {
+            return;
+        }
+        let root = crate::gradient::logical(pixels, self.core.scale_factor, [0.0, 0.0]);
+        let temp = crate::node::quietly(TextureCache::new);
+        let grid = (pixels[0], pixels[1]);
+        let rec = self.record_in_grid(
+            &temp,
+            Size::new(width, height),
+            self.core.scale_factor,
+            grid,
+            |nested| {
+                nested.with_transformation(transformation, |r| {
+                    crate::DecorationRenderer::draw_decoration(r, paint, cache);
+                });
+            },
+        );
+        if !matches!(rec, Record::Uncacheable) {
+            let draw = |r: &mut Self| {
+                r.draw_cached(
+                    &temp,
+                    root,
+                    root,
+                    root,
+                    Composite::new(FilterQuality::Bilinear),
+                );
+            };
+            if transformation == Transformation::IDENTITY {
+                draw(self);
+            } else {
+                self.with_transformation(transformation.inverse(), draw);
+            }
+        }
+    }
+}
+
+impl crate::DecorationRenderer for TinySkiaRenderer {
+    fn to_layer(&self) -> Option<iced_core::Transformation> {
+        crate::layer_context::to_layer(self)
+    }
+
+    fn draw_decoration(&mut self, paint: &crate::DecorationPaint, cache: &crate::DecorationCache) {
+        if self.core.keep(&mut self.capture, || {
+            crate::display_list::Command::Decoration(paint.clone(), cache.clone())
+        }) {
+            return;
+        }
+        if !self.core.draws() || !self.core.bounded() {
+            return;
+        }
+        let in_iso = self.core.run.in_isolation();
+        if !in_iso {
+            self.flush_run();
+        }
+        let transformation = self.core.transformations.current();
+        let Some((device, pixels)) = decoration_visible_pixels(&self.core, paint, transformation)
+        else {
+            return;
+        };
+        if in_iso {
+            self.draw_decoration_isolated(paint, cache, pixels, transformation);
+            return;
+        }
+        let sf = self.core.scale_factor;
+        let grid = self.core.grid;
+        let strips = cache.strips(paint, device, pixels);
+        let draw_strips = |inner: &mut TapeRenderer| {
+            for (handle, rect) in strips {
+                let bounds = exact_strip_bounds(rect, grid, sf);
+                image::Renderer::draw_image(
+                    inner,
+                    image::Image {
+                        handle,
+                        filter_method: image::FilterMethod::Nearest,
+                        rotation: iced_core::Radians(0.0),
+                        border_radius: iced_core::border::Radius::default(),
+                        opacity: 1.0,
+                        snap: false,
+                    },
+                    bounds,
+                    bounds,
+                );
+            }
+        };
+        if transformation == Transformation::IDENTITY {
+            draw_strips(self.drawing());
+        } else {
+            self.drawing()
+                .with_transformation(transformation.inverse(), draw_strips);
+        }
+    }
+}
+
+#[cfg(test)]
+mod strip_bounds_tests {
+    use super::exact_strip_bounds;
+    use iced_core::{Transformation, Vector};
+
+    #[test]
+    fn exact_strip_bounds_never_truncates_short_across_scales_grids_and_round_trips() {
+        let transforms = [
+            Transformation::IDENTITY,
+            Transformation::translate(-1024.0, 0.0) * Transformation::scale(41.0),
+            Transformation::translate(513.5, -2048.0) * Transformation::scale(3.0),
+        ];
+        let grids = [(0_i32, 0_i32), (3, 0), (-10, 0), (3, -7)];
+        let scales = [1.0_f32, 1.25, 1.5, 2.0];
+        let origins = [-15_i32, -10, -3, 0, 1, 3, 4, 10, 27];
+
+        for &sf in &scales {
+            for &(gx, gy) in &grids {
+                let grid = Vector::new(gx as f32, gy as f32);
+                let t_grid = if gx == 0 && gy == 0 {
+                    Transformation::IDENTITY
+                } else {
+                    Transformation::translate(-grid.x / sf, -grid.y / sf)
+                };
+                for &t in &transforms {
+                    let round_trip = t_grid * t * t.inverse();
+                    for &ox in &origins {
+                        for &oy in &origins {
+                            let rect = [ox, oy, ox + 80, oy + 10];
+                            let bounds = exact_strip_bounds(rect, grid, sf);
+                            let layer_bounds = bounds * round_trip;
+                            let width_scale = layer_bounds.width / 80.0;
+                            let height_scale = layer_bounds.height / 10.0;
+                            let placed_x = (layer_bounds.x / width_scale) as i32;
+                            let placed_y = (layer_bounds.y / height_scale) as i32;
+                            assert_eq!(
+                                placed_x,
+                                ox - gx,
+                                "x shift for rect={rect:?} grid=({gx},{gy}) sf={sf} t={t:?}"
+                            );
+                            assert_eq!(
+                                placed_y,
+                                oy - gy,
+                                "y shift for rect={rect:?} grid=({gx},{gy}) sf={sf} t={t:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }

@@ -11,13 +11,16 @@
 //! | [`Shape`] | `draw` | fill, border, corner radius (and its own size) |
 //! | [`Sizer`] | `layout` | width, height, padding and collapse of any child |
 //! | [`Host`] | `update` | nothing, it advances the clock for everything below it |
-//! | `PathShape` | `draw` | stroke, fill, drawn range, morph, pose of a vector path (feature `geometry`) |
+//! | `PathShape` | `draw` | stroke, fill, dash, drawn range, morph, pose of a vector path (feature `geometry`) |
+//! | `Decoration` | `draw` | solid, double, dotted, dashed and wavy decoration lines (feature `geometry`) |
 //!
 //! Each has a free-function constructor in iced's style: [`shape()`],
 //! [`sized()`], [`host()`].
 //!
 //! [`Anim`]: crate::Anim
 
+#[cfg(feature = "geometry")]
+pub use crate::decoration_widget::{Decoration, DecorationOrientation, decoration};
 pub use crate::host::{Host, host};
 #[cfg(feature = "geometry")]
 pub use crate::path_render::MeshSupport;

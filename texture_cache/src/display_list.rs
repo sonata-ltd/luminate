@@ -60,6 +60,7 @@ pub(crate) enum Command<P, F> {
     ),
     Context(Vec<ContextPlane>, Rectangle),
     Gradient(crate::GradientPaint, crate::GradientCache),
+    Decoration(crate::DecorationPaint, crate::DecorationCache),
     BoxShadow(
         crate::shadow_paint::ShadowPaint,
         crate::shadow_paint::ShadowCache,

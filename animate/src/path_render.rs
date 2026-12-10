@@ -123,7 +123,7 @@ pub(crate) fn draw_geometry<Renderer: geometry::Renderer>(
 /// they need no splitting, and a line costs the tessellator nothing to
 /// flatten. A curve is split in quarters before projecting, since a
 /// projected cubic is no longer a cubic but a quarter of one is close.
-fn to_geometry(subpaths: &[Subpath], projector: Option<&Projector>) -> geometry::Path {
+pub(crate) fn to_geometry(subpaths: &[Subpath], projector: Option<&Projector>) -> geometry::Path {
     let map = |p: Point| projector.map_or(p, |projector| projector.project(p));
 
     geometry::Path::new(|builder| {

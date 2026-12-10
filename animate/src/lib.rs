@@ -3,6 +3,7 @@
 pub mod color;
 pub mod compositing;
 pub mod curves;
+pub mod decoration;
 pub mod filter;
 pub mod gradient;
 pub mod path;
@@ -19,6 +20,8 @@ pub mod widget;
 pub mod testing;
 
 mod decay;
+#[cfg(feature = "geometry")]
+mod decoration_widget;
 mod dither;
 mod engine;
 mod geometry;
@@ -84,6 +87,10 @@ pub mod __internal {
     /// Closed-form rounded-rectangle box-shadow evaluation and spread geometry.
     pub mod shadow {
         pub use crate::shadow::eval::*;
+    }
+    /// Analytic device-space decoration stroke evaluation and bounds.
+    pub mod decoration {
+        pub use crate::decoration::eval::*;
     }
 }
 

@@ -290,10 +290,14 @@ pub mod compositing {
         MaskDimension, MaskLayer, MaskList, MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize,
         MaskSource, Position, ShapeRadius,
     };
+    /// Decorative strokes for [`DecorationLayer`].
+    pub use iced_animate::decoration::{DecorationLine, DecorationStyle, StrokeCap, Wave};
     /// CSS filters for [`Layer::filter`] and [`Layer::backdrop_filter`].
     pub use iced_animate::filter::{DropShadow, Filter, FilterList};
     /// CSS gradients for [`GradientLayer`].
     pub use iced_animate::gradient::Gradient;
+    /// Dash patterns for [`DecorationStyle::Dashed`].
+    pub use iced_animate::path::DashPattern;
     /// CSS box and text shadows for [`Layer::box_shadow`] and
     /// [`Layer::text_shadow`].
     pub use iced_animate::shadow::{BoxShadow, BoxShadowList, TextShadow, TextShadowList};
@@ -309,8 +313,9 @@ pub mod compositing {
         Publisher, RootBackdrop, SourceMapping,
     };
     pub use iced_texture_cache::{
-        Corner, Corners, FilterQuality, GenieShape, GradientLayer, Morph, MorphFrame, MorphPath,
-        PixelSnap, PublicationScope, TextureCache, TextureCacheId, Warp, frosted, gradient, layer,
+        Corner, Corners, DecorationCache, DecorationLayer, DecorationPaint, DecorationRenderer,
+        FilterQuality, GenieShape, GradientLayer, Morph, MorphFrame, MorphPath, PixelSnap,
+        PublicationScope, TextureCache, TextureCacheId, Warp, decoration, frosted, gradient, layer,
         pager, publishing, stack,
     };
 
@@ -361,10 +366,13 @@ mod tests {
     #[test]
     fn compositing_reexports_are_accessible() {
         use super::compositing::{
-            BlendMode, ClipPath, ClipShape, FillRule, Inset, Isolation, Length, MaskClip,
-            MaskComposite, MaskDimension, MaskLayer, MaskList, MaskMode, MaskRepeat,
-            MaskRepeatAxis, MaskSize, MaskSource, Position, ShapeRadius,
+            BlendMode, ClipPath, ClipShape, DashPattern, DecorationCache, DecorationLayer,
+            DecorationLine, DecorationPaint, DecorationRenderer, DecorationStyle, FillRule, Inset,
+            Isolation, Length, MaskClip, MaskComposite, MaskDimension, MaskLayer, MaskList,
+            MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize, MaskSource, Position, ShapeRadius,
+            StrokeCap, Wave, decoration,
         };
+        fn assert_renderer<R: DecorationRenderer>() {}
 
         let _ = BlendMode::Normal;
         let _ = Isolation::Auto;
@@ -383,5 +391,15 @@ mod tests {
         let _ = MaskRepeatAxis::Repeat;
         let _ = MaskSize::Auto;
         let _ = MaskDimension::Auto;
+
+        let line = DecorationLine::wavy(2.0, iced::Color::BLACK)
+            .with_cap(StrokeCap::Round)
+            .with_style(DecorationStyle::wavy_with(Wave::new(12.0, 3.0)));
+        let _ = DashPattern::dashed(6.0, 4.0);
+        let _ = DecorationCache::new();
+        let _ = DecorationPaint::horizontal(line.clone(), iced::Point::ORIGIN, 60.0);
+        let dec: DecorationLayer = decoration(line);
+        let _: crate::Element<'_, ()> = dec.into();
+        assert_renderer::<crate::Renderer>();
     }
 }

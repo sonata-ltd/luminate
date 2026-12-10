@@ -1089,6 +1089,23 @@ impl crate::GradientRenderer for Renderer {
     }
 }
 
+#[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+impl crate::DecorationRenderer for Renderer {
+    fn to_layer(&self) -> Option<iced_core::Transformation> {
+        match self {
+            Self::Primary(renderer) => renderer.to_layer(),
+            Self::Secondary(renderer) => renderer.to_layer(),
+        }
+    }
+
+    fn draw_decoration(&mut self, paint: &crate::DecorationPaint, cache: &crate::DecorationCache) {
+        match self {
+            Self::Primary(renderer) => renderer.draw_decoration(paint, cache),
+            Self::Secondary(renderer) => renderer.draw_decoration(paint, cache),
+        }
+    }
+}
+
 /// What `TinySkiaCompositor::present` does with the frame `renderer` drew,
 /// short of the window: the frame ends, the store's frame begins, and the
 /// frame is drawn over `pixels` by luminate's present (`soft_present`), the
