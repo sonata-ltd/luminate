@@ -17,6 +17,7 @@ use luminate_testkit::digest;
 
 mod backdrop;
 mod compositing;
+mod composition;
 mod decorations;
 mod filters;
 mod gpu;

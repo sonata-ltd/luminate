@@ -120,6 +120,8 @@ impl Interpolate for BlendMode {
     }
 }
 
+impl crate::Compose for BlendMode {}
+
 impl From<BlendMode> for Anim<BlendMode> {
     /// A blend mode that never moves.
     fn from(mode: BlendMode) -> Self {
@@ -156,6 +158,8 @@ impl Interpolate for Isolation {
         if t < 0.5 { *self } else { *to }
     }
 }
+
+impl crate::Compose for Isolation {}
 
 impl From<Isolation> for Anim<Isolation> {
     /// An isolation mode that never moves.

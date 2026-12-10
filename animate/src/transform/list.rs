@@ -361,6 +361,73 @@ impl TransformList {
             functions: result.into(),
         })
     }
+
+    /// Accumulates `count` copies of `underlying` onto `self` (CSS Transforms
+    /// 1/2 `composite: accumulate` and `iterationComposite: accumulate`),
+    /// resolving any mismatched remainder percentages against `reference`
+    /// (defaulting to [`Size::ZERO`] when `None`).
+    ///
+    /// Matching function prefixes accumulate component by component (with
+    /// 1-based scale accumulation); matching `matrix()` / `matrix3d()` /
+    /// `perspective()` pairs, differing-axis `rotate3d()` pairs, and
+    /// mismatched remainders decompose and accumulate in 2D or 3D. When a
+    /// matrix cannot be decomposed or recomposes non-finitely, falls back to
+    /// `self.clone()` (`Replace`).
+    #[must_use]
+    pub fn accumulate_at(&self, underlying: &Self, count: u32, reference: Option<Size>) -> Self {
+        if count == 0 {
+            return self.clone();
+        }
+        if self.is_none() && underlying.is_none() {
+            return Self::new();
+        }
+
+        let length = self.len().max(underlying.len());
+        let eff = |i: usize| padded(&self.functions, &underlying.functions, i);
+        let und = |i: usize| padded(&underlying.functions, &self.functions, i);
+        let cx = match reference {
+            Some(size) => crate::InterpolateContext::DEFAULT.with_reference(size),
+            None => crate::InterpolateContext::DEFAULT,
+        };
+
+        let mut result = Vec::with_capacity(length);
+        for index in 0..length {
+            let (e, u) = (eff(index), und(index));
+            match e.pair_accumulate(&u, count, &cx) {
+                Pairing::Function(function) => result.push(function),
+                Pairing::Matrices => {
+                    let Some(accumulated) = accumulate_matrices(
+                        e.to_matrix(Size::ZERO),
+                        u.to_matrix(Size::ZERO),
+                        count,
+                    ) else {
+                        return self.clone();
+                    };
+                    result.push(accumulated);
+                }
+                Pairing::Mismatch => {
+                    let reference = reference.unwrap_or(Size::ZERO);
+                    let product = |of_eff: bool| {
+                        (index..length).fold(Matrix3d::IDENTITY, |product, i| {
+                            let function = if of_eff { eff(i) } else { und(i) };
+                            product * function.to_matrix(reference)
+                        })
+                    };
+                    let Some(accumulated) =
+                        accumulate_matrices(product(true), product(false), count)
+                    else {
+                        return self.clone();
+                    };
+                    result.push(accumulated);
+                    break;
+                }
+            }
+        }
+
+        Self {
+            functions: result.into(),
+        }
+    }
 }
 
 impl crate::Interpolate for TransformList {
@@ -369,6 +436,31 @@ impl crate::Interpolate for TransformList {
     /// its percentages against a box of no size (as zero).
     fn interpolate(&self, to: &Self, t: f32, cx: &crate::InterpolateContext) -> Self {
         self.interpolate_at(to, t, cx.reference.unwrap_or(Size::ZERO))
+    }
+}
+
+impl crate::Compose for TransformList {
+    /// CSS Transforms list addition: concatenates `[underlying..., self...]`.
+    /// Empty (`none`) is the identity.
+    fn add(&self, underlying: &Self, _cx: &crate::InterpolateContext) -> Self {
+        if underlying.is_none() {
+            return self.clone();
+        }
+        if self.is_none() {
+            return underlying.clone();
+        }
+        let functions: Arc<[TransformFunction]> = underlying
+            .functions
+            .iter()
+            .chain(self.functions.iter())
+            .cloned()
+            .collect();
+        Self { functions }
+    }
+
+    /// Delegates to [`accumulate_at`](Self::accumulate_at) with `cx.reference`.
+    fn accumulate(&self, underlying: &Self, count: u32, cx: &crate::InterpolateContext) -> Self {
+        self.accumulate_at(underlying, count, cx.reference)
     }
 }
 
@@ -415,6 +507,31 @@ fn blend_matrices(a: Matrix3d, b: Matrix3d, t: f32) -> Option<TransformFunction>
     blend
         .is_finite()
         .then_some(TransformFunction::Matrix3d(blend))
+}
+
+/// Accumulates `count` copies of `underlying` onto `effect` by decomposition:
+/// in 2D when both are 2D affine matrices, in 3D otherwise. `None` when either
+/// is singular or recomposition overflows `f32`.
+fn accumulate_matrices(
+    effect: Matrix3d,
+    underlying: Matrix3d,
+    count: u32,
+) -> Option<TransformFunction> {
+    if let (Some(e), Some(u)) = (effect.to_affine(), underlying.to_affine()) {
+        if e.is_singular() || u.is_singular() {
+            return None;
+        }
+        let acc = e.decompose().accumulate(u.decompose(), count).recompose();
+        return acc.is_finite().then_some(TransformFunction::Matrix(acc));
+    }
+    if effect.inverse().is_none() || underlying.inverse().is_none() {
+        return None;
+    }
+    let acc = effect
+        .decompose()?
+        .accumulate(underlying.decompose()?, count)
+        .recompose();
+    acc.is_finite().then_some(TransformFunction::Matrix3d(acc))
 }
 
 /// Whether `function` may enter a list: a non-finite parameter is a

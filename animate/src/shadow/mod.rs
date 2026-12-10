@@ -902,6 +902,141 @@ impl Interpolate for TextShadowList {
     }
 }
 
+impl crate::Compose for BoxShadow {
+    fn add(&self, underlying: &Self, cx: &InterpolateContext) -> Self {
+        self.accumulate(underlying, 1, cx)
+    }
+
+    fn accumulate(&self, underlying: &Self, count: u32, _cx: &InterpolateContext) -> Self {
+        if count == 0 || self.inset != underlying.inset {
+            return *self;
+        }
+        let n = f64::from(count);
+        let add = |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * f64::from(u));
+        Self {
+            offset: Vector::new(
+                sanitise_signed(add(self.offset.x, underlying.offset.x)),
+                sanitise_signed(add(self.offset.y, underlying.offset.y)),
+            ),
+            blur_radius: sanitise_non_negative(add(self.blur_radius, underlying.blur_radius)),
+            spread: sanitise_signed(add(self.spread, underlying.spread)),
+            color: sanitise_color(crate::compose::add_srgb_color(
+                self.color,
+                underlying.color,
+                count,
+            )),
+            inset: self.inset,
+        }
+    }
+}
+
+impl crate::Compose for BoxShadowList {
+    fn add(&self, underlying: &Self, _cx: &InterpolateContext) -> Self {
+        if underlying.is_none() {
+            return self.clone();
+        }
+        if self.is_none() {
+            return underlying.clone();
+        }
+        let shadows: Arc<[BoxShadow]> = underlying
+            .shadows()
+            .iter()
+            .chain(self.shadows())
+            .copied()
+            .collect();
+        Self(shadows)
+    }
+
+    fn accumulate(&self, underlying: &Self, count: u32, cx: &InterpolateContext) -> Self {
+        if count == 0 {
+            return self.clone();
+        }
+        let (eff, und) = (self.shadows(), underlying.shadows());
+        if eff
+            .iter()
+            .zip(und)
+            .any(|(e, u)| e.is_inset() != u.is_inset())
+        {
+            return self.clone();
+        }
+        let len = eff.len().max(und.len());
+        let shadows: Arc<[BoxShadow]> = (0..len)
+            .map(|i| {
+                let e = eff
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| BoxShadow::ZERO.with_inset(und[i].is_inset()));
+                let u = und
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| BoxShadow::ZERO.with_inset(eff[i].is_inset()));
+                e.accumulate(&u, count, cx)
+            })
+            .collect();
+        Self(shadows)
+    }
+}
+
+impl crate::Compose for TextShadow {
+    fn add(&self, underlying: &Self, cx: &InterpolateContext) -> Self {
+        self.accumulate(underlying, 1, cx)
+    }
+
+    fn accumulate(&self, underlying: &Self, count: u32, _cx: &InterpolateContext) -> Self {
+        if count == 0 {
+            return *self;
+        }
+        let n = f64::from(count);
+        let add = |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * f64::from(u));
+        Self {
+            offset: Vector::new(
+                sanitise_signed(add(self.offset.x, underlying.offset.x)),
+                sanitise_signed(add(self.offset.y, underlying.offset.y)),
+            ),
+            blur_radius: sanitise_non_negative(add(self.blur_radius, underlying.blur_radius)),
+            color: sanitise_color(crate::compose::add_srgb_color(
+                self.color,
+                underlying.color,
+                count,
+            )),
+        }
+    }
+}
+
+impl crate::Compose for TextShadowList {
+    fn add(&self, underlying: &Self, _cx: &InterpolateContext) -> Self {
+        if underlying.is_none() {
+            return self.clone();
+        }
+        if self.is_none() {
+            return underlying.clone();
+        }
+        let shadows: Arc<[TextShadow]> = underlying
+            .shadows()
+            .iter()
+            .chain(self.shadows())
+            .copied()
+            .collect();
+        Self(shadows)
+    }
+
+    fn accumulate(&self, underlying: &Self, count: u32, cx: &InterpolateContext) -> Self {
+        if count == 0 {
+            return self.clone();
+        }
+        let (eff, und) = (self.shadows(), underlying.shadows());
+        let len = eff.len().max(und.len());
+        let shadows: Arc<[TextShadow]> = (0..len)
+            .map(|i| {
+                let e = eff.get(i).copied().unwrap_or(TextShadow::ZERO);
+                let u = und.get(i).copied().unwrap_or(TextShadow::ZERO);
+                e.accumulate(&u, count, cx)
+            })
+            .collect();
+        Self(shadows)
+    }
+}
+
 impl Target for BoxShadowList {
     type Output = Self;
     type Options = ColorAnimation;

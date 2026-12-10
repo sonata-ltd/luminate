@@ -20,6 +20,7 @@ pub mod widget;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+mod compose;
 mod decay;
 #[cfg(feature = "geometry")]
 mod decoration_widget;
@@ -48,6 +49,9 @@ mod timing;
 mod track;
 mod value;
 
+pub use compose::{
+    AnimLayer, AnimationOptions, Compose, CompositeOperation, Discrete, IterationCompositeOperation,
+};
 pub use decay::Decay;
 pub use engine::{
     EventKind, Motion, MotionEvent, PlayState, Playable, Presence, Target, TickStatus,

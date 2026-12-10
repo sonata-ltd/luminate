@@ -60,8 +60,8 @@ Readings (`INTERP`), extensions (`EXT`) and departures (`DEPART`):
 | INTERP | On a finite progress timeline, `Repeat::forever()` plays a single cycle across `0..=1` (an infinite iteration count over a zero-duration/percentage-based timeline cannot divide progress by $\infty$). |
 | INTERP | Named view ranges on `AnimationRange` are ignored by `ScrollTimeline`: only their `<length-percentage>` offsets resolve against the scroll range. |
 | DEPART | CSS `timeline-scope` tree-scoping and `scroll(nearest | root | self)` DOM ancestry resolution belong to the layout/style host (such as `iced-css`); `iced_animate` provides the named `TimelineRegistry` and lock-free handles that a host resolves scopes into. |
-| DEPART | `animation-composition` (`add` / `accumulate`) is not implemented; keyframes always replace `base` while active or filled. |
 | EXT | `ViewTimeline::from_scroller` / `TimelineRegistry::attach_view` link any number of view timelines to a single scroll slot so scrolling updates one slot in O(1); `Anim::on_timeline` exposes raw `Option<TimelineSample>` to custom closures; `FadingScrollable::scroll_timeline` synchronises multiple timelines directly from iced's scroll container. |
+| EXT | CSS `animation-composition` (`CompositeOperation::{Replace, Add, Accumulate}`) and `IterationCompositeOperation` are supported via `TimelineOptions::with_composite` / `with_iteration_composite`, `Anim::from_timeline_composed`, `TransformPose::from_timeline_with`, and multi-layer stacks (`Anim::compose` / `TransformPose::compose` with `AnimLayer::timeline`; see `docs/design/composition.md`). |
 
 ## Exact `f64` mathematics
 

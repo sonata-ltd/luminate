@@ -1277,6 +1277,8 @@ fn interpolate_style(
     }
 }
 
+impl crate::Compose for DecorationLine {}
+
 impl Interpolate for DecorationLine {
     /// Interpolates two decoration lines:
     ///

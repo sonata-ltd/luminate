@@ -48,6 +48,9 @@ impl crate::Interpolate for Gradient {
     }
 }
 
+impl crate::Compose for Gradient {}
+impl crate::Compose for super::GradientMix {}
+
 impl crate::Interpolate for super::GradientMix {
     /// Two single gradients that interpolate (see [`Gradient`]'s
     /// implementation) blend; any other pair cross-fades (CSS Images 4

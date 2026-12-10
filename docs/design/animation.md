@@ -38,11 +38,21 @@ Transitions, keyframes and externally driven progress all evaluate it:
   at the current reference size.
 - `Motion::transition(key, curve, value)`: a custom `Interpolate` value
   through a 0→1 progress; a retarget starts from the current pose.
-- `Motion::animate(key, curve, Keyframes<T>)`: CSS `@keyframes`
-  (`Keyframe<T>`, per-keyframe timing functions).
+- `Motion::animate(key, curve, Keyframes<T>)` and
+  `Motion::animate_with(key, curve, Keyframes<T>, base, AnimationOptions)`:
+  CSS `@keyframes` (`Keyframe<T>`, per-keyframe timing functions and
+  `CompositeOperation` overrides, `Keyframes::partial` neutral endpoints, and
+  `IterationCompositeOperation`).
+- `AnimLayer` / `Anim::compose` and deferred `TransformPose::animate` /
+  `TransformPose::compose`: multi-animation bottom-to-top stacking combining
+  clock tracks, scroll/view timelines, and existing `Anim<T>` handles (with
+  transparent skipping of outside-fill, inactive, and cancelled layers), plus
+  `Discrete<T>` for discrete CSS interpolation. See
+  `docs/design/composition.md`.
 - `Anim::driven(&progress, f)` and `Anim::from_timeline` /
-  `Anim::from_timeline_with` / `Anim::on_timeline` (plus
-  `TransformPose::from_timeline` for `%`-bearing transform lists): values driven
+  `Anim::from_timeline_with` / `Anim::from_timeline_composed` /
+  `Anim::on_timeline` (plus `TransformPose::from_timeline` /
+  `from_timeline_with` for `%`-bearing transform lists): values driven
   by an external `Progress`, `ScrollTimeline`, or `ViewTimeline` (CSS
   Scroll-Driven Animations Level 1), not by the clock. Widgets observe changes
   in O(1) via `Anim::driven_version()` and stay completely idle when
@@ -75,8 +85,11 @@ Transitions, keyframes and externally driven progress all evaluate it:
 
 `Motion::{set, cancel, pause, resume, seek, play_state, is_animating}` give
 instant set, cancel, pause and resume keeping the position, and seek.
-`Motion::drain_events()` returns the `MotionEvent`s since the last drain, in
-order (`EventKind::{Run, Start, Iteration, End, Cancel}`).
+`Motion::drain_events()` returns the `MotionEvent`s since the last drain,
+sorted chronologically by exact event time (with monotonic track-order and
+phase tie-breaking) and exact CSS active `elapsedTime`
+(`EventKind::{Run, Start, Iteration, End, Cancel}`). See
+`docs/design/composition.md`.
 
 ## Tiers
 

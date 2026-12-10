@@ -501,22 +501,27 @@ impl LengthPercentage {
     /// [`combine`](Self::combine), each number rounded to `f32` by
     /// `round`.
     fn combine_rounded(&self, a: f32, other: &Self, b: f32, round: fn(f64) -> f32) -> Self {
+        self.combine_rounded_f64(f64::from(a), other, f64::from(b), round)
+    }
+
+    /// `a·self + b·other` with `f64` coefficients (avoiding precision loss on
+    /// large accumulation counts), each number rounded to `f32` by `round`.
+    fn combine_rounded_f64(&self, a: f64, other: &Self, b: f64, round: fn(f64) -> f32) -> Self {
         let (affine_a, terms_a) = self.split();
         let (affine_b, terms_b) = other.split();
-        let wide = |x: f32, y: f32| f64::from(x) * f64::from(a) + f64::from(y) * f64::from(b);
+        let wide = |x: f32, y: f32| f64::from(x) * a + f64::from(y) * b;
         let affine = Offset::new(
             round(wide(affine_a.px, affine_b.px)),
             round(wide(affine_a.fraction, affine_b.fraction)),
         );
+        if terms_a.is_empty() && terms_b.is_empty() {
+            return Self::affine(affine);
+        }
         let mut terms: Vec<(f64, &Node)> = Vec::with_capacity(terms_a.len() + terms_b.len());
         let scaled = terms_a
             .iter()
-            .map(|(w, node)| (f64::from(*w) * f64::from(a), node))
-            .chain(
-                terms_b
-                    .iter()
-                    .map(|(w, node)| (f64::from(*w) * f64::from(b), node)),
-            );
+            .map(|(w, node)| (f64::from(*w) * a, node))
+            .chain(terms_b.iter().map(|(w, node)| (f64::from(*w) * b, node)));
         for (weight, node) in scaled {
             match terms.iter_mut().find(|(_, n)| *n == node) {
                 Some(existing) => existing.0 += weight,
@@ -648,6 +653,30 @@ impl crate::Interpolate for LengthPercentage {
         // Saturated: a `t` outside `[0, 1]` that extrapolates a number
         // past `f32` stops at its edge, as `Offset::lerp` does.
         self.combine_rounded(1.0 - t, to, t, crate::spring::saturate)
+    }
+}
+
+impl crate::Compose for LengthPercentage {
+    fn add(&self, underlying: &Self, _cx: &crate::InterpolateContext) -> Self {
+        let result = self.combine_rounded_f64(1.0, underlying, 1.0, crate::spring::saturate);
+        if result.has_nan() && !self.has_nan() && !underlying.has_nan() {
+            self.clone()
+        } else {
+            result
+        }
+    }
+
+    fn accumulate(&self, underlying: &Self, count: u32, _cx: &crate::InterpolateContext) -> Self {
+        if count == 0 {
+            return self.clone();
+        }
+        let result =
+            self.combine_rounded_f64(1.0, underlying, f64::from(count), crate::spring::saturate);
+        if result.has_nan() && !self.has_nan() && !underlying.has_nan() {
+            self.clone()
+        } else {
+            result
+        }
     }
 }
 

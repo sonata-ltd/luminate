@@ -2,7 +2,7 @@
 
 use std::any::Any;
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -12,6 +12,7 @@ use arc_swap::ArcSwap;
 use iced_core::Size;
 use iced_core::time::Instant;
 
+use crate::compose::{AnimLayer, AnimationOptions, ClockLayerState, Compose, LayerKind};
 use crate::interpolate::{Interpolate, InterpolateContext};
 use crate::key::{MotionKey, TrackKey};
 use crate::keyframes::Keyframes;
@@ -19,7 +20,7 @@ use crate::set::MotionSet;
 use crate::slots::Slots;
 use crate::structured::{Shared, Source, Structure};
 use crate::timeline::TimelineRegistry;
-use crate::track::{self, Curve, CurveKind, Nanos, Phase, Tier, Track};
+use crate::track::{self, Curve, CurveKind, Nanos, PauseOutcome, Phase, Tier, Track};
 use crate::transform::pose::{Start, TransformEnds};
 use crate::transform::{TransformList, TransformPose};
 use crate::value::{Anim, Animatable, Reading};
@@ -164,6 +165,15 @@ struct KeyframeRun<T> {
     keyframes: Keyframes<T>,
     run: u64,
     base: T,
+}
+
+/// A key's composed keyframe animation ([`Motion::animate_with`] /
+/// [`TransformPose::animate`]): its list, underlying base, and options.
+pub(crate) struct ComposedKeyframeRun<T> {
+    pub(crate) keyframes: Keyframes<T>,
+    pub(crate) run: u64,
+    pub(crate) base: T,
+    pub(crate) options: AnimationOptions,
 }
 
 /// The components of `value`, one slot each.
@@ -357,6 +367,56 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// `duration` in nanoseconds, saturated.
 fn nanos(duration: Duration) -> Nanos {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Appends the `Start`, `Iteration`, and `End` events produced by one public
+/// track's [`track::Step`] into `out`, tagged with `(engine_time, order, phase_rank)`.
+fn push_public_step_events(
+    key: MotionKey,
+    order: u64,
+    step: track::Step,
+    out: &mut Vec<(f64, u64, u8, MotionEvent)>,
+) {
+    if let Some(ev) = step.started {
+        out.push((
+            ev.engine_time,
+            order,
+            0,
+            MotionEvent {
+                key,
+                kind: EventKind::Start,
+                elapsed: Duration::from_secs_f64(ev.elapsed.max(0.0)),
+            },
+        ));
+    }
+    if let Some(iters) = step.iterations {
+        for i in 0..iters.count.min(16) {
+            let k = iters.first + u64::from(i);
+            let elapsed = k as f64 * iters.period;
+            out.push((
+                iters.active_origin + elapsed,
+                order,
+                1,
+                MotionEvent {
+                    key,
+                    kind: EventKind::Iteration,
+                    elapsed: Duration::from_secs_f64(elapsed.max(0.0)),
+                },
+            ));
+        }
+    }
+    if let Some(ev) = step.ended {
+        out.push((
+            ev.engine_time,
+            order,
+            2,
+            MotionEvent {
+                key,
+                kind: EventKind::End,
+                elapsed: Duration::from_secs_f64(ev.elapsed.max(0.0)),
+            },
+        ));
+    }
 }
 
 /// A handle onto the animation engine.
@@ -560,9 +620,9 @@ impl Motion {
 
     /// Reports a declaration on a public track: the end of a run it
     /// interrupted, and the run it started.
-    fn declared(&self, key: MotionKey, was_moving: bool, track: &Track) {
-        if was_moving {
-            self.emit(key, EventKind::Cancel, 0.0);
+    fn declared(&self, key: MotionKey, cancel_elapsed: Option<f64>, track: &Track) {
+        if let Some(elapsed) = cancel_elapsed {
+            self.emit(key, EventKind::Cancel, elapsed);
         }
         if track.is_moving() {
             self.emit(key, EventKind::Run, 0.0);
@@ -720,9 +780,10 @@ impl Motion {
         track.touch();
         track.set_phase(Phase::Present);
         if !track.is_declared(curve, &goal) {
-            let was_moving = track.is_moving();
-            track.retarget(curve, &goal, self.now());
-            self.declared(key, was_moving, &track);
+            let now = self.now();
+            let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+            track.retarget(curve, &goal, now);
+            self.declared(key, cancel_elapsed, &track);
         }
 
         Anim::live(track)
@@ -751,10 +812,19 @@ impl Motion {
             .flatten()
             .and_then(|state| state.erased().downcast::<Shared<T>>().ok());
         let (shared, changed) = if let Some(shared) = existing {
-            let was_moving = !crate::structured::settled(&*shared);
-            let changed = shared.update(curve, target, self.now(), &self.0.cx, &mut tracks);
-            if changed && was_moving {
-                self.emit(key, EventKind::Cancel, 0.0);
+            let now = self.now();
+            let cancel_elapsed = (!crate::structured::settled(&*shared)).then(|| {
+                let mut max_elapsed = 0.0_f64;
+                shared.for_each(&mut |track| {
+                    if track.is_moving() {
+                        max_elapsed = max_elapsed.max(track.active_elapsed(now));
+                    }
+                });
+                max_elapsed
+            });
+            let changed = shared.update(curve, target, now, &self.0.cx, &mut tracks);
+            if changed && let Some(elapsed) = cancel_elapsed {
+                self.emit(key, EventKind::Cancel, elapsed);
             }
             (Arc::clone(&shared), changed)
         } else {
@@ -846,10 +916,11 @@ impl Motion {
         let (track, _) = self.track_for(key, curve, &start);
 
         track.touch();
-        let was_moving = track.is_moving();
-        track.restart(curve, &start, &goal, self.now());
+        let now = self.now();
+        let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+        track.restart(curve, &start, &goal, now);
         track.set_phase(Phase::Present);
-        self.declared(key, was_moving, &track);
+        self.declared(key, cancel_elapsed, &track);
 
         Anim::live(track)
     }
@@ -1035,7 +1106,8 @@ impl Motion {
         let cx = InterpolateContext::DEFAULT;
         let (track, segment) = self.blend_track::<T>(key, curve, &from, transition);
         let base = Self::read_segment(Arc::clone(&track), Arc::clone(&segment)).get();
-        let was_moving = track.is_moving();
+        let now = self.now();
+        let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
         let rest_is_base = !(transition
             || curve.fill_mode().forwards()
             || (curve.repetition().is_forever() && matches!(curve.kind(), CurveKind::Ease { .. })));
@@ -1056,11 +1128,11 @@ impl Motion {
             }));
         };
         if transition {
-            track.restart_transition_with(curve, &[0.0], &[1.0], self.now(), |_, _, run, rest| {
+            track.restart_transition_with(curve, &[0.0], &[1.0], now, |_, _, run, rest| {
                 store_segment(run, rest);
             });
         } else {
-            track.restart_with(curve, &[0.0], &[1.0], self.now(), |_, run, rest| {
+            track.restart_with(curve, &[0.0], &[1.0], now, |_, run, rest| {
                 store_segment(run, rest);
             });
         }
@@ -1069,7 +1141,7 @@ impl Motion {
         } else {
             Phase::Present
         });
-        self.declared(key, was_moving, &track);
+        self.declared(key, cancel_elapsed, &track);
         Self::read_segment(track, segment)
     }
 
@@ -1188,7 +1260,9 @@ impl Motion {
                     if track.is_outside() {
                         state.base.clone()
                     } else {
-                        state.keyframes.sample(track.value()[0], false, &cx)
+                        state
+                            .keyframes
+                            .sample(track.value()[0], track.before_flag(), &cx)
                     }
                 });
                 let segment = existing.map_or_else(
@@ -1213,9 +1287,10 @@ impl Motion {
                     },
                 );
                 drop(segments);
-                let was_moving = track.is_moving();
+                let now = self.now();
+                let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
                 let base_changed = prev_shown.as_ref().is_some_and(|prev| *prev != base);
-                track.restart_with(curve, &[0.0], &[1.0], self.now(), |_, run, _| {
+                track.restart_with(curve, &[0.0], &[1.0], now, |_, run, _| {
                     segment.store(Arc::new(KeyframeRun {
                         keyframes,
                         run,
@@ -1225,15 +1300,27 @@ impl Motion {
                 if track.is_outside() && base_changed {
                     track.mark_dirty();
                 }
-                self.declared(key, was_moving, &track);
+                self.declared(key, cancel_elapsed, &track);
                 segment
             }
         };
         track.touch();
         track.set_phase(Phase::Present);
+        Self::read_keyframes(track, segment, cx)
+    }
+
+    fn read_keyframes<T: Interpolate>(
+        track: Arc<Track>,
+        segment: Arc<ArcSwap<KeyframeRun<T>>>,
+        cx: InterpolateContext,
+    ) -> Anim<T> {
         Anim::derived(track, move |track, reading| {
             let run = track.run();
             let outside = track.is_outside();
+            let before = match reading {
+                Reading::Value => track.before_flag(),
+                Reading::Target => track.rest_before(),
+            };
             let mut progress = [0.0];
             match reading {
                 Reading::Value => track.value_into(&mut progress),
@@ -1245,9 +1332,287 @@ impl Motion {
             } else if outside && reading == Reading::Value {
                 state.base.clone()
             } else {
-                state.keyframes.sample(progress[0], false, &cx)
+                state.keyframes.sample(progress[0], before, &cx)
             }
         })
+    }
+
+    /// Plays `keyframes` on `key` under `curve` with Web Animations composition
+    /// ([`CompositeOperation`](crate::CompositeOperation),
+    /// [`IterationCompositeOperation`](crate::IterationCompositeOperation), and
+    /// implicit neutral endpoints from [`Keyframes::partial`]) against `base`.
+    ///
+    /// Idempotent across rebuilds: the track restarts only when `curve`,
+    /// `keyframes`, `options.composite`, or `options.iteration_composite`
+    /// changes. Updating `base` or `options.context` alone applies in place
+    /// without restarting the animation.
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn animate_with<T: Compose + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        keyframes: Keyframes<T>,
+        base: T,
+        options: AnimationOptions,
+    ) -> Anim<T> {
+        let (track, segment) =
+            self.composed_keyframe_track(key, curve.borrow(), keyframes, base, options);
+        Anim::derived(track, move |track, reading| {
+            let run = track.run();
+            let (outside, before, iteration, progress) = match reading {
+                Reading::Value => {
+                    let outside = track.is_outside();
+                    let before = track.before_flag();
+                    let iteration = track.iteration();
+                    let mut p = [0.0];
+                    track.value_into(&mut p);
+                    (outside, before, iteration, p[0])
+                }
+                Reading::Target => {
+                    let outside = track.is_rest_outside();
+                    let before = track.rest_before();
+                    let iteration = track.rest_iteration();
+                    let mut p = [0.0];
+                    track.target_into(&mut p);
+                    (outside, before, iteration, p[0])
+                }
+            };
+            let state = segment.load();
+            if state.run > run {
+                state.keyframes.sample_composed(
+                    0.0,
+                    false,
+                    0,
+                    &state.base,
+                    state.options.composite,
+                    state.options.iteration_composite,
+                    &state.options.context,
+                )
+            } else if outside {
+                state.base.clone()
+            } else {
+                state.keyframes.sample_composed(
+                    progress,
+                    before,
+                    iteration,
+                    &state.base,
+                    state.options.composite,
+                    state.options.iteration_composite,
+                    &state.options.context,
+                )
+            }
+        })
+    }
+
+    /// Creates or updates the shared track and [`ComposedKeyframeRun`] behind
+    /// [`animate_with`](Self::animate_with) and
+    /// [`TransformPose::animate`](crate::transform::TransformPose::animate).
+    pub(crate) fn composed_keyframe_track<T: Compose + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        keyframes: Keyframes<T>,
+        base: T,
+        options: AnimationOptions,
+    ) -> (Arc<Track>, Arc<ArcSwap<ComposedKeyframeRun<T>>>) {
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (track, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            curve,
+            &[0.0],
+            Some(std::any::TypeId::of::<ComposedKeyframeRun<T>>()),
+        );
+        drop(tracks);
+        let existing =
+            (!created)
+                .then(|| segments.get(&key))
+                .flatten()
+                .and_then(|state| match state {
+                    SegmentState::Ends { ends, reversal } => Some((
+                        Arc::clone(ends)
+                            .downcast::<ArcSwap<ComposedKeyframeRun<T>>>()
+                            .ok()?,
+                        reversal.downcast_ref::<Reversal<()>>()?.curve.clone(),
+                    )),
+                    SegmentState::Structured(_) => None,
+                });
+        let segment = match existing {
+            Some((segment, declared))
+                if declared == *curve && {
+                    let current = segment.load();
+                    current.keyframes == keyframes
+                        && current.options.composite == options.composite
+                        && current.options.iteration_composite == options.iteration_composite
+                } =>
+            {
+                let current = segment.load();
+                let base_changed = current.base != base;
+                let context_changed = current.options.context != options.context;
+                if base_changed || context_changed {
+                    segment.store(Arc::new(ComposedKeyframeRun {
+                        keyframes: current.keyframes.clone(),
+                        run: current.run,
+                        base,
+                        options,
+                    }));
+                    track.mark_dirty();
+                }
+                drop(segments);
+                segment
+            }
+            existing => {
+                let prev_base = existing.as_ref().map(|(segment, _)| {
+                    let state = segment.load();
+                    state.base.clone()
+                });
+                let segment = existing.map_or_else(
+                    || {
+                        Arc::new(ArcSwap::from_pointee(ComposedKeyframeRun {
+                            keyframes: keyframes.clone(),
+                            run: 0,
+                            base: base.clone(),
+                            options,
+                        }))
+                    },
+                    |(segment, _)| segment,
+                );
+                let _ = segments.insert(
+                    key,
+                    SegmentState::Ends {
+                        ends: segment.clone(),
+                        reversal: Box::new(Reversal::<()> {
+                            start: None,
+                            factor: 1.0,
+                            curve: curve.clone(),
+                        }),
+                    },
+                );
+                drop(segments);
+                let now = self.now();
+                let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+                let base_changed = prev_base.as_ref().is_some_and(|prev| *prev != base);
+                track.restart_with(curve, &[0.0], &[1.0], now, |_, run, _| {
+                    segment.store(Arc::new(ComposedKeyframeRun {
+                        keyframes,
+                        run,
+                        base,
+                        options,
+                    }));
+                });
+                if track.is_outside() && base_changed {
+                    track.mark_dirty();
+                }
+                self.declared(key, cancel_elapsed, &track);
+                segment
+            }
+        };
+        track.touch();
+        track.set_phase(Phase::Present);
+        (track, segment)
+    }
+
+    /// Creates or updates a clock-driven [`AnimLayer::clock`] layer.
+    pub(crate) fn clock_layer<T: Compose + PartialEq>(
+        &self,
+        key: MotionKey,
+        curve: &Curve,
+        keyframes: Keyframes<T>,
+        options: AnimationOptions,
+    ) -> AnimLayer<T> {
+        let mut tracks = locked(&self.0.tracks);
+        let mut segments = locked(&self.0.segments);
+        let (track, created) = self.track_in(
+            &mut tracks,
+            Some(&mut segments),
+            key,
+            curve,
+            &[0.0],
+            Some(std::any::TypeId::of::<ClockLayerState<T>>()),
+        );
+        drop(tracks);
+        let existing =
+            (!created)
+                .then(|| segments.get(&key))
+                .flatten()
+                .and_then(|state| match state {
+                    SegmentState::Ends { ends, reversal } => Some((
+                        Arc::clone(ends)
+                            .downcast::<ArcSwap<ClockLayerState<T>>>()
+                            .ok()?,
+                        reversal.downcast_ref::<Reversal<()>>()?.curve.clone(),
+                    )),
+                    SegmentState::Structured(_) => None,
+                });
+        let segment = match existing {
+            Some((segment, declared))
+                if declared == *curve && {
+                    let current = segment.load();
+                    current.keyframes == keyframes
+                        && current.options.composite == options.composite
+                        && current.options.iteration_composite == options.iteration_composite
+                } =>
+            {
+                let current = segment.load();
+                if current.options.context != options.context {
+                    segment.store(Arc::new(ClockLayerState {
+                        keyframes: current.keyframes.clone(),
+                        run: current.run,
+                        options,
+                    }));
+                    track.mark_dirty();
+                }
+                drop(segments);
+                segment
+            }
+            existing => {
+                let segment = existing.map_or_else(
+                    || {
+                        Arc::new(ArcSwap::from_pointee(ClockLayerState {
+                            keyframes: keyframes.clone(),
+                            run: 0,
+                            options,
+                        }))
+                    },
+                    |(segment, _)| segment,
+                );
+                let _ = segments.insert(
+                    key,
+                    SegmentState::Ends {
+                        ends: segment.clone(),
+                        reversal: Box::new(Reversal::<()> {
+                            start: None,
+                            factor: 1.0,
+                            curve: curve.clone(),
+                        }),
+                    },
+                );
+                drop(segments);
+                let now = self.now();
+                let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+                track.restart_with(curve, &[0.0], &[1.0], now, |_, run, _| {
+                    segment.store(Arc::new(ClockLayerState {
+                        keyframes,
+                        run,
+                        options,
+                    }));
+                });
+                self.declared(key, cancel_elapsed, &track);
+                segment
+            }
+        };
+        track.mark_clock_layer();
+        track.touch();
+        track.set_phase(Phase::Present);
+        AnimLayer {
+            kind: LayerKind::Clock {
+                track,
+                segment,
+                context_override: None,
+            },
+        }
     }
 
     /// Animates a transform toward `target` with optional `reference` box;
@@ -1382,7 +1747,8 @@ impl Motion {
                 let ends = segment.load_full();
                 if !is_target(&ends, &target) || track.is_outside() {
                     let old = target_of(&ends);
-                    let was_moving = track.is_moving();
+                    let now = self.now();
+                    let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
                     let running = !track.is_settled();
                     let progress = track.value()[0];
                     let was_outside = track.is_outside();
@@ -1395,7 +1761,7 @@ impl Motion {
                         &run_curve,
                         &[0.0],
                         &declared,
-                        self.now(),
+                        now,
                         |progress, was_outside, run, end| {
                             segment.store(Arc::new(restart(
                                 &ends,
@@ -1406,18 +1772,19 @@ impl Motion {
                             )));
                         },
                     );
-                    self.declared(key, was_moving, &track);
+                    self.declared(key, cancel_elapsed, &track);
                 } else if reversal.curve != *curve || track.is_one_shot() {
                     // A changed curve (or a transition taking over an active
                     // one-shot) keeps the blend and starts its cycle at the
                     // current progress. Only its resting pose changes.
                     reversal.curve = curve.clone();
                     reversal.factor = 1.0;
-                    let was_moving = track.is_moving();
-                    track.retarget_with(curve, &declared, self.now(), |rest| {
+                    let now = self.now();
+                    let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+                    track.retarget_with(curve, &declared, now, |rest| {
                         segment.store(Arc::new(with_rest(&ends, rest[0])));
                     });
-                    self.declared(key, was_moving, &track);
+                    self.declared(key, cancel_elapsed, &track);
                 }
                 segment
             }
@@ -1489,15 +1856,16 @@ impl Motion {
         }
 
         track.touch();
-        let was_moving = track.is_moving();
+        let now = self.now();
         if created {
             track.set_phase(Phase::Entering);
-            track.restart_transition(&curve, &start, &goal, self.now());
-            self.declared(key, false, &track);
+            track.restart_transition(&curve, &start, &goal, now);
+            self.declared(key, None, &track);
         } else {
             if !track.is_declared(&curve, &goal) {
-                track.retarget(&curve, &goal, self.now());
-                self.declared(key, was_moving, &track);
+                let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+                track.retarget(&curve, &goal, now);
+                self.declared(key, cancel_elapsed, &track);
             }
             // A rebuild mid-entrance keeps `Entering`; only an exit is cancelled.
             if track.phase() == Phase::Exiting {
@@ -1565,9 +1933,10 @@ impl Motion {
         track.touch();
         track.set_phase(Phase::Exiting);
         if !track.is_declared(&curve, &goal) {
-            let was_moving = track.is_moving();
-            track.retarget(&curve, &goal, self.now());
-            self.declared(key, was_moving, &track);
+            let now = self.now();
+            let cancel_elapsed = track.is_moving().then(|| track.active_elapsed(now));
+            track.retarget(&curve, &goal, now);
+            self.declared(key, cancel_elapsed, &track);
         }
 
         Anim::live(track)
@@ -1685,13 +2054,72 @@ impl Motion {
 
     /// Holds `key`'s animation where it is (CSS `animation-play-state:
     /// paused`), until [`resume`](Self::resume). A paused key asks for no
-    /// frames. Returns whether anything was moving.
+    /// frames. Returns whether anything was paused (a run that had already
+    /// reached its end at the current instant settles instead).
     #[allow(clippy::must_use_candidate)] // the answer is optional information
     pub fn pause(&self, key: MotionKey) -> bool {
         let now = self.now();
         let mut any = false;
-        for track in self.tracks_of(key) {
-            any |= track.pause(now);
+        let mut tick_events: Vec<(f64, u64, u8, MotionEvent)> = Vec::new();
+        let mut settled_leaf: Option<(f64, f64)> = None;
+
+        if let Some(track) = self.public(key) {
+            match track.pause(now) {
+                PauseOutcome::Paused => any = true,
+                PauseOutcome::Settled(step) => {
+                    push_public_step_events(key, track.order(), step, &mut tick_events);
+                }
+                PauseOutcome::Unchanged => {}
+            }
+        }
+
+        let group = locked(&self.0.segments).get(&key).and_then(|s| match s {
+            SegmentState::Structured(group) => Some(Arc::clone(group)),
+            SegmentState::Ends { .. } => None,
+        });
+        if let Some(group) = group {
+            let mut leaves = Vec::new();
+            group.for_each_leaf(&mut |track| leaves.push(track));
+            for track in leaves {
+                match track.pause(now) {
+                    PauseOutcome::Paused => any = true,
+                    PauseOutcome::Settled(step) => {
+                        if let Some(ended) = step.ended {
+                            settled_leaf = Some(match settled_leaf {
+                                Some((max_time, max_elapsed)) => (
+                                    max_time.max(ended.engine_time),
+                                    max_elapsed.max(ended.elapsed),
+                                ),
+                                None => (ended.engine_time, ended.elapsed),
+                            });
+                        }
+                    }
+                    PauseOutcome::Unchanged => {}
+                }
+            }
+            if let Some((engine_time, elapsed)) = settled_leaf {
+                let mut tracks = locked(&self.0.tracks);
+                let _ = group.prune(&mut tracks, now, &self.0.cx);
+                drop(tracks);
+                let mut all_settled = !any;
+                group.for_each(&mut |track| all_settled &= track.is_settled());
+                if all_settled {
+                    tick_events.push((
+                        engine_time,
+                        group.anchor_order(),
+                        2,
+                        MotionEvent {
+                            key,
+                            kind: EventKind::End,
+                            elapsed: Duration::from_secs_f64(elapsed.max(0.0)),
+                        },
+                    ));
+                }
+            }
+        }
+
+        if !tick_events.is_empty() {
+            self.flush_tick_events(tick_events);
         }
         any
     }
@@ -1730,17 +2158,29 @@ impl Motion {
     }
 
     /// Stops `key`'s animation at once, at the value it would come to rest
-    /// at, and reports [`EventKind::Cancel`]. Returns whether it was moving.
+    /// at, and reports [`EventKind::Cancel`].
+    ///
+    /// For an [`AnimLayer::clock`](crate::AnimLayer::clock) layer with forwards
+    /// fill, cancelling also applies once the layer has settled, dropping its
+    /// filled effect back to the underlying base value.
+    ///
+    /// Returns whether an active run (or settled forwards-filling clock layer)
+    /// was cancelled.
     #[allow(clippy::must_use_candidate)] // the answer is optional information
     pub fn cancel(&self, key: MotionKey) -> bool {
-        let mut any = false;
+        let now = self.now();
+        let mut elapsed: Option<f64> = None;
         for track in self.tracks_of(key) {
-            any |= track.finish();
+            if let Some(track_elapsed) = track.finish_cancelled(now) {
+                elapsed = Some(elapsed.map_or(track_elapsed, |prev| prev.max(track_elapsed)));
+            }
         }
-        if any {
-            self.emit(key, EventKind::Cancel, 0.0);
+        if let Some(elapsed) = elapsed {
+            self.emit(key, EventKind::Cancel, elapsed);
+            true
+        } else {
+            false
         }
-        any
     }
 
     /// Where `key`'s animation is: `None` for a key the engine has not seen.
@@ -1823,7 +2263,10 @@ impl Motion {
         let mut tracks = locked(&self.0.tracks);
         let mut status = TickStatus::default();
         let mut keep = Vec::with_capacity(keys.len());
-        let mut settled_parents: HashSet<MotionKey> = HashSet::new();
+        let mut settled_parents: HashMap<MotionKey, (f64, f64)> = HashMap::new();
+        // `(engine_time, track_order, phase_rank, event)`: only allocates when
+        // events actually fire during this tick.
+        let mut tick_events: Vec<(f64, u64, u8, MotionEvent)> = Vec::new();
 
         for key in keys {
             let Some(track) = tracks.get(&key) else {
@@ -1844,20 +2287,17 @@ impl Motion {
             }
             match key {
                 TrackKey::Public(public) => {
-                    let elapsed = track.elapsed();
-                    if step.started {
-                        self.emit(public, EventKind::Start, elapsed);
-                    }
-                    for _ in 0..step.iterations.min(16) {
-                        self.emit(public, EventKind::Iteration, elapsed);
-                    }
-                    if step.settled {
-                        self.emit(public, EventKind::End, elapsed);
-                    }
+                    push_public_step_events(public, track.order(), step, &mut tick_events);
                 }
                 TrackKey::Leaf { parent, .. } => {
-                    if step.settled {
-                        let _ = settled_parents.insert(parent);
+                    if let Some(ended) = step.ended {
+                        let _ = settled_parents
+                            .entry(parent)
+                            .and_modify(|(max_time, max_elapsed)| {
+                                *max_time = max_time.max(ended.engine_time);
+                                *max_elapsed = max_elapsed.max(ended.elapsed);
+                            })
+                            .or_insert((ended.engine_time, ended.elapsed));
                     }
                 }
             }
@@ -1866,20 +2306,54 @@ impl Motion {
 
         if !settled_parents.is_empty() {
             let segments = locked(&self.0.segments);
-            for parent in settled_parents {
+            for (parent, (engine_time, elapsed)) in settled_parents {
                 if let Some(SegmentState::Structured(group)) = segments.get(&parent) {
                     let _ = group.prune(&mut tracks, time, &self.0.cx);
                     if crate::structured::settled(&**group) {
-                        self.emit(parent, EventKind::End, 0.0);
+                        tick_events.push((
+                            engine_time,
+                            group.anchor_order(),
+                            2,
+                            MotionEvent {
+                                key: parent,
+                                kind: EventKind::End,
+                                elapsed: Duration::from_secs_f64(elapsed.max(0.0)),
+                            },
+                        ));
                     }
                 }
             }
         }
         drop(tracks);
 
+        if !tick_events.is_empty() {
+            self.flush_tick_events(tick_events);
+        }
+
         status.layout_invalid |= self.0.timelines.take_layout_dirty();
         locked(&self.0.clock).moving = status.animating;
         status
+    }
+
+    fn flush_tick_events(&self, mut tick_events: Vec<(f64, u64, u8, MotionEvent)>) {
+        tick_events.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let mut events = locked(&self.0.events);
+        for (_, _, _, event) in tick_events {
+            if events.len() == MAX_EVENTS {
+                let _ = events.pop_front();
+                if !self.0.warned_events.swap(true, Ordering::Relaxed) {
+                    log::debug!(
+                        "the motion event queue is full and drops its oldest events; call \
+                         `Motion::drain_events` every frame, or ignore this if events are unused"
+                    );
+                }
+            }
+            events.push_back(event);
+        }
     }
 
     /// The status for a frame that advanced nothing: whether tracks are still

@@ -476,6 +476,11 @@ struct Sample {
     finished: bool,
     /// The value is the base: outside the run, where the fill does not reach.
     outside: bool,
+    /// CSS `before` flag for this sample (for step timing functions and
+    /// duplicate keyframe offsets).
+    before: bool,
+    /// Iteration index (0-based) for this sample.
+    iteration: u64,
 }
 
 /// Replaces every non-finite component of `values` with the matching
@@ -574,6 +579,37 @@ impl State {
         }
     }
 
+    /// Total active duration in seconds (for eases, including any gaps between
+    /// iterations; `INFINITY` for springs and endless repeats).
+    fn active_duration(&self) -> f64 {
+        match &self.kind {
+            CurveKind::Spring(_) => f64::INFINITY,
+            CurveKind::Ease { .. } => {
+                let count = f64::from(self.repeat.count());
+                let duration = self.duration();
+                if count <= 0.0 || duration <= 0.0 {
+                    0.0
+                } else if !count.is_finite() {
+                    f64::INFINITY
+                } else {
+                    let (last_iter, last_progress) = self.repeat.end();
+                    let period = duration + self.repeat.pause().as_secs_f64();
+                    last_iter as f64 * period + last_progress * duration
+                }
+            }
+        }
+    }
+
+    /// Active elapsed time at engine time `now`, clamped to `[0, active_duration]`.
+    fn active_elapsed(&self, now: f64) -> f64 {
+        let local = self.local(now);
+        let active = (local - self.delay).max(0.0);
+        match self.kind {
+            CurveKind::Ease { .. } => active.min(self.active_duration()),
+            CurveKind::Spring(_) => active,
+        }
+    }
+
     /// Where an ease's local time falls.
     fn locate(&self, local: f64) -> Where {
         let active = local - self.delay;
@@ -607,20 +643,27 @@ impl State {
     /// only outside the active phase: in the before phase going forwards,
     /// in the after phase going backwards.
     fn eased(&self, iteration: u64, progress: f64, before: bool, shown: &[f32]) -> Slots {
+        let CurveKind::Ease { timing, .. } = &self.kind else {
+            unreachable!("eased is only asked of an ease")
+        };
         let reversed = self.repeat.is_reversed(iteration);
-        if progress >= 1.0 {
-            // A run ends exactly on its end, whatever the easing returns.
+        let directed = if reversed { 1.0 - progress } else { progress };
+        let eased = timing.value(directed as f32, before);
+        if eased == 0.0 {
+            return self.origin.clone();
+        }
+        if eased == 1.0 {
+            return self.declared.clone();
+        }
+        if eased.is_nan() && progress >= 1.0 {
+            // A malformed timing function that yields `NaN` even at the end
+            // still lands cleanly on its endpoint.
             return if reversed {
                 self.origin.clone()
             } else {
                 self.declared.clone()
             };
         }
-        let CurveKind::Ease { timing, .. } = &self.kind else {
-            unreachable!("eased is only asked of an ease")
-        };
-        let directed = if reversed { 1.0 - progress } else { progress };
-        let eased = timing.value(directed as f32, before);
         let mut out = Slots::from_slice(shown);
         for (i, value) in out.iter_mut().enumerate() {
             *value = lerp(self.origin[i], self.declared[i], eased);
@@ -679,6 +722,8 @@ impl State {
                             at: Where::Before,
                             finished: false,
                             outside: false,
+                            before: false,
+                            iteration: 0,
                         };
                     }
                     let value = if self.fill.backwards() {
@@ -691,6 +736,8 @@ impl State {
                         at: Where::Before,
                         finished: false,
                         outside: !self.fill.backwards(),
+                        before: self.fill.backwards(),
+                        iteration: 0,
                     };
                 }
                 let springs = self.springs_now(local);
@@ -700,6 +747,8 @@ impl State {
                         at: Where::After,
                         finished: true,
                         outside: !self.fill.forwards(),
+                        before: false,
+                        iteration: 0,
                     };
                 }
                 // At active time 0 a spring is at its start, exactly: read
@@ -722,21 +771,32 @@ impl State {
                     },
                     finished: false,
                     outside: false,
+                    before: false,
+                    iteration: 0,
                 }
             }
             CurveKind::Ease { .. } => {
                 let at = self.locate(local);
-                let value = match at {
-                    Where::Before if self.hold_before => self.base.clone(),
+                let (value, before, iteration) = match at {
+                    Where::Before if self.hold_before => (self.base.clone(), false, 0),
                     Where::Before if self.fill.backwards() => {
-                        self.eased(0, 0.0, !self.repeat.is_reversed(0), shown)
+                        let before = !self.repeat.is_reversed(0);
+                        (self.eased(0, 0.0, before, shown), before, 0)
                     }
-                    Where::Before => self.base.clone(),
+                    Where::Before => (self.base.clone(), false, 0),
                     Where::Active {
                         iteration,
                         progress,
-                    } => self.eased(iteration, progress, false, shown),
-                    Where::After => self.after(shown),
+                    } => (
+                        self.eased(iteration, progress, false, shown),
+                        false,
+                        iteration,
+                    ),
+                    Where::After => {
+                        let (end_iter, _) = self.repeat.end();
+                        let before = self.fill.forwards() && self.repeat.is_reversed(end_iter);
+                        (self.after(shown), before, end_iter)
+                    }
                 };
                 Sample {
                     value,
@@ -747,6 +807,8 @@ impl State {
                         Where::After => !self.fill.forwards(),
                         Where::Active { .. } => false,
                     },
+                    before,
+                    iteration,
                 }
             }
         }
@@ -788,8 +850,31 @@ impl State {
     }
 }
 
+/// Exact timestamps for one event emitted by [`Track::tick`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StepEvent {
+    /// Engine time (in seconds) at which the event occurred, for cross-track
+    /// chronological sorting.
+    pub(crate) engine_time: f64,
+    /// CSS `elapsedTime` (in seconds): active time elapsed, excluding delay.
+    pub(crate) elapsed: f64,
+}
+
+/// Iteration events crossed on a single [`Track::tick`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StepIterations {
+    /// First newly entered iteration index (1-based).
+    pub(crate) first: u64,
+    /// Number of newly entered iterations on this tick.
+    pub(crate) count: u32,
+    /// Engine time (in seconds) of active time `0.0` (`state.begin + state.delay`).
+    pub(crate) active_origin: f64,
+    /// Duration of one iteration including any repeat gap.
+    pub(crate) period: f64,
+}
+
 /// What one tick did to a track.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Step {
     /// Still moving after this tick.
     pub(crate) animating: bool,
@@ -797,15 +882,33 @@ pub(crate) struct Step {
     pub(crate) changed: bool,
     /// Came to rest on this tick.
     pub(crate) settled: bool,
-    /// Its delay ended on this tick (CSS `transitionstart`).
-    pub(crate) started: bool,
+    /// Its delay ended on this tick (CSS `transitionstart` / `animationstart`).
+    pub(crate) started: Option<StepEvent>,
     /// Runs that began on this tick (CSS `animationiteration`).
-    pub(crate) iterations: u32,
+    pub(crate) iterations: Option<StepIterations>,
+    /// Exact end timestamp when [`settled`](Self::settled) is `true`.
+    pub(crate) ended: Option<StepEvent>,
 }
+
+/// Result of [`Track::pause`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum PauseOutcome {
+    /// Already settled or already paused.
+    Unchanged,
+    /// Was moving and is now paused.
+    Paused,
+    /// Was moving, but had already reached its end at `now` and settled instead.
+    Settled(Step),
+}
+
+/// Monotonic track creation counter for deterministic tie-breaking of
+/// simultaneous events across tracks.
+static NEXT_TRACK_ORDER: AtomicU64 = AtomicU64::new(1);
 
 /// One animated value's track.
 pub(crate) struct Track {
     key: TrackKey,
+    order: u64,
     cx: Context,
     value: AtomicSlots,
     /// The number of runs started on this track, for a reader pairing the
@@ -823,8 +926,24 @@ pub(crate) struct Track {
     dirty: AtomicBool,
     /// The value published is the base (see [`Fill`]).
     outside: AtomicBool,
+    /// CSS `before` flag for the current published sample.
+    before_flag: AtomicBool,
+    /// Current 0-based iteration index for the current published sample.
+    iteration: AtomicU64,
+    /// CSS `before` flag for the resting (`target`) pose.
+    rest_before: AtomicBool,
+    /// 0-based iteration index for the resting (`target`) pose.
+    rest_iteration: AtomicU64,
+    /// Whether the resting (`target`) pose is outside the fill (a one-shot
+    /// without forwards fill).
+    rest_outside: AtomicBool,
+    /// Whether the current run was stopped by [`Motion::cancel`](crate::Motion::cancel).
+    cancelled: AtomicBool,
     /// Whether the current run is a one-shot (`restart` / `restart_with`).
     one_shot: AtomicBool,
+    /// Whether this track backs an [`AnimLayer::clock`](crate::AnimLayer::clock)
+    /// whose forwards-filling settled state can be cancelled back to base.
+    clock_layer: AtomicBool,
     tier: AtomicU8,
     last_touched: AtomicU64,
     phase: AtomicU8,
@@ -863,6 +982,7 @@ impl Track {
 
         Self {
             key,
+            order: NEXT_TRACK_ORDER.fetch_add(1, Ordering::Relaxed),
             cx: cx.clone(),
             value: AtomicSlots::new(&start),
             target: AtomicSlots::new(&start),
@@ -874,7 +994,14 @@ impl Track {
             paused: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
             outside: AtomicBool::new(false),
+            before_flag: AtomicBool::new(false),
+            iteration: AtomicU64::new(0),
+            rest_before: AtomicBool::new(false),
+            rest_iteration: AtomicU64::new(0),
+            rest_outside: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
             one_shot: AtomicBool::new(false),
+            clock_layer: AtomicBool::new(false),
             tier: AtomicU8::new(UNMARKED),
             last_touched: AtomicU64::new(cx.build.load(Ordering::Relaxed)),
             phase: AtomicU8::new(Phase::Present as u8),
@@ -952,12 +1079,24 @@ impl Track {
         for (slot, component) in self.target.iter().zip(rest.iter()) {
             slot.store(component.to_bits(), Ordering::Relaxed);
         }
+        let forever = state.repeat.is_forever() && matches!(state.kind, CurveKind::Ease { .. });
+        let (rest_iter, rest_before) = match state.kind {
+            CurveKind::Ease { .. } if !forever => {
+                let (end_iter, _) = state.repeat.end();
+                (
+                    end_iter,
+                    state.fill.forwards() && state.repeat.is_reversed(end_iter),
+                )
+            }
+            _ => (0, false),
+        };
+        let rest_outside = state.one_shot && !state.fill.forwards() && !forever;
+        self.rest_before.store(rest_before, Ordering::Release);
+        self.rest_iteration.store(rest_iter, Ordering::Release);
+        self.rest_outside.store(rest_outside, Ordering::Release);
         self.ends_at_declaration
             .store(same(&rest, &state.declared), Ordering::Relaxed);
-        self.forever.store(
-            state.repeat.is_forever() && matches!(state.kind, CurveKind::Ease { .. }),
-            Ordering::Relaxed,
-        );
+        self.forever.store(forever, Ordering::Relaxed);
         rest
     }
 
@@ -996,9 +1135,52 @@ impl Track {
         self.outside.load(Ordering::Acquire)
     }
 
+    /// Monotonic creation order, used to tie-break simultaneous events across
+    /// tracks deterministically.
+    pub(crate) fn order(&self) -> u64 {
+        self.order
+    }
+
+    /// CSS `before` flag for the current published sample.
+    pub(crate) fn before_flag(&self) -> bool {
+        self.before_flag.load(Ordering::Acquire)
+    }
+
+    /// Current 0-based iteration index for the current published sample.
+    pub(crate) fn iteration(&self) -> u64 {
+        self.iteration.load(Ordering::Acquire)
+    }
+
+    /// CSS `before` flag for the resting (`target`) pose.
+    pub(crate) fn rest_before(&self) -> bool {
+        self.rest_before.load(Ordering::Acquire)
+    }
+
+    /// 0-based iteration index for the resting (`target`) pose.
+    pub(crate) fn rest_iteration(&self) -> u64 {
+        self.rest_iteration.load(Ordering::Acquire)
+    }
+
+    /// Whether the resting (`target`) pose is outside the fill (a one-shot
+    /// without forwards fill).
+    pub(crate) fn is_rest_outside(&self) -> bool {
+        self.rest_outside.load(Ordering::Acquire)
+    }
+
+    /// Whether this track was explicitly stopped by `Motion::cancel`.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
     /// Whether the current run is a one-shot (`restart` / `restart_with`).
     pub(crate) fn is_one_shot(&self) -> bool {
         self.one_shot.load(Ordering::Acquire)
+    }
+
+    /// Marks this track as backing an [`AnimLayer::clock`](crate::AnimLayer::clock)
+    /// layer, allowing cancellation even while settled with forwards fill.
+    pub(crate) fn mark_clock_layer(&self) {
+        self.clock_layer.store(true, Ordering::Relaxed);
     }
 
     /// Whether `curve` and `target` are what the track was last declared
@@ -1008,11 +1190,9 @@ impl Track {
         !state.one_shot && state.requested == *curve && same(&state.declared, target)
     }
 
-    /// How long the run has moved, its delay not counted, as of the last
-    /// value published.
-    pub(crate) fn elapsed(&self) -> f64 {
-        let state = self.lock();
-        (state.paused.unwrap_or(state.shown_at) - state.delay).max(0.0)
+    /// Active elapsed time at engine time `now`, clamped to `[0, active_duration]`.
+    pub(crate) fn active_elapsed(&self, now: Nanos) -> f64 {
+        self.lock().active_elapsed(seconds(now))
     }
 
     /// Records that the current build references this track.
@@ -1105,15 +1285,24 @@ impl Track {
         state.begin = now;
         state.shown_at = 0.0;
         state.paused = None;
-        state.seen = Seen::default();
         self.paused.store(false, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Release);
         let _ = self.publish_rest(state);
         let shown = self.value();
         let sample = state.sample(0.0, &shown);
+        state.seen = Seen {
+            started: sample.finished,
+            iteration: match sample.at {
+                Where::Active { iteration, .. } => iteration,
+                Where::After => state.repeat.end().0,
+                Where::Before => 0,
+            },
+        };
+        self.before_flag.store(sample.before, Ordering::Release);
+        self.iteration.store(sample.iteration, Ordering::Release);
         self.outside.store(sample.outside, Ordering::Release);
         if sample.finished {
             self.show(&sample.value);
-            state.seen.started = true;
             self.settled.store(true, Ordering::Release);
         } else {
             self.show(&sample.value);
@@ -1289,6 +1478,8 @@ impl Track {
         self.begin(&mut state, now);
         if still && !self.is_settled() {
             self.show(&state.declared.clone());
+            self.before_flag.store(false, Ordering::Release);
+            self.iteration.store(0, Ordering::Release);
             self.outside.store(false, Ordering::Release);
             state.seen.started = true;
             self.settled.store(true, Ordering::Release);
@@ -1347,6 +1538,9 @@ impl Track {
             iteration: 0,
         };
         self.paused.store(false, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Release);
+        self.before_flag.store(false, Ordering::Release);
+        self.iteration.store(0, Ordering::Release);
         let _ = self.publish_rest(&state);
         let moving = !same(&start, &state.declared) || velocity.iter().any(|v| *v != 0.0);
         self.settled.store(!moving, Ordering::Release);
@@ -1500,27 +1694,90 @@ impl Track {
         // A run between a value and itself changes nothing: at rest at once.
         if still && !self.is_settled() {
             self.show(&rest);
+            self.before_flag
+                .store(self.rest_before(), Ordering::Release);
+            self.iteration
+                .store(self.rest_iteration(), Ordering::Release);
             self.outside
                 .store(!state.fill.forwards(), Ordering::Release);
             state.seen.started = true;
             self.settled.store(true, Ordering::Release);
         }
-        if self.ends.is_some() && !transition && !self.is_outside() {
+        // A one-shot with ends (`animate`, `animate_with`, `AnimLayer::clock`,
+        // `play_blend`) may change the displayed pose immediately: either by
+        // entering its active or filled interval (`!self.is_outside()`), or by
+        // dropping out of a previously active or filled run back to its base
+        // (`run > 1 && !was_outside`).
+        if self.ends.is_some() && !transition && (!self.is_outside() || (run > 1 && !was_outside)) {
             self.dirty.store(true, Ordering::Release);
             self.wake();
         }
     }
 
-    /// Holds the track where it is at `now`. Returns whether it was moving.
-    pub(crate) fn pause(&self, now: Nanos) -> bool {
+    /// Holds the track where it is at `now`, or settles it immediately if its
+    /// run has already finished at `now`.
+    pub(crate) fn pause(&self, now: Nanos) -> PauseOutcome {
         let mut state = self.lock();
         if self.is_settled() || state.paused.is_some() {
-            return false;
+            return PauseOutcome::Unchanged;
         }
-        let local = state.local(seconds(now));
+        let now_secs = seconds(now);
+        let local = state.local(now_secs);
+        let shown = self.value();
+        let was_outside = self.is_outside();
+        let was_before = self.before_flag();
+        let was_iteration = self.iteration();
+        let sample = state.sample(local, &shown);
+
+        if sample.finished {
+            self.before_flag.store(sample.before, Ordering::Release);
+            self.iteration.store(sample.iteration, Ordering::Release);
+            self.outside.store(sample.outside, Ordering::Release);
+            self.show(&sample.value);
+            if was_outside != sample.outside
+                || was_before != sample.before
+                || was_iteration != sample.iteration
+            {
+                self.dirty.store(true, Ordering::Release);
+            }
+            let mut step = Step {
+                changed: !same(&shown, &sample.value)
+                    || was_outside != sample.outside
+                    || was_before != sample.before
+                    || was_iteration != sample.iteration,
+                ..Step::default()
+            };
+            self.advance_events(&mut state, &sample, local, now_secs, &mut step);
+            let wake_dirty = self.is_dirty();
+            drop(state);
+            if wake_dirty {
+                self.wake();
+            }
+            return PauseOutcome::Settled(step);
+        }
+
         state.paused = Some(local);
         self.paused.store(true, Ordering::Relaxed);
-        true
+        let mut wake_dirty = false;
+        if local > state.shown_at {
+            self.before_flag.store(sample.before, Ordering::Release);
+            self.iteration.store(sample.iteration, Ordering::Release);
+            self.outside.store(sample.outside, Ordering::Release);
+            self.show(&sample.value);
+            if was_outside != sample.outside
+                || was_before != sample.before
+                || was_iteration != sample.iteration
+            {
+                self.dirty.store(true, Ordering::Release);
+            }
+            state.shown_at = local;
+            wake_dirty = self.is_dirty();
+        }
+        drop(state);
+        if wake_dirty {
+            self.wake();
+        }
+        PauseOutcome::Paused
     }
 
     /// Lets a paused track run on from where it was held. Returns whether it
@@ -1549,17 +1806,25 @@ impl Track {
         }
         state.shown_at = local;
         let was_outside = self.is_outside();
+        let was_before = self.before_flag();
+        let was_iteration = self.iteration();
         let sample = state.sample(local, &self.value());
+        self.before_flag.store(sample.before, Ordering::Release);
+        self.iteration.store(sample.iteration, Ordering::Release);
         self.show(&sample.value);
         self.outside.store(sample.outside, Ordering::Release);
-        if was_outside != sample.outside {
+        if was_outside != sample.outside
+            || was_before != sample.before
+            || was_iteration != sample.iteration
+        {
             self.dirty.store(true, Ordering::Release);
         }
         state.seen = Seen {
             started: sample.at != Where::Before,
             iteration: match sample.at {
                 Where::Active { iteration, .. } => iteration,
-                _ => 0,
+                Where::After => state.repeat.end().0,
+                Where::Before => 0,
             },
         };
         self.settled.store(sample.finished, Ordering::Release);
@@ -1567,24 +1832,95 @@ impl Track {
         self.wake();
     }
 
-    /// Ends the run at once, at its rest. Returns whether it was moving.
-    pub(crate) fn finish(&self) -> bool {
+    /// Ends the run at once as cancelled, returning its active elapsed time
+    /// if it was running (or if it is a forwards-filling clock layer that has
+    /// not yet been cancelled), or `None` otherwise.
+    pub(crate) fn finish_cancelled(&self, now: Nanos) -> Option<f64> {
         let mut state = self.lock();
-        let was = !self.is_settled();
+        let settled_clock_fill = self.is_settled()
+            && self.clock_layer.load(Ordering::Relaxed)
+            && state.one_shot
+            && !self.is_rest_outside()
+            && !self.is_cancelled();
+        if self.is_settled() && !settled_clock_fill {
+            return None;
+        }
+        let elapsed = state.active_elapsed(seconds(now));
         state.paused = None;
         self.paused.store(false, Ordering::Relaxed);
-        let was_outside = self.is_outside();
-        let rest = state.rest(&self.value());
-        self.show(&rest);
-        let now_outside = !state.fill.forwards() && !state.repeat.is_forever();
-        self.outside.store(now_outside, Ordering::Release);
-        if was_outside != now_outside {
-            self.dirty.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+        if !settled_clock_fill {
+            let rest = state.rest(&self.value());
+            self.before_flag
+                .store(self.rest_before(), Ordering::Release);
+            self.iteration
+                .store(self.rest_iteration(), Ordering::Release);
+            self.show(&rest);
+            let now_outside = !state.fill.forwards() && !state.repeat.is_forever();
+            self.outside.store(now_outside, Ordering::Release);
+            self.settled.store(true, Ordering::Release);
         }
-        self.settled.store(true, Ordering::Release);
+        self.dirty.store(true, Ordering::Release);
         drop(state);
         self.wake();
-        was
+        Some(elapsed)
+    }
+
+    fn advance_events(
+        &self,
+        state: &mut State,
+        sample: &Sample,
+        local: f64,
+        now_secs: f64,
+        step: &mut Step,
+    ) {
+        if sample.at != Where::Before && !state.seen.started {
+            state.seen.started = true;
+            let active_dur = state.active_duration();
+            step.started = Some(StepEvent {
+                engine_time: state.begin + state.delay.max(0.0),
+                elapsed: (-state.delay).clamp(0.0, active_dur),
+            });
+        }
+        let iteration = match sample.at {
+            Where::Active { iteration, .. } => iteration,
+            Where::After => state.repeat.end().0,
+            Where::Before => 0,
+        };
+        if iteration > state.seen.iteration {
+            let first = state.seen.iteration + 1;
+            let count = u32::try_from(iteration - state.seen.iteration).unwrap_or(u32::MAX);
+            let period = state.duration() + state.repeat.pause().as_secs_f64();
+            step.iterations = Some(StepIterations {
+                first,
+                count,
+                active_origin: state.begin + state.delay,
+                period,
+            });
+            state.seen.iteration = iteration;
+        }
+        state.shown_at = local;
+
+        if sample.finished {
+            self.settled.store(true, Ordering::Release);
+            step.settled = true;
+            let (engine_time, elapsed) = match state.kind {
+                CurveKind::Ease { .. } => {
+                    let active_dur = state.active_duration();
+                    (state.begin + state.delay + active_dur, active_dur)
+                }
+                CurveKind::Spring(_) => (now_secs, (local - state.delay).max(0.0)),
+            };
+            step.ended = Some(StepEvent {
+                engine_time,
+                elapsed,
+            });
+            if self.phase() == Phase::Entering {
+                self.set_phase(Phase::Present);
+            }
+        } else {
+            step.animating = true;
+        }
     }
 
     /// Advances the track to engine time `now`.
@@ -1600,39 +1936,25 @@ impl Track {
         let dirty = self.take_dirty();
         let before = self.value();
         let was_outside = self.is_outside();
-        let local = state.local(seconds(now));
+        let was_before = self.before_flag();
+        let was_iteration = self.iteration();
+        let now_secs = seconds(now);
+        let local = state.local(now_secs);
         let sample = state.sample(local, &before);
+        self.before_flag.store(sample.before, Ordering::Release);
+        self.iteration.store(sample.iteration, Ordering::Release);
         self.publish(&sample.value);
         self.outside.store(sample.outside, Ordering::Release);
 
         let mut step = Step {
-            changed: dirty || !same(&before, &sample.value) || was_outside != sample.outside,
+            changed: dirty
+                || !same(&before, &sample.value)
+                || was_outside != sample.outside
+                || was_before != sample.before
+                || was_iteration != sample.iteration,
             ..Step::default()
         };
-        if sample.at != Where::Before && !state.seen.started {
-            state.seen.started = true;
-            step.started = true;
-        }
-        let iteration = match sample.at {
-            Where::Active { iteration, .. } => iteration,
-            Where::After => state.repeat.end().0,
-            Where::Before => 0,
-        };
-        if iteration > state.seen.iteration {
-            step.iterations = u32::try_from(iteration - state.seen.iteration).unwrap_or(u32::MAX);
-            state.seen.iteration = iteration;
-        }
-        state.shown_at = local;
-
-        if sample.finished {
-            self.settled.store(true, Ordering::Release);
-            step.settled = true;
-            if self.phase() == Phase::Entering {
-                self.set_phase(Phase::Present);
-            }
-        } else {
-            step.animating = true;
-        }
+        self.advance_events(&mut state, &sample, local, now_secs, &mut step);
         step
     }
 }
@@ -1926,7 +2248,7 @@ mod tests {
         track.retarget(&curve, &[100.0], 0);
 
         let mid = track.tick(at(0.025));
-        assert!(mid.animating && mid.changed && !mid.settled && mid.started);
+        assert!(mid.animating && mid.changed && !mid.settled && mid.started.is_some());
 
         let last = track.tick(at(0.05));
         assert!(!last.animating, "track settled on this tick");
@@ -2058,7 +2380,7 @@ mod tests {
         let track = track(&curve, &[0.0]);
         track.retarget(&curve, &[100.0], 0);
         let _ = track.tick(at(0.25));
-        assert!(track.pause(at(0.25)));
+        assert_eq!(track.pause(at(0.25)), super::PauseOutcome::Paused);
         let _ = track.tick(at(0.75));
         assert_eq!(track.value()[0], 25.0, "held while paused");
         track.seek(0.5, at(0.75));

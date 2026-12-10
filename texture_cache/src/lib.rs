@@ -140,6 +140,10 @@ pub use iced_animate::timeline::{
 /// compositing through this crate names the same types it places and
 /// hit-tests with.
 pub use iced_animate::transform;
+pub use iced_animate::transform::TransformPose;
+pub use iced_animate::{
+    AnimLayer, AnimationOptions, Compose, CompositeOperation, Discrete, IterationCompositeOperation,
+};
 
 pub use cached::{Layer, PixelSnap, layer};
 pub use compositor::Compositor;

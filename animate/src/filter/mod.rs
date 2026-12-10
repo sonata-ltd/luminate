@@ -648,3 +648,85 @@ impl Interpolate for FilterList {
         Self::from_used(blended)
     }
 }
+
+impl crate::Compose for FilterList {
+    /// CSS Filter Effects list addition: concatenates `[underlying..., self...]`.
+    fn add(&self, underlying: &Self, _cx: &InterpolateContext) -> Self {
+        if underlying.is_none() {
+            return self.clone();
+        }
+        if self.is_none() {
+            return underlying.clone();
+        }
+        let combined = underlying
+            .filters()
+            .iter()
+            .chain(self.filters())
+            .copied()
+            .collect();
+        Self::from_used(combined)
+    }
+
+    /// CSS Filter Effects list accumulation: pads the shorter prefix with
+    /// identity filters and accumulates matching pairs (1-based for
+    /// `brightness`, `contrast`, `opacity`, `saturate`; 0-based for `blur`,
+    /// `grayscale`, `invert`, `sepia`, `hue-rotate`; component-wise with
+    /// premultiplied sRGB colour addition for `drop-shadow`), passing every
+    /// clamping every result to its CSS used-value range. Mismatched lists fall
+    /// back to `self.clone()`.
+    fn accumulate(&self, underlying: &Self, count: u32, _cx: &InterpolateContext) -> Self {
+        if count == 0 {
+            return self.clone();
+        }
+        let (eff, und) = (self.filters(), underlying.filters());
+        if !corresponds(und, eff) {
+            return self.clone();
+        }
+        let n = f64::from(count);
+        let add_zero = |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * f64::from(u));
+        let add_one =
+            |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * (f64::from(u) - 1.0));
+        let accumulated = (0..eff.len().max(und.len()))
+            .map(|i| {
+                let e = eff
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| und[i].kind().identity());
+                let u = und
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| eff[i].kind().identity());
+                let combined = match (e, u) {
+                    (Filter::DropShadow(es), Filter::DropShadow(us)) => {
+                        Filter::DropShadow(DropShadow {
+                            offset: Vector::new(
+                                add_zero(es.offset.x, us.offset.x),
+                                add_zero(es.offset.y, us.offset.y),
+                            ),
+                            blur: Length::px(add_zero(es.blur.to_px(), us.blur.to_px()).max(0.0)),
+                            color: crate::compose::add_srgb_color(es.color, us.color, count),
+                        })
+                    }
+                    (e, u) => {
+                        let kind = e.kind();
+                        let val = match kind {
+                            FilterKind::Brightness
+                            | FilterKind::Contrast
+                            | FilterKind::Opacity
+                            | FilterKind::Saturate => add_one(number(&e), number(&u)),
+                            FilterKind::Blur
+                            | FilterKind::Grayscale
+                            | FilterKind::Invert
+                            | FilterKind::Sepia
+                            | FilterKind::HueRotate => add_zero(number(&e), number(&u)),
+                            FilterKind::DropShadow => unreachable!("handled above"),
+                        };
+                        with_number(kind, val)
+                    }
+                };
+                used(combined)
+            })
+            .collect();
+        Self::from_used(accumulated)
+    }
+}

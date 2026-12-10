@@ -14,15 +14,19 @@ that applications could depend on through git was `2b25b50`, "document header
 and button customization"). Each crate's README describes what it provides as a
 whole.
 
-The headline features are the first eight items of the CSS work: general 2D
+The headline features are all nine items of the CSS work: general 2D
 transforms, 3D transforms with preserve-3d contexts, CSS gradients, CSS filters
 with `backdrop-filter`, CSS `box-shadow` / `text-shadow` with host
 `ink_overflow`, CSS `mix-blend-mode` / `isolation` / `clip-path` / `mask`,
 decorative strokes (`solid`, `double`, `dotted`, `dashed`, and $G^2$ `wavy`
-lines plus pure-Rust cubic Bézier dashing), and CSS scroll-driven animations
+lines plus pure-Rust cubic Bézier dashing), CSS scroll-driven animations
 (`ScrollTimeline`, `ViewTimeline`, `TimelineRegistry`, `AnimationRange`,
-`ViewInset`, and `FadingScrollable::scroll_timeline`), all on both the wgpu and
-the tiny-skia backends, all animatable.
+`ViewInset`, and `FadingScrollable::scroll_timeline`), and CSS animation
+composition & stacking (`CompositeOperation`, `IterationCompositeOperation`,
+`Compose`, `Keyframes::partial`, `Motion::animate_with`, `AnimLayer` /
+`Anim::compose`, deferred `TransformPose::animate` / `compose`, `Discrete<T>`,
+and chronological event ordering with exact CSS `elapsedTime`), all on both
+the wgpu and the tiny-skia backends, all animatable.
 
 ### Added
 
@@ -143,6 +147,27 @@ the tiny-skia backends, all animatable.
   transform resolution to the widget's real layout box), `Progress::version` /
   `set_checked` / `tier` / `mark_tier`, and O(1) `driven_version` invalidation
   across `Sizer`, `Shape`, `PathShape`, and `Decoration`.
+- **Animation composition, stacking and event ordering** (item 9): CSS
+  Animations Level 2 (`animation-composition`) and Web Animations Level 1
+  (`composite`, `iterationComposite`, neutral keyframes, multi-animation
+  stacking, discrete animation, and event ordering):
+  `CompositeOperation::{Replace, Add, Accumulate}`,
+  `IterationCompositeOperation::{Replace, Accumulate}`, `Compose` across every
+  CSS value type (saturated scalars/geometry, premultiplied sRGB `Color`,
+  `LengthPercentage` with `MAX_CALC_NODES` fallback, `Position`,
+  `TransformOrigin`, `TransformList` per CSS Transforms 2 §15 with 1-based
+  scale and 2D/3D matrix decomposition, `FilterList` per CSS Filter Effects 1
+  §8, `BoxShadowList`/`TextShadowList` per WPT rules, and `Replace` fallback on
+  non-additive types), `Keyframe::with_composite`, `Keyframes::partial` and
+  `Keyframes::sample_composed`, `AnimationOptions`, `Motion::animate_with`
+  (in-place `base`/`context` updates without restart),
+  `TimelineOptions::{with_composite, with_iteration_composite}`,
+  `Timeline::evaluate_composed`, `Anim::from_timeline_composed`,
+  `AnimLayer::{clock, timeline, anim, with_context}` and `Anim::compose`
+  (bottom-to-top stacking with transparent skipping of outside-fill, inactive,
+  and cancelled layers), deferred `TransformPose::{animate, compose}`,
+  `Discrete<T>` (`Interpolate`, `Compose`, `Target`, `Playable`), and
+  chronological `MotionEvent` ordering with exact CSS active `elapsedTime`.
 - **Progress not driven by time**: `Progress` and `Anim::driven(&progress,
   f)`, a manual value driven by an external progress alongside `timeline`.
 - **CSS easing**: `TimingFunction` (keywords, `cubic-bezier`, `steps` with
@@ -224,6 +249,14 @@ the tiny-skia backends, all animatable.
   under `live_at_rest(true)` and `supersample_in_motion(true)`); `Frosted`
   tracks `driven_version()` for `opacity` and `border_radius` to selectively
   invalidate enclosing `Layer`s only on change.
+- **Animation composition and stacking** (item 9): re-exports
+  `CompositeOperation`, `IterationCompositeOperation`, `Compose`,
+  `AnimationOptions`, `AnimLayer`, `Discrete`, and `TransformPose` at the crate
+  root; `Layer` composites stacked clock + scroll/view-timeline `Anim::compose`
+  and `TransformPose::compose` handles (including `%` transforms resolved
+  against `bounds.size()`, hit-testing at composed positions, and transparent
+  `Fill::None` / `Cancel` skips) at `Tier::Composite` with zero `own_cache`
+  re-records and clean settle to `RedrawRequest::Wait`.
 - `Stack` / `stack`: `iced::widget::Stack` whose layers only stack, so nested
   layers keep their overflow.
 - Cross-window publication: `publishing`, `Publishing`, `PublicationScope`,
@@ -282,6 +315,9 @@ the tiny-skia backends, all animatable.
   keeping driven snapped weights on the shaped path so paint-tier timelines
   update glyphs without relayout; and `widget::compositing` re-exports
   `timeline` and all scroll-/view-timeline types.
+- **Animation composition and stacking** (item 9): `widget::compositing`
+  re-exports `CompositeOperation`, `IterationCompositeOperation`, `Compose`,
+  `AnimationOptions`, `AnimLayer`, `Discrete`, and `TransformPose`.
 - Collapsible bars: `axis_spacing(column, row)`.
 - `PaneGrid`/`pane_grid` work with Luminate's `Theme`.
 

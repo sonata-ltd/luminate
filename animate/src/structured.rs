@@ -1168,6 +1168,9 @@ pub(crate) trait Source: std::any::Any + Send + Sync {
     ) -> bool;
     /// Every leaf track (not the anchor).
     fn for_each_leaf(&self, f: &mut dyn FnMut(Arc<Track>));
+    /// Monotonic order of the group's anchor track, for chronological event
+    /// tie-breaking.
+    fn anchor_order(&self) -> u64;
 }
 
 impl<T: Structure> Source for Shared<T> {
@@ -1214,6 +1217,10 @@ impl<T: Structure> Source for Shared<T> {
         for track in self.published.load().tracks.iter().flatten() {
             f(Arc::clone(track));
         }
+    }
+
+    fn anchor_order(&self) -> u64 {
+        self.anchor.order()
     }
 
     fn prune(

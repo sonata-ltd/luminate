@@ -1,11 +1,19 @@
 //! [`TransformPose`]: a transform at one instant of its transition, resolved
 //! against an explicit reference box.
 
+use std::borrow::Borrow;
 use std::sync::{Arc, OnceLock};
 
 use iced_core::Size;
 
 use super::list::TransformList;
+use crate::compose::{ClockLayerState, LayerKind, sample_clock_layer};
+use crate::engine::ComposedKeyframeRun;
+use crate::value::{Driver, Reading, StackDrivers};
+use crate::{
+    Anim, AnimLayer, AnimationOptions, Compose, CompositeOperation, Curve, InterpolateContext,
+    Keyframes, Motion, MotionKey,
+};
 
 /// Where a transform transition starts.
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +154,25 @@ pub struct TransformPose {
 }
 
 #[derive(Clone)]
+enum LayerSnapshot {
+    Clock {
+        state: Arc<ClockLayerState<TransformList>>,
+        sample: Option<(f32, bool, u64)>,
+        context_override: Option<InterpolateContext>,
+    },
+    Timeline {
+        sample: Option<crate::timeline::TimelineSample>,
+        keyframes: Keyframes<TransformList>,
+        options: crate::timeline::TimelineOptions,
+    },
+    Anim {
+        value: TransformList,
+        composite: CompositeOperation,
+        context: InterpolateContext,
+    },
+}
+
+#[derive(Clone)]
 enum Repr {
     List(TransformList),
     Blend {
@@ -154,9 +181,17 @@ enum Repr {
     },
     Keyframes {
         sample: Option<crate::timeline::TimelineSample>,
-        keyframes: crate::Keyframes<TransformList>,
+        keyframes: Keyframes<TransformList>,
         base: Option<TransformList>,
         options: crate::timeline::TimelineOptions,
+    },
+    ClockKeyframes {
+        run: Arc<ComposedKeyframeRun<TransformList>>,
+        sample: Option<(f32, bool, u64)>,
+    },
+    Stack {
+        base: TransformList,
+        layers: Arc<[LayerSnapshot]>,
     },
 }
 
@@ -180,6 +215,15 @@ impl std::fmt::Debug for TransformPose {
                 .field("keyframes", keyframes)
                 .field("base", base)
                 .field("options", options)
+                .finish(),
+            Repr::ClockKeyframes { sample, .. } => f
+                .debug_struct("TransformPose::ClockKeyframes")
+                .field("sample", sample)
+                .finish_non_exhaustive(),
+            Repr::Stack { base, layers } => f
+                .debug_struct("TransformPose::Stack")
+                .field("base", base)
+                .field("layers", &layers.len())
                 .finish(),
         }
     }
@@ -259,20 +303,112 @@ impl TransformPose {
     }
 
     /// Like [`from_timeline`](Self::from_timeline), with an explicit underlying
-    /// `base` transform list and [`TimelineOptions`](crate::timeline::TimelineOptions).
+    /// `base` transform list and [`TimelineOptions`](crate::timeline::TimelineOptions)
+    /// (including composition and iteration composition).
     #[must_use]
     pub fn from_timeline_with(
         timeline: impl Into<crate::timeline::Timeline>,
-        keyframes: crate::Keyframes<TransformList>,
+        keyframes: Keyframes<TransformList>,
         base: TransformList,
         options: crate::timeline::TimelineOptions,
-    ) -> crate::Anim<Self> {
-        crate::Anim::on_timeline(timeline, move |sample| Self {
+    ) -> Anim<Self> {
+        Anim::on_timeline(timeline, move |sample| Self {
             repr: Repr::Keyframes {
                 sample,
                 keyframes: keyframes.clone(),
                 base: Some(base.clone()),
                 options: options.clone(),
+            },
+        })
+    }
+
+    /// Plays `keyframes` on `key` under `curve` against `base` with
+    /// [`AnimationOptions`], deferring percentage resolution and matrix
+    /// decomposition until [`resolve`](Self::resolve) supplies the widget's
+    /// reference box.
+    ///
+    /// Idempotent across rebuilds, following the same restart and in-place
+    /// `base`/`context` update rules as [`Motion::animate_with`].
+    #[must_use = "the handle is what a widget reads; discarding it leaves a track nothing binds"]
+    pub fn animate(
+        motion: &Motion,
+        key: MotionKey,
+        curve: impl Borrow<Curve>,
+        keyframes: Keyframes<TransformList>,
+        base: TransformList,
+        options: AnimationOptions,
+    ) -> Anim<Self> {
+        let (track, segment) =
+            motion.composed_keyframe_track(key, curve.borrow(), keyframes, base, options);
+        Anim::derived(track, move |track, reading| {
+            let run = track.run();
+            let (outside, before, iteration, progress) = match reading {
+                Reading::Value => {
+                    let outside = track.is_outside();
+                    let before = track.before_flag();
+                    let iteration = track.iteration();
+                    let mut p = [0.0];
+                    track.value_into(&mut p);
+                    (outside, before, iteration, p[0])
+                }
+                Reading::Target => {
+                    let outside = track.is_rest_outside();
+                    let before = track.rest_before();
+                    let iteration = track.rest_iteration();
+                    let mut p = [0.0];
+                    track.target_into(&mut p);
+                    (outside, before, iteration, p[0])
+                }
+            };
+            let loaded = segment.load_full();
+            let sample = if loaded.run > run {
+                Some((0.0, false, 0))
+            } else if outside {
+                None
+            } else {
+                Some((progress, before, iteration))
+            };
+            Self {
+                repr: Repr::ClockKeyframes {
+                    run: loaded,
+                    sample,
+                },
+            }
+        })
+    }
+
+    /// Composes `layers` bottom-to-top onto `base`, snapshotting each layer
+    /// lock-free on [`Anim::get`] / [`Anim::target`] and deferring percentage
+    /// resolution and transform composition until [`resolve`](Self::resolve)
+    /// supplies the widget's reference box.
+    ///
+    /// Inactive, outside-fill, and cancelled layers are skipped transparently.
+    #[must_use]
+    pub fn compose(
+        base: TransformList,
+        layers: impl IntoIterator<Item = AnimLayer<TransformList>>,
+    ) -> Anim<Self> {
+        let layers: Box<[AnimLayer<TransformList>]> = layers.into_iter().collect();
+        if layers.is_empty() {
+            return Anim::constant(Self::from(base));
+        }
+
+        let drivers: Vec<Driver> = layers.iter().filter_map(AnimLayer::driver).collect();
+        if drivers.is_empty() {
+            let snapshots = snapshot_layers(&layers, Reading::Value);
+            return Anim::constant(Self {
+                repr: Repr::Stack {
+                    base,
+                    layers: snapshots,
+                },
+            });
+        }
+
+        let stack_drivers = StackDrivers::new(drivers);
+        Anim::stack(stack_drivers, move |reading| Self {
+            repr: Repr::Stack {
+                base: base.clone(),
+                layers: snapshot_layers(&layers, reading),
             },
         })
     }
@@ -304,17 +440,36 @@ impl TransformPose {
                 if resolved_options.context.reference.is_none() {
                     resolved_options.context = resolved_options.context.with_reference(reference);
                 }
-                return crate::timeline::evaluate_keyframes_lazy(
+                let underlying = base
+                    .clone()
+                    .unwrap_or_else(|| keyframes.sample(0.0, false, &resolved_options.context));
+                return crate::timeline::evaluate_keyframes_composed(
                     *sample,
                     keyframes,
-                    || {
-                        base.clone().unwrap_or_else(|| {
-                            keyframes.sample(0.0, false, &resolved_options.context)
-                        })
-                    },
+                    &underlying,
                     &resolved_options,
+                )
+                .unwrap_or(underlying);
+            }
+            Repr::ClockKeyframes { run, sample } => {
+                let Some((progress, before, iteration)) = sample else {
+                    return run.base.clone();
+                };
+                let mut cx = run.options.context;
+                if cx.reference.is_none() {
+                    cx = cx.with_reference(reference);
+                }
+                return run.keyframes.sample_composed(
+                    *progress,
+                    *before,
+                    *iteration,
+                    &run.base,
+                    run.options.composite,
+                    run.options.iteration_composite,
+                    &cx,
                 );
             }
+            Repr::Stack { base, layers } => return resolve_stack(base, layers, reference),
         };
         if t == 1.0 {
             return ends.to.clone();
@@ -331,6 +486,107 @@ impl TransformPose {
         }
         from.interpolate_at(&ends.to, t, reference)
     }
+}
+
+fn resolve_stack(base: &TransformList, layers: &[LayerSnapshot], reference: Size) -> TransformList {
+    let mut acc = base.clone();
+    for layer in layers {
+        match layer {
+            LayerSnapshot::Clock {
+                state,
+                sample,
+                context_override,
+            } => {
+                if let Some((progress, before, iteration)) = sample {
+                    let mut cx = context_override.unwrap_or(state.options.context);
+                    if cx.reference.is_none() {
+                        cx = cx.with_reference(reference);
+                    }
+                    acc = state.keyframes.sample_composed(
+                        *progress,
+                        *before,
+                        *iteration,
+                        &acc,
+                        state.options.composite,
+                        state.options.iteration_composite,
+                        &cx,
+                    );
+                }
+            }
+            LayerSnapshot::Timeline {
+                sample,
+                keyframes,
+                options,
+            } => {
+                let mut opts = options.clone();
+                if opts.context.reference.is_none() {
+                    opts.context = opts.context.with_reference(reference);
+                }
+                if let Some(next) =
+                    crate::timeline::evaluate_keyframes_composed(*sample, keyframes, &acc, &opts)
+                {
+                    acc = next;
+                }
+            }
+            LayerSnapshot::Anim {
+                value,
+                composite,
+                context,
+            } => {
+                let mut cx = *context;
+                if cx.reference.is_none() {
+                    cx = cx.with_reference(reference);
+                }
+                acc = value.composite(&acc, *composite, &cx);
+            }
+        }
+    }
+    acc
+}
+
+fn snapshot_layers(layers: &[AnimLayer<TransformList>], reading: Reading) -> Arc<[LayerSnapshot]> {
+    layers
+        .iter()
+        .map(|layer| match &layer.kind {
+            LayerKind::Clock {
+                track,
+                segment,
+                context_override,
+            } => match sample_clock_layer(track, segment, reading) {
+                Some((state, progress, before, iteration)) => LayerSnapshot::Clock {
+                    state,
+                    sample: Some((progress, before, iteration)),
+                    context_override: *context_override,
+                },
+                None => LayerSnapshot::Clock {
+                    state: segment.load_full(),
+                    sample: None,
+                    context_override: *context_override,
+                },
+            },
+            LayerKind::Timeline {
+                timeline,
+                keyframes,
+                options,
+            } => LayerSnapshot::Timeline {
+                sample: timeline.sample(),
+                keyframes: keyframes.clone(),
+                options: options.clone(),
+            },
+            LayerKind::Anim {
+                anim,
+                composite,
+                context,
+            } => LayerSnapshot::Anim {
+                value: match reading {
+                    Reading::Value => anim.get(),
+                    Reading::Target => anim.target(),
+                },
+                composite: *composite,
+                context: *context,
+            },
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -621,6 +621,8 @@ impl Interpolate for ClipPath {
     }
 }
 
+impl crate::Compose for ClipPath {}
+
 fn interpolate_shape(
     a: &ClipShape,
     b: &ClipShape,

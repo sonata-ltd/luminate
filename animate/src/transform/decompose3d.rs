@@ -100,6 +100,50 @@ impl Quaternion {
             [0, 1, 2, 3].map(|i| a[i] * cos + perpendicular[i] / length * sin),
         ))
     }
+
+    /// Raises this rotation to the integer power `count` along its canonical
+    /// (`w >= 0`) shortest-arc axis-angle representation.
+    #[must_use]
+    pub fn pow(self, count: u32) -> Self {
+        if count == 0 {
+            return Self::IDENTITY;
+        }
+        let Some(mut q) = unit(self.wide()) else {
+            return Self::IDENTITY;
+        };
+        if q[3] < 0.0 {
+            q = q.map(|v| -v);
+        }
+        if count == 1 {
+            return Self::from_wide(q);
+        }
+        let v_len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
+        if v_len == 0.0 || !v_len.is_finite() {
+            return Self::IDENTITY;
+        }
+        let half_theta = v_len.atan2(q[3]);
+        let (sin_s, cos_s) = (f64::from(count) * half_theta).sin_cos();
+        let scale = sin_s / v_len;
+        Self::from_wide([q[0] * scale, q[1] * scale, q[2] * scale, cos_s])
+    }
+}
+
+impl std::ops::Mul for Quaternion {
+    type Output = Self;
+
+    /// Normalised Hamilton product `self * other` (composing rotation `other`
+    /// followed by `self`).
+    fn mul(self, other: Self) -> Self {
+        let [ax, ay, az, aw] = unit(self.wide()).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let [bx, by, bz, bw] = unit(other.wide()).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let prod = [
+            aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz,
+        ];
+        Self::from_wide(unit(prod).unwrap_or([0.0, 0.0, 0.0, 1.0]))
+    }
 }
 
 /// `q` scaled to unit length; `None` for a zero or non-finite one.
@@ -352,6 +396,35 @@ impl Decomposed3d {
             skew: lerp3(self.skew, to.skew),
             perspective: [0, 1, 2, 3].map(|i| lerp(self.perspective[i], to.perspective[i])),
             quaternion: self.quaternion.slerp(to.quaternion, t),
+        }
+    }
+
+    /// Accumulates `count` copies of `underlying` onto `self` (Web Animations
+    /// 3D matrix accumulation): translation, skew, and perspective `x/y/z` add
+    /// 0-based; scale and perspective `w` accumulate 1-based; the rotation
+    /// quaternion composes as `underlying.quaternion.pow(count) * self.quaternion`.
+    #[must_use]
+    pub fn accumulate(self, underlying: Self, count: u32) -> Self {
+        if count == 0 {
+            return self;
+        }
+        let n = f64::from(count);
+        let add_zero = |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * f64::from(u));
+        let add_one =
+            |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * (f64::from(u) - 1.0));
+        let add_zero3 = |e: [f32; 3], u: [f32; 3]| [0, 1, 2].map(|i| add_zero(e[i], u[i]));
+        let add_one3 = |e: [f32; 3], u: [f32; 3]| [0, 1, 2].map(|i| add_one(e[i], u[i]));
+        Self {
+            translation: add_zero3(self.translation, underlying.translation),
+            scale: add_one3(self.scale, underlying.scale),
+            skew: add_zero3(self.skew, underlying.skew),
+            perspective: [
+                add_zero(self.perspective[0], underlying.perspective[0]),
+                add_zero(self.perspective[1], underlying.perspective[1]),
+                add_zero(self.perspective[2], underlying.perspective[2]),
+                add_one(self.perspective[3], underlying.perspective[3]),
+            ],
+            quaternion: underlying.quaternion.pow(count) * self.quaternion,
         }
     }
 

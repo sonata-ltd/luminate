@@ -210,6 +210,8 @@ fn lcm_capped(a: usize, b: usize, cap: usize) -> usize {
     (a / g).saturating_mul(b).min(cap)
 }
 
+impl crate::Compose for DashPattern {}
+
 impl Interpolate for DashPattern {
     /// Interpolates two dash patterns following CSS repeatable-list rules:
     ///

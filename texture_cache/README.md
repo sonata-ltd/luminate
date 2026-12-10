@@ -577,31 +577,37 @@ its own region of an enclosing `Layer` when animated or dropped. Custom widgets
 clips without wrapping each span in a widget. See
 `docs/design/decorative-strokes.md`.
 
-### Scroll-driven animations
+### Scroll-driven and composed animations
 
 `iced_animate::timeline` (`ScrollTimeline`, `ViewTimeline`, `TimelineRegistry`,
 `AnimationRange`, `RangeOffset`, `ViewRangeName`, `ViewInset`, `ScrollAxis`,
 `ScrollMetrics`, `ViewMetrics`, `TimelineOptions`, `TimelinePhase`,
-`TimelineSample`) is re-exported directly from this crate. Any `Anim<T>` setter
-on `Layer` (`opacity`, `transform` via `TransformPose::from_timeline`,
-`perspective`, `perspective_origin`, `filter`, `backdrop_filter`, `clip_path`,
-`mask`, `box_shadow`, `text_shadow`, `border_radius`, `mix_blend_mode`,
-`translate`, `scale`, `genie`, `morph`) and on `GradientLayer`,
-`DecorationLayer`, and `Frosted` accepts timeline-driven handles:
+`TimelineSample`) and the CSS Animations Level 2 / Web Animations composition
+types (`CompositeOperation`, `IterationCompositeOperation`, `Compose`,
+`AnimationOptions`, `AnimLayer`, `Discrete`, and `TransformPose`) are
+re-exported directly from this crate. Any `Anim<T>` setter on `Layer`
+(`opacity`, `transform` via `TransformPose::from_timeline` / `animate` /
+`compose`, `perspective`, `perspective_origin`, `filter`, `backdrop_filter`,
+`clip_path`, `mask`, `box_shadow`, `text_shadow`, `border_radius`,
+`mix_blend_mode`, `translate`, `scale`, `genie`, `morph`) and on
+`GradientLayer`, `DecorationLayer`, and `Frosted` accepts both timeline-driven
+handles and composed multi-layer stacks (`Anim::compose` /
+`TransformPose::compose` mixing clock tracks and scroll/view timelines):
 
-- Composite properties on `Layer` update rendered pixels as scroll metrics
-  advance without `Motion::tick`, without rebuilding views, and without
-  re-recording `own_cache`, settling cleanly to `RedrawRequest::Wait` at rest
+- Composite properties on `Layer` update rendered pixels and pointer
+  hit-testing as scroll metrics and composed clock layers advance without
+  rebuilding views and without re-recording `own_cache`, settling cleanly to
+  `RedrawRequest::Wait` once clock layers finish and scroll is stationary
   (including under `live_at_rest(true)` and `supersample_in_motion(true)`).
 - Member `Layer`s invalidate their enclosing parent surface automatically when
-  any scroll-driven composite or effect property (including `backdrop_filter`
-  and `perspective`) changes.
+  any scroll-driven or composed composite or effect property (including
+  `backdrop_filter` and `perspective`) changes.
 - Paint-tier widgets (`GradientLayer`, `DecorationLayer`, `Frosted`, and
   `iced_animate::widget::Shape`) selectively invalidate enclosing cached
   `Layer`s only when their driven version or paint changes, remaining 100% idle
   while stationary.
 
-See `docs/design/scroll-timeline.md`.
+See `docs/design/scroll-timeline.md` and `docs/design/composition.md`.
 
 ### Z-order and isolation
 

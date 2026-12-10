@@ -92,8 +92,10 @@ makes exit animations possible.
 | `get::<T>(key)` | Look a track up without retargeting it. |
 | `transition(key, curve, value)` | Animate a custom `Interpolate` value towards `value` through a 0→1 progress; idempotent, and a retarget starts from the current pose. |
 | `animate(key, curve, keyframes)` | Play a `Keyframes` list (CSS `@keyframes`) under the curve's duration, delay, repeat and fill. |
+| `animate_with(key, curve, keyframes, base, options)` | Play composed `Keyframes` (`CompositeOperation`, `IterationCompositeOperation`, `Keyframes::partial` neutral endpoints) against `base`. |
+| `Anim::compose(base, layers)` | Stack clock, timeline, and `Anim` layers (`AnimLayer::{clock, timeline, anim}`) bottom-to-top onto `base`. |
 | `pause`, `resume`, `seek`, `cancel`, `play_state` | Control a key's animation (CSS `animation-play-state`, `currentTime`, cancelling). |
-| `drain_events()` | What happened since the last call, in order: `MotionEvent`s of kind `Run`, `Start`, `Iteration`, `End` and `Cancel`. |
+| `drain_events()` | What happened since the last call, sorted chronologically with exact CSS active `elapsedTime`: `MotionEvent`s of kind `Run`, `Start`, `Iteration`, `End` and `Cancel`. |
 | `timelines()` | Access the `TimelineRegistry` for named CSS scroll/view timelines, automatically dirtying `Host` layout on `Tier::Layout` changes with zero idle frames. |
 | `host(content)` | Wrap the root of the view; ticks the engine on every redraw. |
 
@@ -157,15 +159,52 @@ on every frame while it is on screen. A spring has no length, so a repeat on
 a spring curve is ignored (with a warning) and the spring runs once; use
 keyframes under an ease instead.
 
-### Keyframes, control and events
+### Keyframes, composition, control and events
 
 `Keyframes` is CSS `@keyframes`: `Keyframe::new(offset, value)` entries, each
-optionally `.eased(timing)`, played by `Motion::animate(key, curve,
-keyframes)` with the curve's duration, delay, repeat and fill. A running
-animation can be paused, resumed, sought (`seek` takes a time into the run,
-its delay included), cancelled or set, and `Motion::drain_events` reports
-what happened to each key in order, as CSS's transition and animation events
-do.
+optionally `.eased(timing)` and `.with_composite(op)` (`CompositeOperation::{Replace,
+Add, Accumulate}`), plus `Keyframes::partial` for omitted `0.0`/`1.0` neutral
+endpoints resolving to the underlying value. Play a list with
+`Motion::animate(key, curve, keyframes)` or `Motion::animate_with(key, curve,
+keyframes, base, AnimationOptions)` (configuring `CompositeOperation`,
+`IterationCompositeOperation::{Replace, Accumulate}`, and `InterpolateContext`),
+or stack clock tracks, scroll/view timelines, and existing `Anim<T>` handles
+bottom-to-top with `AnimLayer::{clock, timeline, anim}` and
+`Anim::compose(base, layers)` (or `TransformPose::animate` /
+`TransformPose::compose` for deferred percentage-bearing transform lists).
+Outside-fill, inactive, and cancelled layers are skipped transparently. Wrap
+any `Clone + Send + Sync + 'static` type in `Discrete<T>` for CSS discrete
+animation (switching at `t = 0.5` with `Replace` fallback under composition).
+A running animation can be paused, resumed, sought (`seek` takes a time into
+the run, its delay included), cancelled or set, and `Motion::drain_events`
+reports `MotionEvent`s sorted chronologically by exact event time with exact
+CSS active `elapsedTime` (see `docs/design/composition.md`).
+
+```rust
+use std::time::Duration;
+use iced_animate::{
+    Anim, AnimLayer, AnimationOptions, CompositeOperation, Curve,
+    IterationCompositeOperation, Keyframe, Keyframes, Motion, Repeat,
+    TimingFunction, key,
+};
+
+let motion = Motion::new();
+let pulse = Curve::ease(TimingFunction::Linear, Duration::from_millis(100))
+    .repeat(Repeat::times(2));
+// Partial keyframe list: omitted 0% acts as a neutral underlying keyframe.
+let delta = Keyframes::partial([Keyframe::new(1.0, 10.0_f32)]).unwrap();
+let layer = AnimLayer::clock(
+    &motion,
+    key!(),
+    &pulse,
+    delta,
+    AnimationOptions::new()
+        .with_composite(CompositeOperation::Add)
+        .with_iteration_composite(IterationCompositeOperation::Accumulate),
+);
+let stacked = Anim::compose(5.0_f32, [layer]);
+assert_eq!(stacked.target(), 25.0);
+```
 
 Every animatable value implements `Interpolate`: a pure blend
 `interpolate(&to, t, &InterpolateContext)` with no engine behind it. It is
@@ -333,7 +372,8 @@ backend-free geometry, `to_path` / `ink_bounds`, structured animation (`Interpol
 clip-paths, masks, and analytic decorative strokes on both its wgpu and software
 backends, with shared evaluators. `docs/design/gradient.md`,
 `docs/design/filter.md`, `docs/design/shadows.md`, `docs/design/compositing.md`,
-`docs/design/decorative-strokes.md`, and `docs/design/scroll-timeline.md` pin
+`docs/design/decorative-strokes.md`, `docs/design/scroll-timeline.md`, and
+`docs/design/composition.md` pin
 the CSS drafts the semantics follow and list every extension and departure.
 
 `color` (CSS Color 4 colour spaces, interpolation and Ray Trace gamut mapping)
@@ -411,8 +451,6 @@ The animation engine and path math build with no features or renderer backend.
 * A progress-based transition (`Motion::to` on `TransformList`, or
   `Motion::transition`) restarts its progress at each retarget: it starts from
   the current pose, not with the previous run's velocity.
-* Keyframes always replace the underlying value: CSS's `add` and `accumulate`
-  composition is not implemented.
 * Non-finite targets are replaced by the current value and logged as an error.
 * A track is advanced only while a `Host` is in the view; without one, nothing
   moves. One `Motion` per window: two hosts ticking one engine in the same

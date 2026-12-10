@@ -181,12 +181,11 @@ pub fn decorated<'a>() -> Element<'a, Message> {
 /// [`widget::FadingScrollable`].
 #[must_use]
 pub fn scroll_driven<'a>() -> Element<'a, Message> {
-    use lum::animate::transform::TransformPose;
     use lum::animate::{Anim, Keyframes};
     use lum::iced::Degrees;
     use widget::compositing::{
-        AnimationRange, ScrollAxis, ScrollTimeline, TimelineRegistry, TransformList, ViewTimeline,
-        layer,
+        AnimationRange, ScrollAxis, ScrollTimeline, TimelineRegistry, TransformList, TransformPose,
+        ViewTimeline, layer,
     };
 
     let registry = TimelineRegistry::new();
@@ -215,6 +214,152 @@ pub fn scroll_driven<'a>() -> Element<'a, Message> {
         .scroll_timeline(scroll_tl)
         .height(160)
         .into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BadgePhase {
+    Idle,
+    Active,
+    Complete,
+}
+
+fn badge_phase_label(
+    motion: &lum::animate::Motion,
+    curve: &lum::animate::Curve,
+    timeline: &widget::compositing::ScrollTimeline,
+) -> &'static str {
+    use lum::animate::{Anim, Keyframe, Keyframes, key};
+    use widget::compositing::{AnimationOptions, Discrete};
+
+    let keyframes = Keyframes::new([
+        Keyframe::new(0.0, Discrete::new(BadgePhase::Idle)),
+        Keyframe::new(0.5, Discrete::new(BadgePhase::Active)),
+        Keyframe::new(1.0, Discrete::new(BadgePhase::Complete)),
+    ]);
+    let discrete_clock = motion.animate_with(
+        key!(),
+        curve,
+        keyframes.clone(),
+        Discrete::new(BadgePhase::Idle),
+        AnimationOptions::new(),
+    );
+    let discrete_scroll = Anim::from_timeline(timeline, keyframes);
+    match (*discrete_clock.get(), *discrete_scroll.get()) {
+        (BadgePhase::Idle, BadgePhase::Idle) => "idle",
+        (BadgePhase::Complete, _) | (_, BadgePhase::Complete) => "complete",
+        _ => "active",
+    }
+}
+
+fn pulse_opacity_handle(motion: &lum::animate::Motion) -> lum::animate::Anim<f32> {
+    use std::time::Duration;
+
+    use lum::animate::{Curve, Delay, Fill, Keyframe, Keyframes, Repeat, TimingFunction, key};
+    use widget::compositing::{AnimationOptions, CompositeOperation, IterationCompositeOperation};
+
+    let pulse_key = key!();
+    let pulse_curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(200))
+        .delayed(Delay::before(Duration::from_millis(50)))
+        .repeat(Repeat::iterations(2.5))
+        .fill(Fill::Both);
+    let pulse_keyframes = Keyframes::new([
+        Keyframe::new(0.0, 0.0_f32)
+            .eased(TimingFunction::EASE_IN)
+            .with_composite(CompositeOperation::Add),
+        Keyframe::new(0.5, 0.25_f32)
+            .eased(TimingFunction::EASE_OUT)
+            .with_composite(CompositeOperation::Accumulate),
+        Keyframe::new(1.0, 0.5_f32).with_composite(CompositeOperation::Add),
+    ]);
+    let handle = motion.animate_with(
+        pulse_key,
+        &pulse_curve,
+        pulse_keyframes,
+        0.5_f32,
+        AnimationOptions::new()
+            .with_composite(CompositeOperation::Add)
+            .with_iteration_composite(IterationCompositeOperation::Accumulate),
+    );
+    let _ = motion.pause(pulse_key);
+    let _ = motion.seek(pulse_key, Duration::from_millis(120));
+    let _ = motion.resume(pulse_key);
+    let _ = motion.cancel(pulse_key);
+    let _events = motion.drain_events();
+    handle
+}
+
+/// Multi-layer animation composition, discrete keyframe switching, and
+/// Web Animations lifecycle controls through the namespace's compositing
+/// module.
+#[must_use]
+pub fn composed_animations<'a>() -> Element<'a, Message> {
+    use std::time::Duration;
+
+    use lum::animate::{Anim, Curve, Keyframes, Motion, TimingFunction, key};
+    use lum::iced::Degrees;
+    use widget::compositing::{
+        AnimLayer, AnimationOptions, Compose, CompositeOperation, Discrete, ScrollAxis,
+        ScrollMetrics, ScrollTimeline, TimelineOptions, TransformList, TransformPose, layer,
+    };
+
+    fn assert_compose<T: Compose>() {}
+    assert_compose::<f32>();
+    assert_compose::<TransformList>();
+    assert_compose::<Discrete<BadgePhase>>();
+
+    let motion = Motion::new();
+    let parallax_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let _ = parallax_tl.update(ScrollMetrics::vertical(100.0, 400.0, 200.0));
+
+    let hover_curve = Curve::ease(TimingFunction::EASE_OUT, Duration::from_millis(240));
+    let hover_tilt = motion.to(
+        key!(),
+        &hover_curve,
+        TransformList::new().rotate(Degrees(4.0)),
+    );
+    let composed_pose = TransformPose::compose(
+        TransformList::new(),
+        [
+            AnimLayer::timeline(
+                &parallax_tl,
+                Keyframes::between(
+                    TransformList::new(),
+                    TransformList::new().translate(0.0, -32.0),
+                ),
+                TimelineOptions::default().with_composite(CompositeOperation::Add),
+            ),
+            AnimLayer::clock(
+                &motion,
+                key!(),
+                &hover_curve,
+                Keyframes::between(
+                    TransformList::new().scale(1.0, 1.0),
+                    TransformList::new().scale(1.08, 1.08),
+                ),
+                AnimationOptions::new().with_composite(CompositeOperation::Accumulate),
+            ),
+            AnimLayer::anim(
+                Anim::constant(TransformList::new().scale(1.04, 1.04)),
+                CompositeOperation::Add,
+            ),
+        ],
+    );
+
+    let badge_label = badge_phase_label(&motion, &hover_curve, &parallax_tl);
+    let composed_opacity = Anim::compose(
+        0.4_f32,
+        [AnimLayer::anim(
+            pulse_opacity_handle(&motion),
+            CompositeOperation::Add,
+        )],
+    );
+    column![
+        layer(text(badge_label))
+            .transform(composed_pose)
+            .opacity(composed_opacity),
+        layer(text("hover tilt")).transform(hover_tilt),
+    ]
+    .into()
 }
 
 /// Iced's style types and Catalogs, through the namespace's module paths.
@@ -341,7 +486,106 @@ mod tests {
         let _ = filtered();
         let _ = decorated();
         let _ = scroll_driven();
+        let _ = composed_animations();
         let _ = styled();
         let _ = custom_theme();
+    }
+
+    #[test]
+    fn composed_animations_exercise_composition_discrete_and_lifecycle() {
+        use std::time::Duration;
+
+        use lum::animate::{
+            Anim, Curve, Delay, EventKind, Fill, Keyframe, Keyframes, Motion, PlayState, Repeat,
+            TimingFunction, key,
+        };
+        use lum::iced::Size;
+        use widget::compositing::{
+            AnimLayer, AnimationOptions, CompositeOperation, Discrete, IterationCompositeOperation,
+            ScrollAxis, ScrollMetrics, ScrollTimeline, TimelineOptions, TransformList,
+            TransformPose,
+        };
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Stage {
+            Start,
+            End,
+        }
+
+        let motion = Motion::new();
+        let tl = ScrollTimeline::new(ScrollAxis::Block);
+        let _ = tl.update(ScrollMetrics::vertical(100.0, 400.0, 200.0)); // progress = 0.5
+
+        // TransformPose::compose combines scroll parallax (Add) + hover scale (Accumulate).
+        let pose = TransformPose::compose(
+            TransformList::new().scale(1.0, 1.0),
+            [
+                AnimLayer::timeline(
+                    &tl,
+                    Keyframes::between(
+                        TransformList::new().translate(0.0, 0.0),
+                        TransformList::new().translate(0.0, 40.0),
+                    ),
+                    TimelineOptions::default().with_composite(CompositeOperation::Add),
+                ),
+                AnimLayer::anim(
+                    Anim::constant(TransformList::new().scale(1.2, 1.2)),
+                    CompositeOperation::Add,
+                ),
+            ],
+        );
+        let resolved = pose.get().resolve(Size::new(100.0, 100.0));
+        assert_eq!(resolved.functions().len(), 3);
+
+        // Discrete<T> switches at 0.5 on ScrollTimeline.
+        let disc = Anim::from_timeline(
+            &tl,
+            Keyframes::between(Discrete::new(Stage::Start), Discrete::new(Stage::End)),
+        );
+        assert_eq!(*disc.get(), Stage::End);
+        let _ = tl.update(ScrollMetrics::vertical(50.0, 400.0, 200.0)); // progress = 0.25
+        assert_eq!(*disc.get(), Stage::Start);
+
+        // Motion::animate_with lifecycle: negative delay, fractional repeat, pause/seek/resume/cancel, drain_events.
+        let anim_key = key!();
+        let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(100))
+            .delayed(Delay::before(Duration::from_millis(50)))
+            .repeat(Repeat::iterations(2.5))
+            .fill(Fill::Both);
+        let handle = motion.animate_with(
+            anim_key,
+            &curve,
+            Keyframes::new([
+                Keyframe::new(0.0, 0.0_f32)
+                    .eased(TimingFunction::Linear)
+                    .with_composite(CompositeOperation::Add),
+                Keyframe::new(1.0, 10.0_f32).with_composite(CompositeOperation::Add),
+            ]),
+            5.0_f32,
+            AnimationOptions::new()
+                .with_composite(CompositeOperation::Add)
+                .with_iteration_composite(IterationCompositeOperation::Accumulate),
+        );
+        // At t = 0 with -50ms delay into a 100ms run: progress 0.5 -> base(5) + 5 = 10.
+        assert!((handle.get() - 10.0).abs() < 1e-4, "got {}", handle.get());
+        assert_eq!(motion.play_state(anim_key), Some(PlayState::Running));
+
+        assert!(motion.pause(anim_key));
+        assert_eq!(motion.play_state(anim_key), Some(PlayState::Paused));
+
+        // Seek into iteration 1 at 50% (150ms local time with -50ms delay => 100ms elapsed):
+        // With IterationCompositeOperation::Accumulate, iteration 1 adds +10 + 5 = 15 on top of base 5 => 20.
+        assert!(motion.seek(anim_key, Duration::from_millis(100)));
+        assert!((handle.get() - 20.0).abs() < 1e-4, "got {}", handle.get());
+
+        assert!(motion.resume(anim_key));
+        assert_eq!(motion.play_state(anim_key), Some(PlayState::Running));
+
+        assert!(motion.cancel(anim_key));
+        assert_eq!(motion.play_state(anim_key), Some(PlayState::Finished));
+
+        let events = motion.drain_events();
+        assert!(events.iter().any(|e| e.kind == EventKind::Run));
+        assert!(events.iter().any(|e| e.kind == EventKind::Cancel));
     }
 }

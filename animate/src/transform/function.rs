@@ -7,7 +7,7 @@ use super::matrix3d::Matrix3d;
 use crate::structured::{Leaf, Leaves, Reader, Structure};
 pub use crate::values::Offset;
 use crate::values::{Length, LengthPercentage};
-use crate::{Interpolate, InterpolateContext};
+use crate::{Compose, Interpolate, InterpolateContext};
 
 /// The point a transform turns, scales and skews about, in the box it
 /// transforms: CSS `transform-origin`.
@@ -95,6 +95,27 @@ impl Interpolate for TransformOrigin {
             x: self.x.interpolate(&to.x, t, cx),
             y: self.y.interpolate(&to.y, t, cx),
             z: Length::px(crate::track::lerp(self.z.to_px(), to.z.to_px(), t)),
+        }
+    }
+}
+
+impl Compose for TransformOrigin {
+    fn add(&self, underlying: &Self, cx: &InterpolateContext) -> Self {
+        Self {
+            x: self.x.add(&underlying.x, cx),
+            y: self.y.add(&underlying.y, cx),
+            z: self.z.add(&underlying.z, cx),
+        }
+    }
+
+    fn accumulate(&self, underlying: &Self, count: u32, cx: &InterpolateContext) -> Self {
+        if count == 0 {
+            return self.clone();
+        }
+        Self {
+            x: self.x.accumulate(&underlying.x, count, cx),
+            y: self.y.accumulate(&underlying.y, count, cx),
+            z: self.z.accumulate(&underlying.z, count, cx),
         }
     }
 }
@@ -497,6 +518,104 @@ impl TransformFunction {
                     }
                     (Self::SkewX(a), Self::SkewX(b)) => Self::SkewX(angle(*a, *b)),
                     (Self::SkewY(a), Self::SkewY(b)) => Self::SkewY(angle(*a, *b)),
+                    _ => return Pairing::Mismatch,
+                },
+            },
+        })
+    }
+
+    /// Accumulates `count` copies of `underlying` onto `self` (the effect
+    /// function), following CSS Transforms 1/2 function-pairing and 1-based
+    /// scale accumulation rules.
+    pub(super) fn pair_accumulate(
+        &self,
+        underlying: &Self,
+        count: u32,
+        cx: &InterpolateContext,
+    ) -> Pairing {
+        let n = f64::from(count);
+        let add_zero = |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * f64::from(u));
+        let add_one =
+            |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * (f64::from(u) - 1.0));
+        let acc_lp = |e: &LengthPercentage, u: &LengthPercentage| e.accumulate(u, count, cx);
+        let acc_depth = |e: Length, u: Length| Length::px(add_zero(e.to_px(), u.to_px()));
+        let acc_angle = |e: Radians, u: Radians| Radians(add_zero(e.0, u.0));
+        let both_2d = self.is_2d() && underlying.is_2d();
+        let translations = |f: &Self| {
+            matches!(
+                f,
+                Self::Translate(..)
+                    | Self::TranslateX(_)
+                    | Self::TranslateY(_)
+                    | Self::TranslateZ(_)
+                    | Self::Translate3d(..)
+            )
+        };
+        let scales = |f: &Self| {
+            matches!(
+                f,
+                Self::Scale(..)
+                    | Self::ScaleX(_)
+                    | Self::ScaleY(_)
+                    | Self::ScaleZ(_)
+                    | Self::Scale3d(..)
+            )
+        };
+
+        Pairing::Function(match (self, underlying) {
+            (Self::Matrix(_), Self::Matrix(_))
+            | (Self::Matrix3d(_), Self::Matrix3d(_))
+            | (Self::Perspective(_), Self::Perspective(_)) => return Pairing::Matrices,
+            (Self::TranslateX(e), Self::TranslateX(u)) => Self::TranslateX(acc_lp(e, u)),
+            (Self::TranslateY(e), Self::TranslateY(u)) => Self::TranslateY(acc_lp(e, u)),
+            (Self::TranslateZ(e), Self::TranslateZ(u)) => Self::TranslateZ(acc_depth(*e, *u)),
+            _ if translations(self) && translations(underlying) => {
+                let ((ex, ey, ez), (ux, uy, uz)) = (self.translation(), underlying.translation());
+                if both_2d {
+                    Self::Translate(acc_lp(&ex, &ux), acc_lp(&ey, &uy))
+                } else {
+                    Self::Translate3d(acc_lp(&ex, &ux), acc_lp(&ey, &uy), acc_depth(ez, uz))
+                }
+            }
+            (Self::ScaleX(e), Self::ScaleX(u)) => Self::ScaleX(add_one(*e, *u)),
+            (Self::ScaleY(e), Self::ScaleY(u)) => Self::ScaleY(add_one(*e, *u)),
+            (Self::ScaleZ(e), Self::ScaleZ(u)) => Self::ScaleZ(add_one(*e, *u)),
+            _ if scales(self) && scales(underlying) => {
+                let ((ex, ey, ez), (ux, uy, uz)) = (self.scale(), underlying.scale());
+                if both_2d {
+                    Self::Scale(add_one(ex, ux), add_one(ey, uy))
+                } else {
+                    Self::Scale3d(add_one(ex, ux), add_one(ey, uy), add_one(ez, uz))
+                }
+            }
+            (Self::Rotate(e), Self::Rotate(u)) => Self::Rotate(acc_angle(*e, *u)),
+            (Self::RotateX(e), Self::RotateX(u)) => Self::RotateX(acc_angle(*e, *u)),
+            (Self::RotateY(e), Self::RotateY(u)) => Self::RotateY(acc_angle(*e, *u)),
+            (Self::RotateZ(e), Self::RotateZ(u)) => Self::RotateZ(acc_angle(*e, *u)),
+            _ => match (self.rotation(), underlying.rotation()) {
+                (Some((e_axis, e)), Some((u_axis, u))) => {
+                    let (ne, nu) = (normalised(e_axis), normalised(u_axis));
+                    if ne != nu && e.0 != 0.0 && u.0 != 0.0 {
+                        return Pairing::Matrices;
+                    }
+                    let axis = if e.0 != 0.0 {
+                        ne
+                    } else if u.0 != 0.0 {
+                        nu
+                    } else {
+                        Some([0.0, 0.0, 1.0])
+                    };
+                    match axis {
+                        Some(axis) => Self::Rotate3d(axis, acc_angle(e, u)),
+                        None => return Pairing::Matrices,
+                    }
+                }
+                _ => match (self, underlying) {
+                    (Self::Skew(ex, ey), Self::Skew(ux, uy)) => {
+                        Self::Skew(acc_angle(*ex, *ux), acc_angle(*ey, *uy))
+                    }
+                    (Self::SkewX(e), Self::SkewX(u)) => Self::SkewX(acc_angle(*e, *u)),
+                    (Self::SkewY(e), Self::SkewY(u)) => Self::SkewY(acc_angle(*e, *u)),
                     _ => return Pairing::Mismatch,
                 },
             },

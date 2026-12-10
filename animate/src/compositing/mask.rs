@@ -691,6 +691,8 @@ impl MaskLayer {
     }
 }
 
+impl crate::Compose for MaskLayer {}
+
 impl Interpolate for MaskLayer {
     fn interpolate(&self, to: &Self, t: f32, cx: &InterpolateContext) -> Self {
         if t == 0.0 {
@@ -940,6 +942,8 @@ impl From<MaskLayer> for Anim<MaskList> {
         Self::constant(MaskList::from(layer))
     }
 }
+
+impl crate::Compose for MaskList {}
 
 impl Interpolate for MaskList {
     /// Interpolates layer-by-layer when both lists have the same length

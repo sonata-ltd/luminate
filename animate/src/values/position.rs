@@ -99,6 +99,25 @@ impl Interpolate for Position {
     }
 }
 
+impl crate::Compose for Position {
+    fn add(&self, underlying: &Self, cx: &InterpolateContext) -> Self {
+        Self {
+            x: self.x.add(&underlying.x, cx),
+            y: self.y.add(&underlying.y, cx),
+        }
+    }
+
+    fn accumulate(&self, underlying: &Self, count: u32, cx: &InterpolateContext) -> Self {
+        if count == 0 {
+            return self.clone();
+        }
+        Self {
+            x: self.x.accumulate(&underlying.x, count, cx),
+            y: self.y.accumulate(&underlying.y, count, cx),
+        }
+    }
+}
+
 impl From<Position> for Anim<Position> {
     /// A position that never moves.
     fn from(position: Position) -> Self {

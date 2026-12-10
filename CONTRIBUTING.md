@@ -129,7 +129,8 @@ LUMINATE_GPU_PERMITS=on ICED_TEST_BACKEND=wgpu WGPU_BACKEND=vulkan \
 `iced_luminate`, `iced_page_router`, and `iced_animate` under
 `ICED_TEST_BACKEND=wgpu` (without `--run-ignored only`, excluding `nightly`),
 and then the `iced_wgpu/web-colors` GPU suites (`gradients::storage::`,
-`sampling::cache_format::`, and `gradients::first_frame::`).
+`sampling::cache_format::`, `gradients::first_frame::`, `shadows::gpu::`,
+`compositing::gpu::`, `composition::gpu::`, and `decorations::gpu::`).
 
 Each participating headless `wgpu` renderer reserves one device slot and
 its estimated video memory. The `on` setting allows 48 devices sharing

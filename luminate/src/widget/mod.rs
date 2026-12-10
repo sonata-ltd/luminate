@@ -312,9 +312,15 @@ pub mod compositing {
     /// 2D and 3D transforms for [`Layer::transform`], [`Layer::perspective`],
     /// and [`Layer::transform_style`].
     pub use iced_animate::transform::scene::{BackfaceVisibility, TransformStyle};
-    pub use iced_animate::transform::{TransformList, TransformOrigin};
+    pub use iced_animate::transform::{TransformList, TransformOrigin, TransformPose};
     /// CSS length units for filter radii, transform origins, and layouts.
     pub use iced_animate::values::{Length, LengthPercentage};
+    /// Animation composition and discrete interpolation for stacking
+    /// clock-driven and timeline-driven layers.
+    pub use iced_animate::{
+        AnimLayer, AnimationOptions, Compose, CompositeOperation, Discrete,
+        IterationCompositeOperation,
+    };
     /// Backdrop configuration, source mapping, and cross-window publishers.
     pub use iced_texture_cache::effect::{
         Anchor, Backdrop, BackdropEdge, DesktopOrigins, Fit, FitAlign, Mapping, NamedBackdrop,
@@ -374,16 +380,18 @@ mod tests {
     #[test]
     fn compositing_reexports_are_accessible() {
         use super::compositing::{
-            AnimationRange, BlendMode, ClipPath, ClipShape, DashPattern, DecorationCache,
-            DecorationLayer, DecorationLine, DecorationPaint, DecorationRenderer, DecorationStyle,
-            FillRule, Inset, Isolation, Length, MaskClip, MaskComposite, MaskDimension, MaskLayer,
-            MaskList, MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize, MaskSource, Position,
-            RangeOffset, ScrollAxis, ScrollMetrics, ScrollTimeline, ShapeRadius, StrokeCap,
-            Timeline, TimelineName, TimelineOptions, TimelinePhase, TimelineRegistry,
-            TimelineSample, ViewInset, ViewMetrics, ViewRangeName, ViewTimeline, Wave, decoration,
-            timeline,
+            AnimLayer, AnimationOptions, AnimationRange, BlendMode, ClipPath, ClipShape, Compose,
+            CompositeOperation, DashPattern, DecorationCache, DecorationLayer, DecorationLine,
+            DecorationPaint, DecorationRenderer, DecorationStyle, Discrete, FillRule, Inset,
+            Isolation, IterationCompositeOperation, Length, MaskClip, MaskComposite, MaskDimension,
+            MaskLayer, MaskList, MaskMode, MaskRepeat, MaskRepeatAxis, MaskSize, MaskSource,
+            Position, RangeOffset, ScrollAxis, ScrollMetrics, ScrollTimeline, ShapeRadius,
+            StrokeCap, Timeline, TimelineName, TimelineOptions, TimelinePhase, TimelineRegistry,
+            TimelineSample, TransformList, TransformPose, ViewInset, ViewMetrics, ViewRangeName,
+            ViewTimeline, Wave, decoration, timeline,
         };
         fn assert_renderer<R: DecorationRenderer>() {}
+        fn assert_compose<T: Compose>() {}
 
         let _ = BlendMode::Normal;
         let _ = Isolation::Auto;
@@ -439,5 +447,26 @@ mod tests {
         let dec: DecorationLayer = decoration(line);
         let _: crate::Element<'_, ()> = dec.into();
         assert_renderer::<crate::Renderer>();
+
+        assert_compose::<f32>();
+        assert_compose::<TransformList>();
+        assert_compose::<Discrete<u8>>();
+        let composed_pose = TransformPose::compose(
+            TransformList::new(),
+            [AnimLayer::anim(
+                iced_animate::Anim::constant(TransformList::new()),
+                CompositeOperation::Add,
+            )],
+        );
+        let _ = (
+            TransformPose::from(TransformList::new()),
+            composed_pose,
+            AnimationOptions::new()
+                .with_composite(CompositeOperation::Accumulate)
+                .with_iteration_composite(IterationCompositeOperation::Accumulate),
+            CompositeOperation::Replace,
+            IterationCompositeOperation::Replace,
+            Discrete::new(42_u8),
+        );
     }
 }

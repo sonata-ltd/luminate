@@ -131,6 +131,37 @@ impl Decomposed {
         }
     }
 
+    /// Accumulates `count` copies of `underlying` onto `self` (Web Animations
+    /// 2D matrix accumulation): translation and angle add 0-based; scale and
+    /// the residual matrix's diagonal accumulate 1-based.
+    #[must_use]
+    pub fn accumulate(self, underlying: Self, count: u32) -> Self {
+        if count == 0 {
+            return self;
+        }
+        let n = f64::from(count);
+        let add_zero = |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * f64::from(u));
+        let add_one =
+            |e: f32, u: f32| crate::spring::saturate(f64::from(e) + n * (f64::from(u) - 1.0));
+        Self {
+            translation: Vector::new(
+                add_zero(self.translation.x, underlying.translation.x),
+                add_zero(self.translation.y, underlying.translation.y),
+            ),
+            scale: Vector::new(
+                add_one(self.scale.x, underlying.scale.x),
+                add_one(self.scale.y, underlying.scale.y),
+            ),
+            angle: Radians(add_zero(self.angle.0, underlying.angle.0)),
+            residual: [
+                add_one(self.residual[0], underlying.residual[0]),
+                add_zero(self.residual[1], underlying.residual[1]),
+                add_zero(self.residual[2], underlying.residual[2]),
+                add_one(self.residual[3], underlying.residual[3]),
+            ],
+        }
+    }
+
     /// The map these pieces make: `translate · residual · rotate · scale`.
     ///
     /// CSS Transforms 1 §11.2.3 builds the same linear part. Its pseudo-code

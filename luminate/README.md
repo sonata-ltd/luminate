@@ -173,7 +173,10 @@ CSS compositing, clipping, and masking (`BlendMode`, `Isolation`, `ClipPath`,
 timelines (`timeline`, `ScrollTimeline`, `ViewTimeline`, `TimelineRegistry`,
 `AnimationRange`, `RangeOffset`, `ViewRangeName`, `ViewInset`, `ScrollAxis`,
 `ScrollMetrics`, `ViewMetrics`, `Timeline`, `TimelineName`, `TimelineOptions`,
-`TimelinePhase`, `TimelineSample`), 2D/3D transforms, CSS gradients, and
+`TimelinePhase`, `TimelineSample`), CSS animation composition and stacking
+(`CompositeOperation`, `IterationCompositeOperation`, `Compose`,
+`AnimationOptions`, `AnimLayer`, `Discrete`, and `TransformPose`), 2D/3D
+transforms, CSS gradients, and
 cross-window publication) lives under
 `iced_luminate::widget::compositing`, with widget
 type aliases defaulting to `iced_luminate::Theme` and

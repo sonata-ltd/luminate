@@ -1409,3 +1409,244 @@ fn perspective_setters_mark_composite_tier_and_effects_hash_invalidates_ancestor
     );
     assert!(!redraw(&mut member, &mut tree));
 }
+
+#[test]
+fn composed_transform_pose_and_opacity_mark_composite_tier() {
+    use std::time::Duration;
+
+    use crate::{
+        AnimLayer, AnimationOptions, Compose, CompositeOperation, Discrete,
+        IterationCompositeOperation, ScrollAxis, ScrollMetrics, ScrollTimeline, TimelineOptions,
+        TransformPose, frosted,
+    };
+    use iced_animate::transform::TransformList;
+    use iced_animate::{Curve, Keyframes, Motion, TimingFunction, key};
+    use iced_core::Degrees;
+
+    fn assert_compose<T: Compose>() {}
+    assert_compose::<f32>();
+    assert_compose::<TransformList>();
+    assert_compose::<Discrete<u8>>();
+
+    let motion = Motion::new();
+    let curve = Curve::ease(TimingFunction::Linear, Duration::from_millis(200));
+    let tl = ScrollTimeline::new(ScrollAxis::Block);
+    let _ = tl.update(ScrollMetrics::vertical(0.0, 400.0, 100.0));
+
+    let composed_pose = TransformPose::compose(
+        TransformList::new(),
+        [
+            AnimLayer::timeline(
+                &tl,
+                Keyframes::between(
+                    TransformList::new(),
+                    TransformList::new().translate(0.0, -40.0),
+                ),
+                TimelineOptions::default().with_composite(CompositeOperation::Add),
+            ),
+            AnimLayer::clock(
+                &motion,
+                key!(),
+                &curve,
+                Keyframes::between(
+                    TransformList::new().scale(1.0, 1.0),
+                    TransformList::new().scale(1.1, 1.1),
+                ),
+                AnimationOptions::new()
+                    .with_composite(CompositeOperation::Accumulate)
+                    .with_iteration_composite(IterationCompositeOperation::Replace),
+            ),
+            AnimLayer::anim(
+                Anim::constant(TransformList::new().rotate(Degrees(5.0))),
+                CompositeOperation::Add,
+            ),
+        ],
+    );
+    let animated_pose = TransformPose::animate(
+        &motion,
+        key!(),
+        &curve,
+        Keyframes::between(
+            TransformList::new(),
+            TransformList::new().rotate(Degrees(15.0)),
+        ),
+        TransformList::new(),
+        AnimationOptions::new().with_composite(CompositeOperation::Add),
+    );
+    let composed_opacity = Anim::compose(
+        0.5_f32,
+        [AnimLayer::timeline(
+            &tl,
+            Keyframes::between(0.0_f32, 0.5),
+            TimelineOptions::default().with_composite(CompositeOperation::Add),
+        )],
+    );
+
+    let _member: Layer<'_, ()> = layer(square::<()>(Color::BLACK))
+        .transform(composed_pose.clone())
+        .opacity(composed_opacity.clone());
+    let _animated_layer: Layer<'_, ()> =
+        layer(square::<()>(Color::BLACK)).transform(animated_pose.clone());
+    let _frosted: crate::Frosted<()> =
+        frosted(TextureCache::new()).opacity(composed_opacity.clone());
+
+    assert_eq!(composed_pose.tier(), Some(Tier::Composite));
+    assert_eq!(animated_pose.tier(), Some(Tier::Composite));
+    assert_eq!(composed_opacity.tier(), Some(Tier::Composite));
+    assert!(composed_opacity.driven_version().is_some());
+}
+
+#[test]
+fn composed_effects_mark_composite_tier() {
+    use crate::{
+        AnimLayer, ClipPath, CompositeOperation, Inset, ScrollAxis, ScrollMetrics, ScrollTimeline,
+        TimelineOptions,
+    };
+    use iced_animate::Keyframes;
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::shadow::{BoxShadow, BoxShadowList};
+    use iced_animate::values::Length as AnimLength;
+
+    let tl = ScrollTimeline::new(ScrollAxis::Block);
+    let _ = tl.update(ScrollMetrics::vertical(0.0, 400.0, 100.0));
+
+    let composed_filter = Anim::compose(
+        FilterList::none(),
+        [AnimLayer::timeline(
+            &tl,
+            Keyframes::between(
+                FilterList::new([Filter::Blur(AnimLength::px(1.0))]),
+                FilterList::new([Filter::Blur(AnimLength::px(4.0))]),
+            ),
+            TimelineOptions::default().with_composite(CompositeOperation::Add),
+        )],
+    );
+    let composed_shadow = Anim::compose(
+        BoxShadowList::none(),
+        [AnimLayer::timeline(
+            &tl,
+            Keyframes::between(
+                BoxShadowList::from(
+                    BoxShadow::new(Vector::new(0.0, 2.0), Color::BLACK).with_blur_radius(4.0),
+                ),
+                BoxShadowList::from(
+                    BoxShadow::new(Vector::new(0.0, 6.0), Color::BLACK).with_blur_radius(12.0),
+                ),
+            ),
+            TimelineOptions::default().with_composite(CompositeOperation::Add),
+        )],
+    );
+    let composed_clip = Anim::compose(
+        ClipPath::none(),
+        [AnimLayer::timeline(
+            &tl,
+            Keyframes::between(
+                ClipPath::inset(Inset::uniform(AnimLength::px(2.0))),
+                ClipPath::inset(Inset::uniform(AnimLength::px(8.0))),
+            ),
+            TimelineOptions::default().with_composite(CompositeOperation::Replace),
+        )],
+    );
+
+    let _member: Layer<'_, ()> = layer(square::<()>(Color::BLACK))
+        .filter(composed_filter.clone())
+        .box_shadow(composed_shadow.clone())
+        .clip_path(composed_clip.clone());
+
+    assert_eq!(composed_filter.tier(), Some(Tier::Composite));
+    assert_eq!(composed_shadow.tier(), Some(Tier::Composite));
+    assert_eq!(composed_clip.tier(), Some(Tier::Composite));
+}
+
+#[test]
+fn composed_timeline_layers_invalidate_enclosing_ancestor() {
+    use crate::{
+        AnimLayer, CompositeOperation, ScrollAxis, ScrollMetrics, ScrollTimeline, TimelineOptions,
+        TransformPose,
+    };
+    use iced_animate::Keyframes;
+    use iced_animate::transform::TransformList;
+    use iced_core::{Event, Layout, Shell, clipboard, mouse, window};
+
+    let parallax_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let opacity_tl = ScrollTimeline::new(ScrollAxis::Block);
+    let _ = parallax_tl.update(ScrollMetrics::vertical(0.0, 400.0, 100.0));
+    let _ = opacity_tl.update(ScrollMetrics::vertical(0.0, 400.0, 100.0));
+
+    let composed_pose = TransformPose::compose(
+        TransformList::new(),
+        [AnimLayer::timeline(
+            &parallax_tl,
+            Keyframes::between(
+                TransformList::new(),
+                TransformList::new().translate(0.0, -40.0),
+            ),
+            TimelineOptions::default().with_composite(CompositeOperation::Add),
+        )],
+    );
+    let composed_opacity = Anim::compose(
+        0.5_f32,
+        [AnimLayer::timeline(
+            &opacity_tl,
+            Keyframes::between(0.0_f32, 0.5),
+            TimelineOptions::default().with_composite(CompositeOperation::Add),
+        )],
+    );
+
+    let mut member: Layer<'_, ()> = layer(square::<()>(Color::BLACK))
+        .transform(composed_pose)
+        .opacity(composed_opacity.clone());
+
+    let renderer = crate::testing::headless_tiny_skia();
+    let viewport = Rectangle::with_size(Size::new(100.0, 100.0));
+    let mut tree = Tree::new(&member as &dyn Widget<(), iced_core::Theme, crate::Renderer>);
+    let node = Widget::layout(
+        &mut member,
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+
+    let outer_cache = TextureCache::new();
+    let outer_surface = TextureCache::new();
+    let outer_node = Rc::new(scene_node::Node::new(outer_cache.clone()));
+    let redraw = |member: &mut Layer<'_, ()>, tree: &mut Tree| {
+        let _ = outer_surface.take_invalidated();
+        let event = Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let mut messages: Vec<()> = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut null = clipboard::Null;
+        crate::ancestors::with_layer(&outer_cache, &outer_surface, &outer_node, || {
+            Widget::update(
+                member,
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut null,
+                &mut shell,
+                &viewport,
+            );
+        });
+        outer_surface.take_invalidated()
+    };
+
+    let _ = redraw(&mut member, &mut tree);
+    assert!(!redraw(&mut member, &mut tree));
+
+    assert!(parallax_tl.update(ScrollMetrics::vertical(150.0, 400.0, 100.0)));
+    assert!(
+        redraw(&mut member, &mut tree),
+        "composed TransformPose timeline update must invalidate enclosing ancestor"
+    );
+    assert!(!redraw(&mut member, &mut tree));
+
+    let before_ver = composed_opacity.driven_version();
+    assert!(opacity_tl.update(ScrollMetrics::vertical(150.0, 400.0, 100.0)));
+    assert_ne!(composed_opacity.driven_version(), before_ver);
+    assert!(
+        redraw(&mut member, &mut tree),
+        "composed opacity timeline update must invalidate enclosing ancestor"
+    );
+}

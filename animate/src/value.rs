@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use iced_core::{Color, Padding, Pixels, Point, Radians, Rectangle, Size, Vector, border::Radius};
 
+use crate::compose::Compose;
 use crate::interpolate::Interpolate;
 use crate::keyframes::Keyframes;
 use crate::structured::Source;
@@ -49,6 +50,26 @@ pub trait Animatable: Copy + 'static {
     /// Rebuilds a value from the first [`Self::COMPONENTS`] slots of `src`,
     /// which holds at least that many.
     fn read(src: &[f32]) -> Self;
+
+    /// Adds `count` copies of `underlying` onto `self`, component by component
+    /// (saturated in `f64`). Overridden by [`Color`] for premultiplied sRGB
+    /// channel addition.
+    #[doc(hidden)]
+    #[must_use]
+    fn __compose_add_scaled(self, underlying: Self, count: u32) -> Self {
+        if count == 0 {
+            return self;
+        }
+        let mut a = crate::slots::Slots::zeroed(Self::COMPONENTS);
+        let mut b = crate::slots::Slots::zeroed(Self::COMPONENTS);
+        self.write(&mut a);
+        underlying.write(&mut b);
+        let n = f64::from(count);
+        for (slot, under) in a.iter_mut().zip(b.iter()) {
+            *slot = crate::spring::saturate(f64::from(*slot) + n * f64::from(*under));
+        }
+        Self::read(&a)
+    }
 }
 
 impl Animatable for f32 {
@@ -131,6 +152,10 @@ impl Animatable for Color {
             b: divide(src[2]),
             a: a.min(1.0),
         }
+    }
+
+    fn __compose_add_scaled(self, underlying: Self, count: u32) -> Self {
+        crate::compose::add_srgb_color(self, underlying, count)
     }
 }
 
@@ -296,6 +321,107 @@ impl Reading {
 /// [`Track::restart_with`]).
 type Project<T> = Arc<dyn Fn(&Track, Reading) -> T + Send + Sync>;
 
+/// A live driver backing one layer of a composed [`Anim`] stack.
+#[derive(Clone)]
+pub(crate) enum Driver {
+    Track(Arc<Track>),
+    Group(Arc<dyn Source>),
+    Progress(Progress),
+    Timeline(Arc<Timeline>),
+    Stack(Arc<StackDrivers>),
+}
+
+/// All live drivers held by an [`Inner::Stack`] handle (tracks, structured
+/// groups, manual progresses, scroll/view timelines, and nested stacks).
+pub(crate) struct StackDrivers {
+    drivers: Box<[Driver]>,
+}
+
+impl StackDrivers {
+    pub(crate) fn new(drivers: Vec<Driver>) -> Arc<Self> {
+        Arc::new(Self {
+            drivers: drivers.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.drivers.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.drivers.is_empty()
+    }
+
+    pub(crate) fn touch(&self) {
+        for driver in &self.drivers {
+            match driver {
+                Driver::Track(track) => track.touch(),
+                Driver::Group(source) => crate::structured::touch(&**source),
+                Driver::Stack(stack) => stack.touch(),
+                Driver::Progress(_) | Driver::Timeline(_) => {}
+            }
+        }
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        self.drivers.iter().any(|driver| match driver {
+            Driver::Track(track) => track.is_moving(),
+            Driver::Group(source) => !crate::structured::settled(&**source),
+            Driver::Stack(stack) => stack.is_animating(),
+            Driver::Progress(_) | Driver::Timeline(_) => false,
+        })
+    }
+
+    pub(crate) fn mark_tier(&self, tier: Tier) {
+        for driver in &self.drivers {
+            match driver {
+                Driver::Track(track) => track.mark_tier(tier),
+                Driver::Group(source) => source.mark_tier(tier),
+                Driver::Progress(progress) => progress.mark_tier(tier),
+                Driver::Timeline(timeline) => timeline.mark_tier(tier),
+                Driver::Stack(stack) => stack.mark_tier(tier),
+            }
+        }
+    }
+
+    pub(crate) fn tier(&self) -> Option<Tier> {
+        self.drivers
+            .iter()
+            .filter_map(|driver| match driver {
+                Driver::Track(track) => track.tier(),
+                Driver::Group(source) => source.tier(),
+                Driver::Progress(progress) => progress.tier(),
+                Driver::Timeline(timeline) => timeline.tier(),
+                Driver::Stack(stack) => stack.tier(),
+            })
+            .max()
+    }
+
+    pub(crate) fn driven_version(&self) -> Option<u64> {
+        let mut acc: Option<u64> = None;
+        let mut idx = 0_u64;
+        self.mix_driven_versions(&mut acc, &mut idx);
+        acc
+    }
+
+    fn mix_driven_versions(&self, acc: &mut Option<u64>, idx: &mut u64) {
+        for driver in &self.drivers {
+            match driver {
+                Driver::Progress(progress) => {
+                    mix_version(acc, *idx, progress.version());
+                    *idx = idx.wrapping_add(1);
+                }
+                Driver::Timeline(timeline) => {
+                    mix_version(acc, *idx, timeline.version());
+                    *idx = idx.wrapping_add(1);
+                }
+                Driver::Stack(stack) => stack.mix_driven_versions(acc, idx),
+                Driver::Track(_) | Driver::Group(_) => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Inner<T> {
     Const(T),
@@ -316,6 +442,9 @@ enum Inner<T> {
     /// [`Anim::from_timeline`], [`Anim::from_timeline_with`], and
     /// [`Anim::on_timeline`].
     Timeline(Arc<Timeline>, Arc<dyn Fn() -> T + Send + Sync>),
+    /// A value composed from a stack of animation layers (clock tracks,
+    /// timelines, and/or nested [`Anim`] handles): see [`Anim::compose`].
+    Stack(Arc<StackDrivers>, GroupProject<T>),
 }
 
 /// A projection from a group of tracks.
@@ -341,6 +470,10 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Inner<T> {
             Self::Timeline(timeline, _) => f
                 .debug_tuple("Timeline")
                 .field(timeline)
+                .finish_non_exhaustive(),
+            Self::Stack(drivers, _) => f
+                .debug_struct("Stack")
+                .field("drivers", &drivers.len())
                 .finish_non_exhaustive(),
         }
     }
@@ -388,6 +521,9 @@ impl<T: Animatable> Anim<T> {
             Inner::Timeline(timeline, project) => Anim {
                 inner: Inner::Timeline(timeline, Arc::new(move || cast(project()))),
             },
+            Inner::Stack(drivers, project) => Anim {
+                inner: Inner::Stack(drivers, Arc::new(move |reading| cast(project(reading)))),
+            },
         }
     }
 }
@@ -419,6 +555,30 @@ impl<T: Clone + 'static> Anim<T> {
     ) -> Self {
         Self {
             inner: Inner::Group(source, Arc::new(project)),
+        }
+    }
+
+    /// A handle on a stack of animation layers, its value `project` of them.
+    pub(crate) fn stack(
+        drivers: Arc<StackDrivers>,
+        project: impl Fn(Reading) -> T + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            inner: Inner::Stack(drivers, Arc::new(project)),
+        }
+    }
+
+    /// The live driver backing this handle, or `None` for a constant.
+    pub(crate) fn driver(&self) -> Option<Driver> {
+        match &self.inner {
+            Inner::Const(_) => None,
+            Inner::Live(track, _) | Inner::Derived(track, _) => {
+                Some(Driver::Track(Arc::clone(track)))
+            }
+            Inner::Group(source, _) => Some(Driver::Group(Arc::clone(source))),
+            Inner::Driven(progress, _) => Some(Driver::Progress(progress.clone())),
+            Inner::Timeline(timeline, _) => Some(Driver::Timeline(Arc::clone(timeline))),
+            Inner::Stack(drivers, _) => Some(Driver::Stack(Arc::clone(drivers))),
         }
     }
 
@@ -491,6 +651,15 @@ impl<T: Clone + 'static> Anim<T> {
                     inner: Inner::Timeline(Arc::clone(timeline), Arc::new(move || f(project()))),
                 }
             }
+            Inner::Stack(drivers, project) => {
+                let project = Arc::clone(project);
+                Anim {
+                    inner: Inner::Stack(
+                        Arc::clone(drivers),
+                        Arc::new(move |reading| f(project(reading))),
+                    ),
+                }
+            }
         }
     }
 
@@ -524,6 +693,10 @@ impl<T: Clone + 'static> Anim<T> {
             }
             Inner::Driven(progress, project) => project(progress.get()),
             Inner::Timeline(_, project) => project(),
+            Inner::Stack(drivers, project) => {
+                drivers.touch();
+                project(Reading::Value)
+            }
         }
     }
 
@@ -555,6 +728,10 @@ impl<T: Clone + 'static> Anim<T> {
             }
             Inner::Driven(progress, project) => project(progress.get()),
             Inner::Timeline(_, project) => project(),
+            Inner::Stack(drivers, project) => {
+                drivers.touch();
+                project(Reading::Target)
+            }
         }
     }
 
@@ -565,6 +742,7 @@ impl<T: Clone + 'static> Anim<T> {
             Inner::Const(_) | Inner::Driven(..) | Inner::Timeline(..) => false,
             Inner::Live(track, _) | Inner::Derived(track, _) => track.is_moving(),
             Inner::Group(source, _) => !crate::structured::settled(&**source),
+            Inner::Stack(drivers, _) => drivers.is_animating(),
         }
     }
 
@@ -572,14 +750,15 @@ impl<T: Clone + 'static> Anim<T> {
     /// driver (whether or not it is moving right now).
     #[must_use]
     pub fn is_live(&self) -> bool {
-        matches!(
-            self.inner,
+        match &self.inner {
+            Inner::Const(_) => false,
             Inner::Live(..)
-                | Inner::Derived(..)
-                | Inner::Group(..)
-                | Inner::Driven(..)
-                | Inner::Timeline(..)
-        )
+            | Inner::Derived(..)
+            | Inner::Group(..)
+            | Inner::Driven(..)
+            | Inner::Timeline(..) => true,
+            Inner::Stack(drivers, _) => !drivers.is_empty(),
+        }
     }
 
     /// Raises the presentation cost of the underlying track or timeline to at
@@ -595,6 +774,7 @@ impl<T: Clone + 'static> Anim<T> {
             Inner::Group(source, _) => source.mark_tier(tier),
             Inner::Driven(progress, _) => progress.mark_tier(tier),
             Inner::Timeline(timeline, _) => timeline.mark_tier(tier),
+            Inner::Stack(drivers, _) => drivers.mark_tier(tier),
         }
     }
 
@@ -609,6 +789,7 @@ impl<T: Clone + 'static> Anim<T> {
             Inner::Group(source, _) => source.tier(),
             Inner::Driven(progress, _) => progress.tier(),
             Inner::Timeline(timeline, _) => timeline.tier(),
+            Inner::Stack(drivers, _) => drivers.tier(),
         }
     }
 
@@ -624,6 +805,7 @@ impl<T: Clone + 'static> Anim<T> {
         match &self.inner {
             Inner::Driven(progress, _) => Some(progress.version()),
             Inner::Timeline(timeline, _) => Some(timeline.version()),
+            Inner::Stack(drivers, _) => drivers.driven_version(),
             Inner::Const(_) | Inner::Live(..) | Inner::Derived(..) | Inner::Group(..) => None,
         }
     }
@@ -775,6 +957,33 @@ impl<T: Interpolate> Anim<T> {
     }
 }
 
+impl<T: Compose> Anim<T> {
+    /// A handle that samples `keyframes` along `timeline` with Web Animations
+    /// composition ([`CompositeOperation`](crate::CompositeOperation),
+    /// [`IterationCompositeOperation`](crate::IterationCompositeOperation), and
+    /// implicit neutral endpoints from [`Keyframes::partial`]) against `base`.
+    ///
+    /// While `timeline` is inactive, or outside its active range where
+    /// `options.fill` does not cover the phase, [`get`](Self::get) returns
+    /// `base`.
+    #[must_use]
+    pub fn from_timeline_composed(
+        timeline: impl Into<Timeline>,
+        keyframes: Keyframes<T>,
+        base: T,
+        options: TimelineOptions,
+    ) -> Self {
+        let timeline = Arc::new(timeline.into());
+        let read = Arc::clone(&timeline);
+        Self {
+            inner: Inner::Timeline(
+                timeline,
+                Arc::new(move || read.evaluate_composed(&keyframes, &base, &options)),
+            ),
+        }
+    }
+}
+
 impl<T: Clone + 'static> Anim<T> {
     /// A handle whose value is `f` of `progress`, computed on every read:
     /// how a value follows a progress the host drives (CSS scroll-driven
@@ -805,15 +1014,20 @@ impl<T: Clone + 'static> Anim<T> {
     }
 }
 
+/// Mixes one externally driven version `version` at slot `idx` into `acc`.
+fn mix_version(acc: &mut Option<u64>, idx: u64, version: u64) {
+    let state = acc.unwrap_or(0x9E37_79B9_7F4A_7C15);
+    let mixed = (state ^ version.wrapping_add(idx)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    *acc = Some(mixed ^ (mixed >> 32));
+}
+
 /// Combines the optional driven versions of a widget's handles into a single
 /// digest, or `None` when none of the handles is externally driven.
 pub(crate) fn combine_driven_versions(versions: &[Option<u64>]) -> Option<u64> {
     let mut acc: Option<u64> = None;
     for (idx, version) in versions.iter().enumerate() {
         if let Some(v) = version {
-            let state = acc.unwrap_or(0x9E37_79B9_7F4A_7C15);
-            let mixed = (state ^ v.wrapping_add(idx as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
-            acc = Some(mixed ^ (mixed >> 32));
+            mix_version(&mut acc, idx as u64, *v);
         }
     }
     acc
