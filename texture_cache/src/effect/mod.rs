@@ -1531,6 +1531,7 @@ pub(crate) fn encode_rgba(texel: [f32; 4]) -> [u8; 4] {
 /// its box when it has one, returning the bytes of the job's target. The
 /// source is never materialised whole: each backend's oversized and
 /// multipart paths read bounded windows of it through `sample`.
+#[cfg(any(test, feature = "tiny-skia"))]
 pub(crate) fn run_streamed_bytes(
     source: TexelRect,
     job: &FilterJob,

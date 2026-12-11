@@ -1383,3 +1383,967 @@ fn through_executor_and_streamed_stored_handle_partial_and_disjoint_mirror() {
         }
     }
 }
+
+/// Guard that restores `max_texture_size` to `None` when dropped.
+struct ResetTextureLimit;
+
+impl Drop for ResetTextureLimit {
+    fn drop(&mut self) {
+        crate::diagnostics::configure(|s| s.max_texture_size = None);
+    }
+}
+
+/// Uploads premultiplied `CACHE_FORMAT` bytes into a GPU texture and returns
+/// the texture and its default view.
+fn upload_cache_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    size: Size<u32>,
+    bytes: &[u8],
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::CACHE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(size.width * 4),
+            rows_per_image: Some(size.height),
+        },
+        wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+/// Runs the CPU reference byte filter matching `CACHE_FORMAT`.
+fn cpu_reference_bytes(
+    source_rect: TexelRect,
+    job: &FilterJob,
+    sample: impl Fn(i64, i64) -> [u8; 4],
+) -> Vec<u8> {
+    if crate::CACHE_FORMAT.is_srgb() {
+        crate::effect::run_streamed_bytes(
+            source_rect,
+            job,
+            sample,
+            crate::effect::cache_to_working,
+            crate::effect::working_to_cache,
+        )
+    } else {
+        crate::effect::run_streamed_bytes(
+            source_rect,
+            job,
+            sample,
+            crate::effect::decode_rgba,
+            crate::effect::encode_rgba,
+        )
+    }
+}
+
+fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| x.abs_diff(*y))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Probe A regression test: `8192x1024`, `sigma=2400`, `out=128x128` (and
+/// `256x256`) in both `Transparent` and `Mirror` edge modes must run strictly
+/// on the GPU with zero CPU executor fallbacks, both at native hardware limit
+/// and when forced through the tiled GPU path (`simulate_max_texture_size`).
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn probe_a_8192x1024_sigma_2400_runs_on_gpu_without_fallback() {
+    use iced_animate::filter::Filter;
+    use iced_animate::values::Length;
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+
+    let (src_w, src_h) = (8192_u32, 1024_u32);
+    let source_size = Size::new(src_w, src_h);
+    let source_rect = TexelRect::new(0, 0, i64::from(src_w), i64::from(src_h));
+    let mut pixels = vec![0_u8; (src_w * src_h * 4) as usize];
+    for y in 0..src_h {
+        let g = ((y * 220) / src_h) as u8;
+        let row_base = (y * src_w * 4) as usize;
+        for x in 0..src_w {
+            let at = row_base + (x * 4) as usize;
+            let left = x < src_w / 2;
+            pixels[at] = if left { 220 } else { 30 };
+            pixels[at + 1] = g;
+            pixels[at + 2] = if left { 40 } else { 230 };
+            pixels[at + 3] = 255;
+        }
+    }
+    let (_src_tex, src_view) = upload_cache_texture(
+        &gpu.device,
+        &gpu.queue,
+        "probe_a 8192x1024",
+        source_size,
+        &pixels,
+    );
+    let plan = Arc::new(FilterList::new([Filter::Blur(Length::px(2400.0))]).plan(1.0));
+
+    // Warm pipeline compilation once so the timed probe measures execution.
+    let warmup_job = FilterJob::new(Arc::clone(&plan), (0, 0), Size::new(128, 128), 1.0, None);
+    let _ = pipelines.run(
+        &gpu.device,
+        &gpu.queue,
+        &src_view,
+        source_size,
+        &warmup_job,
+        None,
+    );
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+
+    for (out_size, offset, mirrored) in [
+        (Size::new(128, 128), (4032_i64, 448_i64), false),
+        (Size::new(256, 256), (0_i64, 0_i64), false),
+        (Size::new(128, 128), (4032_i64, 448_i64), true),
+        (Size::new(256, 256), (0_i64, 0_i64), true),
+    ] {
+        let mut job = FilterJob::new(Arc::clone(&plan), offset, out_size, 1.0, None);
+        if mirrored {
+            job = job.with_mirror(source_rect);
+        }
+
+        // 1. Native hardware limit (`8192` on Intel Vulkan).
+        crate::diagnostics::configure(|s| s.max_texture_size = None);
+        let fb_before = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        let started = std::time::Instant::now();
+        let native_view = pipelines
+            .run(&gpu.device, &gpu.queue, &src_view, source_size, &job, None)
+            .expect("native GPU run must succeed");
+        let native = crate::renderer::read_back(gpu, &native_view, out_size);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let fb_after = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        assert_eq!(
+            fb_after - fb_before,
+            0,
+            "Probe A (out={out_size:?}, mirror={mirrored}): must stay on GPU with 0 fallbacks"
+        );
+        assert!(
+            elapsed_ms < 5_000.0,
+            "Probe A (out={out_size:?}, mirror={mirrored}) took {elapsed_ms:.1} ms (expected fast GPU path)"
+        );
+        eprintln!(
+            "[probe_a] 8192x1024 sigma=2400 out={}x{} mirror={mirrored} native: {elapsed_ms:.2} ms, fallbacks={}",
+            out_size.width,
+            out_size.height,
+            fb_after - fb_before
+        );
+
+        // 2. Forced tiled GPU execution (`limit = 2048 < 8192`).
+        let _reset = ResetTextureLimit;
+        crate::diagnostics::configure(|s| s.max_texture_size = Some(2048));
+        assert!(
+            !domains_fit(
+                &plan,
+                job.in_lattice(source_rect),
+                job.in_lattice(job.target_rect()),
+                job.mirror().map(|m| job.in_lattice(m)),
+                2048,
+            ),
+            "limit=2048 must exercise the tiled GPU engine"
+        );
+        let fb_before = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        let started = std::time::Instant::now();
+        let tiled_view = pipelines
+            .run(&gpu.device, &gpu.queue, &src_view, source_size, &job, None)
+            .expect("tiled GPU run must succeed");
+        let tiled = crate::renderer::read_back(gpu, &tiled_view, out_size);
+        let tiled_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let fb_after = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        assert_eq!(
+            fb_after - fb_before,
+            0,
+            "Probe A tiled (limit=2048, out={out_size:?}, mirror={mirrored}): must have 0 fallbacks"
+        );
+        eprintln!(
+            "[probe_a] 8192x1024 sigma=2400 out={}x{} mirror={mirrored} tiled(2048): {tiled_ms:.2} ms, fallbacks={}",
+            out_size.width,
+            out_size.height,
+            fb_after - fb_before
+        );
+        let diff = max_channel_diff(&native, &tiled);
+        assert!(
+            diff <= 1,
+            "Probe A native vs tiled(2048) (out={out_size:?}, mirror={mirrored}): max diff {diff} > 1"
+        );
+        assert!(
+            native.iter().any(|&b| b != 0),
+            "Probe A output must be non-empty"
+        );
+    }
+}
+
+/// Multipart GPU sources exceeding the 8192-texel limit (`10000x128` stitched
+/// from two `5000x128` GPU textures, including haloed `storage_rect > owned_rect`
+/// and missing transparent gaps) must execute strictly on the GPU across blur,
+/// mirrored blur, over-limit `mirrored_mean`, distant drop-shadow, and
+/// multi-pass chains with exact CPU parity and zero seams across part boundaries.
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn multipart_over_8192_gpu_source_matches_cpu_without_seams() {
+    use iced_animate::filter::{DropShadow, Filter};
+    use iced_animate::values::Length;
+    use iced_core::{Color, Vector};
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+
+    let (total_w, total_h) = (10_000_u32, 128_u32);
+    let split_x = 5_000_i64;
+    let source_rect = TexelRect::new(0, 0, i64::from(total_w), i64::from(total_h));
+
+    // Deterministic RGBA pattern spanning 10_000 x 128.
+    let pattern = |x: i64, y: i64| -> [u8; 4] {
+        if x < 0 || y < 0 || x >= i64::from(total_w) || y >= i64::from(total_h) {
+            return [0; 4];
+        }
+        let band = (x / 1000) % 3;
+        let r = match band {
+            0 => 220_u8,
+            1 => 60_u8,
+            _ => 180_u8,
+        };
+        let g = ((y * 200) / i64::from(total_h)) as u8;
+        let b = ((x * 230) / i64::from(total_w)) as u8;
+        [r, g, b, 255]
+    };
+
+    // Part 0 owns [0..5000, 0..128) with a 4px poisoned halo on the right
+    // (`storage_rect` = [0..5004, 0..128)) to prove `owned_rect` clipping works.
+    let p0_storage = TexelRect::new(0, 0, split_x + 4, i64::from(total_h));
+    let p0_owned = TexelRect::new(0, 0, split_x, i64::from(total_h));
+    let p0_w = width(p0_storage);
+    let mut p0_bytes = Vec::with_capacity((p0_w * total_h * 4) as usize);
+    for y in 0..i64::from(total_h) {
+        for x in p0_storage.x0..p0_storage.x1 {
+            let px = if x < split_x {
+                pattern(x, y)
+            } else {
+                [255, 0, 255, 255] // poisoned halo outside owned_rect!
+            };
+            p0_bytes.extend_from_slice(&px);
+        }
+    }
+    let (_p0_tex, p0_view) = upload_cache_texture(
+        &gpu.device,
+        &gpu.queue,
+        "multipart part 0",
+        Size::new(p0_w, total_h),
+        &p0_bytes,
+    );
+
+    // Part 1 owns [5000..10000, 0..128) with a 4px poisoned halo on the left.
+    let p1_storage = TexelRect::new(split_x - 4, 0, i64::from(total_w), i64::from(total_h));
+    let p1_owned = TexelRect::new(split_x, 0, i64::from(total_w), i64::from(total_h));
+    let p1_w = width(p1_storage);
+    let mut p1_bytes = Vec::with_capacity((p1_w * total_h * 4) as usize);
+    for y in 0..i64::from(total_h) {
+        for x in p1_storage.x0..p1_storage.x1 {
+            let px = if x >= split_x {
+                pattern(x, y)
+            } else {
+                [0, 255, 255, 255] // poisoned halo outside owned_rect!
+            };
+            p1_bytes.extend_from_slice(&px);
+        }
+    }
+    let (_p1_tex, p1_view) = upload_cache_texture(
+        &gpu.device,
+        &gpu.queue,
+        "multipart part 1",
+        Size::new(p1_w, total_h),
+        &p1_bytes,
+    );
+
+    let anchor = (19_i64, -11_i64);
+    let shift_rect = |r: TexelRect| {
+        TexelRect::new(
+            r.x0 + anchor.0,
+            r.y0 + anchor.1,
+            r.x1 + anchor.0,
+            r.y1 + anchor.1,
+        )
+    };
+    let parts = [
+        GpuSourcePart {
+            view: &p0_view,
+            storage_rect: shift_rect(p0_storage),
+            owned_rect: shift_rect(p0_owned),
+        },
+        GpuSourcePart {
+            view: &p1_view,
+            storage_rect: shift_rect(p1_storage),
+            owned_rect: shift_rect(p1_owned),
+        },
+    ];
+
+    let cases = [
+        (
+            "blur sigma=40 across seam",
+            FilterList::new([Filter::Blur(Length::px(40.0))]),
+            (4936, 0),
+            Size::new(128, 128),
+            false,
+        ),
+        (
+            "blur sigma=1500 across seam",
+            FilterList::new([Filter::Blur(Length::px(1500.0))]),
+            (4936, 0),
+            Size::new(128, 128),
+            false,
+        ),
+        (
+            "mirrored blur sigma=1500 across seam",
+            FilterList::new([Filter::Blur(Length::px(1500.0))]),
+            (4936, 0),
+            Size::new(128, 128),
+            true,
+        ),
+        (
+            "mirrored mean n=10000 (> 8192) sigma=20000",
+            FilterList::new([Filter::Blur(Length::px(20_000.0))]),
+            (4936, 0),
+            Size::new(128, 128),
+            true,
+        ),
+        (
+            "distant drop-shadow across part boundary",
+            FilterList::new([Filter::DropShadow(
+                DropShadow::new(
+                    Vector::new(5200.0, 12.0),
+                    Color::from_rgba(0.1, 0.2, 0.9, 0.8),
+                )
+                .with_blur(Length::px(18.0)),
+            )]),
+            (5150, 0),
+            Size::new(128, 128),
+            false,
+        ),
+        (
+            "multi-pass blur -> contrast -> drop-shadow across seam",
+            FilterList::new([
+                Filter::Blur(Length::px(24.0)),
+                Filter::Contrast(1.5),
+                Filter::DropShadow(
+                    DropShadow::new(
+                        Vector::new(-40.0, 10.0),
+                        Color::from_rgba(0.9, 0.1, 0.2, 0.7),
+                    )
+                    .with_blur(Length::px(12.0)),
+                ),
+            ]),
+            (4936, 0),
+            Size::new(128, 128),
+            false,
+        ),
+    ];
+
+    for (label, list, offset, out_size, mirrored) in cases {
+        let plan = Arc::new(list.plan(1.0));
+        let mut job = FilterJob::new(plan, offset, out_size, 1.0, None).with_anchor(anchor);
+        if mirrored {
+            job = job.with_mirror(source_rect);
+        }
+
+        let fb_before = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        let stored = pipelines
+            .run_source_stored_masked(
+                &gpu.device,
+                &gpu.queue,
+                GpuSource::Multipart {
+                    bounds: job.in_lattice(source_rect),
+                    parts: &parts,
+                },
+                &job,
+                None,
+                None,
+            )
+            .expect("multipart GPU filter must succeed");
+        let fb_after = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        assert_eq!(
+            fb_after - fb_before,
+            0,
+            "{label}: multipart GPU filter must have 0 CPU fallbacks"
+        );
+
+        let got = crate::renderer::read_back(gpu, stored.render(), out_size);
+        let expected = cpu_reference_bytes(source_rect, &job, pattern);
+        let diff = max_channel_diff(&got, &expected);
+        assert!(
+            diff <= 2,
+            "{label}: multipart GPU differed from CPU reference by {diff} levels (> 2)"
+        );
+    }
+
+    // Also verify missing regions outside all `owned_rect`s read as transparent.
+    let gap_parts = [
+        GpuSourcePart {
+            view: &p0_view,
+            storage_rect: p0_storage,
+            owned_rect: TexelRect::new(0, 0, 4000, i64::from(total_h)),
+        },
+        GpuSourcePart {
+            view: &p1_view,
+            storage_rect: p1_storage,
+            owned_rect: TexelRect::new(6000, 0, i64::from(total_w), i64::from(total_h)),
+        },
+    ];
+    let gap_job = FilterJob::new(
+        Arc::new(FilterList::new([Filter::Blur(Length::px(20.0))]).plan(1.0)),
+        (4900, 0),
+        Size::new(200, 128),
+        1.0,
+        None,
+    );
+    let gap_out = pipelines
+        .run_source_stored_masked(
+            &gpu.device,
+            &gpu.queue,
+            GpuSource::Multipart {
+                bounds: source_rect,
+                parts: &gap_parts,
+            },
+            &gap_job,
+            None,
+            None,
+        )
+        .expect("multipart gap filter must succeed");
+    let gap_bytes = crate::renderer::read_back(gpu, gap_out.render(), Size::new(200, 128));
+    assert!(
+        gap_bytes.iter().all(|&b| b == 0),
+        "region far outside all owned_rects must be completely transparent"
+    );
+}
+
+/// On-demand GPU tile provider (`GpuSource::Tiled`) over a `10000x256` source
+/// (> 8192 limit) reusing a single scratch GPU texture per invocation must
+/// execute strictly on GPU with zero CPU fallbacks, respect `<= limit` on every
+/// provider request, fuse `GpuAlphaMask`, and match CPU reference within 2 LSB.
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn tiled_gpu_provider_over_8192_matches_cpu_with_scratch_reuse() {
+    use iced_animate::filter::Filter;
+    use iced_animate::values::Length;
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+
+    let (total_w, total_h) = (10_000_u32, 256_u32);
+    let source_rect = TexelRect::new(0, 0, i64::from(total_w), i64::from(total_h));
+    let hw_limit = i64::from(gpu.device.limits().max_texture_dimension_2d);
+    let pattern = |x: i64, y: i64| -> [u8; 4] {
+        if x < 0 || y < 0 || x >= i64::from(total_w) || y >= i64::from(total_h) {
+            return [0; 4];
+        }
+        let r = if (x / 500) % 2 == 0 { 210_u8 } else { 40_u8 };
+        let g = ((y * 220) / i64::from(total_h)) as u8;
+        let b = if (x / 1200) % 2 == 0 { 50_u8 } else { 225_u8 };
+        [r, g, b, 255]
+    };
+
+    // Single reusable scratch texture (re-uploaded on every provider call) to
+    // verify `GpuSource::Tiled` submits its load pass before the next call!
+    let scratch_w = u32::try_from(hw_limit).unwrap().min(8192);
+    let scratch_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reusable tiled provider scratch"),
+        size: wgpu::Extent3d {
+            width: scratch_w,
+            height: total_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::CACHE_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let scratch_view = Arc::new(scratch_tex.create_view(&wgpu::TextureViewDescriptor::default()));
+
+    // Also test a fused R8Unorm alpha mask on the final store pass.
+    let out_size = Size::new(128, 128);
+    let mask_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("tiled provider alpha mask"),
+        size: wgpu::Extent3d {
+            width: out_size.width,
+            height: out_size.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut mask_bytes = vec![0_u8; (out_size.width * out_size.height) as usize];
+    for y in 0..out_size.height {
+        for x in 0..out_size.width {
+            mask_bytes[(y * out_size.width + x) as usize] =
+                if (16..112).contains(&x) && (16..112).contains(&y) {
+                    255
+                } else {
+                    0
+                };
+        }
+    }
+    gpu.queue.write_texture(
+        mask_tex.as_image_copy(),
+        &mask_bytes,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(out_size.width),
+            rows_per_image: Some(out_size.height),
+        },
+        wgpu::Extent3d {
+            width: out_size.width,
+            height: out_size.height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let mask_view = mask_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    for (label, sigma, mirrored, use_mask) in [
+        ("tiled sigma=40", 40.0_f32, false, false),
+        ("tiled sigma=1500", 1500.0_f32, false, false),
+        ("tiled sigma=1500 mirrored", 1500.0_f32, true, false),
+        ("tiled sigma=40 with alpha mask", 40.0_f32, false, true),
+    ] {
+        let plan = Arc::new(FilterList::new([Filter::Blur(Length::px(sigma))]).plan(1.0));
+        let mut job = FilterJob::new(plan, (4936, 64), out_size, 1.0, None);
+        if mirrored {
+            job = job.with_mirror(source_rect);
+        }
+
+        let mut provider_calls = 0_usize;
+        let mut provider = |req: TexelRect| -> Option<(Arc<wgpu::TextureView>, TexelRect)> {
+            provider_calls += 1;
+            let w = width(req);
+            let h = height(req);
+            assert!(
+                i64::from(w) <= hw_limit && i64::from(h) <= hw_limit,
+                "{label}: provider requested oversized tile {w}x{h} > {hw_limit}"
+            );
+            let mut tile_bytes = Vec::with_capacity((w * h * 4) as usize);
+            for y in req.y0..req.y1 {
+                for x in req.x0..req.x1 {
+                    tile_bytes.extend_from_slice(&pattern(x, y));
+                }
+            }
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &scratch_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &tile_bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            Some((Arc::clone(&scratch_view), req))
+        };
+
+        let gpu_mask = use_mask.then_some(GpuAlphaMask {
+            view: &mask_view,
+            size: out_size,
+            origin: [0, 0],
+        });
+        let fb_before = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        let stored = pipelines
+            .run_source_stored_masked(
+                &gpu.device,
+                &gpu.queue,
+                GpuSource::Tiled {
+                    bounds: source_rect,
+                    provider: &mut provider,
+                },
+                &job,
+                gpu_mask,
+                None,
+            )
+            .expect("tiled provider GPU filter must succeed");
+        let fb_after = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+        assert_eq!(
+            fb_after - fb_before,
+            0,
+            "{label}: tiled provider must have 0 CPU fallbacks"
+        );
+        assert!(provider_calls >= 1, "{label}: provider must be invoked");
+
+        let got = crate::renderer::read_back(gpu, stored.render(), out_size);
+        let mut expected = cpu_reference_bytes(source_rect, &job, pattern);
+        if use_mask {
+            for (i, px) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                if mask_bytes[i] == 0 {
+                    *px = [0; 4];
+                }
+            }
+        }
+        let diff = max_channel_diff(&got, &expected);
+        assert!(
+            diff <= 2,
+            "{label}: tiled provider GPU differed from CPU reference by {diff} levels (> 2)"
+        );
+    }
+}
+
+/// Tiny simulated texture limits (`16`, `32`, `128`) must exercise every tiled
+/// GPU code path — tap-chunk `FLAG_ACCUM` (`count > limit`), multi-level
+/// hierarchical `mirrored_mean` (`n > limit^2`), recursive halving, 1-channel
+/// `R16Float` shadow/text-shadow blurs, `Rgba32Float` precise chains, `Matrix`,
+/// and `CornerMask` — with zero CPU fallbacks and exact CPU parity.
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn simulated_tiny_limits_run_all_filter_passes_on_gpu_with_zero_fallbacks() {
+    use iced_animate::filter::{DropShadow, Filter};
+    use iced_animate::shadow::{TextShadow, TextShadowList};
+    use iced_animate::values::Length;
+    use iced_core::{Color, Vector};
+
+    let renderer = iced_test::futures::futures::executor::block_on(
+        <crate::Renderer as Headless>::new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+    )
+    .expect("GPU adapter");
+    let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
+    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+
+    // 1. Standard 64x48 source tested at simulated limits 16, 32, and 128.
+    let (src_w, src_h) = (64_u32, 48_u32);
+    let source_size = Size::new(src_w, src_h);
+    let source_rect = TexelRect::new(0, 0, i64::from(src_w), i64::from(src_h));
+    let mut src_bytes = Vec::with_capacity((src_w * src_h * 4) as usize);
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let inside = (6..58).contains(&x) && (6..42).contains(&y);
+            let a = if inside {
+                [64_u8, 128, 200, 255][((x + y) % 4) as usize]
+            } else {
+                0
+            };
+            let r = (((x * 13 + y * 7) % 256) as u8).min(a);
+            let g = (((x * 5 + y * 19) % 256) as u8).min(a);
+            let b = (((x * 23 + y * 11) % 256) as u8).min(a);
+            src_bytes.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    let (_src_tex, src_view) = upload_cache_texture(
+        &gpu.device,
+        &gpu.queue,
+        "tiny limit src",
+        source_size,
+        &src_bytes,
+    );
+    let sample_src = |x: i64, y: i64| -> [u8; 4] {
+        if x < 0 || y < 0 || x >= i64::from(src_w) || y >= i64::from(src_h) {
+            return [0; 4];
+        }
+        let at = (usize::try_from(y).unwrap() * src_w as usize + usize::try_from(x).unwrap()) * 4;
+        src_bytes[at..at + 4].try_into().unwrap()
+    };
+
+    let text_shadows_plan = Arc::new(
+        Plan::new_with_text_shadows(
+            &TextShadowList::new([
+                TextShadow::new(Vector::new(6.0, 4.0), Color::from_rgba(0.9, 0.2, 0.1, 0.8))
+                    .with_blur_radius(10.0),
+                TextShadow::new(Vector::new(-8.0, 6.0), Color::from_rgba(0.1, 0.3, 0.9, 0.7))
+                    .with_blur_radius(28.0),
+            ]),
+            &FilterList::none(),
+            1.0,
+        )
+        .expect("text shadows plan"),
+    );
+
+    let corners = super::super::CornerMask::new([2.5, 1.5, 61.5, 46.5], [4.0, 6.0, 3.0, 5.0]);
+    let cases: Vec<(&str, Arc<Plan>, bool, bool)> = vec![
+        (
+            "matrix brightness+contrast",
+            Arc::new(FilterList::new([Filter::Brightness(0.8), Filter::Contrast(1.4)]).plan(1.0)),
+            false,
+            true,
+        ),
+        (
+            "unreduced blur sigma=2.5 (count > 16)",
+            Arc::new(FilterList::new([Filter::Blur(Length::px(2.5))]).plan(1.0)),
+            false,
+            true,
+        ),
+        (
+            "precise unreduced blur sigma=5 + contrast 8 (count > 32, full floats)",
+            Arc::new(
+                FilterList::new([Filter::Blur(Length::px(5.0)), Filter::Contrast(8.0)]).plan(1.0),
+            ),
+            false,
+            false,
+        ),
+        (
+            "reduced blur sigma=16",
+            Arc::new(FilterList::new([Filter::Blur(Length::px(16.0))]).plan(1.0)),
+            false,
+            true,
+        ),
+        (
+            "reduced blur sigma=60",
+            Arc::new(FilterList::new([Filter::Blur(Length::px(60.0))]).plan(1.0)),
+            false,
+            false,
+        ),
+        (
+            "mirrored unreduced blur sigma=3",
+            Arc::new(FilterList::new([Filter::Blur(Length::px(3.0))]).plan(1.0)),
+            true,
+            false,
+        ),
+        (
+            "mirrored reduced blur sigma=16",
+            Arc::new(FilterList::new([Filter::Blur(Length::px(16.0))]).plan(1.0)),
+            true,
+            false,
+        ),
+        (
+            "mirrored mean sigma=400",
+            Arc::new(FilterList::new([Filter::Blur(Length::px(400.0))]).plan(1.0)),
+            true,
+            false,
+        ),
+        (
+            "unreduced drop-shadow sigma=3.5",
+            Arc::new(
+                FilterList::new([Filter::DropShadow(
+                    DropShadow::new(
+                        Vector::new(7.0, -5.0),
+                        Color::from_rgba(0.2, 0.1, 0.8, 0.75),
+                    )
+                    .with_blur(Length::px(3.5)),
+                )])
+                .plan(1.0),
+            ),
+            false,
+            true,
+        ),
+        (
+            "reduced drop-shadow sigma=18",
+            Arc::new(
+                FilterList::new([Filter::DropShadow(
+                    DropShadow::new(Vector::new(-9.0, 8.0), Color::from_rgba(0.1, 0.6, 0.2, 0.8))
+                        .with_blur(Length::px(18.0)),
+                )])
+                .plan(1.0),
+            ),
+            false,
+            false,
+        ),
+        ("text shadows", text_shadows_plan, false, false),
+        (
+            "multi-pass blur -> brightness -> shadow -> blur",
+            Arc::new(
+                FilterList::new([
+                    Filter::Blur(Length::px(4.0)),
+                    Filter::Brightness(1.2),
+                    Filter::DropShadow(
+                        DropShadow::new(
+                            Vector::new(5.0, 3.0),
+                            Color::from_rgba(0.8, 0.1, 0.3, 0.7),
+                        )
+                        .with_blur(Length::px(6.0)),
+                    ),
+                    Filter::Blur(Length::px(12.0)),
+                ])
+                .plan(1.0),
+            ),
+            false,
+            true,
+        ),
+    ];
+
+    let _reset = ResetTextureLimit;
+    // Compute untiled GPU reference and CPU reference once per case.
+    let mut references = Vec::with_capacity(cases.len());
+    crate::diagnostics::configure(|s| s.max_texture_size = None);
+    for (label, plan, mirrored, use_corners) in &cases {
+        let mut job = FilterJob::new(
+            Arc::clone(plan),
+            (0, 0),
+            source_size,
+            1.0,
+            use_corners.then_some(corners),
+        )
+        .with_anchor((11, -7));
+        if *mirrored {
+            job = job.with_mirror(source_rect);
+        }
+        let untiled_view = pipelines
+            .run(&gpu.device, &gpu.queue, &src_view, source_size, &job, None)
+            .expect("untiled GPU run must succeed");
+        let untiled = crate::renderer::read_back(gpu, &untiled_view, source_size);
+        let expected = cpu_reference_bytes(source_rect, &job, sample_src);
+        references.push((*label, job, untiled, expected));
+    }
+
+    for limit in [16_u32, 32, 128] {
+        crate::diagnostics::configure(|s| s.max_texture_size = Some(limit));
+        for (label, job, untiled, expected) in &references {
+            let fb_before = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+            let out = pipelines
+                .run(&gpu.device, &gpu.queue, &src_view, source_size, job, None)
+                .expect("tiny-limit GPU run must succeed");
+            let fb_after = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+            assert_eq!(
+                fb_after - fb_before,
+                0,
+                "limit={limit} {label}: must execute 100% on GPU with 0 CPU fallbacks"
+            );
+            let got = crate::renderer::read_back(gpu, &out, source_size);
+            let diff_gpu = max_channel_diff(&got, untiled);
+            let diff_cpu = max_channel_diff(&got, expected);
+            let tol = if job.plan().precise() && !pipelines.full {
+                8
+            } else {
+                2
+            };
+            // On the `a = 0.5/255` alpha cutoff, an f16 ULP flips `a = 0` vs
+            // `a = 1`, where the 12.92x sRGB toe encodes `rgb <= 3` at `a = 1`.
+            let worst_visible_diff = |a: &[u8], b: &[u8]| -> u8 {
+                a.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(b.as_chunks::<4>().0.iter())
+                    .map(|(p, q)| {
+                        if p[3].max(q[3]) <= 1 && p[3].abs_diff(q[3]) <= 1 {
+                            p[3].abs_diff(q[3])
+                        } else {
+                            p.iter()
+                                .zip(q.iter())
+                                .map(|(x, y)| x.abs_diff(*y))
+                                .max()
+                                .unwrap_or(0)
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0)
+            };
+            assert!(
+                worst_visible_diff(&got, untiled) <= 1,
+                "limit={limit} {label}: tiled GPU differed from untiled GPU (raw={diff_gpu})"
+            );
+            assert!(
+                worst_visible_diff(&got, expected) <= tol,
+                "limit={limit} {label}: GPU differed from CPU reference (raw={diff_cpu}, tol={tol})"
+            );
+        }
+    }
+
+    // 2. Hierarchical 3-level `mirrored_mean` where `n = 300 > 16^2 = 256` at `limit = 16`.
+    let wide_size = Size::new(300, 16);
+    let wide_rect = TexelRect::new(0, 0, 300, 16);
+    let mut wide_bytes = Vec::with_capacity((300 * 16 * 4) as usize);
+    for y in 0..16_u32 {
+        for x in 0..300_u32 {
+            wide_bytes.extend_from_slice(&[
+                ((x * 255) / 299) as u8,
+                ((y * 255) / 15) as u8,
+                if x < 100 { 220 } else { 40 },
+                255,
+            ]);
+        }
+    }
+    let (_wide_tex, wide_view) = upload_cache_texture(
+        &gpu.device,
+        &gpu.queue,
+        "hierarchical mean src",
+        wide_size,
+        &wide_bytes,
+    );
+    let sample_wide = |x: i64, y: i64| -> [u8; 4] {
+        if x < 0 || y < 0 || x >= 300 || y >= 16 {
+            return [0; 4];
+        }
+        let at = (usize::try_from(y).unwrap() * 300 + usize::try_from(x).unwrap()) * 4;
+        wide_bytes[at..at + 4].try_into().unwrap()
+    };
+    let mean_job = FilterJob::new(
+        Arc::new(FilterList::new([Filter::Blur(Length::px(1000.0))]).plan(1.0)),
+        (0, 0),
+        Size::new(32, 16),
+        1.0,
+        None,
+    )
+    .with_mirror(wide_rect);
+    crate::diagnostics::configure(|s| s.max_texture_size = Some(16));
+    let fb_before = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+    let mean_out = pipelines
+        .run(
+            &gpu.device,
+            &gpu.queue,
+            &wide_view,
+            wide_size,
+            &mean_job,
+            None,
+        )
+        .expect("hierarchical mirrored_mean must succeed");
+    let fb_after = crate::diagnostics::get(|local| &local.gpu_filter_executor_fallbacks);
+    assert_eq!(
+        fb_after - fb_before,
+        0,
+        "hierarchical mirrored_mean (n=300, limit=16) must have 0 CPU fallbacks"
+    );
+    let got_mean = crate::renderer::read_back(gpu, &mean_out, Size::new(32, 16));
+    let expected_mean = cpu_reference_bytes(wide_rect, &mean_job, sample_wide);
+    let diff = max_channel_diff(&got_mean, &expected_mean);
+    assert!(
+        diff <= 2,
+        "hierarchical mirrored_mean (n=300, limit=16): differed from CPU by {diff} levels (> 2)"
+    );
+}

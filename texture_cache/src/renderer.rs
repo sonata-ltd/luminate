@@ -1067,6 +1067,25 @@ impl crate::record::InternalRenderer for Renderer {
         }
     }
 
+    fn filter_tiled_source(
+        &mut self,
+        scratch: &TextureCache,
+        target: &TextureCache,
+        source_bounds: crate::effect::TexelRect,
+        job: &crate::effect::FilterJob,
+        mut record_tile: impl FnMut(&mut Self, crate::effect::TexelRect) -> bool,
+    ) -> Option<bool> {
+        let store = match self {
+            Self::Primary(renderer) => Arc::clone(&renderer.store),
+            Self::Secondary(_) => return None,
+        };
+        Some(
+            store.filter_tiled_source(scratch, target, source_bounds, job, |tile| {
+                record_tile(self, tile)
+            }),
+        )
+    }
+
     fn complete_source_transfer(
         &self,
         transfer: crate::TransferSnapshot,

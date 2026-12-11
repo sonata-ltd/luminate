@@ -935,6 +935,7 @@ impl Tile {
         })
     }
 
+    #[cfg(any(test, feature = "tiny-skia"))]
     pub(crate) fn contains(self, x: i64, y: i64) -> bool {
         x >= i64::from(self.x0)
             && y >= i64::from(self.y0)

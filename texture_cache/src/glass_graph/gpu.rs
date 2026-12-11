@@ -98,143 +98,6 @@ impl StoredPicture {
     pub(crate) fn singular(&self) -> Option<&StoredPart> {
         (self.parts.len() == 1).then(|| &self.parts[0])
     }
-
-    fn sample(
-        &self,
-        store: &WgpuCacheStore,
-        cached: &std::cell::RefCell<ReadbackCache>,
-        x: i64,
-        y: i64,
-    ) -> [u8; 4] {
-        let Some((index, part)) = self
-            .parts
-            .iter()
-            .enumerate()
-            .find(|(_, part)| part.owned.contains(x, y))
-        else {
-            return [0; 4];
-        };
-        if let Some(pixel) = cached.borrow_mut().sample(index, part, x, y) {
-            return pixel;
-        }
-        let Ok(width) = usize::try_from(part.storage.x1 - part.storage.x0) else {
-            return [0; 4];
-        };
-        let Ok(part_size) = part.storage.size() else {
-            return [0; 4];
-        };
-        let Some(bytes) = usize::try_from(part_size.width)
-            .ok()
-            .and_then(|w| w.checked_mul(usize::try_from(part_size.height).ok()?))
-            .and_then(|n| n.checked_mul(4))
-        else {
-            return [0; 4];
-        };
-        cached.borrow_mut().prepare(bytes);
-        crate::diagnostics::add(|local| &local.multipart_gpu_filter_input_host_readbacks, 1);
-        let rgba = crate::renderer::read_back(store.gpu(), part.view.render(), part_size);
-        cached.borrow_mut().insert(ReadbackPart {
-            index,
-            width,
-            bytes,
-            rgba,
-            last_used: 0,
-        });
-        let _ = cached.borrow_mut().sample(index, part, x, y);
-        cached
-            .borrow()
-            .part(index)
-            .and_then(|cached| cached.pixel(part, x, y))
-            .unwrap_or([0; 4])
-    }
-}
-
-fn sample_rgba_bytes(rgba: &[u8], origin: Tile, width: usize, x: i64, y: i64) -> Option<[u8; 4]> {
-    let at = usize::try_from(y - i64::from(origin.y0))
-        .ok()
-        .and_then(|row| row.checked_mul(width))
-        .and_then(|at| {
-            usize::try_from(x - i64::from(origin.x0))
-                .ok()?
-                .checked_add(at)
-        })
-        .and_then(|at| at.checked_mul(4))?;
-    rgba.get(at..at.saturating_add(4))?.try_into().ok()
-}
-
-/// Per-filter-evaluation retained immutable source-part cap.
-const READBACK_CACHE_ENTRY_LIMIT: usize = 8;
-/// Nominal resident RGBA bytes for the streamed fallback.
-const READBACK_CACHE_BYTE_LIMIT: usize = 4 * 1024 * 1024;
-
-#[derive(Default)]
-struct ReadbackCache {
-    parts: Vec<ReadbackPart>,
-    bytes: usize,
-    clock: u64,
-}
-
-impl ReadbackCache {
-    fn part(&self, index: usize) -> Option<&ReadbackPart> {
-        self.parts.iter().find(|part| part.index == index)
-    }
-
-    fn sample(&mut self, index: usize, part: &StoredPart, x: i64, y: i64) -> Option<[u8; 4]> {
-        self.clock = self.clock.saturating_add(1);
-        let cached = self.parts.iter_mut().find(|part| part.index == index)?;
-        cached.last_used = self.clock;
-        cached.pixel(part, x, y).inspect(|_| {
-            crate::diagnostics::add(
-                |local| &local.multipart_gpu_filter_input_readback_cache_hits,
-                1,
-            );
-        })
-    }
-
-    fn prepare(&mut self, bytes: usize) {
-        let budget = READBACK_CACHE_BYTE_LIMIT.max(bytes);
-        while !self.parts.is_empty()
-            && (self.parts.len() >= READBACK_CACHE_ENTRY_LIMIT
-                || self.bytes.saturating_add(bytes) > budget)
-        {
-            let Some(at) = self
-                .parts
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, part)| part.last_used)
-                .map(|(at, _)| at)
-            else {
-                break;
-            };
-            let removed = self.parts.swap_remove(at);
-            self.bytes = self.bytes.saturating_sub(removed.bytes);
-            crate::diagnostics::add(
-                |local| &local.multipart_gpu_filter_input_readback_cache_evictions,
-                1,
-            );
-        }
-    }
-
-    fn insert(&mut self, mut part: ReadbackPart) {
-        self.clock = self.clock.saturating_add(1);
-        part.last_used = self.clock;
-        self.bytes = self.bytes.saturating_add(part.bytes);
-        self.parts.push(part);
-    }
-}
-
-struct ReadbackPart {
-    index: usize,
-    width: usize,
-    bytes: usize,
-    rgba: Vec<u8>,
-    last_used: u64,
-}
-
-impl ReadbackPart {
-    fn pixel(&self, part: &StoredPart, x: i64, y: i64) -> Option<[u8; 4]> {
-        sample_rgba_bytes(&self.rgba, part.storage, self.width, x, y)
-    }
 }
 
 fn stored_part(
@@ -1120,20 +983,39 @@ fn filter_input_windows(
         .map(|picture| picture.region)
         .reduce(Tile::union)
         .ok_or_else(|| invalid_picture(pane, 0))?;
-    let windows: Vec<_> = backdrops
+    let shift_rect = |rect: TexelRect| {
+        TexelRect::new(
+            rect.x0.saturating_add(shift.0),
+            rect.y0.saturating_add(shift.1),
+            rect.x1.saturating_add(shift.0),
+            rect.y1.saturating_add(shift.1),
+        )
+    };
+    let bounds = shift_rect(input.texels());
+    let gpu_parts: Vec<crate::effect::gpu::GpuSourcePart<'_>> = backdrops
         .iter()
-        .map(|picture| (picture, std::cell::RefCell::new(ReadbackCache::default())))
+        .flat_map(|picture| {
+            picture.parts.iter().filter_map(move |part| {
+                let owned = part.owned.intersect(picture.region)?;
+                Some(crate::effect::gpu::GpuSourcePart {
+                    view: part.view.render(),
+                    storage_rect: shift_rect(part.storage.texels()),
+                    owned_rect: shift_rect(owned.texels()),
+                })
+            })
+        })
         .collect();
     let mut parts = Vec::new();
     for (storage, owned) in bounded_windows(store, pane)? {
         let job = plan.job_over(storage.texels(), scale, shift);
         let view = store
-            .filter_streamed_glass_picture(input.texels(), &job, |x, y| {
-                windows
-                    .iter()
-                    .find(|(part, _)| part.region.contains(x, y))
-                    .map_or([0; 4], |(part, cache)| part.sample(store, cache, x, y))
-            })
+            .filter_glass_picture_source(
+                crate::effect::gpu::GpuSource::Multipart {
+                    bounds,
+                    parts: &gpu_parts,
+                },
+                &job,
+            )
             .ok_or_else(|| invalid_picture(storage, 0))?;
         parts.push(stored_part(store, view, storage, owned)?);
     }
@@ -1192,7 +1074,27 @@ fn filter_single_backdrop(
         i64::from(source_size.width),
         i64::from(source_size.height),
     );
-    let cached = std::cell::RefCell::new(ReadbackCache::default());
+    let to_lattice = |tile: Tile| {
+        job.in_lattice(TexelRect::new(
+            i64::from(tile.x0) - i64::from(backdrop.region.x0),
+            i64::from(tile.y0) - i64::from(backdrop.region.y0),
+            i64::from(tile.x1) - i64::from(backdrop.region.x0),
+            i64::from(tile.y1) - i64::from(backdrop.region.y0),
+        ))
+    };
+    let source_bounds = job.in_lattice(source);
+    let gpu_parts: Vec<crate::effect::gpu::GpuSourcePart<'_>> = backdrop
+        .parts
+        .iter()
+        .filter_map(|part| {
+            let owned = part.owned.intersect(backdrop.region)?;
+            Some(crate::effect::gpu::GpuSourcePart {
+                view: part.view.render(),
+                storage_rect: to_lattice(part.storage),
+                owned_rect: to_lattice(owned),
+            })
+        })
+        .collect();
     let mut parts = Vec::new();
     for (storage, owned) in bounded_filter_windows(store, target_region, source, job)? {
         let window = job
@@ -1201,31 +1103,29 @@ fn filter_single_backdrop(
         let needed = crate::effect::gpu::FilterPipelines::required_input(source, &window);
         let source_local = job.in_source(needed);
         let empty_input = needed.x0 >= needed.x1 || needed.y0 >= needed.y1;
-        let view = if !empty_input
-            && crate::effect::gpu::FilterPipelines::required_inputs_fit(
-                source,
-                &window,
-                &store.gpu().device,
-            )
-            && rect_size(source_local).is_some_and(|dim| store.fits(dim))
+        let view = if empty_input {
+            let view = target_uninitialized(store, storage)?;
+            clear_target_view(store.gpu(), view.render());
+            view
+        } else if crate::effect::gpu::FilterPipelines::required_inputs_fit(
+            source,
+            &window,
+            &store.gpu().device,
+        ) && rect_size(source_local).is_some_and(|dim| store.fits(dim))
         {
             let assembled = assemble_filter_input(store, backdrop, source_local)?;
             store
                 .filter_glass_picture_window(&assembled.view.read(), needed, &window)
                 .ok_or_else(|| invalid_picture(storage, 0))?
         } else {
-            if !empty_input {
-                crate::diagnostics::add(|local| &local.multipart_gpu_filter_input_fallbacks, 1);
-            }
             store
-                .filter_streamed_glass_picture(source, &window, |x, y| {
-                    backdrop.sample(
-                        store,
-                        &cached,
-                        x.saturating_add(i64::from(backdrop.region.x0)),
-                        y.saturating_add(i64::from(backdrop.region.y0)),
-                    )
-                })
+                .filter_glass_picture_source(
+                    crate::effect::gpu::GpuSource::Multipart {
+                        bounds: source_bounds,
+                        parts: &gpu_parts,
+                    },
+                    &window,
+                )
                 .ok_or_else(|| invalid_picture(storage, 0))?
         };
         let (bx0, by0) = (backdrop.region.x0, backdrop.region.y0);
@@ -1249,41 +1149,10 @@ fn filter_single_backdrop(
     })
 }
 
-struct StreamTileCache {
-    tiles: std::collections::VecDeque<(Tile, usize, Vec<u8>)>,
-    bytes: usize,
-}
-
-impl StreamTileCache {
-    fn contains(&self, region: Tile) -> bool {
-        self.tiles.iter().any(|(r, _, _)| *r == region)
-    }
-
-    fn push(&mut self, region: Tile, width: usize, rgba: Vec<u8>) {
-        const BUDGET: usize = 4 << 20;
-        let bytes = rgba.len();
-        while !self.tiles.is_empty() && self.bytes.saturating_add(bytes) > BUDGET {
-            if let Some((_, _, evicted)) = self.tiles.pop_front() {
-                self.bytes = self.bytes.saturating_sub(evicted.len());
-            }
-        }
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.tiles.push_back((region, width, rgba));
-    }
-
-    fn sample(&mut self, region: Tile, x: i64, y: i64) -> Option<[u8; 4]> {
-        let idx = self.tiles.iter().position(|(r, _, _)| *r == region)?;
-        let entry = self.tiles.remove(idx)?;
-        let texel = sample_rgba_bytes(&entry.2, entry.0, entry.1, x, y);
-        self.tiles.push_back(entry);
-        texel
-    }
-}
-
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "keep whole and streamed C with the same output job"
+    reason = "keep whole and tiled C with the same output job"
 )]
 fn post_filter_part(
     store: &Arc<WgpuCacheStore>,
@@ -1416,62 +1285,57 @@ fn post_filter_part(
             store.filter_glass_picture_masked(&c_read, setup.source_size, window, gpu_mask)
         })?
     } else {
-        crate::diagnostics::add(|local| &local.streamed_gpu_filter_parts, 1);
-        let (x1, y1) = (setup.source_region.x1, setup.source_region.y1);
-        let cached = std::cell::RefCell::new(StreamTileCache {
-            tiles: std::collections::VecDeque::new(),
-            bytes: 0,
-        });
-        let failure = std::cell::RefCell::new(None::<ResolveError>);
-        let budget_cell = std::cell::RefCell::new(*budget);
-        let side = crate::effect::gpu::side_limit(&store.gpu().device).clamp(1, 256);
-        let load = |x: i64, y: i64| -> [u8; 4] {
-            if x < 0 || y < 0 || x >= i64::from(x1) || y >= i64::from(y1) {
-                return [0; 4];
-            }
-            let tx0 = x.div_euclid(side).saturating_mul(side);
-            let ty0 = y.div_euclid(side).saturating_mul(side);
-            let tile = Tile::new(
-                i32::try_from(tx0).unwrap_or(0),
-                i32::try_from(ty0).unwrap_or(0),
-                i32::try_from(tx0.saturating_add(side).min(i64::from(x1))).unwrap_or(x1),
-                i32::try_from(ty0.saturating_add(side).min(i64::from(y1))).unwrap_or(y1),
-            );
-            if !cached.borrow().contains(tile) {
-                let loaded = (|| {
-                    let c_target = target_uninitialized(store, tile)?;
-                    render_c_tile(tile, c_target.render(), &mut budget_cell.borrow_mut());
-                    let width =
-                        usize::try_from(tile.x1 - tile.x0).map_err(|_| invalid_picture(tile, 0))?;
-                    let rgba =
-                        crate::renderer::read_back(store.gpu(), c_target.render(), tile.size()?);
-                    Ok((width, rgba))
-                })();
-                match loaded {
-                    Ok((width, rgba)) => cached.borrow_mut().push(tile, width, rgba),
-                    Err(error) => {
-                        if failure.borrow().is_none() {
-                            *failure.borrow_mut() = Some(error);
-                        }
-                        return [0; 4];
-                    }
-                }
-            }
-            cached.borrow_mut().sample(tile, x, y).unwrap_or([0; 4])
-        };
+        let mut failure: Option<ResolveError> = None;
+        let mut scratch: Option<(Size<u32>, crate::stored_view::StoredView)> = None;
         let stored = build_outputs(&mut |window, gpu_mask| {
-            store.filter_streamed_glass_picture_masked(
-                setup.source_region.texels(),
+            let source_bounds = window.in_lattice(setup.source_region.texels());
+            let mut provider =
+                |tile_lattice: TexelRect| -> Option<(Arc<wgpu::TextureView>, TexelRect)> {
+                    if failure.is_some() {
+                        return None;
+                    }
+                    let tile_local = window.in_source(tile_lattice);
+                    let Some(tile) = Tile::from_texels(tile_local) else {
+                        failure = Some(invalid_picture(setup.source_region, 0));
+                        return None;
+                    };
+                    let tile_size = match tile.size() {
+                        Ok(size) => size,
+                        Err(error) => {
+                            failure = Some(error);
+                            return None;
+                        }
+                    };
+                    let target = match scratch.as_ref() {
+                        Some((size, view)) if *size == tile_size => view.clone(),
+                        _ => match target_uninitialized(store, tile) {
+                            Ok(view) => {
+                                scratch = Some((tile_size, view.clone()));
+                                view
+                            }
+                            Err(error) => {
+                                failure = Some(error);
+                                return None;
+                            }
+                        },
+                    };
+                    render_c_tile(tile, target.render(), budget);
+                    Some((target.render().clone(), tile_lattice))
+                };
+            let result = store.filter_glass_picture_source_masked(
+                crate::effect::gpu::GpuSource::Tiled {
+                    bounds: source_bounds,
+                    provider: &mut provider,
+                },
                 window,
                 gpu_mask,
-                load,
-            )
-        })?;
-        *budget = budget_cell.into_inner();
-        if let Some(error) = failure.into_inner() {
+            );
+            if failure.is_some() { None } else { result }
+        });
+        if let Some(error) = failure {
             return Err(error);
         }
-        stored
+        stored?
     };
     Ok(PostPicture { stored })
 }
@@ -2671,47 +2535,6 @@ mod tests {
 
         let surplus = [Tile::new(-2, 0, 2, 1), Tile::new(2, 0, 6, 1)];
         assert!(owned_tiles_cover(surplus.into_iter(), region));
-    }
-
-    #[test]
-    fn streamed_readback_cache_bounds_entries_and_retains_oversized_current_part() {
-        let mut cache = ReadbackCache::default();
-        let half = READBACK_CACHE_BYTE_LIMIT / 2;
-        cache.prepare(half);
-        cache.insert(ReadbackPart {
-            index: 0,
-            width: half / 4,
-            bytes: half,
-            rgba: vec![0; half],
-            last_used: 0,
-        });
-        cache.prepare(half);
-        cache.insert(ReadbackPart {
-            index: 1,
-            width: half / 4,
-            bytes: half,
-            rgba: vec![0; half],
-            last_used: 0,
-        });
-        assert_eq!(cache.parts.len(), 2);
-        assert_eq!(cache.bytes, READBACK_CACHE_BYTE_LIMIT);
-
-        let oversized = READBACK_CACHE_BYTE_LIMIT + 17;
-        cache.prepare(oversized);
-        assert!(cache.parts.is_empty());
-        cache.insert(ReadbackPart {
-            index: 2,
-            width: oversized / 4,
-            bytes: oversized,
-            rgba: vec![0; oversized],
-            last_used: 0,
-        });
-        assert_eq!(cache.parts.len(), 1);
-        assert_eq!(cache.bytes, oversized);
-
-        cache.prepare(1);
-        assert!(cache.parts.is_empty());
-        assert_eq!(cache.bytes, 0);
     }
 
     #[test]

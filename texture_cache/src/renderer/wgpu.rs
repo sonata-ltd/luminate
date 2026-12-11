@@ -2094,6 +2094,22 @@ impl crate::record::InternalRenderer for WgpuRenderer {
     ) -> Option<std::sync::Arc<crate::mask::DecodedMaskImage>> {
         self.store.resolve_mask_image(handle)
     }
+
+    fn filter_tiled_source(
+        &mut self,
+        scratch: &TextureCache,
+        target: &TextureCache,
+        source_bounds: crate::effect::TexelRect,
+        job: &crate::effect::FilterJob,
+        mut record_tile: impl FnMut(&mut Self, crate::effect::TexelRect) -> bool,
+    ) -> Option<bool> {
+        let store = Arc::clone(&self.store);
+        Some(
+            store.filter_tiled_source(scratch, target, source_bounds, job, |tile| {
+                record_tile(self, tile)
+            }),
+        )
+    }
 }
 
 impl crate::GradientRenderer for WgpuRenderer {

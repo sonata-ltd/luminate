@@ -761,3 +761,102 @@ fn f5_wgpu_tiled_named_source_windowed_text_shadow_genie_not_blank() {
          snapshot part y=256..512 (not blank), found only {drawn_pixels} non-white pixels"
     );
 }
+
+/// Site 6 (Issue 13): a `text_shadow` whose windowed input domain exceeds the
+/// texture side limit (`!renderer.fits(in_size)` while `renderer.fits(out_size)`)
+/// must evaluate via tiled GPU filtering instead of dropping the shadow, with
+/// zero synchronous readbacks and exact pixel parity with the untiled GPU render.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn site6_oversized_windowed_text_shadow_stays_on_gpu() {
+    use iced::Padding;
+    use iced::widget::container;
+    use iced_texture_cache::testing::{
+        gpu_filter_executor_fallbacks, surface_text_shadow_runs, synchronous_readbacks,
+    };
+
+    let _restore = RestoreGpuTesting::save();
+    let win_size = Size::new(200.0, 48.0);
+    let w = win_size.width as u32;
+    let red = Color::from_rgb8(230, 20, 20);
+    let green = Color::from_rgb8(0, 180, 0);
+
+    let make_scene = || -> El<'static> {
+        let content = container(solid(red, 20.0, 20.0))
+            .padding(Padding {
+                top: 14.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 20.0,
+            })
+            .width(200.0)
+            .height(48.0);
+        // Offset +100px + blur 12px gives ~172px input span per 48px tile,
+        // exceeding a 64-texel simulated limit while the 48px tile fits.
+        // Adding a box_shadow routes `text_shadow` through
+        // `surface_runs_text_shadow` -> `prepare_windowed_text_shadow_into`.
+        let shadowed = layer(content)
+            .box_shadow(BoxShadow::new(
+                Vector::new(0.0, 2.0),
+                Color::from_rgba8(0, 0, 0, 0.2),
+            ))
+            .text_shadow(TextShadow::new(Vector::new(100.0, 0.0), green).with_blur_radius(12.0))
+            .opacity(0.99);
+        shadowed.into()
+    };
+
+    iced_texture_cache::testing::force_tiles(false);
+    iced_texture_cache::testing::force_surface_tiles(None);
+    iced_texture_cache::testing::simulate_max_texture_size(None);
+    let expected = Window::new(headless_wgpu(), win_size, Color::WHITE).frame(make_scene());
+    let expected_shadow = pixel(&expected, w, 130, 24);
+    assert!(
+        expected_shadow[1] > expected_shadow[0] + 20
+            && expected_shadow[1] > expected_shadow[2] + 20,
+        "Site 6 untiled control must show green text_shadow at (130, 24), got {expected_shadow:?}"
+    );
+
+    iced_texture_cache::testing::force_tiles(true);
+    iced_texture_cache::testing::force_surface_tiles(Some(48));
+    iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+    let mut bounded_win = Window::new(headless_wgpu(), win_size, Color::WHITE);
+    let before_runs = surface_text_shadow_runs();
+    let before_sync = synchronous_readbacks();
+    let before_exec = gpu_filter_executor_fallbacks();
+    let started = std::time::Instant::now();
+    let actual = bounded_win.frame(make_scene());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "Site 6 tiled GPU text_shadow took too long"
+    );
+
+    assert!(
+        surface_text_shadow_runs() > before_runs,
+        "Site 6 must execute surface text_shadow filter instead of dropping it"
+    );
+    assert_eq!(synchronous_readbacks() - before_sync, 0);
+    assert_eq!(gpu_filter_executor_fallbacks() - before_exec, 0);
+
+    let mut worst = 0_u8;
+    let mut diffs = 0usize;
+    for y in 0..48_u32 {
+        for x in 0..200_u32 {
+            let a = pixel(&actual, w, x, y);
+            let b = pixel(&expected, w, x, y);
+            let d = (0..4).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+            if d > 1 {
+                diffs += 1;
+            }
+            worst = worst.max(d);
+        }
+    }
+    let actual_shadow = pixel(&actual, w, 130, 24);
+    assert!(
+        actual_shadow[1] > actual_shadow[0] + 20 && actual_shadow[1] > actual_shadow[2] + 20,
+        "Site 6 tiled GPU render must preserve green text_shadow at (130, 24), got {actual_shadow:?}"
+    );
+    assert!(
+        worst <= 1,
+        "Site 6 tiled GPU text_shadow differed from untiled reference by {worst} levels across {diffs} px"
+    );
+}

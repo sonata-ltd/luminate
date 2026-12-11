@@ -4801,174 +4801,238 @@ pub(super) fn filtered_chunks<R: SnapshotRenderer>(
             // wide blur can differ by one stored byte between partitions.
             .with_anchor((input.x0, input.y0));
             if streamed {
-                let streamed_mask_bytes = picture.effects.has_clip_or_mask().then(|| {
-                    crate::mask::rasterise_combined_mask(
-                        &picture.effects.clip_path,
-                        &picture.effects.mask,
-                        picture.geometry.content_bounds,
-                        [f64::from(region.x), f64::from(region.y)],
-                        out,
-                        scale,
-                        &|img| renderer.resolve_mask_image(img),
-                    )
-                });
-                let streamed_mask_slice =
-                    streamed_mask_bytes
-                        .as_deref()
-                        .map(|bytes| crate::effect::AlphaMaskSlice {
-                            bytes,
-                            size: target,
-                            origin: [0, 0],
-                        });
-                let input_width = input.x1 - input.x0;
-                let input_height = input.y1 - input.y0;
-                let mut side = CHUNK_TEXELS;
-                while !renderer.fits(Size::new(
-                    u32::try_from(input_width.min(side)).unwrap_or(1),
-                    u32::try_from(input_height.min(side)).unwrap_or(1),
-                )) {
-                    if side == 1 {
-                        return Err(refuse(
-                            node,
-                            "a streamed filtered chunk's smallest input window does not fit",
-                        ));
+                let mut gpu_tiled = false;
+                if renderer.backend() == crate::renderer::Backend::Wgpu {
+                    if picture.effects.has_clip_or_mask() {
+                        let Some(alpha_mask) = prepare_chunk_alpha_mask(
+                            node, picture, renderer, key, region, out, target,
+                        ) else {
+                            return Err(false);
+                        };
+                        job = job.with_alpha_mask(alpha_mask);
                     }
-                    side = (side / 2).max(1);
-                }
-                // `Plan::run_streamed` may revisit the same source windows
-                // for neighbouring output texels. Re-reading a WGPU window
-                // is a synchronous transfer; retaining only the last one
-                // turns a three-window blur into hundreds of GPU round
-                // trips. Keep a byte-budgeted LRU working set instead. Its
-                // resident memory is bounded independently of logical C, so
-                // a small source's active stripe is loaded once without ever
-                // assembling an arbitrarily large source implicitly.
-                let loaded = RefCell::new(LoadedSet {
-                    windows: std::collections::VecDeque::new(),
-                    bytes: 0,
-                });
-                let failed = Cell::new(false);
-                let streamed_complete = Cell::new(true);
-                // Each window in the renderer's own transfer encoding, and the
-                // result imported in it: an 8-bit premultiplied sRGB
-                // intermediate on wgpu would round a colour to its alpha's
-                // steps, which the whole-texture run never does.
-                let encoding = match renderer.backend() {
-                    crate::renderer::Backend::Wgpu => {
-                        crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8
-                    }
-                    crate::renderer::Backend::TinySkia => {
-                        crate::TransferEncoding::EncodedSrgbPremultipliedRgba8
-                    }
-                };
-                let renderer_cell = RefCell::new(&mut *renderer);
-                let output = crate::effect::run_transfer_streamed_in_masked(
-                    TexelRect::new(0, 0, input_width, input_height),
-                    &job,
-                    encoding,
-                    streamed_mask_slice,
-                    |x, y| {
-                        if x < 0 || y < 0 || x >= input_width || y >= input_height {
-                            return [0; 4];
-                        }
-                        let tx0 = x.div_euclid(side) * side;
-                        let ty0 = y.div_euclid(side) * side;
-                        let window = TexelRect::new(
-                            input.x0 + tx0,
-                            input.y0 + ty0,
-                            input.x0 + (tx0 + side).min(input_width),
-                            input.y0 + (ty0 + side).min(input_height),
-                        );
-                        if !loaded.borrow().contains(window) {
+                    if let Some(ok) =
+                        renderer.filter_tiled_source(&source, &filtered, input, &job, |r, tile| {
                             source.invalidate();
-                            let mut renderer = renderer_cell.borrow_mut();
-                            let window_local = local(window);
-                            let window_size = Size::new(
-                                u32::try_from(window.x1 - window.x0).unwrap_or(1),
-                                u32::try_from(window.y1 - window.y0).unwrap_or(1),
+                            let tile_local = local(tile);
+                            let tile_size = Size::new(
+                                u32::try_from(tile.x1 - tile.x0).unwrap_or(1),
+                                u32::try_from(tile.y1 - tile.y0).unwrap_or(1),
                             );
-                            let mut window_complete = true;
-                            // Every streamed window is on the same global
-                            // picture lattice as the ordinary input texture.
-                            let record = match (i32::try_from(window.x0), i32::try_from(window.y0))
-                            {
+                            let mut tile_complete = true;
+                            let record = match (i32::try_from(tile.x0), i32::try_from(tile.y0)) {
                                 (Ok(wx), Ok(wy)) => record_window(
-                                    &mut **renderer,
+                                    r,
                                     &source,
-                                    window_size,
+                                    tile_size,
                                     scale,
                                     region.position(),
                                     (wx, wy),
                                     None,
                                     |r| {
-                                        window_complete =
-                                            draw_window(node, picture, r, window_local, grouped);
+                                        tile_complete =
+                                            draw_window(node, picture, r, tile_local, grouped);
                                     },
                                 ),
                                 _ => record_at(
-                                    &mut **renderer,
+                                    r,
                                     &source,
-                                    window_size,
+                                    tile_size,
                                     scale,
                                     region.position(),
-                                    window_local.position(),
+                                    tile_local.position(),
                                     None,
                                     |r| {
-                                        window_complete =
-                                            draw_window(node, picture, r, window_local, grouped);
+                                        tile_complete =
+                                            draw_window(node, picture, r, tile_local, grouped);
                                     },
                                 ),
                             };
-                            streamed_complete.set(streamed_complete.get() && window_complete);
-                            let image = (!matches!(record, Record::Uncacheable))
-                                .then(|| renderer.export_transfer_image(&source))
-                                .flatten();
-                            let Some(image) = image else {
-                                failed.set(true);
-                                return [0; 4];
-                            };
-                            let bytes = image.bytes_for(encoding);
-                            crate::diagnostics::add(|local| &local.streamed_filter_windows, 1);
-                            loaded.borrow_mut().push(Loaded {
-                                window,
-                                width: image.size.width as usize,
-                                bytes,
-                            });
+                            complete &= tile_complete;
+                            !matches!(record, Record::Uncacheable)
+                        })
+                    {
+                        if !ok {
+                            return Err(refuse(
+                                node,
+                                "a tiled filtered chunk could not be evaluated on the GPU",
+                            ));
                         }
-                        loaded
-                            .borrow_mut()
-                            .sample(window, input, x, y)
-                            .unwrap_or_else(|| {
-                                failed.set(true);
-                                [0; 4]
-                            })
-                    },
-                );
-                complete &= streamed_complete.get();
-                if failed.get() {
-                    return Err(refuse(
-                        node,
-                        "a streamed filtered chunk's input window could not be exported",
-                    ));
+                        gpu_tiled = true;
+                    }
                 }
-                let image = crate::TransferImage {
-                    size: job.size(),
-                    scale,
-                    encoding,
-                    bytes: std::sync::Arc::from(output),
-                };
-                let Some(imported) = renderer.import_transfer_image(&image) else {
-                    return Err(refuse(
-                        node,
-                        "a streamed filtered chunk's output could not be imported",
-                    ));
-                };
-                renderer.inherit_reader_provenance(&source, &imported);
-                filtered = imported;
-                if let Some(entry) = node.filter_state.chunks.borrow_mut().get_mut(&key) {
-                    entry.1.clone_from(&filtered);
+                if !gpu_tiled {
+                    let streamed_mask_bytes = picture.effects.has_clip_or_mask().then(|| {
+                        crate::mask::rasterise_combined_mask(
+                            &picture.effects.clip_path,
+                            &picture.effects.mask,
+                            picture.geometry.content_bounds,
+                            [f64::from(region.x), f64::from(region.y)],
+                            out,
+                            scale,
+                            &|img| renderer.resolve_mask_image(img),
+                        )
+                    });
+                    let streamed_mask_slice =
+                        streamed_mask_bytes
+                            .as_deref()
+                            .map(|bytes| crate::effect::AlphaMaskSlice {
+                                bytes,
+                                size: target,
+                                origin: [0, 0],
+                            });
+                    let input_width = input.x1 - input.x0;
+                    let input_height = input.y1 - input.y0;
+                    let mut side = CHUNK_TEXELS;
+                    while !renderer.fits(Size::new(
+                        u32::try_from(input_width.min(side)).unwrap_or(1),
+                        u32::try_from(input_height.min(side)).unwrap_or(1),
+                    )) {
+                        if side == 1 {
+                            return Err(refuse(
+                                node,
+                                "a streamed filtered chunk's smallest input window does not fit",
+                            ));
+                        }
+                        side = (side / 2).max(1);
+                    }
+                    // `Plan::run_streamed` may revisit the same source windows
+                    // for neighbouring output texels. Keep a byte-budgeted LRU
+                    // working set on the software backend so resident memory
+                    // stays bounded independently of logical C.
+                    let loaded = RefCell::new(LoadedSet {
+                        windows: std::collections::VecDeque::new(),
+                        bytes: 0,
+                    });
+                    let failed = Cell::new(false);
+                    let streamed_complete = Cell::new(true);
+                    let encoding = match renderer.backend() {
+                        crate::renderer::Backend::Wgpu => {
+                            crate::TransferEncoding::LinearPremultipliedEncodedSrgbRgba8
+                        }
+                        crate::renderer::Backend::TinySkia => {
+                            crate::TransferEncoding::EncodedSrgbPremultipliedRgba8
+                        }
+                    };
+                    let renderer_cell = RefCell::new(&mut *renderer);
+                    let output = crate::effect::run_transfer_streamed_in_masked(
+                        TexelRect::new(0, 0, input_width, input_height),
+                        &job,
+                        encoding,
+                        streamed_mask_slice,
+                        |x, y| {
+                            if x < 0 || y < 0 || x >= input_width || y >= input_height {
+                                return [0; 4];
+                            }
+                            let tx0 = x.div_euclid(side) * side;
+                            let ty0 = y.div_euclid(side) * side;
+                            let window = TexelRect::new(
+                                input.x0 + tx0,
+                                input.y0 + ty0,
+                                input.x0 + (tx0 + side).min(input_width),
+                                input.y0 + (ty0 + side).min(input_height),
+                            );
+                            if !loaded.borrow().contains(window) {
+                                source.invalidate();
+                                let mut renderer = renderer_cell.borrow_mut();
+                                let window_local = local(window);
+                                let window_size = Size::new(
+                                    u32::try_from(window.x1 - window.x0).unwrap_or(1),
+                                    u32::try_from(window.y1 - window.y0).unwrap_or(1),
+                                );
+                                let mut window_complete = true;
+                                // Every streamed window is on the same global
+                                // picture lattice as the ordinary input texture.
+                                let record =
+                                    match (i32::try_from(window.x0), i32::try_from(window.y0)) {
+                                        (Ok(wx), Ok(wy)) => record_window(
+                                            &mut **renderer,
+                                            &source,
+                                            window_size,
+                                            scale,
+                                            region.position(),
+                                            (wx, wy),
+                                            None,
+                                            |r| {
+                                                window_complete = draw_window(
+                                                    node,
+                                                    picture,
+                                                    r,
+                                                    window_local,
+                                                    grouped,
+                                                );
+                                            },
+                                        ),
+                                        _ => record_at(
+                                            &mut **renderer,
+                                            &source,
+                                            window_size,
+                                            scale,
+                                            region.position(),
+                                            window_local.position(),
+                                            None,
+                                            |r| {
+                                                window_complete = draw_window(
+                                                    node,
+                                                    picture,
+                                                    r,
+                                                    window_local,
+                                                    grouped,
+                                                );
+                                            },
+                                        ),
+                                    };
+                                streamed_complete.set(streamed_complete.get() && window_complete);
+                                let image = (!matches!(record, Record::Uncacheable))
+                                    .then(|| renderer.export_transfer_image(&source))
+                                    .flatten();
+                                let Some(image) = image else {
+                                    failed.set(true);
+                                    return [0; 4];
+                                };
+                                let bytes = image.bytes_for(encoding);
+                                crate::diagnostics::add(|local| &local.streamed_filter_windows, 1);
+                                loaded.borrow_mut().push(Loaded {
+                                    window,
+                                    width: image.size.width as usize,
+                                    bytes,
+                                });
+                            }
+                            loaded
+                                .borrow_mut()
+                                .sample(window, input, x, y)
+                                .unwrap_or_else(|| {
+                                    failed.set(true);
+                                    [0; 4]
+                                })
+                        },
+                    );
+                    complete &= streamed_complete.get();
+                    if failed.get() {
+                        return Err(refuse(
+                            node,
+                            "a streamed filtered chunk's input window could not be exported",
+                        ));
+                    }
+                    let image = crate::TransferImage {
+                        size: job.size(),
+                        scale,
+                        encoding,
+                        bytes: std::sync::Arc::from(output),
+                    };
+                    let Some(imported) = renderer.import_transfer_image(&image) else {
+                        return Err(refuse(
+                            node,
+                            "a streamed filtered chunk's output could not be imported",
+                        ));
+                    };
+                    renderer.inherit_reader_provenance(&source, &imported);
+                    filtered = imported;
+                    if let Some(entry) = node.filter_state.chunks.borrow_mut().get_mut(&key) {
+                        entry.1.clone_from(&filtered);
+                    }
+                    crate::diagnostics::add(|local| &local.streamed_filter_chunks, 1);
                 }
-                crate::diagnostics::add(|local| &local.streamed_filter_chunks, 1);
             } else {
                 source.invalidate();
                 let size = Size::new(
@@ -5956,6 +6020,59 @@ pub(super) fn prepare_recorded_surface_text_shadow<R: SnapshotRenderer>(
     Some((target, planned.output_bounds))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_text_shadow_tile<R: SnapshotRenderer>(
+    renderer: &mut R,
+    content_cache: &TextureCache,
+    tile: crate::effect::TexelRect,
+    scale: f32,
+    grid_origin: Point,
+    placed: Option<Homography>,
+    record_input: &mut impl FnMut(&mut R, Rectangle),
+) -> bool {
+    let (Some(tw), Some(th)) = (
+        tile.x1
+            .checked_sub(tile.x0)
+            .and_then(|s| u32::try_from(s).ok()),
+        tile.y1
+            .checked_sub(tile.y0)
+            .and_then(|s| u32::try_from(s).ok()),
+    ) else {
+        return false;
+    };
+    let tile_size = Size::new(tw, th);
+    let tile_rect = Rectangle {
+        x: grid_origin.x + tile.x0 as f32 / scale,
+        y: grid_origin.y + tile.y0 as f32 / scale,
+        width: tw as f32 / scale,
+        height: th as f32 / scale,
+    };
+    content_cache.invalidate();
+    let record = match (i32::try_from(tile.x0), i32::try_from(tile.y0)) {
+        (Ok(wx), Ok(wy)) => record_window(
+            renderer,
+            content_cache,
+            tile_size,
+            scale,
+            grid_origin,
+            (wx, wy),
+            placed,
+            |inner| record_input(inner, tile_rect),
+        ),
+        _ => record_at(
+            renderer,
+            content_cache,
+            tile_size,
+            scale,
+            grid_origin,
+            tile_rect.position(),
+            placed,
+            |inner| record_input(inner, tile_rect),
+        ),
+    };
+    !matches!(record, Record::Uncacheable)
+}
+
 /// Per-tile / per-window `text_shadow` preparation into caller-chosen
 /// intermediate and output texture caches.
 #[allow(clippy::too_many_arguments)]
@@ -5969,7 +6086,7 @@ pub(super) fn prepare_windowed_text_shadow_into<R: SnapshotRenderer>(
     placed: Option<Homography>,
     content_cache: &TextureCache,
     target: &TextureCache,
-    record_input: impl FnOnce(&mut R, Rectangle),
+    mut record_input: impl FnMut(&mut R, Rectangle),
 ) -> Option<(TextureCache, Rectangle)> {
     use crate::effect::TexelRect;
 
@@ -5987,45 +6104,26 @@ pub(super) fn prepare_windowed_text_shadow_into<R: SnapshotRenderer>(
     let out_h = (target_rect.height * scale).round().max(1.0) as i64;
     let out_texels = TexelRect::new(out_x0, out_y0, out_x0 + out_w, out_y0 + out_h);
     let input_texels = bounding_texels(plan.input_for(&[out_texels]))?;
-    let (Some(in_w), Some(in_h), Some(out_wu), Some(out_hu)) = (
-        input_texels
-            .x1
-            .checked_sub(input_texels.x0)
-            .and_then(|s| u32::try_from(s).ok()),
-        input_texels
-            .y1
-            .checked_sub(input_texels.y0)
-            .and_then(|s| u32::try_from(s).ok()),
-        u32::try_from(out_w).ok(),
-        u32::try_from(out_h).ok(),
-    ) else {
+    let (Some(out_wu), Some(out_hu)) = (u32::try_from(out_w).ok(), u32::try_from(out_h).ok())
+    else {
         return None;
     };
-    let in_size = Size::new(in_w, in_h);
     let out_size = Size::new(out_wu, out_hu);
-    if !renderer.fits(in_size) || !renderer.fits(out_size) {
+    if !renderer.fits(out_size) {
         return None;
     }
+    let in_w = input_texels.x1.checked_sub(input_texels.x0)?;
+    let in_h = input_texels.y1.checked_sub(input_texels.y0)?;
+    let in_size = u32::try_from(in_w)
+        .ok()
+        .zip(u32::try_from(in_h).ok())
+        .map(|(w, h)| Size::new(w, h));
     let input_rect = Rectangle {
         x: grid_origin.x + input_texels.x0 as f32 / scale,
         y: grid_origin.y + input_texels.y0 as f32 / scale,
         width: in_w as f32 / scale,
         height: in_h as f32 / scale,
     };
-    content_cache.invalidate();
-    let record = record_at(
-        renderer,
-        content_cache,
-        in_size,
-        scale,
-        grid_origin,
-        input_rect.position(),
-        placed,
-        |r| record_input(r, input_rect),
-    );
-    if matches!(record, Record::Uncacheable) {
-        return None;
-    }
     let mask = text_shadow_corner_mask(picture, input_rect, scale, apply_corners);
     let job = crate::effect::FilterJob::new(
         plan,
@@ -6038,9 +6136,47 @@ pub(super) fn prepare_windowed_text_shadow_into<R: SnapshotRenderer>(
         mask,
     )
     .with_anchor((input_texels.x0, input_texels.y0));
-    crate::diagnostics::add(|local| &local.surface_text_shadow_runs, 1);
-    if !renderer.filter_texture(content_cache, target, &job) {
-        return None;
+    if let Some(in_size) = in_size.filter(|&size| renderer.fits(size)) {
+        content_cache.invalidate();
+        let record = record_at(
+            renderer,
+            content_cache,
+            in_size,
+            scale,
+            grid_origin,
+            input_rect.position(),
+            placed,
+            |r| record_input(r, input_rect),
+        );
+        if matches!(record, Record::Uncacheable) {
+            return None;
+        }
+        crate::diagnostics::add(|local| &local.surface_text_shadow_runs, 1);
+        if !renderer.filter_texture(content_cache, target, &job) {
+            return None;
+        }
+    } else {
+        let ok = renderer.filter_tiled_source(
+            content_cache,
+            target,
+            input_texels,
+            &job,
+            |r, tile| {
+                record_text_shadow_tile(
+                    r,
+                    content_cache,
+                    tile,
+                    scale,
+                    grid_origin,
+                    placed,
+                    &mut record_input,
+                )
+            },
+        )?;
+        crate::diagnostics::add(|local| &local.surface_text_shadow_runs, 1);
+        if !ok {
+            return None;
+        }
     }
     let out_rect = Rectangle {
         x: grid_origin.x + out_texels.x0 as f32 / scale,
@@ -6064,7 +6200,7 @@ pub(super) fn prepare_windowed_text_shadow<R: SnapshotRenderer>(
     grid_origin: Point,
     apply_corners: bool,
     placed: Option<Homography>,
-    record_input: impl FnOnce(&mut R, Rectangle),
+    record_input: impl FnMut(&mut R, Rectangle),
 ) -> Option<(TextureCache, Rectangle)> {
     let content_cache = node.shadow_state.content_surface.borrow().clone();
     let target = node.shadow_state.text_shadowed.borrow().clone();
@@ -6095,7 +6231,7 @@ fn draw_windowed_text_shadow<R: SnapshotRenderer>(
     grid_origin: Point,
     apply_corners: bool,
     placed: Option<Homography>,
-    record_input: impl FnOnce(&mut R, Rectangle),
+    record_input: impl FnMut(&mut R, Rectangle),
 ) -> bool {
     let Some((target, out_rect)) = prepare_windowed_text_shadow(
         node,

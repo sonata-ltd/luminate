@@ -11,6 +11,7 @@ const FLAG_GAMMA: u32 = 2u;
 const FLAG_MASKED: u32 = 4u;
 const FLAG_FROM_ALPHA: u32 = 8u;
 const FLAG_ALPHA_MASK: u32 = 16u;
+const FLAG_ACCUM: u32 = 32u;
 const DIAGONAL: f32 = 0.70710677;
 
 struct Params {
@@ -326,8 +327,12 @@ fn fs_matrix(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_taps(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let start = out_texel(position) + slot.params.rel;
+    let at = out_texel(position);
+    let start = at + slot.params.rel;
     var sum = vec4<f32>(0.0);
+    if ((slot.params.flags & FLAG_ACCUM) != 0u) {
+        sum = texel_in(second, slot.params.src2_size, at + slot.params.rel2);
+    }
     for (var i = 0u; i < slot.params.count; i++) {
         sum += datum(i) * texel_in(input, slot.params.src_size, along_coord(start, i32(i)));
     }
@@ -361,7 +366,7 @@ fn fs_line(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let at = out_texel(position);
     var sum = vec4<f32>(0.0);
     for (var i = 0u; i < slot.params.count; i++) {
-        let p = select(vec2<i32>(i32(i), at.y), vec2<i32>(at.x, i32(i)), slot.params.axis == 1u);
+        let p = slot.params.rel + select(vec2<i32>(i32(i), at.y), vec2<i32>(at.x, i32(i)), slot.params.axis == 1u);
         sum += texel_in(input, slot.params.src_size, p);
     }
     return finish4(sum * slot.params.color.x);
@@ -377,8 +382,12 @@ fn fs_broadcast(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
 
 @fragment
 fn fs_taps_r(@builtin(position) position: vec4<f32>) -> @location(0) f32 {
-    let start = out_texel(position) + slot.params.rel;
+    let at = out_texel(position);
+    let start = at + slot.params.rel;
     var sum = 0.0;
+    if ((slot.params.flags & FLAG_ACCUM) != 0u) {
+        sum = texel_in(second, slot.params.src2_size, at + slot.params.rel2).r;
+    }
     for (var i = 0u; i < slot.params.count; i++) {
         sum += datum(i) * scalar_in(input, slot.params.src_size, along_coord(start, i32(i)));
     }

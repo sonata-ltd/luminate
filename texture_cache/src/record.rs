@@ -1186,6 +1186,30 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         handle: &iced_core::image::Handle,
     ) -> Option<std::sync::Arc<crate::mask::DecodedMaskImage>>;
 
+    /// Filters an oversized logical source into `target` strictly on the GPU
+    /// by invoking `record_tile` for each bounded lattice tile needed by the
+    /// filter, with zero CPU readbacks.
+    ///
+    /// `source_bounds` is in `job`'s global lattice (`job.in_lattice(...)`).
+    /// Each `tile` passed to `record_tile` is a bounded lattice rectangle
+    /// inside `source_bounds`; `record_tile` records that tile into `scratch`
+    /// and returns `true` on success.
+    ///
+    /// Returns `Some(true)` when executed on the GPU, `Some(false)` if GPU
+    /// execution or tile recording failed, or `None` on backends without
+    /// GPU-tiled filtering (software `TinySkia`).
+    fn filter_tiled_source(
+        &mut self,
+        scratch: &TextureCache,
+        target: &TextureCache,
+        source_bounds: crate::effect::TexelRect,
+        job: &crate::effect::FilterJob,
+        record_tile: impl FnMut(&mut Self, crate::effect::TexelRect) -> bool,
+    ) -> Option<bool> {
+        let _ = (scratch, target, source_bounds, job, record_tile);
+        None
+    }
+
     /// Completes and publishes one coherent source snapshot.
     fn complete_source_transfer(
         &self,

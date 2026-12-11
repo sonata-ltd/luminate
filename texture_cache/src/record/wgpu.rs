@@ -1413,28 +1413,24 @@ impl WgpuCacheStore {
         )
     }
 
-    /// Filters a finite logical cache store that is retained as bounded
-    /// windows rather than one texture. `sample` supplies native cache
-    /// RGBA bytes and may lazily render/read the window containing the
-    /// requested texel.
-    #[allow(dead_code)]
-    pub(crate) fn filter_streamed_glass_picture(
+    /// Filters a GPU-resident [`GpuSource`](crate::effect::gpu::GpuSource)
+    /// (multipart GPU views or an on-demand GPU tile provider) strictly on the
+    /// GPU with zero CPU readbacks.
+    pub(crate) fn filter_glass_picture_source(
         &self,
-        source: crate::effect::TexelRect,
+        source: crate::effect::gpu::GpuSource<'_>,
         job: &crate::effect::FilterJob,
-        sample: impl Fn(i64, i64) -> [u8; 4],
     ) -> Option<crate::stored_view::StoredView> {
-        self.filter_streamed_glass_picture_masked(source, job, None, sample)
+        self.filter_glass_picture_source_masked(source, job, None)
     }
 
-    /// [`filter_streamed_glass_picture`](Self::filter_streamed_glass_picture)
-    /// with an optional GPU `R8Unorm` alpha mask applied in one direct pass.
-    pub(crate) fn filter_streamed_glass_picture_masked(
+    /// [`filter_glass_picture_source`](Self::filter_glass_picture_source) with
+    /// an optional fused GPU `R8Unorm` alpha mask.
+    pub(crate) fn filter_glass_picture_source_masked(
         &self,
-        source: crate::effect::TexelRect,
+        source: crate::effect::gpu::GpuSource<'_>,
         job: &crate::effect::FilterJob,
         alpha_mask: Option<crate::effect::gpu::GpuAlphaMask<'_>>,
-        sample: impl Fn(i64, i64) -> [u8; 4],
     ) -> Option<crate::stored_view::StoredView> {
         let pipelines = self.filters.get_or_init(|| {
             crate::effect::gpu::FilterPipelines::new(
@@ -1443,13 +1439,13 @@ impl WgpuCacheStore {
                 crate::CACHE_FORMAT,
             )
         });
-        pipelines.run_streamed_stored_masked(
+        pipelines.run_source_stored_masked(
             &self.gpu.device,
             &self.gpu.queue,
             source,
             job,
             alpha_mask,
-            sample,
+            None,
         )
     }
 
@@ -1547,6 +1543,18 @@ impl WgpuCacheStore {
         ) else {
             return false;
         };
+        self.install_filtered_target(target, view, size, job.scale(), reader);
+        true
+    }
+
+    fn install_filtered_target(
+        &self,
+        target: &TextureCache,
+        view: crate::stored_view::StoredView,
+        size: Size<u32>,
+        scale_factor: f32,
+        reader: bool,
+    ) {
         let mut entries = self.entries.lock();
         let placement = match entries.get(&target.id()) {
             Some(Entry::Recorded(texture)) => texture.placement,
@@ -1558,7 +1566,7 @@ impl WgpuCacheStore {
                 recorded_generation: 0,
                 stored: view,
                 size,
-                scale_factor: job.scale(),
+                scale_factor,
                 liveness: target.liveness(),
                 epoch: next_epoch(),
                 placement,
@@ -1569,6 +1577,100 @@ impl WgpuCacheStore {
         self.entries.touch(target.id());
         self.entries.set_reader(target.id(), reader);
         target.note_record();
+    }
+
+    /// Filters an oversized logical source into `target` strictly on the GPU
+    /// by invoking `record_tile` for each bounded lattice tile needed by the
+    /// filter, with zero CPU readbacks.
+    pub(crate) fn filter_tiled_source(
+        &self,
+        scratch: &TextureCache,
+        target: &TextureCache,
+        source_bounds: crate::effect::TexelRect,
+        job: &crate::effect::FilterJob,
+        mut record_tile: impl FnMut(crate::effect::TexelRect) -> bool,
+    ) -> bool {
+        let size = clamp_size(job.size());
+        if size != job.size() {
+            return false;
+        }
+        if !self.fits(size) {
+            log::warn!(
+                "skipping tiled GPU filter: target size {}x{} exceeds max texture dimension {}",
+                size.width,
+                size.height,
+                self.gpu.max_texture_dimension
+            );
+            return false;
+        }
+        let existing = {
+            let entries = self.entries.lock();
+            match entries.get(&target.id()) {
+                Some(Entry::Recorded(target)) if target.size == size => self.reusable(target),
+                _ => None,
+            }
+        };
+        let held_mask = match job.alpha_mask() {
+            Some(mask_job) => {
+                let Some((stored, mask_size)) = self.alpha_mask_stored(mask_job.handle.id()) else {
+                    return false;
+                };
+                Some((stored, mask_size, mask_job.origin))
+            }
+            None => None,
+        };
+        let gpu_mask = held_mask.as_ref().map(|(stored, mask_size, origin)| {
+            crate::effect::gpu::GpuAlphaMask {
+                view: stored.render(),
+                size: *mask_size,
+                origin: *origin,
+            }
+        });
+        let pipelines = self.filters.get_or_init(|| {
+            crate::effect::gpu::FilterPipelines::new(
+                &self.gpu.device,
+                &self.gpu.queue,
+                crate::CACHE_FORMAT,
+            )
+        });
+        let mut tile_failed = false;
+        let mut reader = false;
+        let mut provider = |tile: crate::effect::TexelRect| -> Option<(Arc<wgpu::TextureView>, crate::effect::TexelRect)> {
+            if tile_failed || !record_tile(tile) {
+                tile_failed = true;
+                return None;
+            }
+            reader |= self.reader_derived(scratch);
+            let view = {
+                let entries = self.entries.lock();
+                match entries.get(&scratch.id()) {
+                    Some(Entry::Recorded(texture)) => Some(texture.stored.render().clone()),
+                    _ => None,
+                }
+            };
+            let Some(view) = view else {
+                tile_failed = true;
+                return None;
+            };
+            Some((view, tile))
+        };
+        let Some(view) = pipelines.run_source_stored_masked(
+            &self.gpu.device,
+            &self.gpu.queue,
+            crate::effect::gpu::GpuSource::Tiled {
+                bounds: source_bounds,
+                provider: &mut provider,
+            },
+            job,
+            gpu_mask,
+            existing,
+        ) else {
+            return false;
+        };
+        if tile_failed {
+            return false;
+        }
+        self.install_filtered_target(target, view, size, job.scale(), reader);
         true
     }
 

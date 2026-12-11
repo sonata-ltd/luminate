@@ -15,7 +15,10 @@ use std::sync::{Arc, OnceLock};
 
 use iced_core::Size;
 
-use super::{Axis, FilterJob, Pass, Plan, TexelRect};
+use super::{Axis, FilterJob, Pass, Plan, Taps, TexelRect};
+
+#[path = "gpu_tiled.rs"]
+mod tiled;
 
 #[cfg(test)]
 #[path = "gpu_pipeline_tests.rs"]
@@ -115,6 +118,78 @@ const FLAG_GAMMA: u32 = 2;
 const FLAG_MASKED: u32 = 4;
 const FLAG_FROM_ALPHA: u32 = 8;
 const FLAG_ALPHA_MASK: u32 = 16;
+const FLAG_ACCUM: u32 = 32;
+
+/// One GPU-resident source texture part covering a region of the filter's
+/// lattice.
+///
+/// `storage_rect` is the full lattice rectangle stored in `view` (texel
+/// `(0, 0)` of `view` corresponds to `(storage_rect.x0, storage_rect.y0)`).
+/// `owned_rect` (`⊆ storage_rect`) is the non-overlapping lattice region owned
+/// by this part; regions outside all parts' `owned_rect`s read as transparent
+/// zero.
+#[derive(Clone, Copy)]
+pub(crate) struct GpuSourcePart<'a> {
+    /// Sampled GPU texture view (hardware-decoded render view in store format).
+    pub(crate) view: &'a wgpu::TextureView,
+    /// Full lattice rectangle stored in `view`.
+    pub(crate) storage_rect: TexelRect,
+    /// Non-overlapping lattice rectangle owned by this part (`⊆ storage_rect`).
+    pub(crate) owned_rect: TexelRect,
+}
+
+/// On-demand GPU tile provider callback: given a bounded lattice rectangle
+/// (`width <= limit && height <= limit`), returns `Some((view, storage_rect))`
+/// containing the requested texels in store format, or `None` if the region is
+/// completely transparent.
+///
+/// After each invocation, the filter submits its GPU load pass before calling
+/// the provider again, so callers may safely reuse a single GPU scratch
+/// texture across invocations.
+pub(crate) type GpuTileProvider<'a> =
+    &'a mut dyn FnMut(TexelRect) -> Option<(Arc<wgpu::TextureView>, TexelRect)>;
+
+/// GPU-resident source input to [`FilterPipelines::run_source_masked`] and
+/// [`FilterPipelines::run_source_stored_masked`].
+///
+/// All rectangles are expressed in the [`FilterJob`]'s global lattice
+/// (`job.in_lattice(...)`).
+pub(crate) enum GpuSource<'a> {
+    /// A single GPU texture covering `rect`.
+    Single {
+        /// Hardware-decoded render view in store format.
+        view: &'a wgpu::TextureView,
+        /// Lattice rectangle stored in `view`.
+        rect: TexelRect,
+    },
+    /// Multiple GPU textures covering disjoint `owned_rect`s within `bounds`.
+    /// Regions outside all parts' `owned_rect`s read as transparent zero.
+    Multipart {
+        /// Bounding lattice rectangle of the logical source.
+        bounds: TexelRect,
+        /// Source parts in lattice coordinates.
+        parts: &'a [GpuSourcePart<'a>],
+    },
+    /// On-demand GPU tile provider covering `bounds`, invoked only for bounded
+    /// lattice tiles (`width <= limit && height <= limit`) needed by the
+    /// filter.
+    Tiled {
+        /// Bounding lattice rectangle of the logical source.
+        bounds: TexelRect,
+        /// Tile provider returning a GPU texture view and its `storage_rect`.
+        provider: GpuTileProvider<'a>,
+    },
+}
+
+impl GpuSource<'_> {
+    /// Bounding lattice rectangle of this logical source.
+    fn bounds(&self) -> TexelRect {
+        match self {
+            Self::Single { rect, .. } => *rect,
+            Self::Multipart { bounds, .. } | Self::Tiled { bounds, .. } => *bounds,
+        }
+    }
+}
 
 /// GPU single-channel `R8Unorm` alpha mask bound to `@binding(1) second`
 /// during `fs_store` or `fs_mask_direct`.
@@ -406,10 +481,6 @@ fn offset(value: i64) -> Option<i32> {
 
 fn relative_offset(value: i64, origin: i64) -> Option<i32> {
     value.checked_sub(origin).and_then(offset)
-}
-
-fn reduced_axis_extra(halvings: bool) -> i64 {
-    i64::from(u32::from(halvings)) * 4
 }
 
 /// Converts an IEEE-754 `f32` to `f16` bits (round to nearest, ties to even).
@@ -950,7 +1021,7 @@ impl FilterPipelines {
     /// (`sample` returns native cache RGBA bytes) on the CPU, then uploads
     /// the result into a new target. Returns `None` cleanly if `job.size()`
     /// exceeds the device's texture limit.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn run_streamed_stored(
         &self,
         device: &wgpu::Device,
@@ -964,6 +1035,7 @@ impl FilterPipelines {
 
     /// [`run_streamed_stored`](Self::run_streamed_stored) with an optional
     /// GPU `R8Unorm` alpha mask multiplied in a single direct pass after upload.
+    #[cfg(test)]
     pub(crate) fn run_streamed_stored_masked(
         &self,
         device: &wgpu::Device,
@@ -1083,13 +1155,55 @@ impl FilterPipelines {
         self.run_input_rect(device, queue, source, source_rect, job, alpha_mask, target)
     }
 
+    /// Runs `job` on a [`GpuSource`] (single texture, multipart textures, or
+    /// on-demand GPU tile provider) into `target` (or a newly allocated
+    /// [`StoredView`](crate::stored_view::StoredView) of `job.size()`),
+    /// optionally multiplying by a fused single-channel `R8Unorm` alpha mask.
+    ///
+    /// Executes strictly on the GPU in bounded tiles whenever domains exceed
+    /// [`side_limit`] or the source is multipart / tiled, with zero CPU
+    /// readbacks. Returns `None` cleanly if `target` is `None` and
+    /// `job.size()` exceeds the device's hardware texture dimension limit.
     #[allow(clippy::too_many_arguments)]
-    fn run_input_rect(
+    pub(crate) fn run_source_stored_masked(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        source: &wgpu::TextureView,
-        source_rect: TexelRect,
+        source: GpuSource<'_>,
+        job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
+        target: Option<crate::stored_view::StoredView>,
+    ) -> Option<crate::stored_view::StoredView> {
+        if target.is_none() && !Self::fits_hardware_target(device, job.size()) {
+            log::warn!(
+                "skipping GPU filter: target size {}x{} exceeds max texture dimension {}",
+                job.size().width,
+                job.size().height,
+                device.limits().max_texture_dimension_2d
+            );
+            return None;
+        }
+        let target = target.unwrap_or_else(|| self.stored_target(device, job.size()));
+        self.run_source_masked(
+            device,
+            queue,
+            source,
+            job,
+            alpha_mask,
+            Some(target.render().clone()),
+        )?;
+        Some(target)
+    }
+
+    /// Runs `job` on a [`GpuSource`] into `target` (or a new texture view of
+    /// `job.size()`), optionally multiplying by a fused single-channel
+    /// `R8Unorm` alpha mask.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_source_masked(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut source: GpuSource<'_>,
         job: &FilterJob,
         alpha_mask: Option<GpuAlphaMask<'_>>,
         target: Option<Arc<wgpu::TextureView>>,
@@ -1107,85 +1221,121 @@ impl FilterPipelines {
         let formats = self.formats(plan);
         let out_rect = job.in_lattice(job.target_rect());
         let mirror = job.mirror().map(|bounds| job.in_lattice(bounds));
-        // Single-pass clip-path/mask direct path: no filter passes means zero
-        // float intermediates — read cache format + R8Unorm mask straight into
-        // the cache-format target.
-        if plan.passes().is_empty()
-            && let Some(mask) = alpha_mask
+        let mut target = target;
+        if let GpuSource::Single {
+            view,
+            rect: source_rect,
+        } = source
         {
-            let target = target.unwrap_or_else(|| self.target(device, job.size()));
-            let mut run = Run::new(
-                self,
-                device,
-                queue,
-                "iced_texture_cache filter mask direct",
-                HALF,
-            );
-            run.mask_direct(&target, source, source_rect, job, out_rect, mirror, mask);
-            run.submit();
-            return Some(target);
-        }
-        let limit = side_limit(device);
-        if !domains_fit(plan, source_rect, out_rect, mirror, limit) {
-            // Tile the output into bounded GPU tiles whose domains (including
-            // mirrored blurs reflecting against `mirror`) fit `limit`.
-            let Some(side) = tile_side(plan, source_rect, out_rect, mirror, limit) else {
-                crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
-                return self.through_executor_masked(
+            // Single-pass clip-path/mask direct path: no filter passes means
+            // zero float intermediates — read cache format + R8Unorm mask
+            // straight into the cache-format target.
+            if plan.passes().is_empty()
+                && let Some(mask) = alpha_mask
+            {
+                let target = target.unwrap_or_else(|| self.target(device, job.size()));
+                let mut run = Run::new(
+                    self,
                     device,
                     queue,
-                    source,
-                    source_rect,
-                    job,
-                    alpha_mask,
-                    target,
+                    "iced_texture_cache filter mask direct",
+                    HALF,
                 );
-            };
-            let target = target.unwrap_or_else(|| self.target(device, job.size()));
-            for (index, tile) in tiles(out_rect, side).into_iter().enumerate() {
-                let needed = domains(plan, source_rect, tile, mirror);
-                let mut run = Run::new(self, device, queue, "iced_texture_cache filter", formats);
-                let current = run.load(source, job, needed[0], source_rect);
-                let current = run.passes(plan, &needed, mirror, current);
-                if run.oversize {
-                    crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
-                    run.abandon();
-                    return self.through_executor_masked(
-                        device,
-                        queue,
-                        source,
-                        source_rect,
-                        job,
-                        alpha_mask,
-                        Some(target),
-                    );
-                }
-                run.store_window(&target, &current, out_rect, tile, index == 0, alpha_mask);
+                run.mask_direct(&target, view, source_rect, job, out_rect, mirror, mask);
                 run.submit();
+                return Some(target);
             }
+            let limit = side_limit(device);
+            if domains_fit(plan, source_rect, out_rect, mirror, limit) {
+                let needed = domains(plan, source_rect, out_rect, mirror);
+                let mut run = Run::new(self, device, queue, "iced_texture_cache filter", formats);
+                let current = run.load(view, job, needed[0], source_rect);
+                let current = run.passes(plan, &needed, mirror, current);
+                if !run.oversize {
+                    let target = target.unwrap_or_else(|| self.target(device, job.size()));
+                    run.store_window(&target, &current, out_rect, out_rect, true, alpha_mask);
+                    run.submit();
+                    return Some(target);
+                }
+                run.abandon();
+            } else if let Some(side) = tile_side(plan, source_rect, out_rect, mirror, limit) {
+                let resolved = target
+                    .take()
+                    .unwrap_or_else(|| self.target(device, job.size()));
+                let mut ok = true;
+                for (index, tile) in tiles(out_rect, side).into_iter().enumerate() {
+                    let needed = domains(plan, source_rect, tile, mirror);
+                    let mut run =
+                        Run::new(self, device, queue, "iced_texture_cache filter", formats);
+                    let current = run.load(view, job, needed[0], source_rect);
+                    let current = run.passes(plan, &needed, mirror, current);
+                    if run.oversize {
+                        run.abandon();
+                        ok = false;
+                        break;
+                    }
+                    run.store_window(&resolved, &current, out_rect, tile, index == 0, alpha_mask);
+                    run.submit();
+                }
+                if ok {
+                    return Some(resolved);
+                }
+                target = Some(resolved);
+            }
+        }
+
+        let target = target.unwrap_or_else(|| self.target(device, job.size()));
+        if tiled::run_tiled_gpu(self, device, queue, &mut source, job, alpha_mask, &target) {
             return Some(target);
         }
-        let needed = domains(plan, source_rect, out_rect, mirror);
-        let mut run = Run::new(self, device, queue, "iced_texture_cache filter", formats);
-        let current = run.load(source, job, needed[0], source_rect);
-        let current = run.passes(plan, &needed, mirror, current);
-        if run.oversize {
+
+        // Defensive fallback only for pathological `limit < 4` or 32-bit
+        // mirrored period overflow (`n > i32::MAX / 2`).
+        if let GpuSource::Single {
+            view,
+            rect: source_rect,
+        } = source
+        {
             crate::diagnostics::add(|local| &local.gpu_filter_executor_fallbacks, 1);
-            run.abandon();
             return self.through_executor_masked(
                 device,
                 queue,
-                source,
+                view,
                 source_rect,
                 job,
                 alpha_mask,
-                target,
+                Some(target),
             );
         }
-        let target = target.unwrap_or_else(|| self.target(device, job.size()));
-        run.store_window(&target, &current, out_rect, out_rect, true, alpha_mask);
-        run.submit();
-        Some(target)
+        log::warn!(
+            "skipping tiled GPU filter: limit {} or mirror period exceeds shader addressing",
+            side_limit(device)
+        );
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_input_rect(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: &wgpu::TextureView,
+        source_rect: TexelRect,
+        job: &FilterJob,
+        alpha_mask: Option<GpuAlphaMask<'_>>,
+        target: Option<Arc<wgpu::TextureView>>,
+    ) -> Option<Arc<wgpu::TextureView>> {
+        self.run_source_masked(
+            device,
+            queue,
+            GpuSource::Single {
+                view: source,
+                rect: source_rect,
+            },
+            job,
+            alpha_mask,
+            target,
+        )
     }
 
     #[cfg(test)]
@@ -1510,9 +1660,54 @@ fn mirrored_axis_fits(
         .is_some_and(|max_i| i32::try_from(max_i).is_ok())
 }
 
-/// Whether every domain of `plan` drawing `output` from `source` (mirrored
-/// at `mirror`) fits a texture of side `limit`, with room for a reduced
-/// axis's reconstruction tail.
+/// Whether one unmirrored axis pass reading `src_lo..src_hi` and producing
+/// `out_lo..out_hi` fits GPU intermediates of side `limit`.
+///
+/// Full-resolution domains (`src_lo..src_hi` and `out_lo..out_hi`) are checked
+/// directly against `limit`; the reconstruction tail (`m_lo..m_hi + 4`) and
+/// halving pyramid levels are checked on the reduced grid where they actually
+/// allocate.
+fn unmirrored_axis_fits(
+    axis: &Axis,
+    src_lo: i64,
+    src_hi: i64,
+    out_lo: i64,
+    out_hi: i64,
+    limit: i64,
+) -> bool {
+    if src_hi <= src_lo || out_hi <= out_lo {
+        return true;
+    }
+    if src_hi.saturating_sub(src_lo) > limit || out_hi.saturating_sub(out_lo) > limit {
+        return false;
+    }
+    if axis.halvings() == 0 {
+        return true;
+    }
+    let mut start = src_lo;
+    let mut end = src_hi;
+    for _ in 0..axis.halvings() {
+        let last = end - 1;
+        let next_lo = (start - 2).div_euclid(2) + i64::from((start - 2).rem_euclid(2) != 0);
+        let next_hi = (last + 1).div_euclid(2);
+        let next_end = next_hi.saturating_add(1);
+        if next_end.saturating_sub(next_lo) > limit {
+            return false;
+        }
+        start = next_lo;
+        end = next_end;
+    }
+    let Some((m_lo, _)) = axis.reconstruction(out_lo) else {
+        return false;
+    };
+    let Some((m_hi, _)) = axis.reconstruction(out_hi - 1) else {
+        return false;
+    };
+    m_hi.saturating_add(4).saturating_sub(m_lo) <= limit
+}
+
+/// Whether every domain and intermediate texture of `plan` drawing `output`
+/// from `source` (mirrored at `mirror`) fits a texture of side `limit`.
 fn domains_fit(
     plan: &Plan,
     source: TexelRect,
@@ -1521,23 +1716,22 @@ fn domains_fit(
     limit: i64,
 ) -> bool {
     let needed = domains(plan, source, output, mirror);
-    if let Some(mirror) = mirror {
-        for rect in &needed {
-            if !rect.is_empty()
-                && (i64::from(width(*rect)) > limit || i64::from(height(*rect)) > limit)
-            {
-                return false;
-            }
+    for rect in &needed {
+        if !rect.is_empty() && (i64::from(width(*rect)) > limit || i64::from(height(*rect)) > limit)
+        {
+            return false;
         }
-        for (i, pass) in plan.passes().iter().enumerate() {
-            let src = needed[i];
-            let out = needed[i + 1];
-            if out.is_empty() {
-                continue;
-            }
-            match pass {
-                Pass::Matrix(_) => {}
-                Pass::Blur(blur) => {
+    }
+    for (i, pass) in plan.passes().iter().enumerate() {
+        let src = needed[i];
+        let out = needed[i + 1];
+        if src.is_empty() || out.is_empty() {
+            continue;
+        }
+        match pass {
+            Pass::Matrix(_) => {}
+            Pass::Blur(blur) => {
+                if let Some(mirror) = mirror {
                     if !mirrored_axis_fits(
                         blur.x(),
                         src.x0,
@@ -1559,60 +1753,31 @@ fn domains_fit(
                     ) {
                         return false;
                     }
+                } else if !unmirrored_axis_fits(blur.x(), src.x0, src.x1, out.x0, out.x1, limit)
+                    || !unmirrored_axis_fits(blur.y(), src.y0, src.y1, out.y0, out.y1, limit)
+                {
+                    return false;
                 }
-                Pass::Shadow(shadow) => {
-                    let ex = reduced_axis_extra(shadow.x().halvings() > 0);
-                    let ey = reduced_axis_extra(shadow.y().halvings() > 0);
-                    if i64::from(width(src)).saturating_add(ex) > limit
-                        || i64::from(height(src)).saturating_add(ey) > limit
-                        || i64::from(width(out)).saturating_add(ex) > limit
-                        || i64::from(height(out)).saturating_add(ey) > limit
+            }
+            Pass::Shadow(shadow) => {
+                if !unmirrored_axis_fits(shadow.x(), src.x0, src.x1, out.x0, out.x1, limit)
+                    || !unmirrored_axis_fits(shadow.y(), src.y0, src.y1, out.y0, out.y1, limit)
+                {
+                    return false;
+                }
+            }
+            Pass::TextShadows(shadows) => {
+                for shadow in shadows {
+                    if !unmirrored_axis_fits(shadow.x(), src.x0, src.x1, out.x0, out.x1, limit)
+                        || !unmirrored_axis_fits(shadow.y(), src.y0, src.y1, out.y0, out.y1, limit)
                     {
                         return false;
                     }
                 }
-                Pass::TextShadows(shadows) => {
-                    for shadow in shadows {
-                        let ex = reduced_axis_extra(shadow.x().halvings() > 0);
-                        let ey = reduced_axis_extra(shadow.y().halvings() > 0);
-                        if i64::from(width(src)).saturating_add(ex) > limit
-                            || i64::from(height(src)).saturating_add(ey) > limit
-                            || i64::from(width(out)).saturating_add(ex) > limit
-                            || i64::from(height(out)).saturating_add(ey) > limit
-                        {
-                            return false;
-                        }
-                    }
-                }
             }
         }
-        return true;
     }
-    let (extra_x, extra_y) = plan
-        .passes()
-        .iter()
-        .fold((0_i64, 0_i64), |(x, y), pass| match pass {
-            Pass::Blur(blur) => (
-                x.max(reduced_axis_extra(blur.x().halvings() > 0)),
-                y.max(reduced_axis_extra(blur.y().halvings() > 0)),
-            ),
-            Pass::Shadow(shadow) => (
-                x.max(reduced_axis_extra(shadow.x().halvings() > 0)),
-                y.max(reduced_axis_extra(shadow.y().halvings() > 0)),
-            ),
-            Pass::TextShadows(shadows) => shadows.iter().fold((x, y), |(ax, ay), shadow| {
-                (
-                    ax.max(reduced_axis_extra(shadow.x().halvings() > 0)),
-                    ay.max(reduced_axis_extra(shadow.y().halvings() > 0)),
-                )
-            }),
-            Pass::Matrix(_) => (x, y),
-        });
-    needed.into_iter().all(|rect| {
-        rect.is_empty()
-            || i64::from(width(rect)).saturating_add(extra_x) <= limit
-                && i64::from(height(rect)).saturating_add(extra_y) <= limit
-    })
+    true
 }
 
 /// The side of the output tiles a `plan` over `output` (unmirrored or
@@ -2947,7 +3112,7 @@ impl Run<'_> {
 #[cfg(test)]
 mod helper_tests {
     use super::{
-        SHADER, bucket_side, f16_to_f32, f32_to_f16, reconstruct_params, reduced_axis_extra,
+        SHADER, bucket_side, domains_fit, f16_to_f32, f32_to_f16, reconstruct_params,
         relative_offset,
     };
 
@@ -3081,8 +3246,35 @@ mod helper_tests {
     }
 
     #[test]
-    fn reduced_shadow_axes_reserve_reconstruction_tail() {
-        assert_eq!(reduced_axis_extra(false), 0);
-        assert_eq!(reduced_axis_extra(true), 4);
+    fn domains_fit_checks_reconstruction_tail_on_reduced_grid_not_full_res() {
+        use crate::effect::{Plan, TexelRect};
+        use iced_animate::filter::{Filter, FilterList};
+        use iced_animate::values::Length;
+
+        let plan = Plan::new(&FilterList::new([Filter::Blur(Length::px(2400.0))]), 1.0);
+        let source = TexelRect::new(0, 0, 8192, 1024);
+        let output = TexelRect::new(0, 0, 128, 128);
+        assert!(
+            domains_fit(&plan, source, output, None, 8192),
+            "8192-wide source with reduced blur must fit single-pass at limit 8192"
+        );
+        assert!(
+            !domains_fit(&plan, TexelRect::new(0, 0, 8193, 1024), output, None, 8192),
+            "8193-wide source exceeds limit 8192 and routes to tiled GPU execution"
+        );
+
+        // At a tiny limit where `m_hi + 4 - m_lo > limit`, the reduced
+        // reconstruction tail itself rejects single-pass even though `out <= limit`.
+        let small_reduced = Plan::new(&FilterList::new([Filter::Blur(Length::px(7.0))]), 1.0);
+        assert!(
+            !domains_fit(
+                &small_reduced,
+                TexelRect::new(0, 0, 8, 8),
+                TexelRect::new(0, 0, 8, 8),
+                None,
+                7,
+            ),
+            "reconstruction tail on reduced grid exceeding limit must reject single-pass"
+        );
     }
 }

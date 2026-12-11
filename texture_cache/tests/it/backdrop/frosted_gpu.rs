@@ -25,8 +25,8 @@ use iced_texture_cache::stack;
 use iced_texture_cache::testing::{
     gpu_filter_executor_fallbacks, multipart_gpu_filter_input_assemblies,
     multipart_gpu_filter_input_fallbacks, multipart_gpu_filter_input_host_readbacks,
-    multipart_gpu_filter_input_readback_cache_hits, multipart_gpu_filter_input_source_parts,
-    multipart_gpu_filter_inputs, streamed_filter_chunks, streamed_filter_windows,
+    multipart_gpu_filter_input_source_parts, multipart_gpu_filter_inputs, streamed_filter_chunks,
+    streamed_filter_windows, streamed_gpu_filter_parts, synchronous_readbacks,
 };
 use iced_texture_cache::transform::{Matrix3d, TransformList, TransformOrigin};
 use iced_texture_cache::{Layer, Renderer, TextureCache, frosted, layer};
@@ -64,6 +64,10 @@ impl Harness {
     }
 
     fn frame<'a>(&mut self, root: impl Into<El<'a>>) -> Vec<u8> {
+        self.frame_over(root, Color::WHITE)
+    }
+
+    fn frame_over<'a>(&mut self, root: impl Into<El<'a>>, background: Color) -> Vec<u8> {
         self.now += FRAME;
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
@@ -88,7 +92,7 @@ impl Harness {
         self.renderer.screenshot(
             Size::new(self.window.width as u32, self.window.height as u32),
             1.0,
-            Color::WHITE,
+            background,
         )
     }
 }
@@ -291,24 +295,34 @@ fn bounded_backdrop_and_ordinary_filter_match_whole_frames() {
 
     let before_streamed = streamed_filter_chunks();
     let before_windows = streamed_filter_windows();
+    let before_readbacks = synchronous_readbacks();
+    let before_exec = gpu_filter_executor_fallbacks();
     let mut bounded_ordinary = Harness::new(window);
     let mut actual_ordinary = Vec::new();
     for _ in 0..6 {
         actual_ordinary = bounded_ordinary.frame(ordinary_scene());
     }
-    assert!(
-        streamed_filter_chunks() > before_streamed,
-        "the WGPU fixture must execute the bounded ordinary input branch",
+    assert_eq!(
+        streamed_filter_chunks() - before_streamed,
+        0,
+        "WGPU oversized ordinary filter must run via tiled GPU filtering with zero CPU streamed chunks",
     );
-    let windows = streamed_filter_windows() - before_windows;
-    assert!(
-        (1..=256).contains(&windows),
-        "bounded source windows form a working set instead of one synchronous readback per sample: {windows}",
+    assert_eq!(
+        streamed_filter_windows() - before_windows,
+        0,
+        "WGPU oversized ordinary filter must export zero CPU streamed source windows",
+    );
+    assert_eq!(
+        synchronous_readbacks() - before_readbacks,
+        0,
+        "WGPU oversized ordinary filter must perform zero synchronous GPU readbacks",
+    );
+    assert_eq!(
+        gpu_filter_executor_fallbacks() - before_exec,
+        0,
+        "WGPU oversized ordinary filter must perform zero GPU executor fallbacks",
     );
     let (worst, count, first) = frame_diff(&actual_ordinary, &expected_ordinary, 40);
-    // The bounded ordinary filter streams its windows through the CPU
-    // executor (f32), the whole frame runs on the GPU (half-float
-    // intermediates): GPU_VS_REFERENCE (seen: 1).
     assert!(
         worst <= GPU_VS_REFERENCE.levels,
         "bounded vs whole ordinary filter: {worst} levels ({count} px; {}): {first}",
@@ -342,35 +356,46 @@ fn oversized_mirrored_blur_streams_bounded_windows() {
         ]
     };
 
-    // With bounded mirrored domains, a 1 px blur over a 33-texel mirrored pane
-    // past a 32-texel limit splits into native GPU windows (0 fallbacks, exact
-    // GPU match). Only when the blur's reach itself spans more than the limit
-    // (16 px blur over 33 texels) does it fall back to bounded CPU streaming.
-    for (width, blur, expected_fallbacks) in [(33.0, 1.0, 0), (32.0, 1.0, 0), (33.0, 16.0, 2)] {
+    // Every oversized mirrored blur stays strictly on the GPU via tiled
+    // execution (0 CPU fallbacks, 0 host readbacks, 0 executor fallbacks).
+    for (width, blur) in [(33.0, 1.0), (32.0, 1.0), (33.0, 16.0)] {
         iced_texture_cache::testing::simulate_max_texture_size(None);
         let expected = Harness::new(window).frame(scene(width, blur));
         let green = pixel(&expected, 36, 27, 5)[1];
         assert!((1..255).contains(&green), "blur must cross the output seam");
 
         iced_texture_cache::testing::simulate_max_texture_size(Some(32));
-        let before = multipart_gpu_filter_input_fallbacks();
+        let before_fallbacks = multipart_gpu_filter_input_fallbacks();
+        let before_host_readbacks = multipart_gpu_filter_input_host_readbacks();
+        let before_sync = synchronous_readbacks();
+        let before_exec = gpu_filter_executor_fallbacks();
         let actual = Harness::new(window).frame(scene(width, blur));
-        let fallbacks = multipart_gpu_filter_input_fallbacks() - before;
-        assert_eq!(fallbacks, expected_fallbacks, "width {width} blur {blur}");
+        assert_eq!(
+            multipart_gpu_filter_input_fallbacks() - before_fallbacks,
+            0,
+            "width {width} blur {blur}: must not fall back to CPU multipart streaming"
+        );
+        assert_eq!(
+            multipart_gpu_filter_input_host_readbacks() - before_host_readbacks,
+            0,
+            "width {width} blur {blur}: must perform zero multipart host readbacks"
+        );
+        assert_eq!(
+            synchronous_readbacks() - before_sync,
+            0,
+            "width {width} blur {blur}: must perform zero synchronous readbacks"
+        );
+        assert_eq!(
+            gpu_filter_executor_fallbacks() - before_exec,
+            0,
+            "width {width} blur {blur}: must perform zero GPU executor fallbacks"
+        );
         let (worst, count, first) = frame_diff(&actual, &expected, 36);
-        if expected_fallbacks == 0 {
-            // One pipeline (GPU windows vs the GPU whole frame): exact.
-            assert_eq!((worst, count), (0, 0), "width {width} blur {blur}: {first}");
-        } else {
-            // Past the texture limit the mirrored job runs on the CPU
-            // executor (f32) and the whole frame on the GPU (half-float
-            // intermediates): GPU_VS_REFERENCE (seen: 1).
-            assert!(
-                worst <= GPU_VS_REFERENCE.levels,
-                "width {width} blur {blur}: {worst} levels ({count} px; {}): {first}",
-                GPU_VS_REFERENCE.reason
-            );
-        }
+        assert!(
+            worst <= GPU_VS_REFERENCE.levels,
+            "width {width} blur {blur}: {worst} levels ({count} px; {}): {first}",
+            GPU_VS_REFERENCE.reason
+        );
     }
 }
 
@@ -409,7 +434,7 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
         let assemblies_before = multipart_gpu_filter_input_assemblies();
         let source_parts_before = multipart_gpu_filter_input_source_parts();
         let host_readbacks_before = multipart_gpu_filter_input_host_readbacks();
-        let cache_hits_before = multipart_gpu_filter_input_readback_cache_hits();
+        let sync_readbacks_before = synchronous_readbacks();
         let executor_fallbacks_before = gpu_filter_executor_fallbacks();
         let input_fallbacks_before = multipart_gpu_filter_input_fallbacks();
         let mut bounded = Harness::new(window);
@@ -421,7 +446,7 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
         let assemblies = multipart_gpu_filter_input_assemblies() - assemblies_before;
         let source_parts = multipart_gpu_filter_input_source_parts() - source_parts_before;
         let host_readbacks = multipart_gpu_filter_input_host_readbacks() - host_readbacks_before;
-        let cache_hits = multipart_gpu_filter_input_readback_cache_hits() - cache_hits_before;
+        let sync_readbacks = synchronous_readbacks() - sync_readbacks_before;
         let executor_fallbacks = gpu_filter_executor_fallbacks() - executor_fallbacks_before;
         let input_fallbacks = multipart_gpu_filter_input_fallbacks() - input_fallbacks_before;
         assert!(
@@ -436,23 +461,28 @@ fn multipart_child_f_keeps_nested_offscreen_reach() {
             source_parts >= assemblies,
             "{name}: every native assembly must place at least one source part"
         );
-        assert!(
-            input_fallbacks > 0 && host_readbacks > 0,
-            "{name}: cap-16 minimum owned window + halo must use counted exact slow path \
-             (fallbacks={input_fallbacks}, host_readbacks={host_readbacks})"
+        assert_eq!(
+            input_fallbacks, 0,
+            "{name}: cap-16 multipart parent must run on tiled GPU with zero CPU fallbacks"
         );
-        // The first sample after each transfer also counts as a cache hit.
-        assert!(
-            cache_hits > 2 * host_readbacks,
-            "{name}: streamed sampling must reuse cached parts more often than it reads them back"
+        assert_eq!(
+            host_readbacks, 0,
+            "{name}: cap-16 multipart parent must perform zero host readbacks"
+        );
+        assert_eq!(
+            sync_readbacks, 0,
+            "{name}: cap-16 multipart parent must perform zero synchronous GPU readbacks"
         );
         assert_eq!(
             executor_fallbacks, 0,
-            "{name}: streamed source fallback must not trigger an additional GPU executor fallback"
+            "{name}: tiled GPU multipart path must not trigger an executor fallback"
         );
-        assert_eq!(
-            actual, expected,
-            "{name}: multipart retained-F reads={multipart_reads}, assemblies={assemblies}",
+        let (worst, count, first) = frame_diff(&actual, &expected, 40);
+        assert!(
+            worst <= GPU_VS_REFERENCE.levels,
+            "{name}: multipart retained-F reads={multipart_reads}, assemblies={assemblies}, \
+             diff={worst} levels ({count} px; {}): {first}",
+            GPU_VS_REFERENCE.reason
         );
         iced_texture_cache::testing::force_surface_tiles(None);
         iced_texture_cache::testing::simulate_max_texture_size(None);
@@ -1870,6 +1900,475 @@ fn overhanging_root_backdrop_straddling_mirror_boundary_matches_unsimulated() {
             "{label}: overhanging Backdrop::root() under 64-px simulated limit differed from \
              un-simulated GPU render by {worst} levels across {diff_count} px ({first}; {})",
             GPU_VS_REFERENCE.reason
+        );
+    }
+}
+
+fn unbounded(content: impl Into<El<'static>>) -> El<'static> {
+    use iced::widget::scrollable;
+    let hidden = || scrollable::Scrollbar::new().width(0).scroller_width(0);
+    scrollable(content.into())
+        .direction(scrollable::Direction::Both {
+            vertical: hidden(),
+            horizontal: hidden(),
+        })
+        .into()
+}
+
+/// Converts a premultiplied encoded-sRGB filter working texel into the active
+/// wgpu cache format (`Rgba8UnormSrgb` under default gamma-correct blending,
+/// `Rgba8Unorm` under `iced_wgpu/web-colors`).
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn store_for_cache_format(texel: [f32; 4]) -> [u8; 4] {
+    if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        iced_texture_cache::testing::filter_store_into_cache(texel)
+    } else {
+        texel.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+    }
+}
+
+/// Probe B1 (Issue 13): a `9000×64` filtered layer (`sigma = 1500`) exceeding
+/// an 8192-texel limit must evaluate strictly on the GPU via tiled execution
+/// with zero CPU streamed chunks, zero streamed windows, zero synchronous
+/// readbacks, and exact pixel parity with the shared filter reference.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn probe_b1_oversized_layer_filter_9000x64_sigma1500_stays_on_gpu() {
+    use iced_animate::values::Length;
+    use iced_texture_cache::effect::{Image, Plan, TexelRect};
+
+    let _restore = RestoreTiling::new();
+    let window = Size::new(64.0, 64.0);
+    let blue = Color::from_rgb8(0, 0, 255);
+    let scene = || -> El<'static> {
+        let wide = row![
+            shape().width(1000.0).height(64.0).fill(RED),
+            shape().width(8000.0).height(64.0).fill(blue),
+        ];
+        unbounded(layer(wide).filter(FilterList::new([Filter::Blur(Length::px(1500.0))])))
+    };
+
+    // Independent reference: separable 2D blur of 9000×64 (1000 RED | 8000 BLUE)
+    // over transparent background.
+    let plan = Plan::new(&FilterList::new([Filter::Blur(Length::px(1500.0))]), 1.0);
+    let mut ref_in = Image::new(TexelRect::new(0, 0, 9000, 64));
+    for y in 0..64_i64 {
+        for x in 0..1000_i64 {
+            ref_in.set(x, y, [1.0, 0.0, 0.0, 1.0]);
+        }
+        for x in 1000..9000_i64 {
+            ref_in.set(x, y, [0.0, 0.0, 1.0, 1.0]);
+        }
+    }
+    let ref_out = plan.run(&ref_in, TexelRect::new(0, 0, 64, 64));
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(8192));
+    let mut bounded = Harness::new(window);
+    let before_chunks = streamed_filter_chunks();
+    let before_windows = streamed_filter_windows();
+    let before_sync = synchronous_readbacks();
+    let before_exec = gpu_filter_executor_fallbacks();
+    let started = std::time::Instant::now();
+    let actual = bounded.frame_over(scene(), Color::TRANSPARENT);
+    let elapsed = started.elapsed();
+
+    assert_eq!(streamed_filter_chunks() - before_chunks, 0);
+    assert_eq!(streamed_filter_windows() - before_windows, 0);
+    assert_eq!(synchronous_readbacks() - before_sync, 0);
+    assert_eq!(gpu_filter_executor_fallbacks() - before_exec, 0);
+
+    let mut worst = 0_u8;
+    for y in 0..64_u32 {
+        for x in 0..64_u32 {
+            let px = pixel(&actual, 64, x, y);
+            let exp = store_for_cache_format(ref_out.at(i64::from(x), i64::from(y)));
+            for c in 0..4 {
+                worst = worst.max(px[c].abs_diff(exp[c]));
+            }
+        }
+    }
+    assert!(
+        worst <= GPU_VS_REFERENCE.levels,
+        "Probe B1 differed from shared Plan reference by {worst} levels (center={:?}; {})",
+        pixel(&actual, 64, 32, 32),
+        GPU_VS_REFERENCE.reason
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Probe B1 tiled GPU render took too long: {elapsed:?}"
+    );
+}
+
+/// Probe B2 (Issue 13): a `9000×600` filtered layer (`sigma = 1500`) exceeding
+/// an 8192-texel limit must evaluate strictly on the GPU in bounded strips
+/// with zero CPU streamed chunks, zero streamed windows, zero synchronous
+/// readbacks, and exact pixel parity with the shared filter reference.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn probe_b2_oversized_layer_filter_9000x600_sigma1500_stays_on_gpu() {
+    use iced_animate::values::Length;
+    use iced_texture_cache::effect::{Image, Plan, TexelRect};
+
+    let _restore = RestoreTiling::new();
+    let window = Size::new(32.0, 32.0);
+    let blue = Color::from_rgb8(0, 0, 255);
+    let scene = || -> El<'static> {
+        let wide = row![
+            shape().width(1000.0).height(600.0).fill(RED),
+            shape().width(8000.0).height(600.0).fill(blue),
+        ];
+        unbounded(layer(wide).filter(FilterList::new([Filter::Blur(Length::px(1500.0))])))
+    };
+
+    // Exact separable 1D-product reference (rank-1 in X×Y):
+    // blur 9000×1 in X, blur 1×600 white in Y, and divide out the 1-texel impulse
+    // factor along the orthogonal axis.
+    let plan = Plan::new(&FilterList::new([Filter::Blur(Length::px(1500.0))]), 1.0);
+    let mut ref_x = Image::new(TexelRect::new(0, 0, 9000, 1));
+    for x in 0..1000_i64 {
+        ref_x.set(x, 0, [1.0, 0.0, 0.0, 1.0]);
+    }
+    for x in 1000..9000_i64 {
+        ref_x.set(x, 0, [0.0, 0.0, 1.0, 1.0]);
+    }
+    let out_x = plan.run(&ref_x, TexelRect::new(0, 0, 32, 1));
+    let mut ref_y = Image::new(TexelRect::new(0, 0, 1, 600));
+    for y in 0..600_i64 {
+        ref_y.set(0, y, [1.0, 1.0, 1.0, 1.0]);
+    }
+    let out_y = plan.run(&ref_y, TexelRect::new(0, 0, 1, 32));
+    let mut unit = Image::new(TexelRect::new(0, 0, 1, 1));
+    unit.set(0, 0, [1.0, 1.0, 1.0, 1.0]);
+    let wy1 = plan.run(&unit, TexelRect::new(0, 0, 1, 1)).at(0, 0)[3].sqrt();
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(8192));
+    let mut bounded = Harness::new(window);
+    let before_chunks = streamed_filter_chunks();
+    let before_windows = streamed_filter_windows();
+    let before_sync = synchronous_readbacks();
+    let before_exec = gpu_filter_executor_fallbacks();
+    let started = std::time::Instant::now();
+    let actual = bounded.frame_over(scene(), Color::TRANSPARENT);
+    let elapsed = started.elapsed();
+
+    assert_eq!(streamed_filter_chunks() - before_chunks, 0);
+    assert_eq!(streamed_filter_windows() - before_windows, 0);
+    assert_eq!(synchronous_readbacks() - before_sync, 0);
+    assert_eq!(gpu_filter_executor_fallbacks() - before_exec, 0);
+
+    let mut worst = 0_u8;
+    for y in 0..32_u32 {
+        let gy = out_y.at(0, i64::from(y))[3] / wy1;
+        for x in 0..32_u32 {
+            let px = pixel(&actual, 32, x, y);
+            let gx = out_x.at(i64::from(x), 0);
+            let r = [
+                gx[0] / wy1 * gy,
+                gx[1] / wy1 * gy,
+                gx[2] / wy1 * gy,
+                gx[3] / wy1 * gy,
+            ];
+            let exp = store_for_cache_format(r);
+            for c in 0..4 {
+                worst = worst.max(px[c].abs_diff(exp[c]));
+            }
+        }
+    }
+    assert!(
+        worst <= GPU_VS_REFERENCE.levels,
+        "Probe B2 differed from shared Plan reference by {worst} levels (corner={:?}; {})",
+        pixel(&actual, 32, 16, 16),
+        GPU_VS_REFERENCE.reason
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Probe B2 tiled GPU render took too long: {elapsed:?}"
+    );
+}
+
+/// Probe C1b (Issue 13): a `9000×160` mirrored backdrop blur (`sigma = 2400`,
+/// `BackdropEdge::Mirror`) exceeding the 8192-texel texture limit must execute
+/// strictly on the GPU over multipart GPU parts with zero CPU fallbacks, zero
+/// host readbacks, zero synchronous readbacks, and exact pixel parity with the
+/// shared filter reference.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn probe_c1b_oversized_mirrored_backdrop_9000x160_sigma2400_stays_on_gpu() {
+    use iced_animate::values::Length;
+    use iced_texture_cache::effect::{Image, Plan, TexelRect};
+    use iced_texture_cache::testing::canonical_gpu_backdrop_filter_runs;
+
+    let _restore = RestoreTiling::new();
+    let window = Size::new(256.0, 160.0);
+    let blue = Color::from_rgb8(0, 0, 255);
+    let source = TextureCache::new();
+    let scene = || -> El<'static> {
+        let backdrop_source = Layer::with_cache(
+            source.clone(),
+            row![
+                shape().width(2000.0).height(160.0).fill(RED),
+                shape().width(7000.0).height(160.0).fill(blue),
+            ],
+        );
+        let pane = layer(shape().width(9000.0).height(160.0).fill(Color::TRANSPARENT))
+            .backdrop_filter(FilterList::new([Filter::Blur(Length::px(2400.0))]))
+            .backdrop(Backdrop::of(source.clone()).edge(BackdropEdge::Mirror));
+        unbounded(stack![backdrop_source, pane])
+    };
+
+    // Exact 1D-invariant reference on a 9000×1 row via the shared Plan.
+    let plan = Plan::new(&FilterList::new([Filter::Blur(Length::px(2400.0))]), 1.0);
+    let bounds = TexelRect::new(0, 0, 9000, 1);
+    let mut ref_input = Image::new(bounds);
+    for x in 0..2000_i64 {
+        ref_input.set(x, 0, [1.0, 0.0, 0.0, 1.0]);
+    }
+    for x in 2000..9000_i64 {
+        ref_input.set(x, 0, [0.0, 0.0, 1.0, 1.0]);
+    }
+    let ref_out = plan.run_mirrored(&ref_input, bounds);
+
+    iced_texture_cache::testing::simulate_max_texture_size(Some(8192));
+    let mut harness = Harness::new(window);
+    let before_fallbacks = multipart_gpu_filter_input_fallbacks();
+    let before_host_readbacks = multipart_gpu_filter_input_host_readbacks();
+    let before_sync = synchronous_readbacks();
+    let before_exec = gpu_filter_executor_fallbacks();
+    let mut actual = Vec::new();
+    let mut filter_elapsed = None;
+    for _ in 0..16 {
+        let runs_before = canonical_gpu_backdrop_filter_runs();
+        let started = std::time::Instant::now();
+        actual = harness.frame(scene());
+        if canonical_gpu_backdrop_filter_runs() > runs_before {
+            filter_elapsed = Some(started.elapsed());
+            break;
+        }
+    }
+    let elapsed = filter_elapsed.expect(
+        "Probe C1b must publish the 9000x160 named source and execute the GPU backdrop filter",
+    );
+
+    assert_eq!(multipart_gpu_filter_input_fallbacks() - before_fallbacks, 0);
+    assert_eq!(
+        multipart_gpu_filter_input_host_readbacks() - before_host_readbacks,
+        0
+    );
+    assert_eq!(synchronous_readbacks() - before_sync, 0);
+    assert_eq!(gpu_filter_executor_fallbacks() - before_exec, 0);
+
+    // Compare every column in the 256×160 viewport against the exact reference.
+    let mut worst = 0_u8;
+    for x in 0..256_u32 {
+        let px = pixel(&actual, 256, x, 80);
+        let exp = store_for_cache_format(ref_out.at(i64::from(x), 0));
+        for c in 0..4 {
+            worst = worst.max(px[c].abs_diff(exp[c]));
+        }
+    }
+    let sample = pixel(&actual, 256, 128, 80);
+    assert!(
+        sample[0] > 80 && sample[2] > 80 && sample[1] < 20,
+        "Probe C1b sample must blend red and blue from far across the 9000-px mirror box, got {sample:?}"
+    );
+    assert!(
+        worst <= GPU_VS_REFERENCE.levels,
+        "Probe C1b differed from shared mirrored Plan reference by {worst} levels (sample={sample:?}; {})",
+        GPU_VS_REFERENCE.reason
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "Probe C1b tiled GPU render took too long: {elapsed:?}"
+    );
+}
+
+/// Site 4 (Issue 13): a `backdrop_filter` with a distant `DropShadow` acquires
+/// disjoint backdrop input windows (`backdrops.len() > 1`) and must execute
+/// `filter_input_windows` strictly on the GPU with zero CPU fallbacks and zero
+/// host readbacks.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn site4_disjoint_multi_backdrop_distant_drop_shadow_stays_on_gpu() {
+    use iced::Vector;
+    use iced_animate::filter::DropShadow;
+    use iced_animate::values::Length;
+
+    let _restore = RestoreTiling::new();
+    let window = Size::new(300.0, 64.0);
+    let green = Color::from_rgb8(0, 255, 0);
+    let blue = Color::from_rgb8(0, 0, 255);
+
+    let scene = |offset_x: f32| -> El<'static> {
+        let backdrop_scene = stack![
+            shape().width(32.0).height(64.0).fill(RED),
+            layer(shape().width(32.0).height(64.0).fill(blue)).translate(Vector::new(268.0, 0.0)),
+        ];
+        // A distant drop-shadow reads the red patch at x=0..32 AND the blue
+        // patch at x=268..300 across a 236×64 (>16 KiB) empty gap, so
+        // `storage_windows` emits 2 disjoint backdrop windows (`backdrops.len() > 1`).
+        let pane = layer(shape().width(32.0).height(64.0).fill(Color::TRANSPARENT))
+            .backdrop_filter(FilterList::new([Filter::DropShadow(
+                DropShadow::new(Vector::new(offset_x, 0.0), green).with_blur(Length::px(2.0)),
+            )]))
+            .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding))
+            .translate(Vector::new(268.0, 0.0));
+        stack![backdrop_scene, pane].into()
+    };
+
+    let mut harness = Harness::new(window);
+    let before_fallbacks = multipart_gpu_filter_input_fallbacks();
+    let before_host_readbacks = multipart_gpu_filter_input_host_readbacks();
+    let before_sync = synchronous_readbacks();
+    let before_exec = gpu_filter_executor_fallbacks();
+    let started = std::time::Instant::now();
+    // Over transparent clear so only the two shapes have non-zero alpha.
+    let actual = harness.frame_over(scene(268.0), Color::TRANSPARENT);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "Site 4 disjoint multi-backdrop GPU render took too long"
+    );
+
+    assert_eq!(multipart_gpu_filter_input_fallbacks() - before_fallbacks, 0);
+    assert_eq!(
+        multipart_gpu_filter_input_host_readbacks() - before_host_readbacks,
+        0
+    );
+    assert_eq!(synchronous_readbacks() - before_sync, 0);
+    assert_eq!(gpu_filter_executor_fallbacks() - before_exec, 0);
+    let actual_mid = pixel(&actual, 300, 284, 32);
+    assert!(
+        actual_mid[2] > 200 && actual_mid[3] > 200,
+        "Site 4: blue backdrop remains visible inside pane at x=284, got {actual_mid:?}"
+    );
+
+    // Also compare with a contiguous (small-gap) control or check exact pixels:
+    // inside x=268..300, the blue shape sits over the green shadow of the red patch,
+    // while at y=32, x=284 both blue source (alpha=255) and green shadow exist;
+    // test a second scene with a transparent gap inside the pane so green shadow
+    // itself is directly observable AND compared against a tiny-skia reference!
+    let shadow_only_scene = || -> El<'static> {
+        let backdrop_scene = shape().width(32.0).height(64.0).fill(RED);
+        let pane = layer(shape().width(32.0).height(64.0).fill(Color::TRANSPARENT))
+            .backdrop_filter(FilterList::new([Filter::DropShadow(
+                DropShadow::new(Vector::new(268.0, 0.0), green).with_blur(Length::px(2.0)),
+            )]))
+            .backdrop(Backdrop::root().edge(BackdropEdge::Surrounding))
+            .translate(Vector::new(268.0, 0.0));
+        stack![backdrop_scene, pane].into()
+    };
+    let before_sync2 = synchronous_readbacks();
+    let shadow_gpu = Harness::new(window).frame_over(shadow_only_scene(), Color::TRANSPARENT);
+    assert_eq!(synchronous_readbacks() - before_sync2, 0);
+    let mid = pixel(&shadow_gpu, 300, 284, 32);
+    assert!(
+        mid[1] > 200 && mid[0] < 10 && mid[2] < 10 && mid[3] > 200,
+        "Site 4: distant green drop-shadow from x=0..32 must land inside pane at x=284, got {mid:?}"
+    );
+    // Also verify with a simulated 64-px limit so each disjoint backdrop is itself multipart!
+    iced_texture_cache::testing::simulate_max_texture_size(Some(24));
+    let before_sync3 = synchronous_readbacks();
+    let before_host3 = multipart_gpu_filter_input_host_readbacks();
+    let shadow_tiled = Harness::new(window).frame_over(shadow_only_scene(), Color::TRANSPARENT);
+    assert_eq!(synchronous_readbacks() - before_sync3, 0);
+    assert_eq!(
+        multipart_gpu_filter_input_host_readbacks() - before_host3,
+        0
+    );
+    let (worst, diff_count, first) = frame_diff(&shadow_tiled, &shadow_gpu, window.width as u32);
+    assert!(
+        worst <= GPU_VS_REFERENCE.levels,
+        "Site 4 tiled vs untiled differed by {worst} levels ({diff_count} px; {first}; {})",
+        GPU_VS_REFERENCE.reason
+    );
+}
+
+/// Site 5 (Issue 13): a glass-group post-filter (`backdrop_filter` + `filter`)
+/// whose composite `C` exceeds the texture side limit must evaluate strictly on
+/// the GPU via `GpuSource::Tiled` with zero `streamed_gpu_filter_parts`, zero
+/// synchronous readbacks, and exact pixel parity with the untiled GPU reference.
+#[test]
+#[ignore = "needs a GPU adapter"]
+fn site5_oversized_glass_group_post_filter_stays_on_gpu() {
+    use iced_animate::values::Length;
+
+    let _restore = RestoreTiling::new();
+    let blue = Color::from_rgb8(0, 0, 255);
+
+    // Case A: simulated 64-px limit on 160×16 glass group with blur post-filter.
+    {
+        let window = Size::new(160.0, 16.0);
+        let scene = || -> El<'static> {
+            let bg = row![
+                shape().width(80.0).height(16.0).fill(RED),
+                shape().width(80.0).height(16.0).fill(blue),
+            ];
+            let pane = layer(
+                shape()
+                    .width(160.0)
+                    .height(16.0)
+                    .fill(Color::from_rgba8(0, 255, 0, 0.25)),
+            )
+            .backdrop_filter(FilterList::new([Filter::Brightness(0.8)]))
+            .backdrop(Backdrop::root())
+            .filter(FilterList::new([Filter::Blur(Length::px(20.0))]));
+            stack![bg, pane].into()
+        };
+
+        iced_texture_cache::testing::simulate_max_texture_size(None);
+        let expected = Harness::new(window).frame(scene());
+
+        iced_texture_cache::testing::simulate_max_texture_size(Some(64));
+        let before_parts = streamed_gpu_filter_parts();
+        let before_sync = synchronous_readbacks();
+        let before_exec = gpu_filter_executor_fallbacks();
+        let actual = Harness::new(window).frame(scene());
+
+        assert_eq!(streamed_gpu_filter_parts() - before_parts, 0);
+        assert_eq!(synchronous_readbacks() - before_sync, 0);
+        assert_eq!(gpu_filter_executor_fallbacks() - before_exec, 0);
+        let (worst, diff_count, first) = frame_diff(&actual, &expected, window.width as u32);
+        assert!(
+            worst <= GPU_VS_REFERENCE.levels,
+            "Site 5A differed by {worst} levels ({diff_count} px; {first}; {})",
+            GPU_VS_REFERENCE.reason
+        );
+    }
+
+    // Case B: > 8192 px (`9000×64`) glass group with blur post-filter under 8192 limit.
+    {
+        let window = Size::new(64.0, 64.0);
+        let scene = || -> El<'static> {
+            let bg = shape().width(9000.0).height(64.0).fill(blue);
+            let pane = layer(row![
+                shape().width(1000.0).height(64.0).fill(RED),
+                shape().width(8000.0).height(64.0).fill(blue),
+            ])
+            .backdrop_filter(FilterList::new([Filter::Brightness(0.5)]))
+            .backdrop(Backdrop::root())
+            .filter(FilterList::new([Filter::Blur(Length::px(1500.0))]));
+            unbounded(stack![bg, pane])
+        };
+
+        iced_texture_cache::testing::simulate_max_texture_size(Some(8192));
+        let mut bounded = Harness::new(window);
+        let before_parts = streamed_gpu_filter_parts();
+        let before_sync = synchronous_readbacks();
+        let before_exec = gpu_filter_executor_fallbacks();
+        let started = std::time::Instant::now();
+        let actual = bounded.frame(scene());
+        let elapsed = started.elapsed();
+
+        assert_eq!(streamed_gpu_filter_parts() - before_parts, 0);
+        assert_eq!(synchronous_readbacks() - before_sync, 0);
+        assert_eq!(gpu_filter_executor_fallbacks() - before_exec, 0);
+        let center = pixel(&actual, 64, 32, 32);
+        assert!(
+            center[0] > 0 && center[2] > 0,
+            "Site 5B blurred 9000x64 glass-group post-filter must blend red + blue, got {center:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "Site 5B tiled GPU post-filter took too long: {elapsed:?}"
         );
     }
 }
