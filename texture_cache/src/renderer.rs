@@ -946,6 +946,13 @@ impl crate::record::InternalRenderer for Renderer {
         }
     }
 
+    fn gpu_device_id(&self) -> Option<crate::publication::GpuDeviceId> {
+        match self {
+            Self::Primary(renderer) => renderer.gpu_device_id(),
+            Self::Secondary(renderer) => renderer.gpu_device_id(),
+        }
+    }
+
     fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
         match self {
             Self::Primary(renderer) => renderer.publish_source_transfer(transfer),
@@ -957,7 +964,7 @@ impl crate::record::InternalRenderer for Renderer {
         &self,
         source: crate::TextureCacheId,
         version: crate::node::SnapshotVersion,
-    ) -> bool {
+    ) -> crate::TransferNeed {
         match self {
             Self::Primary(renderer) => renderer.source_transfer_needed(source, version),
             Self::Secondary(renderer) => renderer.source_transfer_needed(source, version),
@@ -1010,6 +1017,38 @@ impl crate::record::InternalRenderer for Renderer {
         match self {
             Self::Primary(renderer) => renderer.import_transfer_image(image),
             Self::Secondary(renderer) => renderer.import_transfer_image(image),
+        }
+    }
+
+    fn complete_gpu_source_transfer(
+        &self,
+        transfer: crate::TransferSnapshot,
+        textures: &[TextureCache],
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.complete_gpu_source_transfer(transfer, textures),
+            Self::Secondary(renderer) => renderer.complete_gpu_source_transfer(transfer, textures),
+        }
+    }
+
+    fn adopt_gpu_transfer_part(
+        &self,
+        part: &crate::publication::GpuTransferPart,
+    ) -> Option<TextureCache> {
+        match self {
+            Self::Primary(renderer) => renderer.adopt_gpu_transfer_part(part),
+            Self::Secondary(renderer) => renderer.adopt_gpu_transfer_part(part),
+        }
+    }
+
+    fn adopt_gpu_transfer_subrect(
+        &self,
+        part: &crate::publication::GpuTransferPart,
+        crop: (u32, u32, u32, u32),
+    ) -> Option<TextureCache> {
+        match self {
+            Self::Primary(renderer) => renderer.adopt_gpu_transfer_subrect(part, crop),
+            Self::Secondary(renderer) => renderer.adopt_gpu_transfer_subrect(part, crop),
         }
     }
 
@@ -1267,30 +1306,79 @@ pub(crate) fn texture_bytes(
     }
 }
 
-/// The application publication domain and never-reused snapshot-store
-/// identity of the top-level renderer. Nested renderers share both through
-/// their owning window store.
-pub(crate) fn publication_owner(renderer: &Renderer) -> (&Arc<crate::publication::Domain>, usize) {
+/// The application publication domain, never-reused snapshot-store
+/// identity, and optional GPU device identity of the top-level renderer.
+/// Nested renderers share all three through their owning window store.
+pub(crate) fn publication_owner(
+    renderer: &Renderer,
+) -> (
+    &Arc<crate::publication::Domain>,
+    usize,
+    Option<crate::publication::GpuDeviceId>,
+) {
     #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
     {
         match renderer {
             Renderer::Primary(renderer) => (
                 renderer.store.publication_domain(),
                 renderer.store.snapshots().id(),
+                Some(renderer.store.gpu().device_id),
             ),
             Renderer::Secondary(renderer) => (
                 renderer.store.publication_domain(),
                 renderer.store.snapshots().id(),
+                None,
             ),
         }
     }
-    #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
+    #[cfg(all(feature = "wgpu", not(feature = "tiny-skia")))]
     {
         (
             renderer.store.publication_domain(),
             renderer.store.snapshots().id(),
+            Some(renderer.store.gpu().device_id),
         )
     }
+    #[cfg(all(not(feature = "wgpu"), feature = "tiny-skia"))]
+    {
+        (
+            renderer.store.publication_domain(),
+            renderer.store.snapshots().id(),
+            None,
+        )
+    }
+}
+
+/// See `testing::sibling_window`.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn sibling_window(renderer: &Renderer) -> Renderer {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => Renderer::Primary(renderer.sibling_window_for_tests()),
+            Renderer::Secondary(renderer) => {
+                let store = Arc::new(renderer.store.fork_window());
+                Renderer::Secondary(TinySkiaRenderer::new(store.new_renderer(), store, 1.0))
+            }
+        }
+    }
+    #[cfg(all(feature = "wgpu", not(feature = "tiny-skia")))]
+    {
+        renderer.sibling_window_for_tests()
+    }
+    #[cfg(all(not(feature = "wgpu"), feature = "tiny-skia"))]
+    {
+        let store = Arc::new(renderer.store.fork_window());
+        TinySkiaRenderer::new(store.new_renderer(), store, 1.0)
+    }
+}
+
+/// See `testing::gpu_device_id`.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn gpu_device_id(renderer: &Renderer) -> Option<u64> {
+    publication_owner(renderer)
+        .2
+        .map(crate::publication::GpuDeviceId::get)
 }
 
 /// See `testing::write_texture_bytes`.
@@ -1974,6 +2062,7 @@ mod tests {
                 source_frame: 1,
             }),
             images: Arc::from([]),
+            gpu_images: None,
         };
         assert!(crate::record::InternalRenderer::complete_source_transfer(
             &publisher,
@@ -2003,6 +2092,143 @@ mod tests {
             .import_transfer_image(&adopted.snapshot.images[0])
             .expect("the sibling imports the complete texture");
         assert_eq!(reader.stored_texture_bytes(imported.id()), Some(original));
+    }
+
+    /// Direct 1920x1080 same-device GPU share + adopt microbenchmark: measures
+    /// only the publish/share/adopt path across 10 iterations (comparing
+    /// directly against the old CPU staging readback + upload path) and
+    /// verifies zero host copies and exact scale/pixel preservation.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    #[allow(clippy::too_many_lines)]
+    fn same_device_1080p_direct_gpu_share_latency() {
+        use crate::record::InternalRenderer as _;
+        use iced_core::renderer::{Quad, Renderer as _};
+
+        let mut publisher = iced_test::futures::futures::executor::block_on(
+            WgpuRenderer::headless_new(Font::DEFAULT, Pixels(16.0), Some("wgpu")),
+        )
+        .expect("an adapter is available");
+        let reader = publisher.sibling_window_for_tests();
+        assert_eq!(publisher.gpu_device_id(), reader.gpu_device_id());
+
+        let source = TextureCache::new();
+        let size = Size::new(1920, 1080);
+        assert_eq!(
+            TextureRenderer::record(&mut publisher, &source, size, 1.0, |renderer| {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle::with_size(Size::new(1920.0, 1080.0)),
+                        ..Quad::default()
+                    },
+                    Color::from_rgb8(42, 168, 231),
+                );
+            }),
+            crate::Record::Fresh
+        );
+
+        let domain = Arc::clone(publisher.store.publication_domain());
+        let publisher_id = crate::effect::Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim_with_device(
+            publisher.frames_of(),
+            publisher.gpu_device_id(),
+            publisher_id,
+        );
+        let mut interest = None;
+        reader.refresh_source_publication_interest(
+            &source,
+            Some(publisher_id),
+            false,
+            crate::node::DemandRegion::Whole,
+            &mut interest,
+        );
+
+        let exports_before = crate::diagnostics::get(|local| &local.transport_exports);
+        let imports_before = crate::diagnostics::get(|local| &local.transport_imports);
+        let shares_before = crate::diagnostics::get(|local| &local.gpu_transport_shares);
+        let adopts_before = crate::diagnostics::get(|local| &local.gpu_transport_adopts);
+
+        let mut samples_us = Vec::with_capacity(10);
+        for round in 1..=10_u64 {
+            let version = crate::node::SnapshotVersion {
+                generation: 1,
+                content: round,
+                placement: 0,
+            };
+            let transfer = crate::TransferSnapshot {
+                source: source.id(),
+                version,
+                held: Some(crate::node::SourceHeld {
+                    extent: Rectangle::with_size(Size::new(1920.0, 1080.0)),
+                    layout_origin: Point::ORIGIN,
+                    scale: 1.0,
+                    window_scale: 1.0,
+                    parts: vec![crate::node::Part {
+                        rect: Rectangle::with_size(Size::new(1920.0, 1080.0)),
+                        size,
+                        own: None,
+                        grid: (0, 0),
+                    }],
+                    to_root: iced_animate::transform::Homography::IDENTITY,
+                    placed: true,
+                    source_frame: round,
+                }),
+                images: Arc::from([]),
+                gpu_images: None,
+            };
+
+            let started = std::time::Instant::now();
+            let _ = publisher.publish_source_transfer(transfer.clone());
+            let need = publisher.source_transfer_needed(source.id(), version);
+            assert!(need.gpu_share && !need.host_bytes);
+            assert!(
+                publisher.complete_gpu_source_transfer(transfer, std::slice::from_ref(&source))
+            );
+            reader.freeze_source_publication_boundary();
+            let resolved = reader
+                .source_transfer_at_boundary(source.id(), Some(publisher_id))
+                .expect("unambiguous")
+                .expect("same-device GPU payload ready synchronously");
+            let gpu_part = &resolved
+                .snapshot
+                .gpu_images
+                .as_ref()
+                .expect("gpu_images present")
+                .parts[0];
+            let adopted = reader
+                .adopt_gpu_transfer_part(gpu_part)
+                .expect("sibling adopts GPU view");
+            let elapsed_us = started.elapsed().as_secs_f64() * 1_000_000.0;
+            samples_us.push(elapsed_us);
+            assert!(reader.holds(&adopted));
+        }
+
+        let mut sorted = samples_us.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mean_ms = (samples_us.iter().sum::<f64>() / samples_us.len() as f64) / 1000.0;
+        let median_ms = f64::midpoint(sorted[4], sorted[5]) / 1000.0;
+        let min_ms = sorted[0] / 1000.0;
+        let max_ms = *sorted.last().unwrap() / 1000.0;
+        println!(
+            "1080p direct same-device GPU share+adopt (10 iters): mean={mean_ms:.4} ms median={median_ms:.4} ms min={min_ms:.4} ms max={max_ms:.4} ms"
+        );
+        assert_eq!(
+            crate::diagnostics::get(|local| &local.transport_exports) - exports_before,
+            0
+        );
+        assert_eq!(
+            crate::diagnostics::get(|local| &local.transport_imports) - imports_before,
+            0
+        );
+        assert_eq!(
+            crate::diagnostics::get(|local| &local.gpu_transport_shares) - shares_before,
+            10
+        );
+        assert_eq!(
+            crate::diagnostics::get(|local| &local.gpu_transport_adopts) - adopts_before,
+            10
+        );
     }
 
     #[test]

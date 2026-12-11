@@ -410,19 +410,50 @@ pub fn transparent_grouped_reads() -> u64 {
     crate::diagnostics::get(|local| &local.transparent_grouped_reads)
 }
 
-/// Foreign publication images uploaded into reader stores on this
-/// thread so far. Diagnostics only.
+/// Foreign publication images uploaded into reader stores via host bytes on
+/// this thread so far. Diagnostics only.
 #[must_use]
 pub fn transport_imports() -> u64 {
     crate::diagnostics::get(|local| &local.transport_imports)
 }
 
-/// Coherent source versions submitted for foreign pixel transport on
-/// this thread so far. Local readers use their store's immutable views
-/// and metadata and do not increment this counter.
+/// Coherent source versions submitted for foreign host-byte transport on
+/// this thread so far. Local readers and same-device GPU sibling readers
+/// do not increment this counter.
 #[must_use]
 pub fn transport_exports() -> u64 {
     crate::diagnostics::get(|local| &local.transport_exports)
+}
+
+/// Coherent source versions published via zero-copy same-device GPU sharing
+/// on this thread so far. Diagnostics only.
+#[must_use]
+pub fn gpu_transport_shares() -> u64 {
+    crate::diagnostics::get(|local| &local.gpu_transport_shares)
+}
+
+/// Same-device GPU texture parts adopted without CPU readback or upload on
+/// this thread so far. Diagnostics only.
+#[must_use]
+pub fn gpu_transport_adopts() -> u64 {
+    crate::diagnostics::get(|local| &local.gpu_transport_adopts)
+}
+
+/// Creates a sibling top-level window renderer sharing the same GPU device
+/// and compositor publication domain as `renderer`, mirroring
+/// `Compositor::create_renderer`. The caller must keep `renderer` alive on
+/// wgpu while the sibling uses cloned device handles.
+#[must_use]
+pub fn sibling_window(renderer: &crate::Renderer) -> crate::Renderer {
+    crate::renderer::sibling_window(renderer)
+}
+
+/// Process-unique monotonic GPU device identifier of `renderer`, or `None`
+/// for a software renderer. Sibling windows on the same device return equal
+/// identifiers; separate devices return distinct identifiers.
+#[must_use]
+pub fn gpu_device_id(renderer: &crate::Renderer) -> Option<u64> {
+    crate::renderer::gpu_device_id(renderer)
 }
 
 /// The stored texels of `id`'s texture, premultiplied, in RGBA order,

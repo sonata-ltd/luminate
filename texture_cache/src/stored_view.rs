@@ -10,6 +10,12 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 #[derive(Clone, Debug)]
 pub(crate) struct StoredView {
     render: Arc<wgpu::TextureView>,
+    /// Tracks ownership clones of this `StoredView` independently from
+    /// `CompositePipeline`'s bind-group cache (which retains `Arc<wgpu::TextureView>`
+    /// directly via [`render`](Self::render)). When unique, no other
+    /// `WgpuTexture`, same-device publication payload, or frozen read holds
+    /// this storage, so in-place reuse is safe.
+    owner: Arc<()>,
 }
 
 /// A hardware-decoded read of a texture.
@@ -32,7 +38,10 @@ impl StoredView {
     pub(crate) fn create(device: &wgpu::Device, descriptor: &wgpu::TextureDescriptor<'_>) -> Self {
         let texture = device.create_texture(descriptor);
         let render = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
-        Self { render }
+        Self {
+            render,
+            owner: Arc::new(()),
+        }
     }
 
     pub(crate) fn render(&self) -> &Arc<wgpu::TextureView> {
@@ -43,17 +52,24 @@ impl StoredView {
         ReadView::decoded(self.render.clone())
     }
 
-    /// Diagnostics only. Cache reuse is governed by `read_in/frame`, not
-    /// reference counts or pipeline bindings.
+    /// Diagnostics only. Cache reuse is governed by `read_in/frame` and
+    /// [`is_unshared`](Self::is_unshared), not pipeline bind-group caches.
     pub(crate) fn downgrade(&self) -> WeakStoredView {
         WeakStoredView {
             render: Arc::downgrade(&self.render),
         }
     }
 
-    /// Whether nothing but this handle refers to the storage.
+    /// Whether nothing else owns a cloned [`StoredView`] handle to this
+    /// storage (ignoring `CompositePipeline`'s cached `Arc<wgpu::TextureView>`
+    /// binding).
+    pub(crate) fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.owner) == 1
+    }
+
+    /// Whether nothing but this handle refers to the storage or its view.
     fn is_unique(&self) -> bool {
-        Arc::strong_count(&self.render) == 1
+        Arc::strong_count(&self.render) == 1 && Arc::strong_count(&self.owner) == 1
     }
 }
 

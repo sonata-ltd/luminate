@@ -1531,9 +1531,10 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         demand: crate::node::DemandRegion,
         interest: &mut Option<crate::PublicationInterest>,
     ) {
-        crate::publication::interest(
+        crate::publication::interest_for_device(
             self.store.publication_domain(),
             self.frames_of(),
+            None,
             source,
             publisher,
             uses_placement,
@@ -1554,8 +1555,8 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         &self,
         source: crate::TextureCacheId,
         version: crate::node::SnapshotVersion,
-    ) -> bool {
-        crate::publication::transfer_needed(
+    ) -> crate::TransferNeed {
+        crate::publication::transfer_need(
             self.store.publication_domain(),
             self.frames_of(),
             source,
@@ -1596,7 +1597,11 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
     }
 
     fn freeze_source_publication_boundary(&self) {
-        crate::publication::freeze(self.store.publication_domain(), self.frames_of());
+        crate::publication::freeze_for_device(
+            self.store.publication_domain(),
+            self.frames_of(),
+            None,
+        );
     }
 
     fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {

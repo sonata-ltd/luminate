@@ -359,6 +359,7 @@ mod gpu {
                     watch_device(&device);
                     let downlevel = adapter.get_downlevel_capabilities().flags;
                     return Ok(GpuContext {
+                        device_id: crate::publication::GpuDeviceId::next(),
                         engine,
                         cache_engine,
                         device,

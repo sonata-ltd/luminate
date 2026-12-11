@@ -319,10 +319,14 @@ pub(crate) struct Local {
     pub(crate) transparent_grouped_reads: Cell<u64>,
     /// Blocking read-backs from the GPU (`renderer::read_back_for_tests`).
     pub(crate) sync_readbacks: Cell<u64>,
-    /// Foreign publication images uploaded into a reader store.
+    /// Foreign publication images uploaded into a reader store via host bytes.
     pub(crate) transport_imports: Cell<u64>,
-    /// Coherent source versions submitted for foreign pixel transport.
+    /// Coherent source versions submitted for foreign host-byte transport.
     pub(crate) transport_exports: Cell<u64>,
+    /// Coherent source versions published via zero-copy same-device GPU sharing.
+    pub(crate) gpu_transport_shares: Cell<u64>,
+    /// Same-device GPU texture parts adopted without CPU readback or upload.
+    pub(crate) gpu_transport_adopts: Cell<u64>,
     /// Retained member subtrees actually traversed while snapshot parts are
     /// recorded. Spatial culling compares this with the full member×part product.
     pub(crate) snapshot_member_draws: Cell<u64>,
@@ -396,6 +400,8 @@ impl Local {
             sync_readbacks: Cell::new(0),
             transport_imports: Cell::new(0),
             transport_exports: Cell::new(0),
+            gpu_transport_shares: Cell::new(0),
+            gpu_transport_adopts: Cell::new(0),
             snapshot_member_draws: Cell::new(0),
             scene_plans: Cell::new(0),
             snapshot_mip_alloc_bytes: Cell::new(0),

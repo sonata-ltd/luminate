@@ -573,7 +573,7 @@ impl WgpuRenderer {
     /// A second top-level window namespace on this headless renderer's
     /// device/domain. The caller must keep `self` alive: it owns the GPU
     /// budget permit while the sibling holds cloned device handles.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn sibling_window_for_tests(&self) -> Self {
         let store = Arc::new(self.store.fork_window());
         Self::new(store.new_window_renderer(), store, 1.0)
@@ -1877,9 +1877,10 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         demand: crate::node::DemandRegion,
         interest: &mut Option<crate::PublicationInterest>,
     ) {
-        crate::publication::interest(
+        crate::publication::interest_for_device(
             self.store.publication_domain(),
             self.frames_of(),
+            Some(self.store.gpu().device_id),
             source,
             publisher,
             uses_placement,
@@ -1892,6 +1893,10 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         crate::publication::demands(self.store.publication_domain(), self.frames_of())
     }
 
+    fn gpu_device_id(&self) -> Option<crate::publication::GpuDeviceId> {
+        Some(self.store.gpu().device_id)
+    }
+
     fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool {
         crate::publication::publish(self.store.publication_domain(), self.frames_of(), transfer)
     }
@@ -1900,8 +1905,8 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         &self,
         source: crate::TextureCacheId,
         version: crate::node::SnapshotVersion,
-    ) -> bool {
-        crate::publication::transfer_needed(
+    ) -> crate::TransferNeed {
+        crate::publication::transfer_need(
             self.store.publication_domain(),
             self.frames_of(),
             source,
@@ -1942,7 +1947,11 @@ impl crate::record::InternalRenderer for WgpuRenderer {
     }
 
     fn freeze_source_publication_boundary(&self) {
-        crate::publication::freeze(self.store.publication_domain(), self.frames_of());
+        crate::publication::freeze_for_device(
+            self.store.publication_domain(),
+            self.frames_of(),
+            Some(self.store.gpu().device_id),
+        );
     }
 
     fn export_transfer_image(&self, texture: &TextureCache) -> Option<crate::TransferImage> {
@@ -1961,6 +1970,41 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             crate::diagnostics::add(|local| &local.transport_imports, 1);
         }
         imported
+    }
+
+    fn complete_gpu_source_transfer(
+        &self,
+        transfer: crate::TransferSnapshot,
+        textures: &[TextureCache],
+    ) -> bool {
+        let shared = self.store.complete_gpu_transfer(transfer, textures);
+        if shared {
+            crate::diagnostics::add(|local| &local.gpu_transport_shares, 1);
+        }
+        shared
+    }
+
+    fn adopt_gpu_transfer_part(
+        &self,
+        part: &crate::publication::GpuTransferPart,
+    ) -> Option<TextureCache> {
+        let adopted = self.store.adopt_gpu_transfer_part(part);
+        if adopted.is_some() {
+            crate::diagnostics::add(|local| &local.gpu_transport_adopts, 1);
+        }
+        adopted
+    }
+
+    fn adopt_gpu_transfer_subrect(
+        &self,
+        part: &crate::publication::GpuTransferPart,
+        crop: (u32, u32, u32, u32),
+    ) -> Option<TextureCache> {
+        let adopted = self.store.adopt_gpu_transfer_subrect(part, crop);
+        if adopted.is_some() {
+            crate::diagnostics::add(|local| &local.gpu_transport_adopts, 1);
+        }
+        adopted
     }
 
     fn draw_box_shadow(

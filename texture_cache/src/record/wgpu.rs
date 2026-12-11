@@ -21,6 +21,11 @@ use crate::texture_cache::{Inner, TextureCache, TextureCacheId as Id};
 /// GPU objects shared by the compositor and every renderer it creates.
 #[derive(Clone)]
 pub(crate) struct GpuContext {
+    /// Monotonic process-unique identity of [`device`](Self::device).
+    /// Sibling windows forked from this context share the same ID; distinct
+    /// `request_gpu` calls receive distinct IDs even if `wgpu::Device::eq`
+    /// would collide across separate `wgpu::Instance`s.
+    pub device_id: crate::publication::GpuDeviceId,
     /// The window's engine: pipelines for the window's frame,
     /// [`frame_format`](Self::frame_format).
     pub engine: iced_wgpu::Engine,
@@ -282,9 +287,10 @@ impl WgpuCacheStore {
     }
 
     pub(crate) fn ensure_publication_registration(&self) {
-        let _ = self
-            .registration
-            .get_or_init(|| self.publication.register_store(self.entries.snapshots.id()));
+        let _ = self.registration.get_or_init(|| {
+            self.publication
+                .register_store_with_device(self.entries.snapshots.id(), Some(self.gpu.device_id))
+        });
     }
 
     /// Keeps `permit` until the store, and with it the device, is gone.
@@ -883,6 +889,170 @@ impl WgpuCacheStore {
         )
     }
 
+    /// Publishes immutable GPU texture views synchronously for sibling windows
+    /// sharing this [`GpuContext::device_id`], with zero CPU readback or staging.
+    pub(crate) fn complete_gpu_transfer(
+        &self,
+        mut transfer: crate::TransferSnapshot,
+        textures: &[TextureCache],
+    ) -> bool {
+        if textures.is_empty() {
+            return crate::publication::publish(&self.publication, self.snapshots().id(), transfer);
+        }
+        let parts = {
+            let entries = self.entries.lock();
+            let Some(parts) = textures
+                .iter()
+                .map(|texture| match entries.get(&texture.id()) {
+                    Some(Entry::Recorded(texture)) => {
+                        let format = texture.stored.render().texture().format();
+                        if format != crate::CACHE_FORMAT {
+                            return None;
+                        }
+                        Some(crate::publication::GpuTransferPart {
+                            view: texture.stored.clone(),
+                            size: texture.size,
+                            scale: texture.scale_factor,
+                            format,
+                        })
+                    }
+                    Some(Entry::Uncacheable { .. }) | None => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            else {
+                return false;
+            };
+            parts
+        };
+        transfer.gpu_images = Some(crate::publication::GpuTransferImages {
+            device_id: self.gpu.device_id,
+            parts: Arc::from(parts),
+        });
+        crate::publication::publish(&self.publication, self.snapshots().id(), transfer)
+    }
+
+    /// Adopts one immutable same-device GPU texture part into this store's
+    /// private cache namespace without CPU readback or upload.
+    pub(crate) fn adopt_gpu_transfer_part(
+        &self,
+        part: &crate::publication::GpuTransferPart,
+    ) -> Option<TextureCache> {
+        if part.size.width == 0
+            || part.size.height == 0
+            || !part.scale.is_finite()
+            || part.scale <= 0.0
+            || !self.fits(part.size)
+            || part.format != crate::CACHE_FORMAT
+        {
+            return None;
+        }
+        let texture = part.view.render().texture();
+        if texture.format() != crate::CACHE_FORMAT
+            || texture.width() != part.size.width
+            || texture.height() != part.size.height
+        {
+            return None;
+        }
+        let target = crate::node::quietly(TextureCache::new);
+        let old = self.entries.lock().insert(
+            target.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: 0,
+                stored: part.view.clone(),
+                size: part.size,
+                scale_factor: part.scale,
+                liveness: target.liveness(),
+                epoch: next_epoch(),
+                placement: UNPLACED,
+                read_in: None,
+            }),
+        );
+        debug_assert!(old.is_none());
+        self.entries.touch(target.id());
+        crate::node::quietly(|| target.note_record());
+        Some(target)
+    }
+
+    /// Copies a sub-rectangle `(x0, y0, x1, y1)` of a same-device GPU transfer
+    /// part into a fresh texture in this store strictly on the GPU (used when
+    /// a simulated receiver transfer limit forces repartitioning).
+    pub(crate) fn adopt_gpu_transfer_subrect(
+        &self,
+        part: &crate::publication::GpuTransferPart,
+        crop: (u32, u32, u32, u32),
+    ) -> Option<TextureCache> {
+        let width = crop.2.checked_sub(crop.0)?;
+        let height = crop.3.checked_sub(crop.1)?;
+        let size = Size::new(width, height);
+        if width == 0
+            || height == 0
+            || crop.2 > part.size.width
+            || crop.3 > part.size.height
+            || !part.scale.is_finite()
+            || part.scale <= 0.0
+            || !self.fits(size)
+            || part.format != crate::CACHE_FORMAT
+        {
+            return None;
+        }
+        let src_texture = part.view.render().texture();
+        if src_texture.format() != crate::CACHE_FORMAT
+            || src_texture.width() != part.size.width
+            || src_texture.height() != part.size.height
+        {
+            return None;
+        }
+        let view = self.create_view(size);
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("iced_texture_cache same-device transfer subrect"),
+            });
+        encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: src_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: crop.0,
+                    y: crop.1,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: view.render().texture(),
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let _ = self.gpu.queue.submit([encoder.finish()]);
+        let target = crate::node::quietly(TextureCache::new);
+        let old = self.entries.lock().insert(
+            target.id(),
+            Entry::Recorded(WgpuTexture {
+                recorded_generation: 0,
+                stored: view,
+                size,
+                scale_factor: part.scale,
+                liveness: target.liveness(),
+                epoch: next_epoch(),
+                placement: UNPLACED,
+                read_in: None,
+            }),
+        );
+        debug_assert!(old.is_none());
+        self.entries.touch(target.id());
+        crate::node::quietly(|| target.note_record());
+        Some(target)
+    }
+
     /// Imports tagged canonical RGBA bytes into this store's private
     /// texture namespace, converting between the GPU and software
     /// premultiplication spaces at this receiver boundary.
@@ -1097,12 +1267,12 @@ impl WgpuCacheStore {
     }
 
     /// The view of `texture` to record into again in place, unless a
-    /// draw of this frame still reads it at the present: that draw
-    /// keeps its version, and the record writes a new texture
-    /// (`None`), counted and watched until released (see
-    /// [`Self::retained_versions`]). Without this a record later in the
-    /// frame would overwrite what an earlier draw shows: the record is
-    /// submitted at once, the draw only at the present.
+    /// draw of this frame still reads it at the present, a native reader
+    /// sampling owns it, or a cloned [`StoredView`](crate::stored_view::StoredView)
+    /// is still held elsewhere (for example a same-device publication payload
+    /// or sibling window): those holders keep their immutable version, and the
+    /// record writes a new texture (`None`), counted and watched until released
+    /// (see [`Self::retained_versions`]).
     fn reusable(&self, texture: &WgpuTexture) -> Option<crate::stored_view::StoredView> {
         let native_owner = self
             .entries
@@ -1110,7 +1280,7 @@ impl WgpuCacheStore {
             .sampling
             .values()
             .any(|(epoch, _)| *epoch == texture.epoch);
-        if texture.read_in != Some(self.frame()) && !native_owner {
+        if texture.read_in != Some(self.frame()) && !native_owner && texture.stored.is_unshared() {
             return Some(texture.stored.clone());
         }
         let _ = self.versions.fetch_add(1, Ordering::Relaxed);

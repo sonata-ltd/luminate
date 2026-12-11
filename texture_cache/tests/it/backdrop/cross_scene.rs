@@ -216,6 +216,15 @@ impl Window {
     }
 
     fn frame_sized(&mut self, root: El<'_>, size: Size, scale: f32) -> Vec<u8> {
+        self.frame_sized_with(size, scale, || root)
+    }
+
+    fn frame_sized_with<'a>(
+        &mut self,
+        size: Size,
+        scale: f32,
+        build: impl FnOnce() -> El<'a>,
+    ) -> Vec<u8> {
         self.now += Duration::from_millis(16);
         let physical = Size::new(
             (size.width * scale).round() as u32,
@@ -223,6 +232,7 @@ impl Window {
         );
         let target = FrameTarget::new(physical, scale).expect("valid");
         self.renderer.begin_frame(target).expect("not recording");
+        let root = build();
         let cache = self.cache.take().expect("returned after every frame");
         let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
             UserInterface::build(root, size, cache, &mut self.renderer);
@@ -3893,5 +3903,683 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn faint_paint_is_invisible() {
         assert_faint_paint_is_invisible(headless_wgpu);
+    }
+
+    /// Sibling windows created from the same GPU device share published
+    /// snapshot textures directly on the GPU with zero CPU readbacks, zero
+    /// CPU uploads, accurate pixel updates across frames, and zero re-adopts
+    /// on Vp-only placement moves.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    #[allow(clippy::too_many_lines)]
+    fn same_device_sibling_windows_share_gpu_textures_with_zero_cpu_copies() {
+        let publisher_renderer = headless_wgpu();
+        let reader_renderer = iced_texture_cache::testing::sibling_window(&publisher_renderer);
+        let pub_dev = iced_texture_cache::testing::gpu_device_id(&publisher_renderer);
+        let read_dev = iced_texture_cache::testing::gpu_device_id(&reader_renderer);
+        assert!(pub_dev.is_some());
+        assert_eq!(
+            pub_dev, read_dev,
+            "sibling windows must share one monotonic GpuDeviceId"
+        );
+
+        let scope = PublicationScope::new();
+        let publisher = scope.publisher(window::Id::unique());
+        let source = TextureCache::new();
+        let mut source_window = Window::new(publisher_renderer);
+        let mut reader_window = Window::new(reader_renderer);
+
+        let published = |rgb: [u8; 3], x: f32| -> El<'static> {
+            publishing(
+                publisher,
+                Layer::with_cache(source.clone(), block(rgb))
+                    .translate(Vector::new(x, 0.0))
+                    .filter_quality(FilterQuality::Bilinear),
+            )
+            .into()
+        };
+        let readers = || -> El<'static> {
+            let frosted_pane: El<'static> = frosted(source.clone())
+                .publisher(publisher)
+                .mapping(Mapping::at_origin())
+                .filter(FilterList::new([Filter::Brightness(1.0)]))
+                .width(SIDE)
+                .height(SIDE)
+                .into();
+            let desktop_pane: El<'static> = layer(space().width(SIDE).height(SIDE))
+                .backdrop_filter(FilterList::new([Filter::Brightness(1.0)]))
+                .backdrop(
+                    Backdrop::of(source.clone())
+                        .publisher(publisher)
+                        .mapping(SourceMapping::Desktop(DesktopOrigins {
+                            source: Point::ORIGIN,
+                            reader: Point::ORIGIN,
+                        }))
+                        .edge(BackdropEdge::Surrounding),
+                )
+                .filter_quality(FilterQuality::Bilinear)
+                .into();
+            iced::widget::Stack::with_children([
+                space().width(SIZE.0).height(SIZE.1).into(),
+                at(0.0, 0.0, frosted_pane),
+                at(50.0, 0.0, desktop_pane),
+            ])
+            .into()
+        };
+
+        let exports_before = iced_texture_cache::testing::transport_exports();
+        let imports_before = iced_texture_cache::testing::transport_imports();
+        let shares_before = iced_texture_cache::testing::gpu_transport_shares();
+        let adopts_before = iced_texture_cache::testing::gpu_transport_adopts();
+
+        // Establish claim and reader interest.
+        let _ = source_window.frame(published(RED, 50.0));
+        let first = reader_window.frame(readers());
+        assert_eq!(pixel(&first, 20.0, 20.0), PAGE);
+
+        // Publish RED -> BLUE -> GREEN across three frames with zero CPU copies.
+        for (idx, rgb) in [RED, BLUE, GREEN].into_iter().enumerate() {
+            if idx > 0 {
+                source.invalidate();
+                // Draw the new content into frame N, then publish it at frame N+1's boundary.
+                let _ = source_window.frame(published(rgb, 50.0));
+            }
+            let _ = source_window.frame(published(rgb, 50.0));
+            let shot = reader_window.frame(readers());
+            assert_eq!(pixel(&shot, 20.0, 20.0), rgb, "Frosted sibling frame {idx}");
+            assert_eq!(
+                pixel(&shot, 70.0, 20.0),
+                rgb,
+                "Backdrop::of Desktop sibling frame {idx}"
+            );
+        }
+
+        let shares_after_updates = iced_texture_cache::testing::gpu_transport_shares();
+        let adopts_after_updates = iced_texture_cache::testing::gpu_transport_adopts();
+        assert_eq!(
+            iced_texture_cache::testing::transport_exports() - exports_before,
+            0,
+            "same-device sibling sharing must perform 0 CPU readbacks"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_imports() - imports_before,
+            0,
+            "same-device sibling sharing must perform 0 CPU uploads"
+        );
+        assert!(
+            shares_after_updates - shares_before >= 3,
+            "expected >= 3 zero-copy GPU shares, got {}",
+            shares_after_updates - shares_before
+        );
+        assert!(
+            adopts_after_updates - adopts_before >= 3,
+            "expected >= 3 zero-copy GPU adopts, got {}",
+            adopts_after_updates - adopts_before
+        );
+
+        // Vp-only move: move the source away from x=50 without changing pixels.
+        let _ = source_window.frame(published(GREEN, 0.0));
+        let _ = source_window.frame(published(GREEN, 0.0));
+        let moved = reader_window.frame(readers());
+        assert_eq!(
+            pixel(&moved, 20.0, 20.0),
+            GREEN,
+            "explicit mapping stays green"
+        );
+        assert_eq!(
+            pixel(&moved, 70.0, 20.0),
+            PAGE,
+            "Desktop mapping follows the moved placement"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_shares(),
+            shares_after_updates,
+            "Vp-only move must reuse existing GPU views without re-sharing"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_adopts(),
+            adopts_after_updates,
+            "Vp-only move must reuse existing adopted GPU textures"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_exports() - exports_before,
+            0
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_imports() - imports_before,
+            0
+        );
+    }
+
+    /// Copy-on-write immutability: when a sibling window freezes frame 1's
+    /// shared GPU texture and the publisher overwrites its source across
+    /// multiple subsequent frames (recycling spares), the sibling's frame 1
+    /// render must remain bit-exact and never be corrupted in place.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn same_device_gpu_share_is_copy_on_write_immutable() {
+        let publisher_renderer = headless_wgpu();
+        let reader_renderer = iced_texture_cache::testing::sibling_window(&publisher_renderer);
+
+        let scope = PublicationScope::new();
+        let publisher = scope.publisher(window::Id::unique());
+        let source = TextureCache::new();
+        let mut source_window = Window::new(publisher_renderer);
+        let mut reader_window = Window::new(reader_renderer);
+
+        let published = |rgb: [u8; 3]| -> El<'static> {
+            publishing(
+                publisher,
+                Layer::with_cache(source.clone(), block(rgb))
+                    .filter_quality(FilterQuality::Bilinear),
+            )
+            .into()
+        };
+        let reader = || -> El<'static> {
+            frosted(source.clone())
+                .publisher(publisher)
+                .mapping(Mapping::at_origin())
+                .filter(FilterList::new([Filter::Brightness(1.0)]))
+                .width(SIDE)
+                .height(SIDE)
+                .into()
+        };
+
+        let exports_before = iced_texture_cache::testing::transport_exports();
+        let imports_before = iced_texture_cache::testing::transport_imports();
+
+        // Publish V1 (RED) and verify reader sees RED.
+        let _ = source_window.frame(published(RED));
+        let _ = reader_window.frame(reader());
+        let _ = source_window.frame(published(RED));
+        let v1_shot = reader_window.frame(reader());
+        assert_eq!(pixel(&v1_shot, 20.0, 20.0), RED);
+
+        // Freeze reader's next frame boundary on V1 (RED) BEFORE drawing it.
+        let size = Size::new(SIZE.0, SIZE.1);
+        let target = FrameTarget::new(Size::new(SIZE.0 as u32, SIZE.1 as u32), 1.0).unwrap();
+        reader_window
+            .renderer
+            .begin_frame(target)
+            .expect("not recording");
+
+        // Now advance the publisher through BLUE (V2: V1's texture moves to
+        // `spares`) and GREEN (V3: publisher attempts to reuse the spare
+        // texture in place). Copy-on-write via `StoredView::is_unshared()`
+        // must allocate fresh storage instead of overwriting V1's texture.
+        source.invalidate();
+        let _ = source_window.frame(published(BLUE));
+        let _ = source_window.frame(published(BLUE));
+        source.invalidate();
+        let _ = source_window.frame(published(GREEN));
+        let _ = source_window.frame(published(GREEN));
+
+        // Now finish drawing reader's frozen V1 frame.
+        let cache = reader_window.cache.take().unwrap();
+        let mut ui: UserInterface<'_, (), iced::Theme, Renderer> =
+            UserInterface::build(reader(), size, cache, &mut reader_window.renderer);
+        let _ = ui.update(
+            &[Event::Window(
+                window::Event::RedrawRequested(Instant::now()),
+            )],
+            mouse::Cursor::Unavailable,
+            &mut reader_window.renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        reader_window.renderer.reset(Rectangle::with_size(size));
+        ui.draw(
+            &mut reader_window.renderer,
+            &iced::Theme::Light,
+            &renderer::Style {
+                text_color: Color::BLACK,
+            },
+            mouse::Cursor::Unavailable,
+        );
+        reader_window.cache = Some(ui.into_cache());
+        let frozen_shot = reader_window
+            .renderer
+            .screenshot_frame(target, Color::WHITE)
+            .expect("frozen V1 frame");
+
+        assert_eq!(
+            pixel(&frozen_shot, 20.0, 20.0),
+            RED,
+            "publisher spare reuse must NEVER corrupt a sibling window's immutable GPU snapshot"
+        );
+
+        // On its next frame, reader adopts the latest published GREEN cleanly.
+        let latest = reader_window.frame(reader());
+        assert_eq!(pixel(&latest, 20.0, 20.0), GREEN);
+        assert_eq!(
+            iced_texture_cache::testing::transport_exports() - exports_before,
+            0
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_imports() - imports_before,
+            0
+        );
+    }
+
+    /// Multi-part tiled snapshots, non-1.0 scale, GPU mipmap reduction, and
+    /// simulated receiver transfer repartitioning (`adopt_gpu_transfer_subrect`)
+    /// all operate cleanly with zero CPU readbacks and zero CPU uploads.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn same_device_gpu_share_supports_multipart_tiled_mipmaps_and_repartition() {
+        struct RestoreAll;
+        impl Drop for RestoreAll {
+            fn drop(&mut self) {
+                iced_texture_cache::testing::simulate_transfer_texture_size(None);
+                snapshot_tiling(SnapshotTiling::Auto);
+            }
+        }
+        let _restore = RestoreAll;
+
+        let publisher_renderer = headless_wgpu();
+        let whole_reader_renderer =
+            iced_texture_cache::testing::sibling_window(&publisher_renderer);
+        let split_reader_renderer =
+            iced_texture_cache::testing::sibling_window(&publisher_renderer);
+
+        let scope = PublicationScope::new();
+        let publisher = scope.publisher(window::Id::unique());
+        let source = TextureCache::new();
+        let mut source_window = Window::new(publisher_renderer);
+        let mut whole_reader = Window::new(whole_reader_renderer);
+        let mut split_reader = Window::new(split_reader_renderer);
+
+        let published = || -> El<'static> {
+            let left: El<'static> = shape().width(48.0).height(48.0).fill(colour(RED)).into();
+            let right: El<'static> = shape().width(48.0).height(48.0).fill(colour(BLUE)).into();
+            let picture = iced::widget::row![left, right];
+            publishing(
+                publisher,
+                Layer::with_cache(source.clone(), picture).filter_quality(FilterQuality::Bilinear),
+            )
+            .into()
+        };
+        // Minified 4x so `Pixels::read_mip_window_clipped` runs `reduce_gpu`
+        // on the adopted same-device GPU snapshot parts.
+        let minified_reader = || -> El<'static> {
+            frosted(source.clone())
+                .publisher(publisher)
+                .mapping(
+                    Mapping::new(Homography::from(Affine::with_scale(4.0, 4.0)))
+                        .expect("valid scale"),
+                )
+                .filter(FilterList::new([Filter::Brightness(1.0)]))
+                .width(24.0)
+                .height(12.0)
+                .into()
+        };
+
+        let exports_before = iced_texture_cache::testing::transport_exports();
+        let imports_before = iced_texture_cache::testing::transport_imports();
+        let shares_before = iced_texture_cache::testing::gpu_transport_shares();
+        let adopts_before = iced_texture_cache::testing::gpu_transport_adopts();
+
+        // Force multi-part tiled capture at scale 1.5 (144×72 physical texels -> multiple tiles).
+        snapshot_tiling(SnapshotTiling::Tiles {
+            side: 48,
+            reuse: true,
+        });
+        let _ = source_window.frame_at_scale(published(), 1.5);
+        let _ = whole_reader.frame(minified_reader());
+        let _ = split_reader.frame(minified_reader());
+        let _ = source_window.frame_at_scale(published(), 1.5);
+
+        let ref_shot = whole_reader.frame(minified_reader());
+        // Narrow receiver limit forces GPU-to-GPU sub-rect repartitioning.
+        iced_texture_cache::testing::simulate_transfer_texture_size(Some(32));
+        let split_shot = split_reader.frame(minified_reader());
+        iced_texture_cache::testing::simulate_transfer_texture_size(None);
+
+        // Left half of minified pane samples RED; right half samples BLUE.
+        assert_eq!(pixel(&ref_shot, 4.0, 6.0), RED, "left half mipmap");
+        assert_eq!(pixel(&ref_shot, 20.0, 6.0), BLUE, "right half mipmap");
+        assert_eq!(
+            split_shot, ref_shot,
+            "GPU sub-rect repartition must match unpartitioned same-device GPU read"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_exports() - exports_before,
+            0,
+            "tiled/mipmapped/repartitioned same-device sharing must perform 0 CPU readbacks"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_imports() - imports_before,
+            0,
+            "tiled/mipmapped/repartitioned same-device sharing must perform 0 CPU uploads"
+        );
+        assert!(iced_texture_cache::testing::gpu_transport_shares() > shares_before);
+        assert!(iced_texture_cache::testing::gpu_transport_adopts() > adopts_before);
+    }
+
+    /// Two independent `WgpuRenderer`s on separate `wgpu::Device` instances
+    /// must receive distinct `GpuDeviceId`s (never trusting `wgpu::Device::eq`)
+    /// and fall back cleanly to CPU staging transport with accurate pixels.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn cross_device_wgpu_windows_fall_back_cleanly_to_cpu_transport() {
+        let dev_a = headless_wgpu();
+        let dev_b = headless_wgpu();
+        let id_a = iced_texture_cache::testing::gpu_device_id(&dev_a);
+        let id_b = iced_texture_cache::testing::gpu_device_id(&dev_b);
+        assert!(id_a.is_some() && id_b.is_some());
+        assert_ne!(
+            id_a, id_b,
+            "separate wgpu::Device instances must have distinct monotonic GpuDeviceIds"
+        );
+
+        let scope = PublicationScope::new();
+        let publisher = scope.publisher(window::Id::unique());
+        let source = TextureCache::new();
+        let mut source_window = Window::new(dev_a);
+        let mut reader_window = Window::new(dev_b);
+
+        let published = |rgb: [u8; 3]| -> El<'static> {
+            publishing(
+                publisher,
+                Layer::with_cache(source.clone(), block(rgb))
+                    .filter_quality(FilterQuality::Bilinear),
+            )
+            .into()
+        };
+        let reader = || -> El<'static> {
+            frosted(source.clone())
+                .publisher(publisher)
+                .mapping(Mapping::at_origin())
+                .filter(FilterList::new([Filter::Brightness(1.0)]))
+                .width(SIDE)
+                .height(SIDE)
+                .into()
+        };
+
+        let exports_before = iced_texture_cache::testing::transport_exports();
+        let imports_before = iced_texture_cache::testing::transport_imports();
+        let shares_before = iced_texture_cache::testing::gpu_transport_shares();
+        let adopts_before = iced_texture_cache::testing::gpu_transport_adopts();
+
+        let _ = source_window.frame(published(RED));
+        let _ = reader_window.frame(reader());
+        let _ = source_window.frame(published(RED));
+        iced_test::futures::futures::executor::block_on(
+            iced_texture_cache::testing::wait_for_publication(&scope, publisher, source.id()),
+        );
+        let shot_red = reader_window.frame(reader());
+        assert_eq!(pixel(&shot_red, 20.0, 20.0), RED);
+
+        source.invalidate();
+        let _ = source_window.frame(published(BLUE));
+        let _ = source_window.frame(published(BLUE));
+        iced_test::futures::futures::executor::block_on(
+            iced_texture_cache::testing::wait_for_publication(&scope, publisher, source.id()),
+        );
+        let shot_blue = reader_window.frame(reader());
+        assert_eq!(pixel(&shot_blue, 20.0, 20.0), BLUE);
+
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_shares() - shares_before,
+            0,
+            "cross-device wgpu windows must not attempt same-device GPU sharing"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_adopts() - adopts_before,
+            0
+        );
+        assert!(
+            iced_texture_cache::testing::transport_exports() - exports_before >= 2,
+            "cross-device wgpu windows must use host readback"
+        );
+        assert!(
+            iced_texture_cache::testing::transport_imports() - imports_before >= 2,
+            "cross-device wgpu windows must use host upload"
+        );
+    }
+
+    /// Mixed readers: a wgpu publisher serving a same-device wgpu sibling AND
+    /// a late-joining `tiny-skia` reader in one `PublicationScope`. The sibling
+    /// gets zero-copy GPU sharing immediately; when `tiny-skia` joins late,
+    /// the domain triggers host readback for the already-published version and
+    /// both readers stay accurate across subsequent updates.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    #[allow(clippy::too_many_lines)]
+    fn mixed_same_device_gpu_and_late_tiny_skia_readers_both_receive_accurate_pixels() {
+        let publisher_renderer = headless_wgpu();
+        let sibling_renderer = iced_texture_cache::testing::sibling_window(&publisher_renderer);
+        let cpu_renderer = headless_tiny_skia();
+
+        let scope = PublicationScope::new();
+        let publisher = scope.publisher(window::Id::unique());
+        let source = TextureCache::new();
+        let mut source_window = Window::new(publisher_renderer);
+        let mut gpu_reader = Window::new(sibling_renderer);
+        let mut cpu_reader = Window::new(cpu_renderer);
+
+        let published = |colour_val: Color| -> El<'static> {
+            publishing(
+                publisher,
+                Layer::with_cache(
+                    source.clone(),
+                    shape().width(SIDE).height(SIDE).fill(colour_val),
+                )
+                .filter_quality(FilterQuality::Bilinear),
+            )
+            .into()
+        };
+        let reader = || -> El<'static> {
+            frosted(source.clone())
+                .publisher(publisher)
+                .mapping(Mapping::at_origin())
+                .filter(FilterList::new([Filter::Brightness(1.0)]))
+                .width(SIDE)
+                .height(SIDE)
+                .into()
+        };
+
+        let exports_before = iced_texture_cache::testing::transport_exports();
+        let imports_before = iced_texture_cache::testing::transport_imports();
+        let shares_before = iced_texture_cache::testing::gpu_transport_shares();
+        let adopts_before = iced_texture_cache::testing::gpu_transport_adopts();
+
+        // Phase 1: only same-device GPU sibling reader is active.
+        let translucent_red = Color::from_rgba8(255, 0, 0, 0.5);
+        let _ = source_window.frame(published(translucent_red));
+        let _ = gpu_reader.frame(reader());
+        let _ = source_window.frame(published(translucent_red));
+        let gpu_v1 = gpu_reader.frame(reader());
+        let gpu_v1_px = pixel(&gpu_v1, 20.0, 20.0);
+        assert!(
+            gpu_v1_px[0] > 240 && gpu_v1_px[1] > 100 && gpu_v1_px[1] < 220,
+            "expected translucent red blended over white, got {gpu_v1_px:?}"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_exports() - exports_before,
+            0,
+            "phase 1 must do 0 host readbacks"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_imports() - imports_before,
+            0,
+            "phase 1 must do 0 host uploads"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_shares() - shares_before,
+            1
+        );
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_adopts() - adopts_before,
+            1
+        );
+
+        // Phase 2: late-joining tiny-skia reader joins WITHOUT mutating source content.
+        let cpu_initial = cpu_reader.frame(reader());
+        assert_eq!(pixel(&cpu_initial, 20.0, 20.0), PAGE);
+        // Publisher runs its next boundary (same V1!); Domain must see host bytes missing.
+        let _ = source_window.frame(published(translucent_red));
+        iced_test::futures::futures::executor::block_on(
+            iced_texture_cache::testing::wait_for_publication(&scope, publisher, source.id()),
+        );
+        let cpu_v1 = cpu_reader.frame(reader());
+        let cpu_v1_px = pixel(&cpu_v1, 20.0, 20.0);
+        // Translucent red over white in tiny-skia's sRGB blending (~[255, 127..128, 127..128]).
+        assert!(
+            cpu_v1_px[0] > 240 && cpu_v1_px[1] > 100 && cpu_v1_px[1] < 160,
+            "late-joining tiny-skia reader must receive converted V1 pixels, got {cpu_v1_px:?}"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_exports() - exports_before,
+            1,
+            "late-joining tiny-skia reader triggers exactly 1 host readback"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_imports() - imports_before,
+            1,
+            "only tiny-skia imports host bytes"
+        );
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_shares() - shares_before,
+            1,
+            "GPU share for V1 was already published and must not be duplicated"
+        );
+
+        // Phase 3: update content to opaque BLUE while BOTH readers are active.
+        // Invalidate after `begin_frame` (as iced's `view()` does) so the
+        // first frame draws BLUE and the next frame's boundary publishes V2
+        // exactly once.
+        let _ = source_window.frame_sized_with(Size::new(SIZE.0, SIZE.1), 1.0, || {
+            source.invalidate();
+            published(colour(BLUE))
+        });
+        let _ = source_window.frame(published(colour(BLUE)));
+        // Same-device GPU sibling sees BLUE immediately without waiting for TransferPump.
+        let gpu_v2 = gpu_reader.frame(reader());
+        assert_eq!(pixel(&gpu_v2, 20.0, 20.0), BLUE);
+        // Wait for async host readback for tiny-skia.
+        iced_test::futures::futures::executor::block_on(
+            iced_texture_cache::testing::wait_for_publication(&scope, publisher, source.id()),
+        );
+        let cpu_v2 = cpu_reader.frame(reader());
+        assert_eq!(pixel(&cpu_v2, 20.0, 20.0), BLUE);
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_shares() - shares_before,
+            2
+        );
+        assert_eq!(
+            iced_texture_cache::testing::gpu_transport_adopts() - adopts_before,
+            2
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_exports() - exports_before,
+            2
+        );
+        assert_eq!(
+            iced_texture_cache::testing::transport_imports() - imports_before,
+            2
+        );
+    }
+
+    /// Benchmarks 1920x1080 same-device sibling-window frame sharing latency
+    /// across 10 steady-state frames, verifying zero CPU readbacks/uploads
+    /// and pixel-accurate output on every frame.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn same_device_1080p_frame_sharing_latency_benchmark() {
+        let publisher_renderer = headless_wgpu();
+        let reader_renderer = iced_texture_cache::testing::sibling_window(&publisher_renderer);
+
+        let scope = PublicationScope::new();
+        let publisher = scope.publisher(window::Id::unique());
+        let source = TextureCache::new();
+        let mut source_window = Window::new(publisher_renderer);
+        let mut reader_window = Window::new(reader_renderer);
+        let full_hd = Size::new(1920.0, 1080.0);
+
+        let published = |rgb: [u8; 3]| -> El<'static> {
+            publishing(
+                publisher,
+                Layer::with_cache(
+                    source.clone(),
+                    shape()
+                        .width(full_hd.width)
+                        .height(full_hd.height)
+                        .fill(colour(rgb)),
+                )
+                .filter_quality(FilterQuality::Bilinear),
+            )
+            .into()
+        };
+        let reader = || -> El<'static> {
+            frosted(source.clone())
+                .publisher(publisher)
+                .mapping(Mapping::at_origin())
+                .filter(FilterList::new([Filter::Brightness(1.0)]))
+                .width(full_hd.width)
+                .height(full_hd.height)
+                .into()
+        };
+
+        // Warmup: establish claim, reader interest, pipelines, and textures,
+        // leaving `BLUE` drawn in `source` ready for steady-state iteration 0.
+        let _ = source_window.frame_sized(published(RED), full_hd, 1.0);
+        let _ = reader_window.frame_sized(reader(), full_hd, 1.0);
+        let _ = source_window.frame_sized_with(full_hd, 1.0, || {
+            source.invalidate();
+            published(BLUE)
+        });
+        let warm = reader_window.frame_sized(reader(), full_hd, 1.0);
+        let center_idx = (540 * 1920 + 960) * 4;
+        assert_eq!(&warm[center_idx..center_idx + 3], &RED);
+
+        let exports_before = iced_texture_cache::testing::transport_exports();
+        let imports_before = iced_texture_cache::testing::transport_imports();
+        let shares_before = iced_texture_cache::testing::gpu_transport_shares();
+        let adopts_before = iced_texture_cache::testing::gpu_transport_adopts();
+
+        let palette = [BLUE, GREEN, RED];
+        let mut samples_ms = Vec::with_capacity(10);
+        for i in 0..10_usize {
+            let expected = palette[i % palette.len()];
+            let next = palette[(i + 1) % palette.len()];
+            let started = Instant::now();
+            // Steady-state frame: publisher's boundary publishes `expected` via
+            // zero-copy GPU share, then draws `next`; reader draws and reads
+            // `expected` at 1920x1080.
+            let _ = source_window.frame_sized_with(full_hd, 1.0, || {
+                source.invalidate();
+                published(next)
+            });
+            let shot = reader_window.frame_sized(reader(), full_hd, 1.0);
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(&shot[center_idx..center_idx + 3], &expected, "frame {i}");
+            samples_ms.push(elapsed_ms);
+        }
+
+        let exports = iced_texture_cache::testing::transport_exports() - exports_before;
+        let imports = iced_texture_cache::testing::transport_imports() - imports_before;
+        let shares = iced_texture_cache::testing::gpu_transport_shares() - shares_before;
+        let adopts = iced_texture_cache::testing::gpu_transport_adopts() - adopts_before;
+
+        let mut sorted = samples_ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        let mean = samples_ms.iter().sum::<f64>() / samples_ms.len() as f64;
+        let median = f64::midpoint(sorted[4], sorted[5]);
+        let min = sorted[0];
+        let max = *sorted.last().unwrap();
+        println!(
+            "1080p same-device cross-window sharing (10 frames): mean={mean:.2} ms median={median:.2} ms min={min:.2} ms max={max:.2} ms | transport_exports={exports} transport_imports={imports} gpu_shares={shares} gpu_adopts={adopts}"
+        );
+        assert_eq!(
+            exports, 0,
+            "1080p same-device sharing must do 0 CPU readbacks"
+        );
+        assert_eq!(
+            imports, 0,
+            "1080p same-device sharing must do 0 CPU uploads"
+        );
+        assert_eq!(shares, 10);
+        assert_eq!(adopts, 10);
     }
 }

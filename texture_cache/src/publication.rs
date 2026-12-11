@@ -117,6 +117,67 @@ fn convert_storage(bytes: &[u8], source: TransferEncoding, target: TransferEncod
     converted
 }
 
+/// Process-unique monotonic identifier for one `wgpu::Device`.
+///
+/// `wgpu::Device::eq` compares only the internal handle ID and ignores the
+/// instance context, so two separate `wgpu::Instance` / `VkDevice` instances
+/// can compare equal. Assigning a fresh `GpuDeviceId` per `request_gpu` call
+/// ensures only sibling windows forked from the same `GpuContext` share a
+/// device identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct GpuDeviceId(std::num::NonZeroU64);
+
+impl GpuDeviceId {
+    #[cfg(any(feature = "wgpu", test))]
+    pub(crate) fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = next_id(&NEXT);
+        Self(std::num::NonZeroU64::new(id).expect("monotonic GPU device id is non-zero"))
+    }
+
+    #[cfg(any(test, feature = "internal-testing"))]
+    #[cfg_attr(not(feature = "wgpu"), allow(dead_code))]
+    pub(crate) const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// One immutable GPU texture part published for zero-copy same-device sharing.
+#[cfg(feature = "wgpu")]
+#[derive(Debug, Clone)]
+pub(crate) struct GpuTransferPart {
+    pub(crate) view: crate::stored_view::StoredView,
+    pub(crate) size: iced_core::Size<u32>,
+    pub(crate) scale: f32,
+    pub(crate) format: wgpu::TextureFormat,
+}
+
+/// Complete set of immutable GPU texture parts belonging to one `GpuDeviceId`.
+#[cfg(feature = "wgpu")]
+#[derive(Debug, Clone)]
+pub(crate) struct GpuTransferImages {
+    pub(crate) device_id: GpuDeviceId,
+    pub(crate) parts: Arc<[GpuTransferPart]>,
+}
+
+/// What foreign transport work a source version still needs at a publisher's
+/// frame boundary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TransferNeed {
+    /// At least one same-device foreign GPU reader needs this version's
+    /// zero-copy GPU texture handles.
+    pub(crate) gpu_share: bool,
+    /// At least one foreign reader (software, cross-device GPU, or untyped
+    /// demand) needs this version's host RGBA bytes.
+    pub(crate) host_bytes: bool,
+}
+
+impl TransferNeed {
+    pub(crate) const fn any(self) -> bool {
+        self.gpu_share || self.host_bytes
+    }
+}
+
 /// Pixels, dimensions, source metadata and coherent Vc/Vp transported as one
 /// complete unit. No field becomes eligible before every image is present.
 #[doc(hidden)]
@@ -128,6 +189,9 @@ pub(crate) struct TransferSnapshot {
     /// is distinct from a transfer that has not completed yet.
     pub(crate) held: Option<crate::node::SourceHeld>,
     pub(crate) images: Arc<[TransferImage]>,
+    /// Zero-copy GPU views for sibling windows on the publisher's `GpuDeviceId`.
+    #[cfg(feature = "wgpu")]
+    pub(crate) gpu_images: Option<GpuTransferImages>,
 }
 
 /// A cross-renderer source-publication domain owned by an application.
@@ -201,10 +265,17 @@ impl PublicationScope {
                     .keys()
                     .filter_map(|&(store, window)| (window == publisher.id()).then_some(store))
                     .any(|store| {
-                        state
-                            .payloads
-                            .get(&(store, source))
-                            .is_some_and(|payload| transfer_is_complete(payload.as_ref()))
+                        let key = (store, source);
+                        let host_ready = !state.wants_host_transfer(key)
+                            || state
+                                .payloads
+                                .get(&key)
+                                .is_some_and(|payload| host_transfer_is_complete(payload.as_ref()));
+                        let gpu_ready =
+                            !state.wants_gpu_share(key) || state.gpu_payload_complete(key);
+                        let has_any =
+                            state.payloads.contains_key(&key) || state.has_gpu_payload(key);
+                        has_any && host_ready && gpu_ready
                     });
                 (ready, self.domain.finished())
             };
@@ -243,26 +314,28 @@ pub(crate) struct Domain {
 
 type SourceKey = (usize, crate::TextureCacheId);
 type PayloadMap = Arc<HashMap<SourceKey, Arc<TransferSnapshot>>>;
-type VersionMap = Arc<HashMap<SourceKey, crate::node::SnapshotVersion>>;
 
 #[derive(Default)]
 struct State {
     next_registration: u64,
-    stores: HashMap<usize, RegistrationState>,
+    stores: HashMap<usize, StoreState>,
     /// The domain is selected before a claim is made. Scoped and unscoped
     /// handles for the same window share one registration within it.
     registrations: HashMap<(usize, iced_core::window::Id), RegistrationState>,
-    /// Latest complete local source pair from every live store. Pixel
-    /// payload transport is attached to this key next; selection already
-    /// freezes this exact generation/Vc/Vp at reader boundaries.
-    complete: VersionMap,
     /// Latest coherent metadata visible to the publishing store itself.
     /// Its immutable textures already exist there, so it need not wait for
     /// host images. A foreign reader never consults this map.
     local_payloads: PayloadMap,
-    /// Latest fully transported payload visible to foreign stores.
+    /// Latest fully transported host-byte payload visible to foreign stores
+    /// (software, cross-device GPU, or untyped test demand), plus closed
+    /// publications.
     payloads: PayloadMap,
-    /// Identity of uninterrupted foreign demand for an open source generation.
+    /// Latest zero-copy GPU payload visible to foreign stores on the
+    /// publisher's own `GpuDeviceId`, plus closed publications.
+    #[cfg(feature = "wgpu")]
+    gpu_payloads: PayloadMap,
+    /// Identity of uninterrupted foreign host-readback demand for an open
+    /// source generation.
     readback_epochs: HashMap<SourceKey, u64>,
     /// Source handles requested by readers, keyed by the eligible publisher
     /// store. Keeping the request separate from completion is what lets an
@@ -282,6 +355,7 @@ struct DemandInterests {
 #[derive(Clone, Copy)]
 struct InterestReader {
     reader_store: usize,
+    reader_device: Option<GpuDeviceId>,
     publisher: Option<iced_core::window::Id>,
     uses_placement: bool,
     demand: crate::node::DemandRegion,
@@ -311,6 +385,7 @@ impl std::fmt::Debug for PublicationInterest {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct InterestRequest {
     reader_store: usize,
+    reader_device: Option<GpuDeviceId>,
     source: crate::TextureCacheId,
     publisher: Option<Publisher>,
     uses_placement: bool,
@@ -376,12 +451,14 @@ fn demand_covered_by(
 #[derive(Clone, Default)]
 struct FrozenState {
     idle: bool,
+    reader_device: Option<GpuDeviceId>,
     late_local: HashMap<crate::TextureCacheId, Arc<TransferSnapshot>>,
-    stores: HashMap<usize, u64>,
+    stores: HashMap<usize, (u64, Option<GpuDeviceId>)>,
     registrations: HashMap<(usize, iced_core::window::Id), u64>,
-    complete: VersionMap,
     local_payloads: PayloadMap,
     payloads: PayloadMap,
+    #[cfg(feature = "wgpu")]
+    gpu_payloads: PayloadMap,
 }
 
 impl FrozenState {
@@ -390,9 +467,73 @@ impl FrozenState {
             .get(&source)
             .or_else(|| self.local_payloads.get(&(store, source)))
     }
+
+    fn is_same_device(&self, store: usize) -> bool {
+        let Some(reader_device) = self.reader_device else {
+            return false;
+        };
+        self.stores
+            .get(&store)
+            .is_some_and(|&(_, device)| device == Some(reader_device))
+    }
+
+    fn foreign(
+        &self,
+        store: usize,
+        source: crate::TextureCacheId,
+    ) -> Option<&Arc<TransferSnapshot>> {
+        let key = (store, source);
+        #[cfg(feature = "wgpu")]
+        if let Some(reader_device) = self.reader_device
+            && self.is_same_device(store)
+        {
+            return self
+                .gpu_payloads
+                .get(&key)
+                .filter(|payload| gpu_transfer_is_complete(payload.as_ref(), reader_device));
+        }
+        self.payloads.get(&key)
+    }
+
+    fn foreign_open_stores(
+        &self,
+        reader_store: usize,
+        source: crate::TextureCacheId,
+    ) -> Vec<usize> {
+        #[cfg_attr(not(feature = "wgpu"), allow(unused_mut))]
+        let mut stores: Vec<usize> = self
+            .payloads
+            .iter()
+            .filter_map(|(&(store, candidate), payload)| {
+                (store != reader_store
+                    && candidate == source
+                    && payload.held.is_some()
+                    && !self.is_same_device(store))
+                .then_some(store)
+            })
+            .collect();
+        #[cfg(feature = "wgpu")]
+        stores.extend(
+            self.gpu_payloads
+                .iter()
+                .filter_map(|(&(store, candidate), payload)| {
+                    (store != reader_store
+                        && candidate == source
+                        && payload.held.is_some()
+                        && self.is_same_device(store))
+                    .then_some(store)
+                }),
+        );
+        stores
+    }
 }
 
 impl State {
+    fn store_device(&self, store: usize) -> Option<GpuDeviceId> {
+        self.stores.get(&store).and_then(|state| state.device)
+    }
+
+    #[cfg(test)]
     fn wants_transfer(&self, key: SourceKey) -> bool {
         self.demands.contains_key(&key)
             || self.interests.get(&key).is_some_and(|interest| {
@@ -403,7 +544,100 @@ impl State {
             })
     }
 
+    #[cfg(any(feature = "wgpu", test, feature = "internal-testing"))]
+    fn wants_gpu_share(&self, key: SourceKey) -> bool {
+        #[cfg(feature = "wgpu")]
+        {
+            let Some(pub_device) = self.store_device(key.0) else {
+                return false;
+            };
+            self.interests.get(&key).is_some_and(|interest| {
+                interest.readers.values().any(|reader| {
+                    reader.reader_store != key.0 && reader.reader_device == Some(pub_device)
+                })
+            })
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    fn wants_host_transfer(&self, key: SourceKey) -> bool {
+        if self.demands.contains_key(&key) {
+            return true;
+        }
+        let pub_device = self.store_device(key.0);
+        self.interests.get(&key).is_some_and(|interest| {
+            interest.readers.values().any(|reader| {
+                reader.reader_store != key.0
+                    && (pub_device.is_none() || reader.reader_device != pub_device)
+            })
+        })
+    }
+
+    #[cfg(any(test, feature = "internal-testing"))]
+    fn gpu_payload_complete(&self, key: SourceKey) -> bool {
+        #[cfg(feature = "wgpu")]
+        {
+            let Some(device) = self.store_device(key.0) else {
+                return false;
+            };
+            self.gpu_payloads
+                .get(&key)
+                .is_some_and(|payload| gpu_transfer_is_complete(payload.as_ref(), device))
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    #[cfg(any(test, feature = "internal-testing"))]
+    fn has_gpu_payload(&self, key: SourceKey) -> bool {
+        #[cfg(feature = "wgpu")]
+        {
+            self.gpu_payloads.contains_key(&key)
+        }
+        #[cfg(not(feature = "wgpu"))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    fn interest_flags(&self, key: SourceKey) -> (bool, bool, bool) {
+        let pub_device = self.store_device(key.0);
+        let Some(interest) = self.interests.get(&key) else {
+            return (false, false, false);
+        };
+        let uses_placement = interest
+            .readers
+            .values()
+            .any(|reader| reader.uses_placement);
+        #[cfg(feature = "wgpu")]
+        let wants_gpu = pub_device.is_some_and(|dev| {
+            interest
+                .readers
+                .values()
+                .any(|reader| reader.reader_store != key.0 && reader.reader_device == Some(dev))
+        });
+        #[cfg(not(feature = "wgpu"))]
+        let wants_gpu = false;
+        let wants_host = interest.readers.values().any(|reader| {
+            reader.reader_store != key.0
+                && (pub_device.is_none() || reader.reader_device != pub_device)
+        });
+        (uses_placement, wants_gpu, wants_host)
+    }
+
     fn prune(&mut self, key: SourceKey) {
+        #[cfg(feature = "wgpu")]
+        if !self.wants_gpu_share(key) && self.gpu_payloads.contains_key(&key) {
+            Arc::make_mut(&mut self.gpu_payloads).remove(&key);
+        }
         if self.demands.contains_key(&key) {
             return;
         }
@@ -411,14 +645,14 @@ impl State {
         if interest.is_none() && self.local_payloads.contains_key(&key) {
             Arc::make_mut(&mut self.local_payloads).remove(&key);
         }
-        if !self.wants_transfer(key) {
+        if !self.wants_host_transfer(key) {
             self.readback_epochs.remove(&key);
             if self.payloads.contains_key(&key) {
                 Arc::make_mut(&mut self.payloads).remove(&key);
-                Arc::make_mut(&mut self.complete).remove(&key);
             }
         }
         // In-progress draws keep their immutable view until the frame ends.
+        let interest = self.interests.get(&key);
         self.reader_keys.retain(|&reader, keys| {
             if keys.contains(&key)
                 && !interest.is_some_and(|interest| {
@@ -430,9 +664,10 @@ impl State {
             {
                 keys.remove(&key);
                 if let Some(frozen) = self.boundaries.get_mut(&reader).filter(|frame| frame.idle) {
-                    Arc::make_mut(&mut frozen.complete).remove(&key);
                     Arc::make_mut(&mut frozen.payloads).remove(&key);
                     Arc::make_mut(&mut frozen.local_payloads).remove(&key);
+                    #[cfg(feature = "wgpu")]
+                    Arc::make_mut(&mut frozen.gpu_payloads).remove(&key);
                 }
             }
             !keys.is_empty()
@@ -450,11 +685,21 @@ fn satisfies_version(
         && (requested.placement == 0 || current.placement == requested.placement)
 }
 
-fn transfer_is_complete(snapshot: &TransferSnapshot) -> bool {
+fn host_transfer_is_complete(snapshot: &TransferSnapshot) -> bool {
     snapshot
         .held
         .as_ref()
         .is_none_or(|held| held.parts.len() == snapshot.images.len())
+}
+
+#[cfg(feature = "wgpu")]
+fn gpu_transfer_is_complete(snapshot: &TransferSnapshot, device: GpuDeviceId) -> bool {
+    snapshot.held.as_ref().is_none_or(|held| {
+        snapshot
+            .gpu_images
+            .as_ref()
+            .is_some_and(|gpu| gpu.device_id == device && gpu.parts.len() == held.parts.len())
+    })
 }
 
 fn images_match(pixels: &TransferSnapshot, metadata: &TransferSnapshot) -> bool {
@@ -468,9 +713,30 @@ fn images_match(pixels: &TransferSnapshot, metadata: &TransferSnapshot) -> bool 
         })
 }
 
+#[cfg(feature = "wgpu")]
+fn gpu_images_match(pixels: &TransferSnapshot, metadata: &TransferSnapshot) -> bool {
+    pixels.version.generation == metadata.version.generation
+        && pixels.version.content == metadata.version.content
+        && metadata.held.as_ref().is_some_and(|held| {
+            pixels.gpu_images.as_ref().is_some_and(|gpu| {
+                gpu.parts.len() == held.parts.len()
+                    && gpu.parts.iter().zip(&held.parts).all(|(part_gpu, part)| {
+                        part_gpu.size == part.size
+                            && part_gpu.scale.to_bits() == held.scale.to_bits()
+                    })
+            })
+        })
+}
+
 struct RegistrationState {
     serial: u64,
     holders: usize,
+}
+
+struct StoreState {
+    serial: u64,
+    holders: usize,
+    device: Option<GpuDeviceId>,
 }
 
 /// A live renderer registration of one publisher identity. The registration
@@ -571,7 +837,7 @@ impl Domain {
                     state
                         .payloads
                         .get(&(store, source))
-                        .is_some_and(|payload| transfer_is_complete(payload.as_ref())),
+                        .is_some_and(|payload| host_transfer_is_complete(payload.as_ref())),
                     self.finished(),
                 )
             };
@@ -586,8 +852,18 @@ impl Domain {
         self.wakes.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn claim(self: &Arc<Self>, store: usize, publisher: Publisher) -> Claim {
-        let store_registration = self.register_store(store);
+        self.claim_with_device(store, None, publisher)
+    }
+
+    pub(crate) fn claim_with_device(
+        self: &Arc<Self>,
+        store: usize,
+        device: Option<GpuDeviceId>,
+        publisher: Publisher,
+    ) -> Claim {
+        let store_registration = self.register_store_with_device(store, device);
         let mut state = lock(&self.state);
         let window = publisher.id();
         let key = (store, window);
@@ -624,7 +900,16 @@ impl Domain {
         }
     }
 
+    #[cfg(any(feature = "tiny-skia", test))]
     pub(crate) fn register_store(self: &Arc<Self>, store: usize) -> StoreRegistration {
+        self.register_store_with_device(store, None)
+    }
+
+    pub(crate) fn register_store_with_device(
+        self: &Arc<Self>,
+        store: usize,
+        device: Option<GpuDeviceId>,
+    ) -> StoreRegistration {
         let mut state = lock(&self.state);
         let mut inserted = false;
         let serial = if let Some(registration) = state.stores.get_mut(&store) {
@@ -632,6 +917,9 @@ impl Domain {
                 .holders
                 .checked_add(1)
                 .unwrap_or_else(|| panic!("publication store holder count exhausted"));
+            if registration.device.is_none() && device.is_some() {
+                registration.device = device;
+            }
             registration.serial
         } else {
             inserted = true;
@@ -640,9 +928,14 @@ impl Domain {
                 .next_registration
                 .checked_add(1)
                 .unwrap_or_else(|| panic!("publication registration identity space exhausted"));
-            let old = state
-                .stores
-                .insert(store, RegistrationState { serial, holders: 1 });
+            let old = state.stores.insert(
+                store,
+                StoreState {
+                    serial,
+                    holders: 1,
+                    device,
+                },
+            );
             debug_assert!(old.is_none());
             serial
         };
@@ -710,6 +1003,7 @@ impl Domain {
             .collect()
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn publish_transfer(&self, store: usize, transfer: TransferSnapshot) -> bool {
         let mut state = lock(&self.state);
         let key = (store, transfer.source);
@@ -719,7 +1013,11 @@ impl Domain {
             return false;
         }
         let mut transfer = transfer;
-        let export = state.wants_transfer(key);
+        let wants_host = state.wants_host_transfer(key);
+        #[cfg(feature = "wgpu")]
+        let wants_gpu = state.wants_gpu_share(key);
+        #[cfg(feature = "wgpu")]
+        let pub_device = state.store_device(store);
         // Dropping the final placement-dependent lease projects Vp to zero.
         // A later export of the same pixels can reuse the richer announcement.
         if let Some(prior) = state.local_payloads.get(&key)
@@ -729,18 +1027,6 @@ impl Domain {
             transfer.version = prior.version;
             transfer.held.clone_from(&prior.held);
         }
-        if !transfer_is_complete(&transfer) {
-            // Vp may advance while Vc and the immutable pixels do not. A
-            // previously transported Vc can be paired with the new coherent
-            // placement metadata without another readback or upload.
-            if let Some(prior) = state
-                .payloads
-                .get(&key)
-                .filter(|prior| images_match(prior, &transfer))
-            {
-                transfer.images = Arc::clone(&prior.images);
-            }
-        }
         if state
             .local_payloads
             .get(&key)
@@ -748,12 +1034,59 @@ impl Domain {
         {
             return false;
         }
-        let complete = export && transfer_is_complete(&transfer);
+        // Vp may advance while Vc and the immutable pixels do not. A
+        // previously transported Vc can be paired with the new coherent
+        // placement metadata without another readback or upload.
+        if let Some(held) = &transfer.held
+            && transfer.images.len() != held.parts.len()
+            && let Some(prior) = state
+                .payloads
+                .get(&key)
+                .filter(|prior| images_match(prior, &transfer))
+        {
+            transfer.images = Arc::clone(&prior.images);
+        }
+        let host_complete = host_transfer_is_complete(&transfer);
+        let update_host = host_complete
+            && (wants_host || (transfer.held.is_none() && state.payloads.contains_key(&key)))
+            && state
+                .payloads
+                .get(&key)
+                .is_none_or(|prior| prior.version < transfer.version);
+
+        #[cfg(feature = "wgpu")]
+        let update_gpu = {
+            if transfer.held.is_some()
+                && transfer.gpu_images.is_none()
+                && let Some(prior) = state
+                    .gpu_payloads
+                    .get(&key)
+                    .filter(|prior| gpu_images_match(prior, &transfer))
+            {
+                transfer.gpu_images.clone_from(&prior.gpu_images);
+            }
+            let gpu_complete = transfer.held.as_ref().is_none_or(|held| {
+                pub_device.is_some_and(|dev| {
+                    transfer.gpu_images.as_ref().is_some_and(|gpu| {
+                        gpu.device_id == dev && gpu.parts.len() == held.parts.len()
+                    })
+                })
+            });
+            gpu_complete
+                && (wants_gpu || (transfer.held.is_none() && state.gpu_payloads.contains_key(&key)))
+                && state
+                    .gpu_payloads
+                    .get(&key)
+                    .is_none_or(|prior| prior.version < transfer.version)
+        };
+        #[cfg(not(feature = "wgpu"))]
+        let update_gpu = false;
+
         let local_changed = state
             .local_payloads
             .get(&key)
             .is_none_or(|prior| prior.version != transfer.version);
-        let foreign_changed = complete && state.complete.get(&key) != Some(&transfer.version);
+        let foreign_changed = update_host || update_gpu;
         if !local_changed && !foreign_changed {
             return false;
         }
@@ -767,16 +1100,40 @@ impl Domain {
                 state.readback_epochs.remove(&key);
             }
             // Native readers already own their pixels. Keeping metadata separate lets
-            // the last foreign reader release host images while a native lease lives.
+            // the last foreign reader release host images and GPU views while a native lease lives.
             let local = TransferSnapshot {
+                source: transfer.source,
+                version: transfer.version,
+                held: transfer.held.clone(),
                 images: Arc::from([]),
-                ..transfer.clone()
+                #[cfg(feature = "wgpu")]
+                gpu_images: None,
             };
             Arc::make_mut(&mut state.local_payloads).insert(key, Arc::new(local));
         }
-        if foreign_changed {
-            Arc::make_mut(&mut state.complete).insert(key, transfer.version);
-            Arc::make_mut(&mut state.payloads).insert(key, Arc::new(transfer));
+        if update_host {
+            let open = transfer.held.is_some();
+            let host = TransferSnapshot {
+                source: transfer.source,
+                version: transfer.version,
+                held: transfer.held.clone(),
+                images: if open { transfer.images } else { Arc::from([]) },
+                #[cfg(feature = "wgpu")]
+                gpu_images: None,
+            };
+            Arc::make_mut(&mut state.payloads).insert(key, Arc::new(host));
+        }
+        #[cfg(feature = "wgpu")]
+        if update_gpu {
+            let open = transfer.held.is_some();
+            let gpu = TransferSnapshot {
+                source: transfer.source,
+                version: transfer.version,
+                held: transfer.held,
+                images: Arc::from([]),
+                gpu_images: if open { transfer.gpu_images } else { None },
+            };
+            Arc::make_mut(&mut state.gpu_payloads).insert(key, Arc::new(gpu));
         }
         drop(state);
         // Only wake domain subscribers when a foreign-visible complete
@@ -846,6 +1203,7 @@ impl Domain {
         }
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn acquire_interest(
         self: &Arc<Self>,
@@ -857,52 +1215,74 @@ impl Domain {
         uses_placement: bool,
         demand: crate::node::DemandRegion,
     ) -> DemandLease {
+        self.acquire_interest_for_device(
+            target,
+            source,
+            serial,
+            reader_store,
+            None,
+            publisher,
+            uses_placement,
+            demand,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_interest_for_device(
+        self: &Arc<Self>,
+        target: usize,
+        source: &crate::TextureCache,
+        serial: u64,
+        reader_store: usize,
+        reader_device: Option<GpuDeviceId>,
+        publisher: Option<Publisher>,
+        uses_placement: bool,
+        demand: crate::node::DemandRegion,
+    ) -> DemandLease {
         let mut state = lock(&self.state);
-        let entry = state
+        let key = (target, source.id());
+        let was_empty = state
             .interests
-            .entry((target, source.id()))
+            .get(&key)
+            .is_none_or(|entry| entry.readers.is_empty());
+        let before_flags = state.interest_flags(key);
+        let mut before_regions = Vec::new();
+        if let Some(entry) = state.interests.get(&key) {
+            coalesce_regions(
+                &mut before_regions,
+                entry.readers.values().map(|reader| reader.demand),
+            );
+        }
+        let mut after_regions = before_regions.clone();
+        coalesce_regions(&mut after_regions, [demand]);
+        let old = state
+            .interests
+            .entry(key)
             .or_insert_with(|| DemandInterests {
                 source: source.clone(),
                 readers: HashMap::new(),
-            });
-        let before = (
-            entry.readers.is_empty(),
-            entry.readers.values().any(|reader| reader.uses_placement),
-            entry
-                .readers
-                .values()
-                .any(|reader| reader.reader_store != target),
-        );
-        let mut before_regions = Vec::new();
-        coalesce_regions(
-            &mut before_regions,
-            entry.readers.values().map(|reader| reader.demand),
-        );
-        let mut after_regions = before_regions.clone();
-        coalesce_regions(&mut after_regions, [demand]);
-        let old = entry.readers.insert(
-            serial,
-            InterestReader {
-                reader_store,
-                publisher: publisher.as_ref().map(Publisher::id),
-                uses_placement,
-                demand,
-            },
-        );
+            })
+            .readers
+            .insert(
+                serial,
+                InterestReader {
+                    reader_store,
+                    reader_device,
+                    publisher: publisher.as_ref().map(Publisher::id),
+                    uses_placement,
+                    demand,
+                },
+            );
         debug_assert!(old.is_none());
-        let changed = before.0
-            || before.1 != entry.readers.values().any(|reader| reader.uses_placement)
-            || before.2
-                != entry
-                    .readers
-                    .values()
-                    .any(|reader| reader.reader_store != target)
+        let after_flags = state.interest_flags(key);
+        let changed = was_empty
+            || before_flags != after_flags
             || (reader_store != target && after_regions != before_regions);
         state
             .reader_keys
             .entry(reader_store)
             .or_default()
-            .insert((target, source.id()));
+            .insert(key);
         drop(state);
         if changed {
             self.notify();
@@ -945,41 +1325,30 @@ impl Domain {
     fn release_interest(&self, target: usize, source: crate::TextureCacheId, serial: u64) {
         let mut state = lock(&self.state);
         let key = (target, source);
+        let before_flags = state.interest_flags(key);
         let mut remove = false;
-        let mut changed = false;
-        if let Some(entry) = state.interests.get_mut(&key) {
-            let before = (
-                entry.readers.values().any(|reader| reader.uses_placement),
-                entry
-                    .readers
-                    .values()
-                    .any(|reader| reader.reader_store != target),
-            );
-            if let Some(removed) = entry.readers.remove(&serial) {
-                let after = (
-                    entry.readers.values().any(|reader| reader.uses_placement),
-                    entry
-                        .readers
-                        .values()
-                        .any(|reader| reader.reader_store != target),
+        let mut removed_reader = None;
+        let mut region_shrank = false;
+        if let Some(entry) = state.interests.get_mut(&key)
+            && let Some(removed) = entry.readers.remove(&serial)
+        {
+            remove = entry.readers.is_empty();
+            if !remove && removed.reader_store != target {
+                let mut after_regions = Vec::new();
+                coalesce_regions(
+                    &mut after_regions,
+                    entry.readers.values().map(|reader| reader.demand),
                 );
-                remove = entry.readers.is_empty();
-                let region_shrank = if !remove && removed.reader_store != target {
-                    let mut after_regions = Vec::new();
-                    coalesce_regions(
-                        &mut after_regions,
-                        entry.readers.values().map(|reader| reader.demand),
-                    );
-                    !demand_covered_by(&after_regions, removed.demand)
-                } else {
-                    false
-                };
-                changed = remove || before != after || region_shrank;
+                region_shrank = !demand_covered_by(&after_regions, removed.demand);
             }
+            removed_reader = Some(removed);
         }
         if remove {
             let _ = state.interests.remove(&key);
         }
+        let after_flags = state.interest_flags(key);
+        let changed =
+            removed_reader.is_some() && (remove || before_flags != after_flags || region_shrank);
         state.prune(key);
         drop(state);
         if changed {
@@ -1085,15 +1454,25 @@ impl Domain {
     /// Freezes publisher availability and versions for an entire reader
     /// frame. A reader that first appears after an async completion in this
     /// frame still sees this boundary, never first-use timing.
+    #[cfg(test)]
     pub(crate) fn start_boundary(&self, reader_store: usize) {
+        self.start_boundary_with_device(reader_store, None);
+    }
+
+    pub(crate) fn start_boundary_with_device(
+        &self,
+        reader_store: usize,
+        reader_device: Option<GpuDeviceId>,
+    ) {
         let mut state = lock(&self.state);
         let frozen = FrozenState {
             idle: false,
+            reader_device,
             late_local: HashMap::new(),
             stores: state
                 .stores
                 .iter()
-                .map(|(&store, registration)| (store, registration.serial))
+                .map(|(&store, registration)| (store, (registration.serial, registration.device)))
                 .collect(),
             registrations: state
                 .registrations
@@ -1102,9 +1481,10 @@ impl Domain {
                     ((store, publisher), registration.serial)
                 })
                 .collect(),
-            complete: state.complete.clone(),
             local_payloads: state.local_payloads.clone(),
             payloads: state.payloads.clone(),
+            #[cfg(feature = "wgpu")]
+            gpu_payloads: state.gpu_payloads.clone(),
         };
         let _ = state.boundaries.insert(reader_store, frozen);
     }
@@ -1124,24 +1504,32 @@ impl Domain {
                 .flatten()
                 .chain(state.demands.keys())
                 .copied();
-            let mut complete = HashMap::new();
             let mut local = HashMap::new();
             let mut payloads = HashMap::new();
+            #[cfg(feature = "wgpu")]
+            let mut gpu_payloads = HashMap::new();
             for key in keys {
                 if key.0 == reader {
                     if let Some(snapshot) = frozen.local(reader, key.1) {
                         local.insert(key, Arc::clone(snapshot));
                     }
-                } else if let Some(snapshot) = frozen.payloads.get(&key) {
+                } else if let Some(snapshot) = frozen.foreign(key.0, key.1) {
+                    #[cfg(feature = "wgpu")]
+                    if frozen.is_same_device(key.0) {
+                        gpu_payloads.insert(key, Arc::clone(snapshot));
+                    } else {
+                        payloads.insert(key, Arc::clone(snapshot));
+                    }
+                    #[cfg(not(feature = "wgpu"))]
                     payloads.insert(key, Arc::clone(snapshot));
                 }
-                if let Some(version) = frozen.complete.get(&key) {
-                    complete.insert(key, *version);
-                }
             }
-            frozen.complete = Arc::new(complete);
             frozen.local_payloads = Arc::new(local);
             frozen.payloads = Arc::new(payloads);
+            #[cfg(feature = "wgpu")]
+            {
+                frozen.gpu_payloads = Arc::new(gpu_payloads);
+            }
             frozen.late_local.clear();
             frozen.idle = true;
         }
@@ -1177,7 +1565,7 @@ impl Domain {
             Resolution::Selected { store, version, .. } => (if store == reader_store {
                 frozen.local(store, source)
             } else {
-                frozen.payloads.get(&(store, source))
+                frozen.foreign(store, source)
             })
             .filter(|payload| payload.version == version)
             .cloned(),
@@ -1282,15 +1670,12 @@ fn resolve_frozen(
             .local(reader_store, source)
             .filter(|payload| payload.held.is_some())
             .map(|_| reader_store);
-        let foreign = frozen
-            .payloads
-            .iter()
-            .filter_map(|(&(store, candidate), payload)| {
-                (store != reader_store && candidate == source && payload.held.is_some())
-                    .then_some(store)
-            });
         let mut selected = Vec::new();
-        for store in foreign.chain(local) {
+        for store in frozen
+            .foreign_open_stores(reader_store, source)
+            .into_iter()
+            .chain(local)
+        {
             if !frozen.stores.contains_key(&store) {
                 continue;
             }
@@ -1321,14 +1706,14 @@ fn resolve_frozen(
                 frozen
                     .local(store, source)
                     .map(|payload| payload.version)
-                    .or_else(|| frozen.complete.get(&(store, source)).copied())
+                    .or_else(|| frozen.foreign(store, source).map(|payload| payload.version))
             } else {
-                frozen.complete.get(&(store, source)).copied()
+                frozen.foreign(store, source).map(|payload| payload.version)
             };
             let Some(version) = version else {
                 return Resolution::Missing;
             };
-            let Some(&store_generation) = frozen.stores.get(&store) else {
+            let Some(&(store_generation, _)) = frozen.stores.get(&store) else {
                 return Resolution::Missing;
             };
             Resolution::Selected {
@@ -1359,9 +1744,10 @@ impl Drop for StoreRegistration {
             state
                 .registrations
                 .retain(|(store, _), _| *store != self.store);
-            Arc::make_mut(&mut state.complete).retain(|(store, _), _| *store != self.store);
             Arc::make_mut(&mut state.local_payloads).retain(|(store, _), _| *store != self.store);
             Arc::make_mut(&mut state.payloads).retain(|(store, _), _| *store != self.store);
+            #[cfg(feature = "wgpu")]
+            Arc::make_mut(&mut state.gpu_payloads).retain(|(store, _), _| *store != self.store);
             state.demands.retain(|(store, _), _| *store != self.store);
             state
                 .readback_epochs
@@ -1566,18 +1952,11 @@ pub(crate) fn forget_reader(store: usize) {
             let keys = state.reader_keys.remove(&store).unwrap_or_default();
             for key in keys {
                 let target = key.0;
+                let before_flags = state.interest_flags(key);
+                let mut removed_any = false;
+                let mut empty = false;
+                let mut region_shrank = false;
                 if let Some(interest) = state.interests.get_mut(&key) {
-                    let before = (
-                        interest
-                            .readers
-                            .values()
-                            .any(|reader| reader.uses_placement),
-                        interest
-                            .readers
-                            .values()
-                            .any(|reader| reader.reader_store != target),
-                    );
-                    let mut removed_any = false;
                     let mut removed_foreign_demands = Vec::new();
                     interest.readers.retain(|_, reader| {
                         if reader.reader_store == store {
@@ -1591,35 +1970,26 @@ pub(crate) fn forget_reader(store: usize) {
                         }
                     });
                     if removed_any {
-                        let after = (
-                            interest
-                                .readers
-                                .values()
-                                .any(|reader| reader.uses_placement),
-                            interest
-                                .readers
-                                .values()
-                                .any(|reader| reader.reader_store != target),
-                        );
-                        let empty = interest.readers.is_empty();
-                        let region_shrank = if !empty && !removed_foreign_demands.is_empty() {
+                        empty = interest.readers.is_empty();
+                        if !empty && !removed_foreign_demands.is_empty() {
                             let mut after_regions = Vec::new();
                             coalesce_regions(
                                 &mut after_regions,
                                 interest.readers.values().map(|reader| reader.demand),
                             );
-                            removed_foreign_demands
+                            region_shrank = removed_foreign_demands
                                 .iter()
-                                .any(|&demand| !demand_covered_by(&after_regions, demand))
-                        } else {
-                            false
-                        };
-                        if empty {
-                            state.interests.remove(&key);
+                                .any(|&demand| !demand_covered_by(&after_regions, demand));
                         }
-                        if empty || before != after || region_shrank {
-                            changed = true;
-                        }
+                    }
+                }
+                if empty {
+                    state.interests.remove(&key);
+                }
+                if removed_any {
+                    let after_flags = state.interest_flags(key);
+                    if empty || before_flags != after_flags || region_shrank {
+                        changed = true;
                     }
                 }
                 state.prune(key);
@@ -1709,9 +2079,33 @@ pub(crate) fn demand(
 /// Refreshes one tree-owned source interest against the current publisher
 /// membership. The lease set changes only when eligibility changes; ordinary
 /// frame/publication revisions do not churn registrations or wakes.
+#[cfg(test)]
 pub(crate) fn interest(
     default: &Arc<Domain>,
     reader_store: usize,
+    source: &crate::TextureCache,
+    publisher: Option<Publisher>,
+    uses_placement: bool,
+    demand: crate::node::DemandRegion,
+    current: &mut Option<PublicationInterest>,
+) {
+    interest_for_device(
+        default,
+        reader_store,
+        None,
+        source,
+        publisher,
+        uses_placement,
+        demand,
+        current,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn interest_for_device(
+    default: &Arc<Domain>,
+    reader_store: usize,
+    reader_device: Option<GpuDeviceId>,
     source: &crate::TextureCache,
     publisher: Option<Publisher>,
     uses_placement: bool,
@@ -1722,6 +2116,7 @@ pub(crate) fn interest(
 
     let request = InterestRequest {
         reader_store,
+        reader_device,
         source: source.id(),
         publisher,
         uses_placement,
@@ -1780,11 +2175,12 @@ pub(crate) fn interest(
     let leases = desired
         .into_iter()
         .map(|(domain, target)| {
-            domain.acquire_interest(
+            domain.acquire_interest_for_device(
                 target,
                 source,
                 serial,
                 reader_store,
+                reader_device,
                 publisher,
                 uses_placement,
                 demand,
@@ -1847,7 +2243,7 @@ impl Readback {
             .into_iter()
             .filter_map(|domain| {
                 let mut state = lock(&domain.state);
-                if !state.wants_transfer(key)
+                if !state.wants_host_transfer(key)
                     || !state.local_payloads.get(&key).is_some_and(|local| {
                         local.held.is_some() && satisfies_version(local.version, transfer.version)
                     })
@@ -1883,7 +2279,7 @@ impl Readback {
     pub(crate) fn complete(&self, transfer: &TransferSnapshot) -> bool {
         if self.key.1 != transfer.source
             || self.version != transfer.version
-            || !transfer_is_complete(transfer)
+            || !host_transfer_is_complete(transfer)
         {
             return false;
         }
@@ -1896,9 +2292,13 @@ impl Readback {
             if state.readback_epochs.get(&self.key) != Some(epoch) {
                 continue;
             }
-            // Native publications can run ahead. Advance the transported timeline
-            // independently, retaining native metadata for same-store readers.
+            // Native publications can run ahead. Advance the host-byte timeline
+            // independently, retaining native metadata and same-device GPU views.
             let mut payload = transfer.clone();
+            #[cfg(feature = "wgpu")]
+            {
+                payload.gpu_images = None;
+            }
             let Some(local) = state.local_payloads.get(&self.key) else {
                 continue;
             };
@@ -1907,13 +2307,12 @@ impl Readback {
                 payload.held.clone_from(&local.held);
             }
             if state
-                .complete
+                .payloads
                 .get(&self.key)
-                .is_some_and(|prior| *prior >= payload.version)
+                .is_some_and(|prior| prior.version >= payload.version)
             {
                 continue;
             }
-            Arc::make_mut(&mut state.complete).insert(self.key, payload.version);
             Arc::make_mut(&mut state.payloads).insert(self.key, Arc::new(payload));
             drop(state);
             domain.notify();
@@ -1932,24 +2331,51 @@ pub(crate) fn wanted(default: &Arc<Domain>, store: usize, source: crate::Texture
         .any(|domain| domain.wanted(store, source))
 }
 
+/// What foreign transport work any domain associated with `store` still needs
+/// for this exact local version.
+pub(crate) fn transfer_need(
+    default: &Arc<Domain>,
+    store: usize,
+    source: crate::TextureCacheId,
+    version: crate::node::SnapshotVersion,
+) -> TransferNeed {
+    let key = (store, source);
+    let mut need = TransferNeed::default();
+    for domain in store_domains(default, store) {
+        let state = lock(&domain.state);
+        #[cfg(feature = "wgpu")]
+        if state.wants_gpu_share(key)
+            && state
+                .gpu_payloads
+                .get(&key)
+                .is_none_or(|current| !satisfies_version(current.version, version))
+        {
+            need.gpu_share = true;
+        }
+        if state.wants_host_transfer(key)
+            && state
+                .payloads
+                .get(&key)
+                .is_none_or(|current| !satisfies_version(current.version, version))
+        {
+            need.host_bytes = true;
+        }
+    }
+    need
+}
+
 /// Whether any domain associated with `store` still needs this exact local
 /// version exported. A metadata-only GPU publication remains needed until
 /// its complete image set arrives; a complete stable version does no CPU
 /// readback/upload work and emits no wake.
+#[cfg(test)]
 pub(crate) fn transfer_needed(
     default: &Arc<Domain>,
     store: usize,
     source: crate::TextureCacheId,
     version: crate::node::SnapshotVersion,
 ) -> bool {
-    store_domains(default, store).into_iter().any(|domain| {
-        let state = lock(&domain.state);
-        state.wants_transfer((store, source))
-            && state
-                .complete
-                .get(&(store, source))
-                .is_none_or(|current| !satisfies_version(*current, version))
-    })
+    transfer_need(default, store, source, version).any()
 }
 
 pub(crate) fn late_local_version(
@@ -1984,10 +2410,19 @@ pub(crate) fn publish_late_local(
     last.publish_late_local(store, transfer) && published
 }
 
+#[cfg(test)]
 pub(crate) fn freeze(default: &Arc<Domain>, reader_store: usize) {
+    freeze_for_device(default, reader_store, None);
+}
+
+pub(crate) fn freeze_for_device(
+    default: &Arc<Domain>,
+    reader_store: usize,
+    reader_device: Option<GpuDeviceId>,
+) {
     let domains = boundary_domains(default, reader_store);
     for domain in domains {
-        domain.start_boundary(reader_store);
+        domain.start_boundary_with_device(reader_store, reader_device);
     }
 }
 
@@ -2117,7 +2552,7 @@ impl Default for PublishingState {
 }
 
 fn ensure_claim(state: &PublishingState, renderer: &crate::Renderer, publisher: Publisher) {
-    let (default, store) = crate::renderer::publication_owner(renderer);
+    let (default, store, device) = crate::renderer::publication_owner(renderer);
     let domain = resolve(publisher, default, store);
     let mut claim = lock(&state.claim);
     if claim.as_ref().is_some_and(|claim| {
@@ -2130,7 +2565,7 @@ fn ensure_claim(state: &PublishingState, renderer: &crate::Renderer, publisher: 
     // Drop the old registration before claiming the new one: two live
     // generations must never be invented by a renderer migration.
     *claim = None;
-    *claim = domain.map(|domain| domain.claim(store, publisher));
+    *claim = domain.map(|domain| domain.claim_with_device(store, device, publisher));
 }
 
 /// A per-window publisher declaration.
@@ -2502,6 +2937,8 @@ mod tests {
             version,
             held: None,
             images: Arc::from([]),
+            #[cfg(feature = "wgpu")]
+            gpu_images: None,
         }
     }
 
@@ -2551,6 +2988,8 @@ mod tests {
             } else {
                 Arc::from([])
             },
+            #[cfg(feature = "wgpu")]
+            gpu_images: None,
         }
     }
 
@@ -3159,7 +3598,8 @@ mod tests {
             let frozen = &state.boundaries[&reader];
             assert!(Arc::ptr_eq(&state.payloads, &frozen.payloads));
             assert!(Arc::ptr_eq(&state.local_payloads, &frozen.local_payloads));
-            assert!(Arc::ptr_eq(&state.complete, &frozen.complete));
+            #[cfg(feature = "wgpu")]
+            assert!(Arc::ptr_eq(&state.gpu_payloads, &frozen.gpu_payloads));
         }
         // Retire seven windows. Each retains only its own prior-frame inputs.
         for &reader in &readers[1..] {
@@ -3170,11 +3610,9 @@ mod tests {
         {
             let state = lock(&domain.state);
             assert!(state.interests.is_empty() && state.reader_keys.is_empty());
-            assert!(
-                state.local_payloads.is_empty()
-                    && state.payloads.is_empty()
-                    && state.complete.is_empty()
-            );
+            assert!(state.local_payloads.is_empty() && state.payloads.is_empty());
+            #[cfg(feature = "wgpu")]
+            assert!(state.gpu_payloads.is_empty());
             assert!(
                 readers[1..]
                     .iter()
@@ -4262,6 +4700,89 @@ mod tests {
             domain.finished(),
             before_a + 1,
             "forgetting the last foreign reader store must wake the publisher"
+        );
+    }
+
+    #[test]
+    fn device_aware_demands_distinguish_same_device_gpu_and_late_host_readers() {
+        let domain = Domain::new();
+        let dev_a = GpuDeviceId::next();
+        let dev_b = GpuDeviceId::next();
+        assert_ne!(dev_a, dev_b);
+
+        let publisher_store = 9701;
+        let same_dev_reader = 9702;
+        let cross_dev_reader = 9703;
+        let software_reader = 9704;
+        let _pub_reg = domain.register_store_with_device(publisher_store, Some(dev_a));
+        let publisher = Publisher::window(iced_core::window::Id::unique());
+        let _claim = domain.claim_with_device(publisher_store, Some(dev_a), publisher);
+        let source = crate::TextureCache::new();
+        let v1 = version(1, 1);
+
+        // Same-device reader joins first: GPU share needed (under wgpu), zero host transfer.
+        let _same_lease = domain.acquire_interest_for_device(
+            publisher_store,
+            &source,
+            1,
+            same_dev_reader,
+            Some(dev_a),
+            Some(publisher),
+            false,
+            crate::node::DemandRegion::Whole,
+        );
+        let need = transfer_need(&domain, publisher_store, source.id(), v1);
+        assert_eq!(need.gpu_share, cfg!(feature = "wgpu"));
+        assert!(!need.host_bytes, "same-device reader needs no host bytes");
+
+        // Late-joining software reader must wake the publisher and flip host_bytes on.
+        let rev_before_soft = domain.finished();
+        let soft_lease = domain.acquire_interest_for_device(
+            publisher_store,
+            &source,
+            2,
+            software_reader,
+            None,
+            Some(publisher),
+            false,
+            crate::node::DemandRegion::Whole,
+        );
+        assert_eq!(
+            domain.finished(),
+            rev_before_soft + 1,
+            "late-joining software reader must wake publisher when only same-device GPU readers existed"
+        );
+        let need = transfer_need(&domain, publisher_store, source.id(), v1);
+        assert_eq!(need.gpu_share, cfg!(feature = "wgpu"));
+        assert!(need.host_bytes, "software reader requires host bytes");
+
+        // Cross-device reader also needs host bytes; dropping software reader keeps host_bytes on.
+        let cross_lease = domain.acquire_interest_for_device(
+            publisher_store,
+            &source,
+            3,
+            cross_dev_reader,
+            Some(dev_b),
+            Some(publisher),
+            false,
+            crate::node::DemandRegion::Whole,
+        );
+        drop(soft_lease);
+        let need = transfer_need(&domain, publisher_store, source.id(), v1);
+        assert!(
+            need.host_bytes,
+            "cross-device GPU reader still requires host bytes"
+        );
+
+        // Dropping the last host reader clears host_bytes and wakes the domain.
+        let rev_before_drop = domain.finished();
+        drop(cross_lease);
+        assert_eq!(domain.finished(), rev_before_drop + 1);
+        let need = transfer_need(&domain, publisher_store, source.id(), v1);
+        assert_eq!(need.gpu_share, cfg!(feature = "wgpu"));
+        assert!(
+            !need.host_bytes,
+            "host transfer demand drops back to false once only same-device GPU reader remains"
         );
     }
 }

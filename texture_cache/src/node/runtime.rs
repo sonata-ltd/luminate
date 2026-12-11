@@ -535,13 +535,14 @@ impl SourceRead {
                 }
                 (textures, pixels)
             } else {
-                if transfer.snapshot.images.len() != held.parts.len() {
-                    instance.binding = None;
-                    return None;
-                }
-                let Some((imported, textures)) =
-                    import_snapshot(renderer, &held, transfer.snapshot.images.as_ref())
-                else {
+                let imported =
+                    adopt_gpu_snapshot(renderer, &held, &transfer.snapshot).or_else(|| {
+                        if transfer.snapshot.images.len() != held.parts.len() {
+                            return None;
+                        }
+                        import_snapshot(renderer, &held, transfer.snapshot.images.as_ref())
+                    });
+                let Some((imported, textures)) = imported else {
                     instance.binding = None;
                     return None;
                 };
@@ -579,6 +580,53 @@ pub(super) fn transfer_fits<R: SnapshotRenderer>(renderer: &R, size: Size<u32>) 
         && crate::diagnostics::settings()
             .transfer_texture_size
             .is_none_or(|max| size.width <= max && size.height <= max)
+}
+
+/// Adopts a same-device GPU snapshot without CPU readback or upload.
+/// When a simulated transfer size limit is narrower than a published part,
+/// subdivides strictly on the GPU via sub-rectangle texture copies.
+#[cfg(feature = "wgpu")]
+fn adopt_gpu_snapshot<R: SnapshotRenderer>(
+    renderer: &R,
+    held: &SourceHeld,
+    snapshot: &crate::TransferSnapshot,
+) -> Option<(SourceHeld, Vec<TextureCache>)> {
+    let device_id = renderer.gpu_device_id()?;
+    let gpu_images = snapshot.gpu_images.as_ref()?;
+    if gpu_images.device_id != device_id || gpu_images.parts.len() != held.parts.len() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut textures = Vec::new();
+    for (part, gpu_part) in held.parts.iter().copied().zip(gpu_images.parts.iter()) {
+        if gpu_part.size != part.size
+            || gpu_part.scale.to_bits() != held.scale.to_bits()
+            || gpu_part.format != crate::CACHE_FORMAT
+        {
+            return None;
+        }
+        if transfer_fits(renderer, gpu_part.size) {
+            textures.push(renderer.adopt_gpu_transfer_part(gpu_part)?);
+            parts.push(part);
+            continue;
+        }
+        for (child, crop) in repartition_part_rects(renderer, held, part, gpu_part.size)? {
+            textures.push(renderer.adopt_gpu_transfer_subrect(gpu_part, crop)?);
+            parts.push(child);
+        }
+    }
+    let mut imported = held.clone();
+    imported.parts = parts;
+    Some((imported, textures))
+}
+
+#[cfg(not(feature = "wgpu"))]
+fn adopt_gpu_snapshot<R: SnapshotRenderer>(
+    _renderer: &R,
+    _held: &SourceHeld,
+    _snapshot: &crate::TransferSnapshot,
+) -> Option<(SourceHeld, Vec<TextureCache>)> {
+    None
 }
 
 /// Imports one foreign snapshot into the receiver's private texture
@@ -622,24 +670,28 @@ pub(super) fn import_snapshot<R: SnapshotRenderer>(
     Some((imported, textures))
 }
 
-/// Receiver-side children of one source part. Ownership is split; stored
-/// texels overlap only by the sampling gutter required at each new edge.
-pub(super) fn repartition_transfer<R: SnapshotRenderer>(
+type TexelCrop = (u32, u32, u32, u32);
+
+/// Receiver-side children of one source part: returns each child [`Part`]
+/// paired with its `(x0, y0, x1, y1)` texel crop inside the parent part.
+/// Ownership is split; stored texels overlap only by the sampling gutter
+/// required at each new edge.
+fn repartition_part_rects<R: SnapshotRenderer>(
     renderer: &R,
     held: &SourceHeld,
     part: Part,
-    image: &crate::TransferImage,
-) -> Option<Vec<(Part, crate::TransferImage)>> {
+    part_size: Size<u32>,
+) -> Option<Vec<(Part, TexelCrop)>> {
     let owned = if part.own.is_some() {
         let gutter = SNAPSHOT_GUTTER;
         (
             gutter,
             gutter,
-            image.size.width.checked_sub(gutter)?,
-            image.size.height.checked_sub(gutter)?,
+            part_size.width.checked_sub(gutter)?,
+            part_size.height.checked_sub(gutter)?,
         )
     } else {
-        (0, 0, image.size.width, image.size.height)
+        (0, 0, part_size.width, part_size.height)
     };
     let mut pending = vec![owned];
     let mut children = Vec::new();
@@ -647,8 +699,8 @@ pub(super) fn repartition_transfer<R: SnapshotRenderer>(
         let crop = (
             x0.saturating_sub(SNAPSHOT_GUTTER),
             y0.saturating_sub(SNAPSHOT_GUTTER),
-            x1.saturating_add(SNAPSHOT_GUTTER).min(image.size.width),
-            y1.saturating_add(SNAPSHOT_GUTTER).min(image.size.height),
+            x1.saturating_add(SNAPSHOT_GUTTER).min(part_size.width),
+            y1.saturating_add(SNAPSHOT_GUTTER).min(part_size.height),
         );
         let size = Size::new(crop.2 - crop.0, crop.3 - crop.1);
         if !transfer_fits(renderer, size) {
@@ -702,10 +754,24 @@ pub(super) fn repartition_transfer<R: SnapshotRenderer>(
                 ]),
                 grid,
             },
-            crop_transfer(image, crop)?,
+            crop,
         ));
     }
     Some(children)
+}
+
+/// Receiver-side children of one source part. Ownership is split; stored
+/// texels overlap only by the sampling gutter required at each new edge.
+pub(super) fn repartition_transfer<R: SnapshotRenderer>(
+    renderer: &R,
+    held: &SourceHeld,
+    part: Part,
+    image: &crate::TransferImage,
+) -> Option<Vec<(Part, crate::TransferImage)>> {
+    repartition_part_rects(renderer, held, part, image.size)?
+        .into_iter()
+        .map(|(child, crop)| Some((child, crop_transfer(image, crop)?)))
+        .collect()
 }
 
 pub(super) fn crop_transfer(

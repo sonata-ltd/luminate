@@ -1117,12 +1117,24 @@ pub(crate) trait InternalRenderer: TextureRenderer {
     /// Sources this renderer must capture for foreign readers.
     fn demanded_source_publications(&self) -> Vec<crate::PublicationDemand>;
 
+    /// Process-unique monotonic GPU device identifier, or `None` on software
+    /// backends.
+    #[cfg(feature = "wgpu")]
+    fn gpu_device_id(&self) -> Option<crate::publication::GpuDeviceId> {
+        None
+    }
+
     /// Publishes one complete immutable payload after every image and its
     /// coherent content/placement metadata are available.
     fn publish_source_transfer(&self, transfer: crate::TransferSnapshot) -> bool;
 
-    /// Whether this version still needs an export/completion attempt.
-    fn source_transfer_needed(&self, source: Id, version: crate::node::SnapshotVersion) -> bool;
+    /// What foreign transport work this version still needs (same-device GPU
+    /// share and/or host RGBA readback).
+    fn source_transfer_needed(
+        &self,
+        source: Id,
+        version: crate::node::SnapshotVersion,
+    ) -> crate::TransferNeed;
 
     /// The complete payload selected at this renderer's frozen frame boundary.
     fn source_transfer_at_boundary(
@@ -1145,6 +1157,37 @@ pub(crate) trait InternalRenderer: TextureRenderer {
 
     /// Imports a canonical transport image into this renderer's private cache namespace.
     fn import_transfer_image(&self, image: &crate::TransferImage) -> Option<TextureCache>;
+
+    /// Publishes immutable GPU texture views synchronously for sibling windows
+    /// on the same `GpuDeviceId`, with zero CPU readback.
+    fn complete_gpu_source_transfer(
+        &self,
+        _transfer: crate::TransferSnapshot,
+        _textures: &[TextureCache],
+    ) -> bool {
+        false
+    }
+
+    /// Adopts one immutable same-device GPU texture part into this renderer's
+    /// private cache namespace without CPU readback or upload.
+    #[cfg(feature = "wgpu")]
+    fn adopt_gpu_transfer_part(
+        &self,
+        _part: &crate::publication::GpuTransferPart,
+    ) -> Option<TextureCache> {
+        None
+    }
+
+    /// Copies a sub-rectangle `(x0, y0, x1, y1)` of a same-device GPU texture
+    /// part into a fresh texture in this renderer strictly on the GPU.
+    #[cfg(feature = "wgpu")]
+    fn adopt_gpu_transfer_subrect(
+        &self,
+        _part: &crate::publication::GpuTransferPart,
+        _crop: (u32, u32, u32, u32),
+    ) -> Option<TextureCache> {
+        None
+    }
 
     /// Draws analytic CSS box shadows ([`ShadowPaint`](crate::shadow_paint::ShadowPaint))
     /// under the renderer's current clip and transformation.

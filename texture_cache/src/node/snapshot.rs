@@ -4032,20 +4032,34 @@ pub(crate) fn publish_feedback<R: SnapshotRenderer>(renderer: &mut R) {
             version,
             held,
             images: std::sync::Arc::from([]),
+            #[cfg(feature = "wgpu")]
+            gpu_images: None,
         };
         // Same-store readers select the immutable textures from this store
         // and need only coherent Held/Vc/Vp metadata. Publish that local
-        // payload first; staging host bytes is exclusively foreign-reader
-        // work and must not be charged to ordinary local named glass.
+        // payload first; staging host bytes is exclusively cross-device or
+        // software foreign-reader work and must not be charged to local or
+        // same-device sibling GPU readers.
         let _ = renderer.publish_source_transfer(transfer.clone());
-        if !requires_transfer || !renderer.source_transfer_needed(source, version) {
+        if !requires_transfer {
             continue;
+        }
+        let need = renderer.source_transfer_needed(source, version);
+        if !need.any() {
+            continue;
+        }
+        // Same-device sibling GPU readers adopt the published immutable
+        // GPU texture views directly with zero CPU readback or staging.
+        if need.gpu_share {
+            let _ = renderer.complete_gpu_source_transfer(transfer.clone(), &textures);
         }
         // A missing backend image makes the entire transfer incomplete. The
         // prior complete version remains selected. GPU implementations stage
         // the complete set asynchronously and publish only from completion.
-        crate::diagnostics::add(|local| &local.transport_exports, 1);
-        let _ = renderer.complete_source_transfer(transfer, &textures);
+        if need.host_bytes {
+            crate::diagnostics::add(|local| &local.transport_exports, 1);
+            let _ = renderer.complete_source_transfer(transfer, &textures);
+        }
     }
     // Adoption/export above is the boundary state readers in this frame
     // select. Freezing earlier (when the previous frame was presented)
@@ -4422,6 +4436,8 @@ pub(crate) fn publish_late_local_reads<R: SnapshotRenderer>(renderer: &mut R) {
                     },
                     held: Some(SourceHeld::from(snapshot.holds.as_ref()?)),
                     images: std::sync::Arc::from([]),
+                    #[cfg(feature = "wgpu")]
+                    gpu_images: None,
                 })
             })
             .collect()

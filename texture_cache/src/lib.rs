@@ -103,7 +103,7 @@ pub(crate) const WGPU_TRANSFER_ENCODING: publication::TransferEncoding =
 pub(crate) use node::SnapshotStore;
 pub(crate) use publication::{
     PublicationDemand, PublicationInterest, ResolvedTransfer, TransferEncoding, TransferImage,
-    TransferSnapshot,
+    TransferNeed, TransferSnapshot,
 };
 pub(crate) use snapshot::Sampling as ReaderSampling;
 

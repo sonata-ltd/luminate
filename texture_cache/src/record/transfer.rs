@@ -642,6 +642,7 @@ mod tests {
                 source_frame: 7,
             }),
             images: Arc::from([]),
+            gpu_images: None,
         };
         assert!(domain.publish_transfer(publisher_store, announcement.clone()));
         let job =
