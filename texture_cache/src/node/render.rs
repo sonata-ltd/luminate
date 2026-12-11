@@ -26,8 +26,8 @@ use super::{
     note_past_exact, note_reader, note_visible, output_demand, owner_placement, placed_stamp,
     placement, placing, published_snapshot, reader_layer, reader_tile_sampling, recorded,
     render_context, snapshot_demanded_source_rects, spacing, stretch_at, surface_evidence,
-    surface_tiles_forced, tile_composite, tile_of, tiles, to_window, visible_local, visible_part,
-    visible_tiles, want, with_capturing, with_plan_scale,
+    surface_tiles_forced, tile_composite, tile_of, tiles, to_window, touch_active_subtree,
+    visible_local, visible_part, visible_tiles, want, with_capturing, with_plan_scale,
 };
 
 /// The 4×4 form of an iced transformation (a translation and a scale).
@@ -144,6 +144,9 @@ pub(crate) fn render<R: SnapshotRenderer>(
     forget_context(node, renderer.frames_of());
     if !planning() {
         let _ = renderer.note_flattened(&own, None);
+        if node.lifecycle_state.strategy.get() == Strategy::Texture {
+            renderer.touch_texture(&own);
+        }
     }
     let sample_family = crate::sampling::fresh_family();
     let composite = |mut composite: Composite| {
@@ -1643,7 +1646,7 @@ fn plan_snapshot_demands<R: SnapshotRenderer>(
             } else {
                 visible_tiles(&grid, &identity, rect, scale)
             };
-            want(node, &extra);
+            want(node, &extra, renderer);
         }
     }
     let has_tiled_member = node
@@ -1688,6 +1691,12 @@ pub(super) fn draw_own_plane_checked<R: SnapshotRenderer>(
     }
     match node.lifecycle_state.strategy.get() {
         Strategy::Texture => {
+            if planning() {
+                if !renderer.holds(&own) {
+                    node.mark_pending();
+                }
+                return true;
+            }
             if let Some(composite) = drawn {
                 // Minified — on screen, or into a coarse tile of a group
                 // surface — prefiltered, from the level its own footprint
@@ -1744,8 +1753,13 @@ pub(super) fn draw_own_plane_checked<R: SnapshotRenderer>(
             true
         }
         Strategy::Tiled => {
+            if !planning() {
+                for entry in node.tile_state.tiles.borrow().values() {
+                    renderer.touch_texture(&entry.cache);
+                }
+            }
             let Some(mut composite) = drawn else {
-                super::tiles::want(node, &[]);
+                super::tiles::want(node, &[], renderer);
                 return true;
             };
             let (shown, complete) =
@@ -2183,7 +2197,7 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
     } else {
         Vec::new()
     };
-    want(node, &own_visible);
+    want(node, &own_visible, renderer);
     let own_texture = node.own.borrow().clone();
     let has_members = !keeps && !node.members.borrow().is_empty();
     let round_inside = corners_in_surface(picture);
@@ -2568,6 +2582,9 @@ pub(super) fn surface_tiles<R: SnapshotRenderer>(
             entry.1 = stamp;
         }
         out.push((cache, tile));
+    }
+    if !keeps {
+        touch_active_subtree(node, renderer);
     }
     (out, surface)
 }
@@ -3116,6 +3133,12 @@ fn build_surface_with_keeps<R: SnapshotRenderer>(
             }
         } else {
             let own = node.own.borrow().clone();
+            if planning()
+                && node.lifecycle_state.strategy.get() == Strategy::Texture
+                && !r.holds(&own)
+            {
+                node.mark_pending();
+            }
             let content = if crate::cached::has_corners(flat.corners) {
                 picture.geometry.content_bounds
             } else {
@@ -3186,6 +3209,8 @@ fn build_surface_with_keeps<R: SnapshotRenderer>(
     }
     if matches!(record, Record::Fresh) {
         crate::diagnostics::add(|local| &local.group_surface_records, 1);
+    } else if matches!(record, Record::Reused) && !keeps {
+        touch_active_subtree(node, renderer);
     }
     node.surface_state.built.set(version);
     // Taken again unless it was current and nothing changed since.
@@ -3714,6 +3739,9 @@ pub(super) fn draw_filtered<R: SnapshotRenderer>(
             }
             Filtered::Nothing | Filtered::Failed => return false,
         }
+    }
+    if !members.is_empty() {
+        touch_active_subtree(node, renderer);
     }
     // Kept while glass reads it: freed once glass stops (its reads lapse,
     // `FLATTENED_FRAMES`) and a frame passes without a use.
@@ -4927,7 +4955,7 @@ fn draw_window_own<R: SnapshotRenderer>(
     if node.lifecycle_state.strategy.get() == Strategy::Tiled {
         let grid = addressed(node, picture);
         let visible = visible_tiles(&grid, &flat, rect, device_scale(renderer));
-        want(node, &visible);
+        want(node, &visible, renderer);
         if !planning() {
             let wanted_keys: Vec<TileKey> = visible.iter().map(|tile| tile.key).collect();
             let shown = recorded(node, &grid, visible);

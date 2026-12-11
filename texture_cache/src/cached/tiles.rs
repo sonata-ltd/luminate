@@ -350,8 +350,9 @@ where
                     }
                 }
                 let below = {
-                    let areas = node.tile_state.areas.borrow();
-                    if let Some(area) = areas.get(&at) {
+                    let mut areas = node.tile_state.areas.borrow_mut();
+                    if let Some(area) = areas.get_mut(&at) {
+                        area.levels.retain(|_, texture| renderer.holds(texture));
                         if let Some(texture) = area.levels.get(&level) {
                             return Some(texture.clone());
                         }
@@ -419,14 +420,14 @@ where
                 .tiles
                 .borrow()
                 .get(&tile.key)
-                .is_some_and(|entry| entry.version == version)
+                .is_some_and(|entry| entry.version == version && renderer.holds(&entry.cache))
             {
                 continue;
             }
             let entry = {
                 let mut tiles = node.tile_state.tiles.borrow_mut();
                 let entry = tiles.entry(tile.key).or_insert_with(TileEntry::new);
-                if entry.version == version {
+                if entry.version == version && renderer.holds(&entry.cache) {
                     continue;
                 }
                 entry.clone()

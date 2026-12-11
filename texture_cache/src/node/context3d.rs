@@ -24,8 +24,8 @@ use super::{
     own_with_ink, owned_rect, pane_from_root, plan_filtered, prepare_grouped_glass_read,
     reader_tile_sampling, record_at, record_list, recorded_grid, refuse, render_members,
     render_prefix, run_planned, shadow_expands_surface, surface_evidence, surface_minified,
-    surface_runs_text_shadow, surface_tiles, then, tiles, to_window, with_plan_scale,
-    with_store_runtime_mut,
+    surface_runs_text_shadow, surface_tiles, then, tiles, to_window, touch_active_subtree,
+    with_plan_scale, with_store_runtime_mut,
 };
 
 /// Collects the planes of the 3D rendering context `node` establishes, in
@@ -644,6 +644,15 @@ pub(super) fn collect<R: SnapshotRenderer>(
     }
     let own = node.own.borrow().clone();
     let members = node.members.borrow().clone();
+    if node.lifecycle_state.strategy.get() == Strategy::Texture {
+        if planning() {
+            if !renderer.holds(&own) {
+                node.mark_pending();
+            }
+        } else {
+            renderer.touch_texture(&own);
+        }
+    }
     // A flat boundary projects geometry into its supporting plane. A group
     // or an isolated backdrop read also needs a surface in that plane.
     let keeps = root || picture.preserves;
@@ -727,6 +736,9 @@ pub(super) fn collect<R: SnapshotRenderer>(
     let deferred_flat = needs_surface && !in_tiles && filtered && !planning();
     let flat = if needs_surface && !in_tiles {
         if deferred_flat {
+            if !surface_keeps {
+                touch_active_subtree(node, renderer);
+            }
             // As in the flat renderer, a current G does not need P to be
             // allocated or recorded merely to discover its source extent.
             Some(if surface_keeps {
@@ -1393,6 +1405,8 @@ pub(super) fn build_flat_surface<R: SnapshotRenderer>(
     node.surface_state.has_backdrop.set(false);
     if matches!(record, Record::Fresh) {
         crate::diagnostics::add(|local| &local.group_surface_records, 1);
+    } else if matches!(record, Record::Reused) && !keeps {
+        touch_active_subtree(node, renderer);
     }
     (!matches!(record, Record::Uncacheable)).then_some(region)
 }

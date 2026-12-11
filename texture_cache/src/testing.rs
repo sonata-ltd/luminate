@@ -518,6 +518,40 @@ pub fn texture_count(renderer: &crate::Renderer) -> usize {
     crate::renderer::texture_count(renderer)
 }
 
+/// Total RGBA8 bytes retained across live textures in `renderer`'s cache
+/// store. Diagnostics only.
+#[must_use]
+pub fn retained_texture_bytes(renderer: &crate::Renderer) -> u64 {
+    crate::renderer::retained_texture_bytes(renderer)
+}
+
+/// Uploaded single-channel alpha masks currently retained in `renderer`'s
+/// cache store. Diagnostics only.
+#[must_use]
+pub fn mask_count(renderer: &crate::Renderer) -> usize {
+    crate::renderer::mask_count(renderer)
+}
+
+/// Total single-channel bytes retained across uploaded alpha masks in
+/// `renderer`'s cache store. Diagnostics only.
+#[must_use]
+pub fn retained_mask_bytes(renderer: &crate::Renderer) -> u64 {
+    crate::renderer::retained_mask_bytes(renderer)
+}
+
+/// Caps the per-store RGBA8 texture cache byte budget on this thread (`None`
+/// restores the crate's default 256 MiB cap). Diagnostics only.
+pub fn simulate_max_cache_bytes(bytes: Option<u64>) {
+    crate::diagnostics::configure(|settings| settings.max_cache_bytes = bytes);
+}
+
+/// Full scene planning passes (`node::plan`) executed on this thread so far.
+/// Diagnostics only.
+#[must_use]
+pub fn scene_plans() -> u64 {
+    crate::diagnostics::get(|local| &local.scene_plans)
+}
+
 /// Whether the renderer's store holds a texture for `id`: the liveness
 /// of one cache's texture, which a total count can hide. Diagnostics
 /// only.

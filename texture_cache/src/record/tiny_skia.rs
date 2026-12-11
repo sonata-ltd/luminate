@@ -119,6 +119,14 @@ struct TinySkiaMaskEntry {
     bytes: Arc<Vec<u8>>,
     size: Size<u32>,
     liveness: Weak<()>,
+    used: u64,
+}
+
+#[cfg(any(test, feature = "internal-testing"))]
+impl TinySkiaMaskEntry {
+    fn bytes(&self) -> u64 {
+        u64::from(self.size.width) * u64::from(self.size.height)
+    }
 }
 
 /// An area's kept hash, alive while its slot is.
@@ -353,10 +361,11 @@ impl TinySkiaCacheStore {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, (liveness, _)| liveness.strong_count() > 0);
+        let ended_frame = self.frame().saturating_sub(1);
         self.masks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, entry| entry.liveness.strong_count() > 0);
+            .retain(|_, entry| entry.liveness.strong_count() > 0 && entry.used >= ended_frame);
     }
 
     pub(crate) fn new_renderer(&self) -> iced_tiny_skia::Renderer {
@@ -398,6 +407,8 @@ impl TinySkiaCacheStore {
                 _ => None,
             };
             if !needs_record(existing, size, scale_factor, invalidated) {
+                drop(entries);
+                self.entries.touch(cache.id());
                 return Record::Reused;
             }
 
@@ -650,6 +661,7 @@ impl TinySkiaCacheStore {
             }
         }
         drop(entries);
+        self.entries.touch(target.id());
         target.note_record();
         true
     }
@@ -781,6 +793,7 @@ impl TinySkiaCacheStore {
         texture.recorded_generation = 0;
         texture.epoch = next_epoch();
         drop(entries);
+        self.entries.touch(target.id());
         self.entries.set_reader(target.id(), reader);
         target.note_record();
         true
@@ -968,6 +981,7 @@ impl TinySkiaCacheStore {
             }),
         );
         drop(entries);
+        self.entries.touch(target.id());
         crate::node::quietly(|| target.note_record());
         self.frozen
             .lock()
@@ -994,47 +1008,7 @@ impl TinySkiaCacheStore {
         if dead.is_empty() {
             return;
         }
-        // Same lock order as Entries::trim. A zero strong count cannot
-        // be resurrected, and these IDs are never reused.
-        let mut nesting = self.entries.nesting();
-        let mut entries = self.entries.lock();
-        for id in &dead {
-            entries.remove(id);
-            nesting.children.remove(id);
-            nesting.placed_in.remove(id);
-        }
-        drop((nesting, entries));
-        let mut reader = self.entries.reader();
-        for id in &dead {
-            reader.versions.remove(id);
-            reader.sampling.remove(id);
-        }
-        drop(reader);
-        let mut used = self
-            .entries
-            .used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for id in &dead {
-            used.remove(id);
-        }
-        drop(used);
-        let mut evictable = self
-            .entries
-            .evictable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for id in &dead {
-            evictable.remove(id);
-        }
-        drop(evictable);
-        let mut flattened = self.entries.flattened();
-        for id in &dead {
-            flattened.read.remove(id);
-        }
-        flattened
-            .surfaces
-            .retain(|key, surface| !dead.contains(key) && !dead.contains(surface));
+        self.entries.retire(&dead);
     }
 
     pub(crate) fn mark_reader(&self) {
@@ -1118,6 +1092,7 @@ impl TinySkiaCacheStore {
             placement: UNPLACED,
         });
         drop(entries);
+        self.entries.touch(target.id());
         crate::node::quietly(|| target.note_record());
         true
     }
@@ -1238,6 +1213,11 @@ impl TinySkiaCacheStore {
             .len()
     }
 
+    /// Notes that the texture of `id` is actively retained this frame.
+    pub(crate) fn touch(&self, id: Id) {
+        self.entries.touch(id);
+    }
+
     /// Whether the texture of `id` is freed once a frame passes
     /// unused: see `Entries::set_evictable`.
     pub(crate) fn set_evictable(&self, id: Id, evictable: bool) {
@@ -1317,6 +1297,7 @@ impl TinySkiaCacheStore {
             }),
         );
         debug_assert!(old.is_none());
+        self.entries.touch(target.id());
         target.note_record();
         Some(target)
     }
@@ -1340,6 +1321,7 @@ impl TinySkiaCacheStore {
         if size.width == 0 || size.height == 0 || !fits_cpu(size) || bytes.len() != expected {
             return false;
         }
+        let frame = self.frame();
         let mut masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = masks.insert(
             handle.id(),
@@ -1347,6 +1329,7 @@ impl TinySkiaCacheStore {
                 bytes: Arc::new(bytes),
                 size,
                 liveness: handle.liveness(),
+                used: frame,
             },
         );
         true
@@ -1360,10 +1343,25 @@ impl TinySkiaCacheStore {
             .contains_key(&handle.id())
     }
 
+    /// Marks the uploaded alpha mask of `id` as used in the current frame.
+    pub(crate) fn touch_alpha_mask(&self, id: crate::mask::MaskId) {
+        let frame = self.frame();
+        if let Some(entry) = self
+            .masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&id)
+        {
+            entry.used = frame;
+        }
+    }
+
     /// Returns the stored alpha mask bytes and dimensions for `id`.
     pub(crate) fn alpha_mask(&self, id: crate::mask::MaskId) -> Option<(Arc<Vec<u8>>, Size<u32>)> {
-        let masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
-        let entry = masks.get(&id)?;
+        let frame = self.frame();
+        let mut masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = masks.get_mut(&id)?;
+        entry.used = frame;
         Some((Arc::clone(&entry.bytes), entry.size))
     }
 
@@ -1383,6 +1381,32 @@ impl TinySkiaCacheStore {
     #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn texture_count(&self) -> usize {
         self.entries.lock().len()
+    }
+
+    /// Total RGBA8 bytes retained across live textures in this store.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn retained_texture_bytes(&self) -> u64 {
+        self.entries.retained_bytes()
+    }
+
+    /// Uploaded alpha masks retained in this store. Diagnostics only.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn mask_count(&self) -> usize {
+        self.masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Total `u8` bytes retained across uploaded alpha masks in this store.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn retained_mask_bytes(&self) -> u64 {
+        self.masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(TinySkiaMaskEntry::bytes)
+            .sum()
     }
 }
 

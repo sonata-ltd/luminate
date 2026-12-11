@@ -808,7 +808,14 @@ impl Node {
             if !picture.effects.has_text_shadow() {
                 self.shadow_state.text_shadow_stamp.set(None);
             }
-            if !picture.effects.has_clip_or_mask() {
+            if picture.effects.has_clip_or_mask() {
+                if self.mask_state.whole_stamp.get().is_some() {
+                    renderer.touch_alpha_mask(&self.mask_state.whole.borrow());
+                }
+                for (handle, _) in self.mask_state.chunks.borrow().values() {
+                    renderer.touch_alpha_mask(handle);
+                }
+            } else {
                 self.mask_state.clear();
             }
         } else {
@@ -828,16 +835,16 @@ impl Node {
         if !self.lifecycle_state.mips_used.replace(false) {
             self.lifecycle_state.mips.borrow_mut().clear();
         }
-        // Its own texture, when its way of drawing does not keep it —
-        // drawn live, or in tiles — is freed in the store once a frame
-        // passes without anything using it (glass, a flattened plane, a
-        // slide), drawn or not; the handle (the application's own, perhaps)
-        // records again when next needed.
+        // Mark this layer's own texture and derived mip/tile textures
+        // evictable so layers that stop being visited (scrolled off-screen,
+        // hidden, or switched to another strategy) release their storage
+        // once a full frame passes unused. Active layers reached by the
+        // scene pass touch their retained textures each frame to keep them
+        // warm; handles remain valid and re-record on demand when visible
+        // again.
         let own = self.own.borrow().clone();
-        renderer.set_evictable(
-            &own,
-            self.lifecycle_state.strategy.get() != Strategy::Texture,
-        );
+        renderer.set_evictable(&own, true);
+        self.set_derived_evictable(renderer, true);
         // Its tiles and their areas, when it is drawn in tiles no more: a
         // tiling it enters again starts over (`tiles_released`).
         if self.lifecycle_state.strategy.get() != Strategy::Tiled
@@ -903,32 +910,32 @@ impl Node {
         }
     }
 
-    /// Before anything reads what it keeps: a dropped layer lets go of the
-    /// handles whose textures the store freed (a tiling with a tile gone
-    /// starts over), so that each is recorded again before it is read; and
-    /// drawn again (`drawn`), it is dropped no more.
+    /// Before anything reads what it keeps: forgets any derived textures
+    /// (prefiltered mip levels or tiles) whose backing storage the store
+    /// evicted while idle or under byte-budget pressure, so each is rebuilt
+    /// before it is read. When `drawn` is `true`, clears `dropped`.
     pub(crate) fn forget_evicted<R: SnapshotRenderer>(&self, renderer: &mut R, drawn: bool) {
-        if !self.lifecycle_state.dropped.get() {
-            return;
+        if !self.lifecycle_state.mips.borrow().is_empty() {
+            self.lifecycle_state
+                .mips
+                .borrow_mut()
+                .retain(|_, (cache, _)| renderer.holds(cache));
         }
-        self.lifecycle_state
-            .mips
-            .borrow_mut()
-            .retain(|_, (cache, _)| renderer.holds(cache));
-        let tile_gone = self
-            .tile_state
-            .tiles
-            .borrow()
-            .values()
-            .any(|entry| !renderer.holds(&entry.cache));
-        if tile_gone {
-            self.tile_state.tiles.borrow_mut().clear();
-            self.tile_state.areas.borrow_mut().clear();
-            self.tile_state.released.set(true);
+        if !self.tile_state.tiles.borrow().is_empty() {
+            let tile_gone = self
+                .tile_state
+                .tiles
+                .borrow()
+                .values()
+                .any(|entry| !renderer.holds(&entry.cache));
+            if tile_gone {
+                self.tile_state.tiles.borrow_mut().clear();
+                self.tile_state.areas.borrow_mut().clear();
+                self.tile_state.released.set(true);
+            }
         }
-        if drawn {
+        if drawn && self.lifecycle_state.dropped.get() {
             self.lifecycle_state.dropped.set(false);
-            self.set_derived_evictable(renderer, false);
         }
     }
 
@@ -1289,6 +1296,57 @@ pub(super) struct Before {
     pub(super) version: u64,
     pub(super) content_version: u64,
     pub(super) publication: Option<crate::glass_graph::GlassPublication>,
+}
+
+/// Touches the retained own textures, mip levels, kept tiles, and alpha masks
+/// of an active node so they stay warm while the node is actively rendered.
+fn touch_node_retained<R: SnapshotRenderer>(node: &Node, renderer: &R) {
+    match node.lifecycle_state.strategy.get() {
+        Strategy::Texture => {
+            renderer.touch_texture(&node.own.borrow());
+            for (cache, _) in node.lifecycle_state.mips.borrow().values() {
+                renderer.touch_texture(cache);
+            }
+        }
+        Strategy::Tiled => {
+            for entry in node.tile_state.tiles.borrow().values() {
+                renderer.touch_texture(&entry.cache);
+            }
+        }
+        Strategy::Live => {}
+    }
+    if node.mask_state.whole_stamp.get().is_some() {
+        renderer.touch_alpha_mask(&node.mask_state.whole.borrow());
+    }
+    for (handle, _) in node.mask_state.chunks.borrow().values() {
+        renderer.touch_alpha_mask(handle);
+    }
+}
+
+/// Keeps the retained textures and alpha masks of `node` and its active member
+/// subtree warm when an ancestor reuses a cached group surface or filtered
+/// texture without descending into `draw_own` or `render_members`. Off-screen
+/// layers whose ancestor is never visited are untouched and evicted
+/// automatically.
+pub(super) fn touch_active_subtree<R: SnapshotRenderer>(node: &Node, renderer: &R) {
+    touch_node_retained(node, renderer);
+    let members = node.members.borrow();
+    if members.is_empty() {
+        return;
+    }
+    let mut stack: Vec<Rc<Node>> = members.iter().cloned().collect();
+    drop(members);
+    while let Some(member) = stack.pop() {
+        let Some(picture) = member.picture.get() else {
+            continue;
+        };
+        if picture.hidden {
+            continue;
+        }
+        touch_node_retained(&member, renderer);
+        let children = member.members.borrow();
+        stack.extend(children.iter().cloned());
+    }
 }
 
 /// ends a whole frame in which nothing used them, as a fresh window would

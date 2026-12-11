@@ -288,6 +288,7 @@ pub(crate) fn current_plan() -> u64 {
 /// to be reached so that its own `draw` records them. Called with the same
 /// arguments as [`render`], just before it.
 pub(crate) fn plan<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, viewport: Rectangle) {
+    crate::diagnostics::add(|local| &local.scene_plans, 1);
     let plan_id = frame(|frame| {
         let next = frame.plan.get().wrapping_add(1);
         frame.plan.set(next);
@@ -301,6 +302,34 @@ pub(crate) fn plan<R: SnapshotRenderer>(node: &Rc<Node>, renderer: &mut R, viewp
         },
     );
     prune_unwanted_tiles(node, plan_id);
+}
+
+/// Whether `node` (drawn as a `Role::Own` root) requires a full [`plan`]
+/// traversal before `prepare`. A plain leaf `Strategy::Texture` node with no
+/// members, no backdrop or glass readers, no 3D context, no crop or warp,
+/// fitting within a single texture, and not minified past [`EXACT_LEVELS`]
+/// has nothing for [`plan`] to discover or mark pending.
+pub(crate) fn needs_plan<R: SnapshotRenderer>(
+    node: &Node,
+    picture: &Picture,
+    renderer: &R,
+    viewport: Rectangle,
+) -> bool {
+    if node.lifecycle_state.strategy.get() != Strategy::Texture
+        || !node.members.borrow().is_empty()
+        || node.is_pending()
+        || node.tile_state.needs_tiles.get()
+        || picture.preserves
+        || picture.effects.backdrop.is_some()
+        || picture.crop.is_some()
+        || picture.composite.warp.is_live()
+        || !node.glass_state.reader_declarations.borrow().is_empty()
+        || !node.glass_state.reader_selections.borrow().is_empty()
+        || !renderer.fits(picture.geometry.physical)
+    {
+        return true;
+    }
+    minified_past_exact(node, picture, renderer, &picture.composite, viewport)
 }
 
 /// Drops recorded tiles from any tiled node that the just-completed `plan_id`
@@ -371,7 +400,8 @@ pub(super) fn minified_past_exact<R: SnapshotRenderer>(
 /// [`EXACT_LEVELS`] ([`minified_past_exact`]): it is then recorded in tiles
 /// whether or not one texture holds it (`Cached::prepare`).
 pub(crate) fn tiled_past_exact(node: &Node) -> bool {
-    node.tile_state.past_exact.get() == frame(|frame| frame.plan.get())
+    let plan = frame(|frame| frame.plan.get());
+    plan != 0 && node.tile_state.past_exact.get() == plan
 }
 
 /// While planning: notes that `node`'s own plane, drawn as `drawn`, is
@@ -725,7 +755,7 @@ pub(super) fn mip<R: SnapshotRenderer>(
     let texture = {
         node.lifecycle_state.mips_used.set(true);
         let mut mips = node.lifecycle_state.mips.borrow_mut();
-        mips.retain(|_, (_, at)| *at == version);
+        mips.retain(|_, (cache, at)| *at == version && renderer.holds(cache));
         mips.get(&level).map(|(texture, _)| texture.clone())
     };
     let texture = if let Some(texture) = texture {
@@ -940,7 +970,7 @@ pub(super) fn tiles_checked<R: SnapshotRenderer>(
     } else {
         visible_tiles(picture, composite, viewport, device_scale(renderer))
     };
-    want(node, &visible);
+    want(node, &visible, renderer);
     if planning() {
         return (Vec::new(), false);
     }
@@ -1095,8 +1125,8 @@ pub(super) fn native_tile_sampling<R: SnapshotRenderer>(
 }
 
 /// Notes `tiles` as wanted by the plan under way, if one is, and asks for
-/// the node to be reached if any is missing or stale.
-pub(super) fn want(node: &Rc<Node>, tiles: &[Tile]) {
+/// the node to be reached if any is missing, evicted, or stale.
+pub(super) fn want<R: SnapshotRenderer>(node: &Rc<Node>, tiles: &[Tile], renderer: &R) {
     if !planning() {
         return;
     }
@@ -1111,7 +1141,7 @@ pub(super) fn want(node: &Rc<Node>, tiles: &[Tile]) {
         if !wanted.1.iter().any(|t| t.key == tile.key) {
             if recorded
                 .get(&tile.key)
-                .is_none_or(|entry| entry.version != version)
+                .is_none_or(|entry| entry.version != version || !renderer.holds(&entry.cache))
             {
                 node.tile_state.needs_tiles.set(true);
             }

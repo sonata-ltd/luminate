@@ -1043,6 +1043,20 @@ impl crate::record::InternalRenderer for Renderer {
         }
     }
 
+    fn touch_texture(&self, cache: &TextureCache) {
+        match self {
+            Self::Primary(renderer) => renderer.touch_texture(cache),
+            Self::Secondary(renderer) => renderer.touch_texture(cache),
+        }
+    }
+
+    fn touch_alpha_mask(&self, handle: &crate::mask::MaskHandle) {
+        match self {
+            Self::Primary(renderer) => renderer.touch_alpha_mask(handle),
+            Self::Secondary(renderer) => renderer.touch_alpha_mask(handle),
+        }
+    }
+
     fn resolve_mask_image(
         &self,
         handle: &iced_core::image::Handle,
@@ -1570,6 +1584,55 @@ pub(crate) fn texture_count(renderer: &Renderer) -> usize {
     #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
     {
         renderer.store.texture_count()
+    }
+}
+
+/// Total RGBA8 bytes retained across live textures in `renderer`'s store.
+/// Diagnostics only.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn retained_texture_bytes(renderer: &Renderer) -> u64 {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.retained_texture_bytes(),
+            Renderer::Secondary(renderer) => renderer.store.retained_texture_bytes(),
+        }
+    }
+    #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
+    {
+        renderer.store.retained_texture_bytes()
+    }
+}
+
+/// Uploaded alpha masks retained in `renderer`'s store. Diagnostics only.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn mask_count(renderer: &Renderer) -> usize {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.mask_count(),
+            Renderer::Secondary(renderer) => renderer.store.mask_count(),
+        }
+    }
+    #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
+    {
+        renderer.store.mask_count()
+    }
+}
+
+/// Total alpha-mask bytes retained in `renderer`'s store. Diagnostics only.
+#[cfg(any(test, feature = "internal-testing"))]
+pub(crate) fn retained_mask_bytes(renderer: &Renderer) -> u64 {
+    #[cfg(all(feature = "wgpu", feature = "tiny-skia"))]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.retained_mask_bytes(),
+            Renderer::Secondary(renderer) => renderer.store.retained_mask_bytes(),
+        }
+    }
+    #[cfg(not(all(feature = "wgpu", feature = "tiny-skia")))]
+    {
+        renderer.store.retained_mask_bytes()
     }
 }
 

@@ -66,7 +66,7 @@ use tiles::{
 };
 use tree::{
     OutputDemand, as_last_drawn, clipped, covered, footprint, member_damage, output_demand,
-    placement, spacing, visible_local,
+    placement, spacing, touch_active_subtree, visible_local,
 };
 
 // Test-only imports expected via `use super::*;` in `extent_tests` and `snapshot_damage_tests`.
@@ -151,7 +151,8 @@ pub(crate) use snapshot::{
 pub(crate) use tiles::PYRAMID_BUDGET;
 pub(crate) use tiles::{
     Area, AreaKey, EXACT_LEVELS, MAX_LEVEL, TILE_TEXELS, Tile, TileEntry, TileKey, area_level,
-    current_plan, evict_areas, next_frame, plan, tile_of, tiled_past_exact, visible_tiles,
+    current_plan, evict_areas, needs_plan, next_frame, plan, tile_of, tiled_past_exact,
+    visible_tiles,
 };
 #[cfg(any(feature = "tiny-skia", feature = "wgpu"))]
 pub(crate) use tree::quietly;

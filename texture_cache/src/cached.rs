@@ -1322,6 +1322,50 @@ where
         });
     }
 
+    /// Plans what a `Role::Own` scene needs (the tiles it will show) at most
+    /// once on steady-state frames, skipping full planning altogether for plain
+    /// leaf `Strategy::Texture` layers. Only when [`Self::prepare`] mutates the
+    /// scene (a member joined, content recorded freshly, or strategy changed)
+    /// does it re-plan in the same frame.
+    #[allow(clippy::too_many_arguments)]
+    fn plan_and_prepare(
+        &self,
+        node: &Rc<scene_node::Node>,
+        picture: &scene_node::Picture,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: Rectangle,
+    ) {
+        let planned = if scene_node::needs_plan(node, picture, renderer, viewport) {
+            scene_node::plan(node, renderer, viewport);
+            true
+        } else {
+            false
+        };
+        let was_pending = node.is_pending() || node.tile_state.needs_tiles.get();
+        let prev_strategy = node.lifecycle_state.strategy.get();
+        let prev_version = node.damage_state.version.get();
+        let prev_members = node.members.borrow().len();
+        let record = self.prepare(tree, renderer, theme, style, layout, cursor);
+        let mutated = was_pending
+            || matches!(record, Record::Fresh)
+            || node.lifecycle_state.strategy.get() != prev_strategy
+            || node.damage_state.version.get() != prev_version
+            || node.members.borrow().len() != prev_members
+            || node.is_pending()
+            || node.tile_state.needs_tiles.get();
+        if mutated && (planned || scene_node::needs_plan(node, picture, renderer, viewport)) {
+            scene_node::plan(node, renderer, viewport);
+            if node.is_pending() || node.tile_state.needs_tiles.get() {
+                let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
+            }
+        }
+    }
+
     /// Records this layer's own plane if it is stale — its content drawn,
     /// the layers inside joining it as members — and otherwise, when a
     /// member inside needs recording, reaches it: the content drawn once
@@ -1897,7 +1941,10 @@ where
                                 });
                             });
                         });
-                if matches!(record, Record::Fresh) || self.own_cache().record_count() == 0 {
+                if matches!(record, Record::Fresh)
+                    || self.own_cache().record_count() == 0
+                    || !renderer.holds(self.own_cache())
+                {
                     let _ = renderer.reduce(
                         full,
                         self.own_cache(),
@@ -3104,20 +3151,13 @@ where
                 if picture.hidden {
                     return;
                 }
-                // Plan what the scene needs (the tiles it will show), record
-                // it, and plan again: a member that just joined, or a layer
-                // that just turned out too large for one texture, is planned
-                // in the same frame.
                 // Its records' soft-edged quads are in its own textures,
                 // which settle themselves, not in whatever this frame draws
                 // into; what `render` draws of it is counted there.
                 with_preserved_unsnapped(|| {
-                    scene_node::plan(&node, renderer, *viewport);
-                    let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
-                    scene_node::plan(&node, renderer, *viewport);
-                    if node.is_pending() || node.tile_state.needs_tiles.get() {
-                        let _ = self.prepare(tree, renderer, theme, style, layout, cursor);
-                    }
+                    self.plan_and_prepare(
+                        &node, &picture, tree, renderer, theme, style, layout, cursor, *viewport,
+                    );
                 });
                 scene_node::render(&node, renderer, None, None, None, *viewport);
             }

@@ -148,6 +148,14 @@ struct WgpuMaskEntry {
     size: Size<u32>,
     liveness: Weak<()>,
     read_in: Option<u64>,
+    used: u64,
+}
+
+#[cfg(any(test, feature = "internal-testing"))]
+impl WgpuMaskEntry {
+    fn bytes(&self) -> u64 {
+        u64::from(self.size.width) * u64::from(self.size.height)
+    }
 }
 
 /// Cache storage of the wgpu backend: the device, one texture per live
@@ -340,11 +348,12 @@ impl WgpuCacheStore {
         if let Some(filters) = self.filters.get() {
             filters.frame_boundary();
         }
-        // Alpha masks go once their handle drops.
+        // Alpha masks go once their handle drops or after a full frame unused.
+        let ended_frame = self.frame().saturating_sub(1);
         self.masks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, entry| entry.liveness.strong_count() > 0);
+            .retain(|_, entry| entry.liveness.strong_count() > 0 && entry.used >= ended_frame);
     }
 
     /// The bytes the CSS filters' pools hold between runs. Diagnostics
@@ -574,6 +583,7 @@ impl WgpuCacheStore {
             }),
         );
         drop(entries);
+        self.entries.touch(target.id());
         target.note_record();
         true
     }
@@ -661,6 +671,7 @@ impl WgpuCacheStore {
             }),
         );
         drop(entries);
+        self.entries.touch(target.id());
         target.note_record();
         true
     }
@@ -702,6 +713,8 @@ impl WgpuCacheStore {
                 _ => None,
             };
             if !needs_record(existing, size, scale_factor, invalidated) {
+                drop(entries);
+                self.entries.touch(cache.id());
                 return Record::Reused;
             }
 
@@ -922,6 +935,7 @@ impl WgpuCacheStore {
             }),
         );
         debug_assert!(old.is_none());
+        self.entries.touch(target.id());
         target.note_record();
         Some(target)
     }
@@ -1032,6 +1046,7 @@ impl WgpuCacheStore {
             }),
         );
         drop(entries);
+        self.entries.touch(target.id());
         crate::node::quietly(|| target.note_record());
         true
     }
@@ -1068,6 +1083,7 @@ impl WgpuCacheStore {
             }),
         );
         drop(entries);
+        self.entries.touch(target.id());
         crate::node::quietly(|| target.note_record());
         Some(target)
     }
@@ -1264,6 +1280,7 @@ impl WgpuCacheStore {
                 size,
                 liveness: handle.liveness(),
                 read_in: None,
+                used: frame,
             },
         );
         true
@@ -1277,6 +1294,19 @@ impl WgpuCacheStore {
             .contains_key(&handle.id())
     }
 
+    /// Marks the uploaded alpha mask of `id` as used in the current frame.
+    pub(crate) fn touch_alpha_mask(&self, id: crate::mask::MaskId) {
+        let frame = self.frame();
+        if let Some(entry) = self
+            .masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_mut(&id)
+        {
+            entry.used = frame;
+        }
+    }
+
     /// Returns the stored `R8Unorm` mask view and size for `id`, marking it
     /// read in the current frame so an in-frame re-upload allocates a fresh
     /// texture rather than clobbering an in-flight draw.
@@ -1288,6 +1318,7 @@ impl WgpuCacheStore {
         let mut masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = masks.get_mut(&id)?;
         entry.read_in = Some(frame);
+        entry.used = frame;
         Some((entry.stored.clone(), entry.size))
     }
 
@@ -1535,9 +1566,15 @@ impl WgpuCacheStore {
             }),
         );
         drop(entries);
+        self.entries.touch(target.id());
         self.entries.set_reader(target.id(), reader);
         target.note_record();
         true
+    }
+
+    /// Notes that the texture of `id` is actively retained this frame.
+    pub(crate) fn touch(&self, id: Id) {
+        self.entries.touch(id);
     }
 
     /// Whether the texture of `id` is freed once a frame passes
@@ -1565,6 +1602,32 @@ impl WgpuCacheStore {
     #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn texture_count(&self) -> usize {
         self.entries.lock().len()
+    }
+
+    /// Total RGBA8 bytes retained across live textures in this store.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn retained_texture_bytes(&self) -> u64 {
+        self.entries.retained_bytes()
+    }
+
+    /// Uploaded alpha masks retained in this store. Diagnostics only.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn mask_count(&self) -> usize {
+        self.masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Total `R8Unorm` bytes retained across uploaded alpha masks in this store.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(crate) fn retained_mask_bytes(&self) -> u64 {
+        self.masks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .map(WgpuMaskEntry::bytes)
+            .sum()
     }
 }
 

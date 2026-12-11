@@ -23,6 +23,8 @@ pub(crate) struct Settings {
     pub(crate) max_texture_size: Option<u32>,
     /// `testing::simulate_max_snapshot_bytes` (`None`: [`crate::node::MAX_SNAPSHOT_BYTES`]).
     pub(crate) max_snapshot_bytes: Option<u64>,
+    /// `testing::simulate_max_cache_bytes` (`None`: [`crate::record::DEFAULT_MAX_CACHE_BYTES`]).
+    pub(crate) max_cache_bytes: Option<u64>,
     /// `testing::simulate_transfer_texture_size` (`None`: the receiver's
     /// ordinary texture limit).
     pub(crate) transfer_texture_size: Option<u32>,
@@ -69,6 +71,7 @@ impl Settings {
         force_tiles: false,
         max_texture_size: None,
         max_snapshot_bytes: None,
+        max_cache_bytes: None,
         transfer_texture_size: None,
         cull_members: true,
         log_received_regions: false,
@@ -323,6 +326,8 @@ pub(crate) struct Local {
     /// Retained member subtrees actually traversed while snapshot parts are
     /// recorded. Spatial culling compares this with the full member×part product.
     pub(crate) snapshot_member_draws: Cell<u64>,
+    /// Full scene planning passes executed (`node::plan`).
+    pub(crate) scene_plans: Cell<u64>,
     /// Cumulative RGBA8 bytes allocated for temporary/cached textures during
     /// snapshot mip reduction on this thread.
     pub(crate) snapshot_mip_alloc_bytes: Cell<u64>,
@@ -392,6 +397,7 @@ impl Local {
             transport_imports: Cell::new(0),
             transport_exports: Cell::new(0),
             snapshot_member_draws: Cell::new(0),
+            scene_plans: Cell::new(0),
             snapshot_mip_alloc_bytes: Cell::new(0),
             snapshot_mip_peak_bytes: Cell::new(0),
             clip_allocations: Cell::new(0),

@@ -1305,7 +1305,7 @@ impl TextureRenderer for WgpuRenderer {
             let Some(run_clip) = self.core.run_clip(clip, composite.viewport_clip) else {
                 return;
             };
-            self.set_evictable(cache, false);
+            self.store.touch(cache.id());
             let block = self.core.run.next_block();
             let to_root = Affine::from(self.core.transformations.current());
             for mut plane in crate::glass_graph::planes_of(
@@ -1731,10 +1731,10 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         if !crate::geometry::is_finite(clip) {
             return false;
         }
-        // This internal placement does not call `draw_cached`, so it must
-        // retain P explicitly until the deferred segment consumes it. The
-        // node makes the surface evictable again on its next frame.
-        self.set_evictable(picture, false);
+        // This internal placement does not call `draw_cached`, so touch P
+        // explicitly so the deferred segment can read it before the frame ends
+        // without permanently pinning off-screen layers.
+        self.store.touch(picture.id());
         let payload_source = match &backdrop {
             crate::glass_graph::GlassBackdrop::Named(named) => named.cache.clone(),
             crate::glass_graph::GlassBackdrop::Prepared(_)
@@ -2088,6 +2088,14 @@ impl crate::record::InternalRenderer for WgpuRenderer {
 
     fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool {
         self.store.holds_alpha_mask(handle)
+    }
+
+    fn touch_texture(&self, cache: &TextureCache) {
+        self.store.touch(cache.id());
+    }
+
+    fn touch_alpha_mask(&self, handle: &crate::mask::MaskHandle) {
+        self.store.touch_alpha_mask(handle.id());
     }
 
     fn resolve_mask_image(

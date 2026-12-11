@@ -23,6 +23,12 @@ pub(crate) const CPU_MAX_DIMENSION: u32 = 16_384;
 #[cfg(any(feature = "tiny-skia", test))]
 pub(crate) const CPU_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default per-store byte budget for retained RGBA8 cache textures (256 MiB).
+/// When a store's retained footprint exceeds this cap at a frame boundary,
+/// least-recently-used textures from earlier frames are evicted until the
+/// store fits within budget.
+pub(crate) const DEFAULT_MAX_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Whether both sides of `size` are within `max_dimension`.
 pub(super) fn fits(size: Size<u32>, max_dimension: u32) -> bool {
     size.width <= max_dimension && size.height <= max_dimension
@@ -166,6 +172,11 @@ pub(super) trait Texture {
     /// Adopts a new screen placement after a composite: see
     /// [`Source::placement`].
     fn note_composited(&mut self, placement: Homography);
+    /// Footprint of this recorded RGBA8 texture in bytes.
+    fn bytes(&self) -> u64 {
+        let (size, _) = self.recorded();
+        u64::from(size.width) * u64::from(size.height) * 4
+    }
 }
 
 impl<T: Texture> Entry<T> {
@@ -173,6 +184,13 @@ impl<T: Texture> Entry<T> {
         match self {
             Entry::Recorded(texture) => texture.liveness(),
             Entry::Uncacheable { liveness } => liveness,
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            Entry::Recorded(texture) => texture.bytes(),
+            Entry::Uncacheable { .. } => 0,
         }
     }
 }
@@ -213,9 +231,17 @@ pub(super) struct Entries<T> {
     /// [`Entries::release_idle`] goes by.
     pub(super) used: Mutex<HashMap<Id, u64>>,
     pub(super) frame: Arc<std::sync::atomic::AtomicU64>,
-    /// Textures no way of drawing needs kept (see
-    /// [`Entries::set_evictable`]): freed once a frame passes unused.
+    /// Textures eligible for idle eviction once a full frame passes unused
+    /// (see [`Entries::set_evictable`]).
     pub(super) evictable: Mutex<std::collections::HashSet<Id>>,
+    /// Textures explicitly pinned (`set_evictable(id, false)`) for an active
+    /// glass read or publication; exempt from both idle and LRU budget
+    /// eviction until unpinned or dropped.
+    pinned: Mutex<std::collections::HashSet<Id>>,
+    /// Optional per-instance byte cap override (used by unit tests); `None`
+    /// consults `diagnostics::settings().max_cache_bytes` and falls back to
+    /// [`DEFAULT_MAX_CACHE_BYTES`].
+    max_bytes: Option<u64>,
     nesting: Mutex<Nesting>,
     /// Panes of glass over a layer read its flattened picture — its own
     /// plane and its members — which a layer with members keeps in its
@@ -322,11 +348,27 @@ impl<T: Texture> Entries<T> {
             used: Mutex::new(HashMap::new()),
             frame: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             evictable: Mutex::new(std::collections::HashSet::new()),
+            pinned: Mutex::new(std::collections::HashSet::new()),
+            max_bytes: None,
             nesting: Mutex::new(Nesting::default()),
             flattened: Mutex::new(Flattened::default()),
             snapshots: crate::SnapshotStore::new(),
             reader: Mutex::new(ReaderRecords::default()),
         }
+    }
+
+    #[cfg(test)]
+    fn with_max_bytes(max_bytes: u64) -> Self {
+        Self {
+            max_bytes: Some(max_bytes),
+            ..Self::new()
+        }
+    }
+
+    /// Total RGBA8 bytes retained across all live recorded textures.
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub(super) fn retained_bytes(&self) -> u64 {
+        self.lock().values().map(Entry::bytes).sum()
     }
 
     pub(super) fn flattened(&self) -> MutexGuard<'_, Flattened> {
@@ -372,54 +414,104 @@ impl<T: Texture> Entries<T> {
             .insert(id, frame);
     }
 
-    /// Whether the texture of `id` may be freed when idle: its layer's way
-    /// of drawing does not keep it (drawn live, or in tiles). Checked at
-    /// every frame boundary, drawn or not — a page out of view included.
+    /// Marks whether the texture of `id` may be freed once a full frame passes
+    /// unused (`evictable == true`), or pins it against idle and LRU budget
+    /// eviction (`evictable == false`) while an active glass read or
+    /// publication holds it. Checked at every frame boundary, drawn or not —
+    /// scrolled-past and off-screen layers included.
     pub(super) fn set_evictable(&self, id: Id, evictable: bool) {
-        let mut set = self
-            .evictable
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut evict = lock_unpoisoned(&self.evictable);
+        let mut pinned = lock_unpoisoned(&self.pinned);
         if evictable {
-            let _ = set.insert(id);
+            let _ = evict.insert(id);
+            let _ = pinned.remove(&id);
         } else {
-            let _ = set.remove(&id);
+            let _ = evict.remove(&id);
+            let _ = pinned.insert(id);
         }
     }
 
-    /// Frees the texture of `id` if it was not used last frame nor so far
-    /// in this one; returns whether it did. The cache's handles stay
-    /// valid: with no texture held, it records again when next drawn.
-    fn release_idle(&self, id: Id) -> bool {
-        let frame = self.frame.load(Ordering::Relaxed);
-        let idle = self
-            .used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
-            .is_none_or(|used| used + 1 < frame);
-        if !idle {
-            return false;
-        }
+    /// Removes `id` and all of its auxiliary metadata from this store.
+    /// Returns the freed byte footprint, or `None` if `id` was absent.
+    fn remove_entry(&self, id: Id) -> Option<u64> {
         // Lock order: nesting, then entries, as in `note_composited`.
         let mut nesting = self.nesting();
         let mut map = self.lock();
-        if map.remove(&id).is_none() {
-            return false;
-        }
+        let removed = map.remove(&id)?;
+        let bytes = removed.bytes();
         let _ = nesting.children.remove(&id);
         let _ = nesting.placed_in.remove(&id);
         drop((nesting, map));
-        let _ = self
-            .used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&id);
+        let _ = lock_unpoisoned(&self.used).remove(&id);
+        {
+            let mut evict = lock_unpoisoned(&self.evictable);
+            let mut pinned = lock_unpoisoned(&self.pinned);
+            let _ = evict.remove(&id);
+            let _ = pinned.remove(&id);
+        }
         let _ = self.flattened().surfaces.remove(&id);
         let mut reader = self.reader();
         reader.versions.remove(&id);
         reader.sampling.remove(&id);
-        true
+        Some(bytes)
+    }
+
+    /// Retires a set of dead private copies (e.g. frozen software pixmaps)
+    /// without advancing the frame clock or aging unrelated entries.
+    #[cfg(feature = "tiny-skia")]
+    pub(super) fn retire(&self, dead: &std::collections::HashSet<Id>) {
+        // Same lock order as `trim`. A zero strong count cannot be
+        // resurrected, and these IDs are never reused.
+        let mut nesting = self.nesting();
+        let mut map = self.lock();
+        for id in dead {
+            let _ = map.remove(id);
+            let _ = nesting.children.remove(id);
+            let _ = nesting.placed_in.remove(id);
+        }
+        drop((nesting, map));
+        {
+            let mut reader = self.reader();
+            for id in dead {
+                let _ = reader.versions.remove(id);
+                let _ = reader.sampling.remove(id);
+            }
+        }
+        {
+            let mut used = lock_unpoisoned(&self.used);
+            for id in dead {
+                let _ = used.remove(id);
+            }
+        }
+        {
+            let mut evict = lock_unpoisoned(&self.evictable);
+            let mut pinned = lock_unpoisoned(&self.pinned);
+            for id in dead {
+                let _ = evict.remove(id);
+                let _ = pinned.remove(id);
+            }
+        }
+        let mut flattened = self.flattened();
+        for id in dead {
+            let _ = flattened.read.remove(id);
+        }
+        flattened
+            .surfaces
+            .retain(|key, surface| !dead.contains(key) && !dead.contains(surface));
+    }
+
+    /// Frees the texture of `id` if it was not used in the just-ended frame
+    /// (`ended_frame`) nor in a newer one; returns whether it did. The cache's
+    /// handles stay valid: with no texture held, it records again when next
+    /// drawn.
+    fn release_idle(&self, id: Id, ended_frame: u64) -> bool {
+        let idle = lock_unpoisoned(&self.used)
+            .get(&id)
+            .is_none_or(|&used| used < ended_frame);
+        if !idle {
+            return false;
+        }
+        self.remove_entry(id).is_some()
     }
 
     pub(super) fn nesting(&self) -> MutexGuard<'_, Nesting> {
@@ -483,7 +575,9 @@ impl<T: Texture> Entries<T> {
         }
     }
 
-    /// Drops the entries of caches whose last [`TextureCache`] handle died.
+    /// Drops dead entries (whose last [`TextureCache`] handle was dropped),
+    /// evicts idle evictable entries that went a full frame unused, and
+    /// enforces the per-store LRU byte budget on older unpinned entries.
     pub(super) fn trim(&self) {
         // Lock order: nesting, then entries, as in `note_composited`.
         let mut nesting = self.nesting();
@@ -491,28 +585,65 @@ impl<T: Texture> Entries<T> {
         map.retain(|_, entry| entry.liveness().strong_count() > 0);
         nesting.children.retain(|id, _| map.contains_key(id));
         nesting.placed_in.retain(|id, _| map.contains_key(id));
-        let live: std::collections::HashSet<Id> = map.keys().copied().collect();
+        let mut live: std::collections::HashSet<Id> = map.keys().copied().collect();
         drop((nesting, map));
         {
             let mut reader = self.reader();
             reader.versions.retain(|id, _| live.contains(id));
             reader.sampling.retain(|id, _| live.contains(id));
         }
-        let _ = self.frame.fetch_add(1, Ordering::Relaxed);
-        self.used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|id, _| live.contains(id));
+        let ended_frame = self.frame.fetch_add(1, Ordering::Relaxed);
+        lock_unpoisoned(&self.used).retain(|id, _| live.contains(id));
         let evictable: Vec<Id> = {
-            let mut set = self
-                .evictable
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            set.retain(|id| live.contains(id));
-            set.iter().copied().collect()
+            let mut evict = lock_unpoisoned(&self.evictable);
+            let mut pinned = lock_unpoisoned(&self.pinned);
+            evict.retain(|id| live.contains(id));
+            pinned.retain(|id| live.contains(id));
+            evict.iter().copied().collect()
         };
         for id in evictable {
-            let _ = self.release_idle(id);
+            if self.release_idle(id, ended_frame) {
+                let _ = live.remove(&id);
+            }
+        }
+        // Enforce the per-store LRU byte budget on entries older than the
+        // frame that just ended (`used < ended_frame`). Entries touched in
+        // `ended_frame` or explicitly pinned (`set_evictable(id, false)`) are
+        // never evicted by budget pressure.
+        let budget = self
+            .max_bytes
+            .or_else(|| crate::diagnostics::settings().max_cache_bytes)
+            .unwrap_or(DEFAULT_MAX_CACHE_BYTES);
+        let (mut total_bytes, mut candidates) = {
+            let map = self.lock();
+            let used = lock_unpoisoned(&self.used);
+            let pinned = lock_unpoisoned(&self.pinned);
+            let mut total = 0_u64;
+            let mut candidates: Vec<(u64, u64, Id, u64)> = Vec::new();
+            for (&id, entry) in map.iter() {
+                let bytes = entry.bytes();
+                total = total.saturating_add(bytes);
+                if bytes == 0 || pinned.contains(&id) {
+                    continue;
+                }
+                let last_used = used.get(&id).copied();
+                if last_used.is_none_or(|frame| frame < ended_frame) {
+                    candidates.push((last_used.unwrap_or(0), id.sort_key(), id, bytes));
+                }
+            }
+            (total, candidates)
+        };
+        if total_bytes > budget && !candidates.is_empty() {
+            candidates.sort_unstable_by_key(|&(last_used, sort_key, _, _)| (last_used, sort_key));
+            for (_, _, id, _) in candidates {
+                if total_bytes <= budget {
+                    break;
+                }
+                if let Some(freed) = self.remove_entry(id) {
+                    total_bytes = total_bytes.saturating_sub(freed);
+                    let _ = live.remove(&id);
+                }
+            }
         }
         let mut flattened = self.flattened();
         flattened.read.retain(|_, frames| {
@@ -856,5 +987,160 @@ mod tests {
         assert_eq!(normalize_opacity(0.0), None);
         assert_eq!(normalize_opacity(-1.0), None);
         assert_eq!(normalize_opacity(f32::NAN), None);
+    }
+
+    struct StubTexture {
+        liveness: Weak<Inner>,
+        size: Size<u32>,
+        placement: Homography,
+    }
+
+    impl Texture for StubTexture {
+        fn liveness(&self) -> &Weak<Inner> {
+            &self.liveness
+        }
+
+        fn recorded(&self) -> (Size<u32>, f32) {
+            (self.size, 1.0)
+        }
+
+        fn source(&self) -> Source {
+            Source {
+                epoch: 1,
+                placement: self.placement,
+                size: self.size,
+                scale: 1.0,
+            }
+        }
+
+        fn note_composited(&mut self, placement: Homography) {
+            self.placement = placement;
+        }
+    }
+
+    fn insert_stub(entries: &Entries<StubTexture>, cache: &TextureCache, size: Size<u32>) {
+        let _ = entries.lock().insert(
+            cache.id(),
+            Entry::Recorded(StubTexture {
+                liveness: cache.liveness(),
+                size,
+                placement: UNPLACED,
+            }),
+        );
+        entries.touch(cache.id());
+    }
+
+    #[test]
+    fn entries_tracks_rgba8_byte_footprint_and_drops_dead_handles() {
+        let entries = Entries::<StubTexture>::new();
+        let a = TextureCache::new();
+        let b = TextureCache::new();
+        insert_stub(&entries, &a, Size::new(100, 50)); // 20_000 bytes
+        insert_stub(&entries, &b, Size::new(20, 10)); // 800 bytes
+        assert_eq!(entries.retained_bytes(), 20_800);
+
+        drop(b);
+        entries.trim();
+        assert_eq!(entries.retained_bytes(), 20_000);
+        assert!(entries.lock().contains_key(&a.id()));
+    }
+
+    #[test]
+    fn idle_evictable_entries_are_freed_after_one_unused_frame() {
+        let entries = Entries::<StubTexture>::new();
+        let a = TextureCache::new();
+        let b = TextureCache::new();
+        // Frame 0: both used and marked evictable.
+        insert_stub(&entries, &a, Size::new(64, 64));
+        insert_stub(&entries, &b, Size::new(64, 64));
+        entries.set_evictable(a.id(), true);
+        entries.set_evictable(b.id(), true);
+        // End of frame 0: both survive (used in frame 0 == ended_frame 0).
+        entries.trim();
+        assert!(entries.lock().contains_key(&a.id()));
+        assert!(entries.lock().contains_key(&b.id()));
+
+        // Frame 1: only `b` is used; `a` sits idle for the full frame.
+        entries.touch(b.id());
+        // End of frame 1: `a` is freed, `b` stays.
+        entries.trim();
+        assert!(!entries.lock().contains_key(&a.id()));
+        assert!(entries.lock().contains_key(&b.id()));
+        assert_eq!(entries.retained_bytes(), 64 * 64 * 4);
+    }
+
+    #[test]
+    fn lru_byte_budget_evicts_oldest_unpinned_entries_first() {
+        // Budget fits at most 2 textures of 100x100 RGBA8 (40_000 bytes each = 80_000).
+        let tile = Size::new(100, 100);
+        let tile_bytes = 100 * 100 * 4;
+        let entries = Entries::<StubTexture>::with_max_bytes(tile_bytes * 2);
+
+        let oldest = TextureCache::new();
+        let middle = TextureCache::new();
+        let newest = TextureCache::new();
+
+        // Frame 0: insert `oldest` (not marked evictable -> relies on LRU budget).
+        insert_stub(&entries, &oldest, tile);
+        entries.trim(); // ended_frame = 0, frame -> 1
+
+        // Frame 1: insert `middle`.
+        insert_stub(&entries, &middle, tile);
+        entries.trim(); // ended_frame = 1, frame -> 2
+        assert_eq!(entries.retained_bytes(), tile_bytes * 2);
+
+        // Frame 2: insert `newest` -> total 3 * tile_bytes > budget (2 * tile_bytes).
+        insert_stub(&entries, &newest, tile);
+        entries.trim(); // ended_frame = 2, frame -> 3
+
+        assert!(
+            !entries.lock().contains_key(&oldest.id()),
+            "oldest entry must be evicted first under byte budget"
+        );
+        assert!(
+            entries.lock().contains_key(&middle.id()),
+            "second-oldest entry must remain once budget is satisfied"
+        );
+        assert!(
+            entries.lock().contains_key(&newest.id()),
+            "newest entry touched in the just-ended frame must remain"
+        );
+        assert_eq!(entries.retained_bytes(), tile_bytes * 2);
+    }
+
+    #[test]
+    fn lru_byte_budget_never_evicts_current_frame_or_pinned_entries() {
+        let tile = Size::new(100, 100);
+        let tile_bytes = 100 * 100 * 4;
+        // Budget smaller than a single tile.
+        let entries = Entries::<StubTexture>::with_max_bytes(tile_bytes / 2);
+
+        let pinned = TextureCache::new();
+        let current = TextureCache::new();
+
+        // Frame 0: insert `pinned` and pin it explicitly.
+        insert_stub(&entries, &pinned, tile);
+        entries.set_evictable(pinned.id(), false);
+        entries.trim(); // ended_frame = 0, frame -> 1
+
+        // Frame 1: insert `current` (touched in frame 1); `pinned` is now older
+        // (`used = 0 < ended_frame = 1`) but explicitly pinned.
+        insert_stub(&entries, &current, tile);
+        entries.trim(); // ended_frame = 1, frame -> 2
+
+        assert!(
+            entries.lock().contains_key(&pinned.id()),
+            "explicitly pinned entries must not be evicted by budget pressure"
+        );
+        assert!(
+            entries.lock().contains_key(&current.id()),
+            "entries touched in the just-ended frame must never be evicted"
+        );
+
+        // Frame 2: neither touched; `current` is now older than ended_frame (2)
+        // and unpinned, so budget pressure evicts `current` while keeping `pinned`.
+        entries.trim(); // ended_frame = 2, frame -> 3
+        assert!(entries.lock().contains_key(&pinned.id()));
+        assert!(!entries.lock().contains_key(&current.id()));
     }
 }

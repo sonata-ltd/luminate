@@ -1190,6 +1190,16 @@ pub(crate) trait InternalRenderer: TextureRenderer {
     /// `handle`.
     fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool;
 
+    /// Notes that `cache`'s texture is actively retained in the current frame
+    /// so idle and LRU eviction keep it warm while its layer remains part of
+    /// the rendered scene.
+    fn touch_texture(&self, _cache: &TextureCache) {}
+
+    /// Notes that `handle`'s uploaded alpha mask is actively retained in the
+    /// current frame so idle eviction keeps it warm while its layer remains
+    /// part of the rendered scene.
+    fn touch_alpha_mask(&self, _handle: &crate::mask::MaskHandle) {}
+
     /// Resolves and caches a CSS `mask-image` source into premultiplied
     /// encoded-sRGB RGBA8 texels, returning `None` if decoding fails or the
     /// `image` feature is disabled for encoded handles.

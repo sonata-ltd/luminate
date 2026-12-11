@@ -1693,6 +1693,14 @@ impl crate::record::InternalRenderer for TinySkiaRenderer {
         self.store.holds_alpha_mask(handle)
     }
 
+    fn touch_texture(&self, cache: &TextureCache) {
+        self.store.touch(cache.id());
+    }
+
+    fn touch_alpha_mask(&self, handle: &crate::mask::MaskHandle) {
+        self.store.touch_alpha_mask(handle.id());
+    }
+
     fn resolve_mask_image(
         &self,
         handle: &iced_core::image::Handle,

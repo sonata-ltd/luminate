@@ -104,32 +104,39 @@ pub(crate) struct Inner {
 ///
 /// # Memory
 ///
-/// The GPU texture (or CPU pixmap) behind a cache lives as long as *any*
-/// handle does; it is released at the start of the next presented frame (or
-/// the next headless screenshot) after the last handle is dropped. Store
-/// handles where the lifetime of the content is: application state for a
-/// long-lived panel, widget state for something that comes and goes.
+/// The GPU texture (or CPU pixmap) behind a cache is released at the start of
+/// the next presented frame (or the next headless screenshot) once its last
+/// handle is dropped. Store handles where the lifetime of the content is:
+/// application state for a long-lived panel, widget state for something that
+/// comes and goes.
 ///
 /// A [`Layer`](crate::Layer) removed from the widget tree drops its own
 /// handles (its state's, and those of the scene's node, once the layer
 /// around has found its members again — that frame); its texture goes at
 /// the first frame boundary after the *last* handle, an application's
-/// included, is dropped. While handles live, a texture that no way of
-/// drawing uses any more — a layer drawn live or in tiles, a member a culled
-/// pass of the layer around no longer found, a surface no longer drawn — is
-/// freed at the frame boundary after a whole frame passes in which nothing
-/// recorded, composited or read it; the handle stays valid and records
-/// again when next needed.
+/// included, is dropped. While handles live, layer textures and uploaded
+/// alpha masks that go unused for a whole frame — a scrolled-past row whose
+/// widget stays mounted in iced's tree, a layer drawn live or in tiles, a
+/// member a culled pass of the layer around no longer found, or a surface no
+/// longer drawn — are evicted at the next frame boundary; the handle stays
+/// valid and re-records seamlessly on demand when the layer next becomes
+/// visible.
+///
+/// Each store also enforces a default 256 MiB per-store byte budget over
+/// retained RGBA8 textures via least-recently-used eviction at frame
+/// boundaries, never evicting textures touched in the frame that just ended
+/// or explicitly pinned by an active glass read or publication.
 ///
 /// The exact rule. The store stamps a texture with the frame it was last
 /// recorded, composited or read in (glass, a context, a reduction, a
-/// placement); a frame boundary (a `present` or a screenshot, before the
-/// frame drawn is rendered) frees an evictable texture whose stamp is older
-/// than the frame that just ended — one nothing used throughout that frame.
-/// What the frame drew holds its own references (GPU views, CPU handles),
-/// so freeing never takes anything from work already drawn. Making a
-/// texture evictable does not touch its stamp: a texture used earlier in
-/// the frame it becomes evictable in stays past that frame's boundary.
+/// placement, or an active scene visit); a frame boundary (a `present` or a
+/// screenshot, before the frame drawn is rendered) frees an evictable texture
+/// whose stamp is older than the frame that just ended — one nothing used
+/// throughout that frame. What the frame drew holds its own references (GPU
+/// views, CPU handles), so freeing never takes anything from work already
+/// drawn. Making a texture evictable does not touch its stamp: a texture used
+/// earlier in the frame it becomes evictable in stays past that frame's
+/// boundary.
 ///
 /// Out of view, a member is *kept* or *released* by whether the pass that
 /// finds the members of the layer around reaches it:
