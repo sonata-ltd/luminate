@@ -4579,3 +4579,155 @@ fn reading_large_animated_gradient_with_prefix_is_linear_time() {
         "4096-stop Anim::get() took {elapsed:?}"
     );
 }
+
+/// `Snapshot::parent()` is `None` for manually frozen mixes and for the
+/// initial snapshot formed from live gradients, and records the immediate
+/// predecessor `(parent_id, parent_weight, added)` with normalised weights
+/// summing to `1.0` on every subsequent incremental fold.
+#[test]
+fn snapshot_parent_tracks_predecessor_and_normalises_weights() {
+    let gradient = |i: usize| {
+        let stops = 2 + (i % 11);
+        (0..stops).fold(Gradient::linear(Degrees((i * 23) as f32)), |g, s| {
+            g.stop(rgb(
+                ((i * 37 + s * 19) % 251) as f32 / 250.0,
+                ((i * 53 + s * 29) % 251) as f32 / 250.0,
+                s as f32 / (stops - 1) as f32,
+            ))
+        })
+    };
+
+    // Manually frozen snapshots have no parent.
+    let frozen = GradientMix::frozen([(0.4, gradient(0)), (0.6, gradient(1))]);
+    let MixTerm::Snapshot(manual) = &frozen.terms()[0].1 else {
+        panic!("expected snapshot");
+    };
+    assert!(manual.parent().is_none());
+
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let curve = spring(0.0, 500);
+
+    let mut prev_mix = GradientMix::default();
+    let mut prev_snapshot_id: Option<u64> = None;
+    let mut initial_seen = false;
+    let mut incremental_count = 0_usize;
+
+    for step in 0..24 {
+        let (handle, _) = animate(&m, k, &curve, &gradient(step));
+        let _ = clock.run(1);
+        let mix = handle.get();
+        if let Some((_, MixTerm::Snapshot(snapshot))) = mix.terms().first() {
+            match prev_snapshot_id {
+                None => {
+                    // First snapshot folds live gradients only: no parent.
+                    assert!(snapshot.parent().is_none());
+                    initial_seen = true;
+                }
+                Some(prev_id) => {
+                    let (parent_id, parent_weight, added) = snapshot
+                        .parent()
+                        .expect("subsequent snapshot must record its immediate parent");
+                    assert_eq!(parent_id, prev_id);
+                    assert!(
+                        parent_weight.is_finite() && parent_weight > 0.0 && parent_weight < 1.0,
+                        "unexpected parent_weight: {parent_weight}"
+                    );
+                    assert_eq!(added.len(), 1);
+                    let total = parent_weight + added.iter().map(|(w, _)| *w).sum::<f32>();
+                    assert!(
+                        (total - 1.0).abs() < 1e-6,
+                        "parent + added weights must sum to 1.0, got {total}"
+                    );
+                    let [
+                        (a, MixTerm::Snapshot(prev_s)),
+                        (b, MixTerm::Gradient(evicted)),
+                        ..,
+                    ] = prev_mix.terms()
+                    else {
+                        panic!("expected previous snapshot + evicted live gradient at step {step}");
+                    };
+                    assert_eq!(prev_s.id(), prev_id);
+                    let expected_parent_w = *a / (*a + *b);
+                    assert!(
+                        (parent_weight - expected_parent_w).abs() < 1e-5,
+                        "parent weight mismatch: {parent_weight} vs {expected_parent_w}"
+                    );
+                    assert_eq!(&added[0].1, evicted);
+                    incremental_count += 1;
+                }
+            }
+            prev_snapshot_id = Some(snapshot.id());
+        }
+        prev_mix = mix;
+    }
+
+    assert!(initial_seen, "initial snapshot must be created");
+    assert!(
+        incremental_count >= 10,
+        "expected repeated incremental snapshots, saw {incremental_count}"
+    );
+}
+
+/// When `bound()` folds an existing snapshot together with newly evicted
+/// term(s) whose displayed weight is zero, the existing `Snapshot` (and its
+/// cache id) is reused directly without allocating or minting a new id.
+#[test]
+fn snapshot_is_reused_when_evicted_term_has_zero_weight() {
+    let gradient = |i: usize| {
+        let stops = 2 + (i % 13);
+        (0..stops).fold(Gradient::linear(Degrees((i * 17) as f32)), |g, s| {
+            g.stop(rgb(
+                ((i * 41 + s * 13) % 251) as f32 / 250.0,
+                0.4,
+                s as f32 / (stops - 1) as f32,
+            ))
+        })
+    };
+
+    let m = Motion::new();
+    let mut clock = FrameClock::new(&m);
+    let k = key!();
+    let curve = spring(0.0, 500);
+
+    // Advance one frame per retarget until a snapshot exists at index 0.
+    for step in 0..=MAX_TERMS {
+        let _ = animate(&m, k, &curve, &gradient(step));
+        let _ = clock.run(1);
+    }
+
+    // Retarget MAX_TERMS times at the same instant (zero elapsed time) so
+    // every remaining live term has weight 0.0 and only the snapshot carries
+    // weight 1.0.
+    let mut handle = animate(&m, k, &curve, &gradient(100)).0;
+    for step in 101..100 + MAX_TERMS {
+        handle = animate(&m, k, &curve, &gradient(step)).0;
+    }
+    let mix_before = handle.get();
+    let MixTerm::Snapshot(before_snap) = &mix_before.terms()[0].1 else {
+        panic!("expected snapshot at index 0");
+    };
+    let before_snap = before_snap.clone();
+    let before_id = before_snap.id();
+
+    // Additional same-instant retargets evict zero-weight terms onto the
+    // existing snapshot and must reuse it (exact same `Arc` and id) without
+    // allocating or minting a new snapshot id.
+    for step in 200..205 {
+        handle = animate(&m, k, &curve, &gradient(step)).0;
+        let mix = handle.get();
+        let MixTerm::Snapshot(after_snap) = &mix.terms()[0].1 else {
+            panic!("expected snapshot at index 0");
+        };
+        assert_eq!(
+            after_snap.id(),
+            before_id,
+            "zero-weight eviction at step {step} must reuse existing snapshot id"
+        );
+        assert_eq!(
+            after_snap, &before_snap,
+            "zero-weight eviction at step {step} must reuse the same Snapshot Arc"
+        );
+    }
+}

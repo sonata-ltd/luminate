@@ -539,6 +539,9 @@ impl Device {
             PaintTerm::Snapshot(raster) => Some(raster.grid(self.scale as f32, encoding)),
             PaintTerm::Gradient(_) => None,
         });
+        if let Some(grid) = &snapshot {
+            grid.prepare_rect(rect, self.box_origin, self.scale as f32, self.box_size);
+        }
         let shade_row = |row: usize, pixels: &mut [[u8; 4]]| {
             let mut cursor = mix::TileCursor::default();
             let y = i64::from(rect[1]) + row as i64;
@@ -952,7 +955,25 @@ impl State {
                         .iter()
                         .find(|raster| raster.id == snapshot.id())
                         .cloned();
-                    let made = known.or_else(|| SnapshotRaster::new(snapshot, size).map(Arc::new));
+                    let made = known.or_else(|| {
+                        snapshot
+                            .parent()
+                            .and_then(|(parent_id, parent_weight, added)| {
+                                let parent = snapshots.iter().find(|raster| {
+                                    raster.id == parent_id && raster.size() == size
+                                })?;
+                                SnapshotRaster::from_parent(
+                                    snapshot,
+                                    size,
+                                    parent,
+                                    parent_weight,
+                                    added,
+                                    &resolved,
+                                )
+                            })
+                            .or_else(|| SnapshotRaster::new(snapshot, size))
+                            .map(Arc::new)
+                    });
                     if let Some(raster) = made {
                         kept_snapshots.push(Arc::clone(&raster));
                         terms.push((*weight, PaintTerm::Snapshot(raster)));

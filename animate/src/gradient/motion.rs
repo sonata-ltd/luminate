@@ -86,11 +86,21 @@ pub enum MixTerm {
 pub struct Snapshot(Arc<SnapshotInner>);
 
 #[derive(Debug)]
+struct SnapshotParent {
+    id: u64,
+    weight: f32,
+    added: Box<[(f32, Gradient)]>,
+}
+
+#[derive(Debug)]
 struct SnapshotInner {
     id: u64,
     terms: Vec<(f32, Gradient)>,
     /// Sampled difference between this snapshot and its uncompacted mix.
     error: Option<Box<ColorSamples>>,
+    /// Immediate predecessor snapshot and the newly frozen gradients folded
+    /// onto it, when formed incrementally from a prior snapshot.
+    parent: Option<SnapshotParent>,
 }
 
 /// Snapshots taken since the process started: diagnostics.
@@ -103,9 +113,18 @@ pub fn snapshot_count() -> u64 {
 }
 
 impl Snapshot {
-    fn new(terms: Vec<(f32, Gradient)>, error: Option<Box<ColorSamples>>) -> Self {
+    fn new(
+        terms: Vec<(f32, Gradient)>,
+        error: Option<Box<ColorSamples>>,
+        parent: Option<SnapshotParent>,
+    ) -> Self {
         let id = SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
-        Self(Arc::new(SnapshotInner { id, terms, error }))
+        Self(Arc::new(SnapshotInner {
+            id,
+            terms,
+            error,
+            parent,
+        }))
     }
 
     /// Identifies the snapshot: a renderer's cache key.
@@ -119,6 +138,23 @@ impl Snapshot {
     pub fn terms(&self) -> &[(f32, Gradient)] {
         &self.0.terms
     }
+
+    /// When this snapshot was formed by folding newly frozen gradients
+    /// onto an immediately preceding snapshot, returns
+    /// `(parent_id, parent_weight, added)`.
+    ///
+    /// Renderers that still hold `parent_id`'s raster for the same
+    /// gradient box and scale can composite `parent_weight * parent +
+    /// Σ(weight * gradient)` over its cached tiles instead of
+    /// re-rasterising every entry of [`terms`](Self::terms).
+    #[must_use]
+    #[allow(clippy::type_complexity)]
+    pub fn parent(&self) -> Option<(u64, f32, &[(f32, Gradient)])> {
+        self.0
+            .parent
+            .as_ref()
+            .map(|parent| (parent.id, parent.weight, &*parent.added))
+    }
 }
 
 impl Snapshot {
@@ -128,6 +164,7 @@ impl Snapshot {
             id: 0,
             terms: Vec::new(),
             error: None,
+            parent: None,
         }))
     }
 }
@@ -186,7 +223,7 @@ impl GradientMix {
             })
             .collect();
         Self {
-            terms: Arc::from([(1.0, MixTerm::Snapshot(Snapshot::new(terms, None)))]),
+            terms: Arc::from([(1.0, MixTerm::Snapshot(Snapshot::new(terms, None, None)))]),
         }
     }
 
@@ -2413,6 +2450,51 @@ fn rebase_if_clipped(state: &mut MixState, leaves: &mut Leaves<'_>) {
     state.terms = kept;
 }
 
+/// When every non-zero term being folded is a single existing snapshot,
+/// reuse it directly instead of allocating and minting a new cache id.
+fn reused_snapshot(group: &[Term], shares: &[f32]) -> Option<Snapshot> {
+    let mut single = None;
+    for (term, &share) in group.iter().zip(shares) {
+        if share == 0.0 {
+            continue;
+        }
+        match &term.body {
+            Body::Snapshot(snapshot) if single.is_none() => single = Some(snapshot.clone()),
+            _ => return None,
+        }
+    }
+    single
+}
+
+/// Normalises `(parent_share, added)` so `parent_weight + Σ added == 1.0`,
+/// returning [`SnapshotParent`] when the parent share lies strictly inside
+/// `(0, 1)` and at least one positive added gradient remains.
+fn normalise_parent(
+    parent_id: u64,
+    parent_share: f32,
+    mut added: Vec<(f32, Gradient)>,
+) -> Option<SnapshotParent> {
+    if added.is_empty() || !parent_share.is_finite() || parent_share <= 0.0 {
+        return None;
+    }
+    let total = f64::from(parent_share) + added.iter().map(|(w, _)| f64::from(*w)).sum::<f64>();
+    if !total.is_finite() || total <= 0.0 {
+        return None;
+    }
+    let weight = (f64::from(parent_share) / total) as f32;
+    for (w, _) in &mut added {
+        *w = (f64::from(*w) / total) as f32;
+    }
+    added.retain(|(w, _)| w.is_finite() && *w > 0.0);
+    (weight.is_finite() && weight > 0.0 && weight < 1.0 && !added.is_empty()).then(|| {
+        SnapshotParent {
+            id: parent_id,
+            weight,
+            added: added.into_boxed_slice(),
+        }
+    })
+}
+
 /// At most [`MAX_TERMS`]; the oldest beyond freeze into one snapshot,
 /// its weight their weights' sum, moving at their summed velocity.
 fn bound(state: &mut MixState, leaves: &mut Leaves<'_>) {
@@ -2426,45 +2508,72 @@ fn bound(state: &mut MixState, leaves: &mut Leaves<'_>) {
         .map(|t| leaves.value(t.weight).clamp(0.0, 1.0))
         .collect();
     let total: f32 = weights.iter().sum();
-    let mut terms = Vec::new();
-    let mut error = None;
-    for (term, w) in group.iter().zip(&weights) {
-        let share = if total > 0.0 {
-            w / total
-        } else {
-            1.0 / group.len() as f32
+    let shares: Vec<f32> = weights
+        .iter()
+        .map(|w| {
+            if total > 0.0 {
+                w / total
+            } else {
+                1.0 / group.len() as f32
+            }
+        })
+        .collect();
+    let snapshot = if let Some(prev) = reused_snapshot(&group, &shares) {
+        prev
+    } else {
+        let mut terms = Vec::new();
+        let mut error = None;
+        let mut parent_snapshot: Option<(Snapshot, f32)> = None;
+        let mut multiple_snapshots = false;
+        let mut added: Vec<(f32, Gradient)> = Vec::new();
+        for (term, &share) in group.iter().zip(&shares) {
+            if share == 0.0 {
+                continue;
+            }
+            match read_body(&term.body, &Live_Now(leaves)) {
+                MixTerm::Gradient(gradient) => {
+                    if let Some((weight, _)) = terms.iter_mut().find(|(_, g)| *g == gradient) {
+                        *weight += share;
+                    } else {
+                        terms.push((share, gradient.clone()));
+                    }
+                    if let Some((weight, _)) = added.iter_mut().find(|(_, g)| *g == gradient) {
+                        *weight += share;
+                    } else {
+                        added.push((share, gradient));
+                    }
+                }
+                MixTerm::Snapshot(snapshot) => {
+                    if parent_snapshot.is_some() {
+                        multiple_snapshots = true;
+                    } else {
+                        parent_snapshot = Some((snapshot.clone(), share));
+                    }
+                    // The previous snapshot is always the oldest term. Its
+                    // retained gradients are already distinct.
+                    error.clone_from(&snapshot.0.error);
+                    if let Some(error) = error.as_mut() {
+                        for value in error.iter_mut().flatten() {
+                            *value *= share;
+                        }
+                    }
+                    for (inner, gradient) in snapshot.terms() {
+                        let weight = share * inner;
+                        if weight > 0.0 {
+                            terms.push((weight, gradient.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        compact_snapshot(&mut terms, &mut error, &mut state.sampling_state);
+        normalise(&mut terms);
+        let parent = match (multiple_snapshots, parent_snapshot) {
+            (false, Some((prev, parent_share))) => normalise_parent(prev.id(), parent_share, added),
+            _ => None,
         };
-        if share == 0.0 {
-            continue;
-        }
-        match read_body(&term.body, &Live_Now(leaves)) {
-            MixTerm::Gradient(gradient) => {
-                if let Some((weight, _)) = terms.iter_mut().find(|(_, g)| *g == gradient) {
-                    *weight += share;
-                } else {
-                    terms.push((share, gradient));
-                }
-            }
-            MixTerm::Snapshot(snapshot) => {
-                // The previous snapshot is always the oldest term. Its
-                // retained gradients are already distinct.
-                error.clone_from(&snapshot.0.error);
-                if let Some(error) = error.as_mut() {
-                    for value in error.iter_mut().flatten() {
-                        *value *= share;
-                    }
-                }
-                for (inner, gradient) in snapshot.terms() {
-                    let weight = share * inner;
-                    if weight > 0.0 {
-                        terms.push((weight, gradient.clone()));
-                    }
-                }
-            }
-        }
-    }
-    compact_snapshot(&mut terms, &mut error, &mut state.sampling_state);
-    normalise(&mut terms);
+        Snapshot::new(terms, error, parent)
+    };
     // Summed in `f64`: finite weights, however many, sum representably.
     let (mut position, mut velocity, mut target) = (0.0_f64, 0.0_f64, 0.0_f64);
     for term in &group {
@@ -2488,7 +2597,7 @@ fn bound(state: &mut MixState, leaves: &mut Leaves<'_>) {
         0,
         Term {
             weight,
-            body: Body::Snapshot(Snapshot::new(terms, error)),
+            body: Body::Snapshot(snapshot),
         },
     );
 }
