@@ -16,7 +16,7 @@
 pub mod blend;
 pub mod clip_path;
 pub mod mask;
-mod raster;
+pub(crate) mod raster;
 
 pub use crate::values::Position;
 pub use blend::{BlendMode, Isolation};

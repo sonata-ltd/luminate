@@ -1207,6 +1207,26 @@ pub(crate) trait InternalRenderer: TextureRenderer {
         bytes: Vec<u8>,
     ) -> bool;
 
+    /// Prepares (renders directly on the GPU on `wgpu`, or rasterises and
+    /// uploads on software backends) a combined CSS `clip-path` and `mask`
+    /// single-channel alpha mask into the backend store under `handle`.
+    fn prepare_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        spec: &crate::mask::AlphaMaskSpec<'_>,
+    ) -> bool {
+        let bytes = crate::mask::rasterise_combined_mask(
+            spec.clip_path,
+            spec.mask_list,
+            spec.content_bounds,
+            spec.grid_origin,
+            spec.target_rect,
+            spec.scale,
+            &|img| self.resolve_mask_image(img),
+        );
+        self.upload_alpha_mask(handle, spec.size, bytes)
+    }
+
     /// Whether the backend store currently holds an uploaded alpha mask for
     /// `handle`.
     fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool;

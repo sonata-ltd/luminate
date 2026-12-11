@@ -11,7 +11,7 @@
 
 use crate::geometry::{RoundedRect, coverage, normalise_radii_f64};
 
-use super::clip_path::{FillRule, ResolvedRoundedRect, ResolvedSubpath};
+use super::clip_path::{FillRule, ResolvedClipPath, ResolvedRoundedRect, ResolvedSubpath};
 
 /// Fractional bits of fixed-point coverage per unit pixel area.
 ///
@@ -909,4 +909,308 @@ pub(crate) fn coverage_path(
     );
     let cov_fp = delta[0].wrapping_add(area[0]).clamp(0, FP_I64);
     ((cov_fp as f64) / FP_F64) as f32
+}
+
+/// Maximum coordinate/radius magnitude (in target-local device pixels)
+/// evaluated directly in `f32` on the GPU before falling back to `f64` CPU
+/// rasterisation.
+const GPU_F32_LIMIT: f64 = 1_000_000.0;
+
+/// A non-horizontal monotone flattened edge in target-local device pixels
+/// (`0.0 <= y0 < y1 <= height`), extracted for GPU clip-path evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipPathGpuEdge {
+    /// Horizontal coordinate at `y0`.
+    pub x0: f32,
+    /// Top vertical coordinate (`y0 < y1`).
+    pub y0: f32,
+    /// Horizontal coordinate at `y1`.
+    pub x1: f32,
+    /// Bottom vertical coordinate.
+    pub y1: f32,
+    /// Winding direction: `+1` for downward authored edges, `-1` for upward.
+    pub dir: i32,
+}
+
+/// Target-local device-pixel geometry extracted from a [`ResolvedClipPath`] for
+/// direct GPU coverage evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipPathGpuData {
+    /// No clipping applies over the target rectangle (coverage is `1.0`
+    /// everywhere).
+    None,
+    /// The clip region is empty over the target rectangle (coverage is `0.0`
+    /// everywhere).
+    Empty,
+    /// An analytic rounded rectangle rebased to target-local device pixels
+    /// (`[0, width] × [0, height]`).
+    RoundedRect {
+        /// `[left, top, right, bottom]` in target-local device pixels.
+        rect: [f32; 4],
+        /// Normalised corner radii `[rx, ry]` (TL, TR, BR, BL) in device pixels.
+        radii: [[f32; 2]; 4],
+    },
+    /// A flattened polygon or cubic Bézier path with monotone non-horizontal
+    /// edges rebased to target-local device pixels and vertically clipped to
+    /// `[0, height]`.
+    Path {
+        /// Winding fill rule (`NonZero` or `EvenOdd`).
+        fill_rule: FillRule,
+        /// Monotone non-horizontal edges (`y0 < y1`) affecting `[0, width] × [0, height]`.
+        edges: Vec<ClipPathGpuEdge>,
+    },
+    /// Coordinates or radii exceed safe `f32` precision bounds; callers should
+    /// fall back to `f64` CPU rasterisation.
+    FallbackCpu,
+}
+
+/// Extracts target-local GPU clip-path geometry from `clip` over the device
+/// rectangle `[offset[0], offset[0] + width] × [offset[1], offset[1] + height]`
+/// at `scale` device pixels per logical pixel.
+#[must_use]
+pub fn extract_gpu_data(
+    clip: &ResolvedClipPath,
+    offset: [f64; 2],
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> ClipPathGpuData {
+    clip.extract_gpu_data(offset, width, height, scale)
+}
+
+/// Extracts target-local GPU rounded-rectangle parameters in `f64` so `f32`
+/// evaluation retains full mantissa precision at arbitrary target offsets.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn extract_rounded_rect_gpu(
+    rr: &ResolvedRoundedRect,
+    offset: [f64; 2],
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> ClipPathGpuData {
+    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
+        return ClipPathGpuData::Empty;
+    }
+    if !offset[0].is_finite() || !offset[1].is_finite() {
+        return ClipPathGpuData::Empty;
+    }
+    let (edges, dev_radii) = device_rounded_rect(rr, f64::from(scale));
+    let [dl, dt, dr, db] = edges;
+    if !(dl.is_finite() && dt.is_finite() && dr.is_finite() && db.is_finite())
+        || dr <= dl
+        || db <= dt
+    {
+        return ClipPathGpuData::Empty;
+    }
+
+    let l = dl - offset[0];
+    let t = dt - offset[1];
+    let r = dr - offset[0];
+    let b = db - offset[1];
+    if !(l.is_finite() && t.is_finite() && r.is_finite() && b.is_finite()) {
+        return ClipPathGpuData::Empty;
+    }
+    let wf = f64::from(width);
+    let hf = f64::from(height);
+    if r <= 0.0 || l >= wf || b <= 0.0 || t >= hf {
+        return ClipPathGpuData::Empty;
+    }
+
+    let max_l = dev_radii[0][0].max(dev_radii[3][0]);
+    let max_r = dev_radii[1][0].max(dev_radii[2][0]);
+    let max_t = dev_radii[0][1].max(dev_radii[1][1]);
+    let max_b = dev_radii[2][1].max(dev_radii[3][1]);
+    if (t <= 0.0 && b >= hf && l + max_l <= 0.0 && r - max_r >= wf)
+        || (l <= 0.0 && r >= wf && t + max_t <= 0.0 && b - max_b >= hf)
+    {
+        return ClipPathGpuData::None;
+    }
+
+    let mut active = [false; 4];
+    let mut local_radii = [[0.0_f32; 2]; 4];
+    for (i, &[rx, ry]) in dev_radii.iter().enumerate() {
+        if rx <= 0.0 || ry <= 0.0 {
+            continue;
+        }
+        let is_left = i == 0 || i == 3;
+        let is_top = i < 2;
+        let (cx, ix0, ix1, near_x, far_x) = if is_left {
+            let centre = l + rx;
+            let x0 = l.max(0.0);
+            let x1 = centre.min(wf);
+            (centre, x0, x1, x1, x0)
+        } else {
+            let centre = r - rx;
+            let x0 = centre.max(0.0);
+            let x1 = r.min(wf);
+            (centre, x0, x1, x0, x1)
+        };
+        let (cy, iy0, iy1, near_y, far_y) = if is_top {
+            let centre = t + ry;
+            let y0 = t.max(0.0);
+            let y1 = centre.min(hf);
+            (centre, y0, y1, y1, y0)
+        } else {
+            let centre = b - ry;
+            let y0 = centre.max(0.0);
+            let y1 = b.min(hf);
+            (centre, y0, y1, y0, y1)
+        };
+        if ix1 <= ix0 || iy1 <= iy0 {
+            continue;
+        }
+        let fdx = (far_x - cx) / rx;
+        let fdy = (far_y - cy) / ry;
+        if fdx * fdx + fdy * fdy <= 1.0 {
+            continue;
+        }
+        if ix0 == 0.0 && ix1 == wf && iy0 == 0.0 && iy1 == hf {
+            let ndx = (near_x - cx) / rx;
+            let ndy = (near_y - cy) / ry;
+            if ndx * ndx + ndy * ndy >= 1.0 {
+                return ClipPathGpuData::Empty;
+            }
+        }
+        let edge_x = if is_left { l } else { r };
+        let edge_y = if is_top { t } else { b };
+        if rx > GPU_F32_LIMIT
+            || ry > GPU_F32_LIMIT
+            || edge_x.abs() > GPU_F32_LIMIT
+            || edge_y.abs() > GPU_F32_LIMIT
+        {
+            return ClipPathGpuData::FallbackCpu;
+        }
+        active[i] = true;
+        local_radii[i] = [rx as f32, ry as f32];
+    }
+
+    let cl = if active[0] || active[3] {
+        l
+    } else {
+        l.max(-1.0)
+    };
+    let ct = if active[0] || active[1] {
+        t
+    } else {
+        t.max(-1.0)
+    };
+    let cr = if active[1] || active[2] {
+        r
+    } else {
+        r.min(wf + 1.0)
+    };
+    let cb = if active[2] || active[3] {
+        b
+    } else {
+        b.min(hf + 1.0)
+    };
+    if cl.abs() > GPU_F32_LIMIT
+        || ct.abs() > GPU_F32_LIMIT
+        || cr.abs() > GPU_F32_LIMIT
+        || cb.abs() > GPU_F32_LIMIT
+    {
+        return ClipPathGpuData::FallbackCpu;
+    }
+
+    ClipPathGpuData::RoundedRect {
+        rect: [cl as f32, ct as f32, cr as f32, cb as f32],
+        radii: local_radii,
+    }
+}
+
+/// Flattens `subpaths` in `f64` into target-local monotone edges for direct
+/// GPU evaluation, preserving bit-identical coordinates for opposite-winding
+/// abutting edges.
+pub(crate) fn extract_path_gpu(
+    fill_rule: FillRule,
+    subpaths: &[ResolvedSubpath],
+    bounds: [f64; 4],
+    offset: [f64; 2],
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> ClipPathGpuData {
+    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 {
+        return ClipPathGpuData::Empty;
+    }
+    if !offset[0].is_finite() || !offset[1].is_finite() {
+        return ClipPathGpuData::Empty;
+    }
+    let wf = f64::from(width);
+    let hf = f64::from(height);
+    let s = f64::from(scale);
+    let bx0 = bounds[0] * s - offset[0];
+    let by0 = bounds[1] * s - offset[1];
+    let bx1 = bounds[2] * s - offset[0];
+    let by1 = bounds[3] * s - offset[1];
+    if !(bx0.is_finite() && by0.is_finite() && bx1.is_finite() && by1.is_finite())
+        || bx1 <= 0.0
+        || bx0 >= wf
+        || by1 <= 0.0
+        || by0 >= hf
+    {
+        return ClipPathGpuData::Empty;
+    }
+
+    let raw = collect_edges(subpaths, scale, offset, 0.0, hf);
+    if raw.is_empty() {
+        return ClipPathGpuData::Empty;
+    }
+
+    let mut edges = Vec::with_capacity(raw.len());
+    for e in raw {
+        let (cy0, mut cx0) = if e.y_top < 0.0 {
+            (0.0, e.x_at(0.0))
+        } else {
+            (e.y_top, e.x_top)
+        };
+        let (cy1, mut cx1) = if e.y_bot > hf {
+            (hf, e.x_at(hf))
+        } else {
+            (e.y_bot, e.x_bot)
+        };
+        if !(cx0.is_finite() && cy0.is_finite() && cx1.is_finite() && cy1.is_finite()) {
+            continue;
+        }
+        // Edges wholly to the right of the target never contribute to winding.
+        if cx0 >= wf && cx1 >= wf {
+            continue;
+        }
+        // Edges wholly to the left of the target contribute constant winding
+        // across every column; clamping keeps their coordinates finite and
+        // bit-identical for opposite-winding pairs.
+        if cx0 <= 0.0 && cx1 <= 0.0 {
+            cx0 = -1.0;
+            cx1 = -1.0;
+        } else if cx0.abs() > GPU_F32_LIMIT || cx1.abs() > GPU_F32_LIMIT {
+            return ClipPathGpuData::FallbackCpu;
+        }
+        let y0 = cy0 as f32;
+        let y1 = cy1 as f32;
+        if y1 <= y0 {
+            continue;
+        }
+        let x0 = cx0 as f32;
+        let x1 = cx1 as f32;
+        if !((x1 - x0) / (y1 - y0)).is_finite() {
+            // Nearly-horizontal edge whose `f32` slope overflows: skip if
+            // sub-picopixel in height, otherwise fall back to `f64` CPU.
+            if (y1 - y0) < 1e-12 {
+                continue;
+            }
+            return ClipPathGpuData::FallbackCpu;
+        }
+        edges.push(ClipPathGpuEdge {
+            x0,
+            y0,
+            x1,
+            y1,
+            dir: e.dir,
+        });
+    }
+
+    if edges.is_empty() {
+        return ClipPathGpuData::Empty;
+    }
+    ClipPathGpuData::Path { fill_rule, edges }
 }

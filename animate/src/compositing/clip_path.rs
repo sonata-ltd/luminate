@@ -956,6 +956,34 @@ impl ResolvedClipPath {
             } => raster::coverage_path(*fill_rule, subpaths, device_point, scale),
         }
     }
+
+    /// Extracts target-local device-pixel geometry for direct GPU clip-path
+    /// coverage evaluation.
+    pub(crate) fn extract_gpu_data(
+        &self,
+        offset: [f64; 2],
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) -> raster::ClipPathGpuData {
+        match &self.repr {
+            Repr::None => raster::ClipPathGpuData::None,
+            Repr::Empty => raster::ClipPathGpuData::Empty,
+            _ if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 => {
+                raster::ClipPathGpuData::Empty
+            }
+            Repr::RoundedRect(rr) => {
+                raster::extract_rounded_rect_gpu(rr, offset, width, height, scale)
+            }
+            Repr::Path {
+                fill_rule,
+                subpaths,
+                bounds,
+            } => raster::extract_path_gpu(
+                *fill_rule, subpaths, *bounds, offset, width, height, scale,
+            ),
+        }
+    }
 }
 
 fn resolve_shape(shape: &ClipShape, w: f64, h: f64) -> ResolvedClipPath {

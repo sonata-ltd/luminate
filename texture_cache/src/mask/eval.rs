@@ -95,7 +95,10 @@ impl PreparedLayer {
     }
 }
 
-fn flatten_gradient_mix(mix: &GradientMix, tile_size: Size) -> Vec<(f32, ResolvedGradient)> {
+pub(crate) fn flatten_gradient_mix(
+    mix: &GradientMix,
+    tile_size: Size,
+) -> Vec<(f32, ResolvedGradient)> {
     let mut out = Vec::new();
     for (weight, term) in mix.terms() {
         if !weight.is_finite() || *weight <= 0.0 {

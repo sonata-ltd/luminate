@@ -1075,6 +1075,17 @@ impl crate::record::InternalRenderer for Renderer {
         }
     }
 
+    fn prepare_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        spec: &crate::mask::AlphaMaskSpec<'_>,
+    ) -> bool {
+        match self {
+            Self::Primary(renderer) => renderer.prepare_alpha_mask(handle, spec),
+            Self::Secondary(renderer) => renderer.prepare_alpha_mask(handle, spec),
+        }
+    }
+
     fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool {
         match self {
             Self::Primary(renderer) => renderer.holds_alpha_mask(handle),

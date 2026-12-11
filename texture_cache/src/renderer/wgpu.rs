@@ -2120,6 +2120,14 @@ impl crate::record::InternalRenderer for WgpuRenderer {
         self.store.upload_alpha_mask(handle, size, &bytes)
     }
 
+    fn prepare_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        spec: &crate::mask::AlphaMaskSpec<'_>,
+    ) -> bool {
+        self.store.prepare_alpha_mask(handle, spec)
+    }
+
     fn holds_alpha_mask(&self, handle: &crate::mask::MaskHandle) -> bool {
         self.store.holds_alpha_mask(handle)
     }

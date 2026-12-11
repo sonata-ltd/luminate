@@ -6,15 +6,36 @@
 //! `Arc<Vec<u8>>` on `tiny-skia`) fused into the filter/mask pipeline.
 
 mod eval;
+#[cfg(feature = "wgpu")]
+pub(crate) mod gpu;
 mod image_cache;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use iced_core::Size;
+use iced_core::{Rectangle, Size};
 
 pub(crate) use eval::rasterise_combined_mask;
 pub(crate) use image_cache::{DecodedMaskImage, MaskImageCache};
+
+/// Specification of a combined CSS `clip-path` and `mask` single-channel alpha
+/// mask over `target_rect` on `grid_origin`'s device texel grid.
+pub(crate) struct AlphaMaskSpec<'a> {
+    /// CSS `clip-path` (`ClipPath::none()` when unclipped).
+    pub(crate) clip_path: &'a iced_animate::compositing::ClipPath,
+    /// CSS `mask` layer stack (`MaskList::none()` when unmasked).
+    pub(crate) mask_list: &'a iced_animate::compositing::MaskList,
+    /// Layer content reference box in layer-local logical pixels.
+    pub(crate) content_bounds: Rectangle,
+    /// Logical top-left of texel `(0, 0)` of the target grid.
+    pub(crate) grid_origin: [f64; 2],
+    /// Device-pixel rectangle to render within the target grid.
+    pub(crate) target_rect: crate::effect::TexelRect,
+    /// Physical size of the mask texture (`width × height`).
+    pub(crate) size: Size<u32>,
+    /// Device texels per logical pixel.
+    pub(crate) scale: f32,
+}
 
 static NEXT_MASK_ID: AtomicU64 = AtomicU64::new(1);
 

@@ -570,6 +570,27 @@ pub fn retained_mask_bytes(renderer: &crate::Renderer) -> u64 {
     crate::renderer::retained_mask_bytes(renderer)
 }
 
+/// Single-channel alpha masks rendered directly on the GPU on this thread so
+/// far (`wgpu` only; `0` on `tiny-skia`). Diagnostics only.
+#[must_use]
+pub fn alpha_mask_gpu_renders() -> u64 {
+    crate::diagnostics::get(|local| &local.alpha_mask_gpu_renders)
+}
+
+/// Single-channel alpha masks uploaded from CPU bytes on this thread so far.
+/// Diagnostics only.
+#[must_use]
+pub fn alpha_mask_cpu_uploads() -> u64 {
+    crate::diagnostics::get(|local| &local.alpha_mask_cpu_uploads)
+}
+
+/// Mask source images uploaded to the GPU mask-image LRU cache on this thread
+/// so far (`wgpu` only; `0` on `tiny-skia`). Diagnostics only.
+#[must_use]
+pub fn alpha_mask_image_gpu_uploads() -> u64 {
+    crate::diagnostics::get(|local| &local.alpha_mask_image_gpu_uploads)
+}
+
 /// Caps the per-store RGBA8 texture cache byte budget on this thread (`None`
 /// restores the crate's default 256 MiB cap). Diagnostics only.
 pub fn simulate_max_cache_bytes(bytes: Option<u64>) {

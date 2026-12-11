@@ -3438,8 +3438,8 @@ fn alpha_mask_stamp(
     hasher.finish()
 }
 
-/// Rasterises and uploads (or reuses) `node`'s whole-layer alpha mask over
-/// `target_rect` on `region`'s texel grid.
+/// Prepares (renders on GPU or rasterises and uploads on software) or reuses
+/// `node`'s whole-layer alpha mask over `target_rect` on `region`'s texel grid.
 fn prepare_whole_alpha_mask<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
@@ -3454,16 +3454,16 @@ fn prepare_whole_alpha_mask<R: SnapshotRenderer>(
     if node.mask_state.whole_stamp.get() == Some(stamp) && renderer.holds_alpha_mask(&handle) {
         return Some(crate::mask::AlphaMaskJob::new(handle, size, stamp));
     }
-    let bytes = crate::mask::rasterise_combined_mask(
-        &picture.effects.clip_path,
-        &picture.effects.mask,
-        picture.geometry.content_bounds,
-        [f64::from(region.x), f64::from(region.y)],
+    let spec = crate::mask::AlphaMaskSpec {
+        clip_path: &picture.effects.clip_path,
+        mask_list: &picture.effects.mask,
+        content_bounds: picture.geometry.content_bounds,
+        grid_origin: [f64::from(region.x), f64::from(region.y)],
         target_rect,
+        size,
         scale,
-        &|img| renderer.resolve_mask_image(img),
-    );
-    if !renderer.upload_alpha_mask(&handle, size, bytes) {
+    };
+    if !renderer.prepare_alpha_mask(&handle, &spec) {
         node.mask_state.whole_stamp.set(None);
         return None;
     }
@@ -3471,7 +3471,8 @@ fn prepare_whole_alpha_mask<R: SnapshotRenderer>(
     Some(crate::mask::AlphaMaskJob::new(handle, size, stamp))
 }
 
-/// Rasterises and uploads (or reuses) a per-chunk alpha mask keyed by `key`.
+/// Prepares (renders on GPU or rasterises and uploads on software) or reuses a
+/// per-chunk alpha mask keyed by `key`.
 fn prepare_chunk_alpha_mask<R: SnapshotRenderer>(
     node: &Node,
     picture: &Picture,
@@ -3491,16 +3492,16 @@ fn prepare_chunk_alpha_mask<R: SnapshotRenderer>(
         return Some(crate::mask::AlphaMaskJob::new(handle.clone(), size, stamp));
     }
     let handle = existing.map_or_else(crate::mask::MaskHandle::new, |(handle, _)| handle);
-    let bytes = crate::mask::rasterise_combined_mask(
-        &picture.effects.clip_path,
-        &picture.effects.mask,
-        picture.geometry.content_bounds,
-        [f64::from(region.x), f64::from(region.y)],
+    let spec = crate::mask::AlphaMaskSpec {
+        clip_path: &picture.effects.clip_path,
+        mask_list: &picture.effects.mask,
+        content_bounds: picture.geometry.content_bounds,
+        grid_origin: [f64::from(region.x), f64::from(region.y)],
         target_rect,
+        size,
         scale,
-        &|img| renderer.resolve_mask_image(img),
-    );
-    if !renderer.upload_alpha_mask(&handle, size, bytes) {
+    };
+    if !renderer.prepare_alpha_mask(&handle, &spec) {
         return None;
     }
     let _ = node
@@ -4307,17 +4308,17 @@ pub(super) fn bounded_group_filter_for<R: SnapshotRenderer>(
             } else {
                 let stamp = alpha_mask_stamp(picture, source_bounds, part_out, scale);
                 let handle = crate::mask::MaskHandle::new();
-                let bytes = crate::mask::rasterise_combined_mask(
-                    &picture.effects.clip_path,
-                    &picture.effects.mask,
-                    picture.geometry.content_bounds,
-                    [f64::from(source_bounds.x), f64::from(source_bounds.y)],
-                    part_out,
+                let spec = crate::mask::AlphaMaskSpec {
+                    clip_path: &picture.effects.clip_path,
+                    mask_list: &picture.effects.mask,
+                    content_bounds: picture.geometry.content_bounds,
+                    grid_origin: [f64::from(source_bounds.x), f64::from(source_bounds.y)],
+                    target_rect: part_out,
+                    size: part_size,
                     scale,
-                    &|img| renderer.resolve_mask_image(img),
-                );
+                };
                 renderer
-                    .upload_alpha_mask(&handle, part_size, bytes)
+                    .prepare_alpha_mask(&handle, &spec)
                     .then(|| crate::mask::AlphaMaskJob::new(handle, part_size, stamp))
             };
             let Some(mask_job) = mask_job else {

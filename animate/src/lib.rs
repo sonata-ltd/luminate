@@ -97,6 +97,10 @@ pub mod __internal {
     pub mod decoration {
         pub use crate::decoration::eval::*;
     }
+    /// Target-local GPU clip-path geometry extraction.
+    pub mod clip_path {
+        pub use crate::compositing::raster::{ClipPathGpuData, ClipPathGpuEdge, extract_gpu_data};
+    }
 }
 
 /// Support items the `key!` and `motion_set!` macros expand to.

@@ -181,11 +181,16 @@ pub(crate) struct WgpuCacheStore {
     pub(crate) named_f: Mutex<crate::glass_graph::gpu::named_cache::Cache>,
     /// Built on the first CSS filter.
     filters: OnceLock<crate::effect::gpu::FilterPipelines>,
+    /// Built on the first GPU `clip-path` or `mask` render.
+    mask_pipeline: OnceLock<Mutex<crate::mask::gpu::MaskPipeline>>,
     /// Single-channel `R8Unorm` alpha masks (`clip-path` and/or `mask`),
     /// pruned at `begin_frame()` when their handle drops.
     masks: Mutex<HashMap<crate::mask::MaskId, WgpuMaskEntry>>,
     /// Bounded 64 MiB LRU cache of decoded premultiplied-sRGB mask images.
     mask_images: Mutex<crate::mask::MaskImageCache>,
+    /// Bounded 64 MiB LRU cache of GPU-resident `Rgba8Unorm` mask image
+    /// textures uploaded once at intrinsic size.
+    gpu_mask_images: Mutex<crate::mask::gpu::GpuMaskImageCache>,
     /// The GPU slot of each hashed area: its kept hash and changed flag.
     slots: Mutex<HashMap<Id, Slot>>,
     /// Readings of slots, as the GPU delivers them.
@@ -253,8 +258,10 @@ impl WgpuCacheStore {
             pool: Pool::new(),
             named_f: Mutex::new(crate::glass_graph::gpu::named_cache::Cache::default()),
             filters: OnceLock::new(),
+            mask_pipeline: OnceLock::new(),
             masks: Mutex::new(HashMap::new()),
             mask_images: Mutex::new(crate::mask::MaskImageCache::default()),
+            gpu_mask_images: Mutex::new(crate::mask::gpu::GpuMaskImageCache::default()),
             slots: Mutex::new(HashMap::new()),
             readings: Arc::new(Mutex::new(Vec::new())),
             changes: Arc::new(Mutex::new(Vec::new())),
@@ -353,6 +360,13 @@ impl WgpuCacheStore {
         // The filters' intermediates age as derivatives do.
         if let Some(filters) = self.filters.get() {
             filters.frame_boundary();
+        }
+        // Shrink oversized temporary GPU mask buffers after idle frames.
+        if let Some(mask_pipeline) = self.mask_pipeline.get() {
+            mask_pipeline
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .trim(&self.gpu.device);
         }
         // Alpha masks go once their handle drops or after a full frame unused.
         let ended_frame = self.frame().saturating_sub(1);
@@ -1378,6 +1392,116 @@ impl WgpuCacheStore {
         self.entries.source(id).map(|source| source.scale)
     }
 
+    fn create_mask_view(&self, size: Size<u32>) -> crate::stored_view::StoredView {
+        crate::stored_view::StoredView::create(
+            &self.gpu.device,
+            &wgpu::TextureDescriptor {
+                label: Some("iced_texture_cache alpha mask"),
+                size: wgpu::Extent3d {
+                    width: size.width,
+                    height: size.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+        )
+    }
+
+    fn acquire_mask_target(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        size: Size<u32>,
+        frame: u64,
+    ) -> crate::stored_view::StoredView {
+        let masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
+        match masks.get(&handle.id()) {
+            Some(entry)
+                if entry.size == size
+                    && entry.read_in != Some(frame)
+                    && entry.stored.is_unshared() =>
+            {
+                entry.stored.clone()
+            }
+            _ => self.create_mask_view(size),
+        }
+    }
+
+    /// Renders a combined CSS `clip-path` and `mask` single-channel `R8Unorm`
+    /// alpha mask directly on the GPU under `handle`, falling back to CPU
+    /// rasterisation and upload only for pathological inputs exceeding `f32`
+    /// precision or device buffer limits.
+    pub(crate) fn prepare_alpha_mask(
+        &self,
+        handle: &crate::mask::MaskHandle,
+        spec: &crate::mask::AlphaMaskSpec<'_>,
+    ) -> bool {
+        let size = spec.size;
+        if size.width == 0 || size.height == 0 || !fits(size, self.gpu.max_texture_dimension) {
+            return false;
+        }
+        let frame = self.frame();
+        let stored = self.acquire_mask_target(handle, size, frame);
+        let pipeline_lock = self
+            .mask_pipeline
+            .get_or_init(|| Mutex::new(crate::mask::gpu::MaskPipeline::new(&self.gpu.device)));
+        let outcome = {
+            let mut pipeline = pipeline_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut gpu_images = self
+                .gpu_mask_images
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut cpu_images = self
+                .mask_images
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pipeline.render_combined_mask(
+                &self.gpu.device,
+                &self.gpu.queue,
+                &self.gpu.scratch,
+                &mut gpu_images,
+                &mut cpu_images,
+                stored.render(),
+                spec,
+            )
+        };
+        match outcome {
+            crate::mask::gpu::GpuMaskOutcome::Rendered => {
+                let mut masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = masks.insert(
+                    handle.id(),
+                    WgpuMaskEntry {
+                        stored,
+                        size,
+                        liveness: handle.liveness(),
+                        read_in: None,
+                        used: frame,
+                    },
+                );
+                crate::diagnostics::add(|local| &local.alpha_mask_gpu_renders, 1);
+                true
+            }
+            crate::mask::gpu::GpuMaskOutcome::FallbackCpu => {
+                let bytes = crate::mask::rasterise_combined_mask(
+                    spec.clip_path,
+                    spec.mask_list,
+                    spec.content_bounds,
+                    spec.grid_origin,
+                    spec.target_rect,
+                    spec.scale,
+                    &|img| self.resolve_mask_image(img),
+                );
+                self.upload_alpha_mask(handle, size, &bytes)
+            }
+        }
+    }
+
     /// Uploads a single-channel `R8Unorm` alpha mask (`size.width × size.height`)
     /// under `handle`, reusing the GPU allocation via `queue.write_texture` when
     /// `size` matches and the texture was not already read in the current frame.
@@ -1398,31 +1522,7 @@ impl WgpuCacheStore {
             return false;
         }
         let frame = self.frame();
-        let stored = {
-            let masks = self.masks.lock().unwrap_or_else(PoisonError::into_inner);
-            match masks.get(&handle.id()) {
-                Some(entry) if entry.size == size && entry.read_in != Some(frame) => {
-                    entry.stored.clone()
-                }
-                _ => crate::stored_view::StoredView::create(
-                    &self.gpu.device,
-                    &wgpu::TextureDescriptor {
-                        label: Some("iced_texture_cache alpha mask"),
-                        size: wgpu::Extent3d {
-                            width: size.width,
-                            height: size.height,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::R8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    },
-                ),
-            }
-        };
+        let stored = self.acquire_mask_target(handle, size, frame);
         self.gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: stored.render().texture(),
@@ -1453,6 +1553,7 @@ impl WgpuCacheStore {
                 used: frame,
             },
         );
+        crate::diagnostics::add(|local| &local.alpha_mask_cpu_uploads, 1);
         true
     }
 

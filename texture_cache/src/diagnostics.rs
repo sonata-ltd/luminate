@@ -263,6 +263,12 @@ pub(crate) struct Local {
     pub(crate) filtered_reduction: Cell<Option<crate::testing::FilteredReduction>>,
     /// Layer filters run into a layer's filtered texture (`filter_picture`).
     pub(crate) filter_runs: Cell<u64>,
+    /// Single-channel alpha masks rendered directly on the GPU (`mask/gpu.rs`).
+    pub(crate) alpha_mask_gpu_renders: Cell<u64>,
+    /// Single-channel alpha masks uploaded from CPU bytes (`upload_alpha_mask`).
+    pub(crate) alpha_mask_cpu_uploads: Cell<u64>,
+    /// Mask source images uploaded to `GpuMaskImageCache` (`mask/gpu.rs`).
+    pub(crate) alpha_mask_image_gpu_uploads: Cell<u64>,
     /// Surface `text_shadow` filter passes executed (`prepare_surface_text_shadow`).
     pub(crate) surface_text_shadow_runs: Cell<u64>,
     /// Completed canonical GPU F evaluations, including root and named sources.
@@ -374,6 +380,9 @@ impl Local {
             pyramid_textures: Cell::new(0),
             filtered_reduction: Cell::new(None),
             filter_runs: Cell::new(0),
+            alpha_mask_gpu_renders: Cell::new(0),
+            alpha_mask_cpu_uploads: Cell::new(0),
+            alpha_mask_image_gpu_uploads: Cell::new(0),
             surface_text_shadow_runs: Cell::new(0),
             canonical_gpu_backdrop_filter_runs: Cell::new(0),
             named_gpu_backdrop_builds: Cell::new(0),

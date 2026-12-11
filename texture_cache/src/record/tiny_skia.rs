@@ -1332,6 +1332,7 @@ impl TinySkiaCacheStore {
                 used: frame,
             },
         );
+        crate::diagnostics::add(|local| &local.alpha_mask_cpu_uploads, 1);
         true
     }
 
