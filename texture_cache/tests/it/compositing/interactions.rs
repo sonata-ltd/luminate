@@ -13,7 +13,6 @@
 use iced::advanced::image;
 use iced::widget::space;
 use iced::{Color, Degrees, Size, Vector};
-use iced_animate::compositing::blend::composite_srgb_premul_f64;
 use iced_animate::filter::{DropShadow, Filter, FilterList};
 use iced_animate::shadow::{BoxShadow, TextShadow};
 use iced_animate::transform::TransformList;
@@ -109,19 +108,7 @@ pub(super) fn assert_clip_mask_interactions(
 
     // 3. `backdrop_filter(Invert(1.0))` + `clip_path(circle)` + `mix_blend_mode(Screen)`
     {
-        let want_inside = {
-            let out = composite_srgb_premul_f64(
-                BlendMode::Screen,
-                [f64::from(bg.r), f64::from(bg.g), f64::from(bg.b), 1.0],
-                [
-                    f64::from(inv_bg.r),
-                    f64::from(inv_bg.g),
-                    f64::from(inv_bg.b),
-                    1.0,
-                ],
-            );
-            out.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-        };
+        let want_inside = expected_rgba8(BlendMode::Screen, bg, inv_bg, 1.0);
         let mut win = Window::new(make_renderer(), size, Color::BLACK);
         let shot = win.frame(stack![
             solid(bg, 80.0, 80.0),

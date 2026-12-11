@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use iced::widget::space;
 use iced::{Color, Degrees, Size, Vector};
-use iced_animate::compositing::blend::composite_srgb_premul_f64;
 use iced_animate::filter::{Filter, FilterList};
 use iced_animate::shadow::{BoxShadow, TextShadow};
 use iced_animate::transform::TransformList;
@@ -20,7 +19,7 @@ use luminate_testkit::tolerance::pixel;
 
 use super::{
     RestoreForceSurfaceTiles, RestoreForceTiles, RestoreMaxTextureSize, Window, assert_pixel_near,
-    at, expected_rgba8, expected_rgba8_in, premul_srgb, solid,
+    at, expected_isolated_over_opaque, expected_rgba8, expected_rgba8_in, solid,
 };
 
 // ---------------------------------------------------------------------------
@@ -119,61 +118,345 @@ pub(super) fn assert_all_16_blend_modes(
             let shot = win.frame(root);
             let got = pixel(&shot, 40, 20, 20);
 
-            // Compute expected result: first composite fg onto translucent bg
-            // inside the isolated surface, then composite that surface over
-            // opaque white in the backend's native source-over space.
-            let group = if mode.is_normal() && space == Space::Linear {
-                // Both composites run in linear light.
-                let sa = f64::from(fg.a);
-                let ba = f64::from(trans_bg.a);
-                let out_a = sa + ba * (1.0 - sa);
-                let ch = |fc: f32, bc: f32| {
-                    let s = space.of_encoded(f64::from(fc)) * sa;
-                    let b = space.of_encoded(f64::from(bc)) * ba;
-                    let g = s + b * (1.0 - sa);
-                    let w = space.of_encoded(1.0);
-                    (space.to_encoded((g + w * (1.0 - out_a)).clamp(0.0, 1.0)) * 255.0).round()
-                        as u8
-                };
-                [
-                    ch(fg.r, trans_bg.r),
-                    ch(fg.g, trans_bg.g),
-                    ch(fg.b, trans_bg.b),
-                    255,
-                ]
-            } else {
-                let blended = composite_srgb_premul_f64(
-                    mode,
-                    premul_srgb(trans_bg, 1.0),
-                    premul_srgb(fg, 1.0),
-                );
-                if space == Space::Linear {
-                    // Isolated surface holds encoded sRGB premul `blended`,
-                    // which wgpu stores in Rgba8UnormSrgb (decoded to linear
-                    // when compositing over white).
-                    let ga = blended[3].clamp(0.0, 1.0);
-                    let ch = |i: usize| {
-                        let straight = if ga > 0.0 {
-                            (blended[i] / ga).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let g_lin = space.of_encoded(straight) * ga;
-                        let final_lin = (g_lin + (1.0 - ga)).clamp(0.0, 1.0);
-                        (space.to_encoded(final_lin) * 255.0).round() as u8
-                    };
-                    [ch(0), ch(1), ch(2), 255]
-                } else {
-                    let out =
-                        composite_srgb_premul_f64(BlendMode::Normal, [1.0, 1.0, 1.0, 1.0], blended);
-                    out.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-                }
-            };
+            // Compute expected result via the independent W3C oracle: first
+            // composite `fg` onto translucent `trans_bg` inside the isolated
+            // surface, then composite that surface onto opaque white in the
+            // backend's native source-over space.
+            let group = expected_isolated_over_opaque(mode, outer_bg, trans_bg, fg, space);
             assert_pixel_near(
                 got,
                 group,
                 2,
                 &format!("{backend} translucent-backdrop {mode:?}"),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. Hand-computed W3C Compositing 1 §9–10 golden edge-case vectors
+// ---------------------------------------------------------------------------
+
+/// Verifies explicit, hand-computed W3C Compositing and Blending Level 1
+/// (§9 & §10) golden test vectors against BOTH the independent
+/// [`super::reference`] oracle (exact equality) and the rendered pipeline
+/// (within `<= 2/255`).
+///
+/// Covers:
+/// - `Cb ∈ {0, 1}` and `Cs ∈ {0, 1}` endpoints across separable modes;
+/// - `ColorDodge` `(Cb = 0, Cs = 1) -> 0` precedence and `(Cb > 0, Cs = 1) -> 1`;
+/// - `ColorBurn` `(Cb = 1, Cs = 0) -> 1` precedence and `(Cb < 1, Cs = 0) -> 0`;
+/// - `SoftLight` `D(Cb)` discontinuity boundary (`Cs <= 0.5`, `Cb <= 0.25`, and
+///   `Cb > 0.25`, including low `Cb = 10/255` where polynomial `D(Cb)` diverges
+///   from `sqrt(Cb)` by 14 levels);
+/// - `ClipColor` out-of-gamut clamping for both `min(C) < 0` and `max(C) > 1`
+///   across all four non-separable HSL modes (`Color`, `Luminosity`, `Hue`,
+///   `Saturation`);
+/// - partial alpha (`ab = 0.5, as = 0.5`) for both backdrop and source;
+/// - `Space::Linear` (`wgpu` default) vs `Space::Encoded` (`tiny-skia` and
+///   `wgpu` with `web-colors`) for `Normal` versus encoded-sRGB non-normal
+///   modes.
+#[allow(clippy::too_many_lines)]
+pub(super) fn assert_w3c_blend_golden_edge_cases(
+    mut make_renderer: impl FnMut() -> Renderer,
+    backend: &str,
+) {
+    let size = Size::new(40.0, 40.0);
+    let mut win = Window::new(make_renderer(), size, Color::BLACK);
+    let space = Space::of(&win.renderer);
+
+    // Opaque encoded-sRGB golden vectors (identical across Space::Encoded and
+    // Space::Linear because non-normal W3C blend modes always blend in sRGB).
+    let opaque_vectors: &[(&str, BlendMode, Color, Color, [u8; 4])] = &[
+        // W3C §10.1.7 ColorDodge: Cb == 0 wins over Cs == 1; Cb > 0 with Cs == 1 -> 1;
+        // midtone 0.2 / (1 - 0.6) = 0.5 -> 128.
+        (
+            "ColorDodge (Cb=0,Cs=1)->0, (Cb>0,Cs=1)->1, (0.2,0.6)->0.5",
+            BlendMode::ColorDodge,
+            Color::from_rgb(0.0, 0.2, 0.2),
+            Color::from_rgb(1.0, 1.0, 0.6),
+            [0, 255, 128, 255],
+        ),
+        (
+            "ColorDodge Cs=0 preserves Cb",
+            BlendMode::ColorDodge,
+            Color::from_rgb(0.0, 0.4, 1.0),
+            Color::from_rgb(0.0, 0.0, 0.0),
+            [0, 102, 255, 255],
+        ),
+        // W3C §10.1.8 ColorBurn: Cb == 1 wins over Cs == 0; Cb < 1 with Cs == 0 -> 0;
+        // midtone 1 - (1 - 0.6) / 0.8 = 0.5 -> 128.
+        (
+            "ColorBurn (Cb=1,Cs=0)->1, (Cb<1,Cs=0)->0, (0.6,0.8)->0.5",
+            BlendMode::ColorBurn,
+            Color::from_rgb(1.0, 0.8, 0.6),
+            Color::from_rgb(0.0, 0.0, 0.8),
+            [255, 0, 128, 255],
+        ),
+        (
+            "ColorBurn Cs=1 preserves Cb",
+            BlendMode::ColorBurn,
+            Color::from_rgb(0.0, 0.4, 1.0),
+            Color::from_rgb(1.0, 1.0, 1.0),
+            [0, 102, 255, 255],
+        ),
+        // Endpoint extremes (Cb in {0, 1}, Cs in {0, 1}) across separable modes.
+        (
+            "Multiply endpoints (0,1,0.4) x (1,0,0.8)",
+            BlendMode::Multiply,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [0, 0, 82, 255],
+        ),
+        (
+            "Screen endpoints (0,1,0.4) + (1,0,0.8)",
+            BlendMode::Screen,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [255, 255, 224, 255],
+        ),
+        (
+            "Overlay endpoints (0,1,0.4) / (1,0,0.8)",
+            BlendMode::Overlay,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [0, 255, 163, 255],
+        ),
+        (
+            "HardLight endpoints (0,1,0.4) / (1,0,0.8)",
+            BlendMode::HardLight,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [255, 0, 194, 255],
+        ),
+        (
+            "Darken endpoints (0,1,0.4) / (1,0,0.8)",
+            BlendMode::Darken,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [0, 0, 102, 255],
+        ),
+        (
+            "Lighten endpoints (0,1,0.4) / (1,0,0.8)",
+            BlendMode::Lighten,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [255, 255, 204, 255],
+        ),
+        (
+            "Difference endpoints (0,1,0.4) / (1,0,0.8)",
+            BlendMode::Difference,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [255, 255, 102, 255],
+        ),
+        (
+            "Exclusion endpoints (0,1,0.4) / (1,0,0.8)",
+            BlendMode::Exclusion,
+            Color::from_rgb(0.0, 1.0, 0.4),
+            Color::from_rgb(1.0, 0.0, 0.8),
+            [255, 255, 143, 255],
+        ),
+        // W3C §10.1.10 SoftLight D(Cb) split:
+        // - R: Cb=0.20 (<= 0.25), Cs=0.80 (> 0.5) => D=0.448, B=0.3488 -> 89
+        // - G: Cb=0.60 (> 0.25),  Cs=0.80 (> 0.5) => D=sqrt(0.60), B=0.704758 -> 180
+        // - B: Cb=10/255 (<= 0.25), Cs=1.0 (> 0.5) => D=0.139377 -> 36 (vs sqrt -> 50)
+        (
+            "SoftLight Cs>0.5 across D(Cb) split (Cb<=0.25 & Cb>0.25)",
+            BlendMode::SoftLight,
+            Color::from_rgb(0.20, 0.60, 10.0 / 255.0),
+            Color::from_rgb(0.80, 0.80, 1.0),
+            [89, 180, 36, 255],
+        ),
+        // SoftLight Cs <= 0.5 branch:
+        // - R: 0.40 - 0.60 * 0.40 * 0.60 = 0.256 -> 65
+        // - G: 0.20 - 1.00 * 0.20 * 0.80 = 0.040 -> 10
+        // - B: 0.80 - 0.20 * 0.80 * 0.20 = 0.768 -> 196
+        (
+            "SoftLight Cs<=0.5 darkening branch",
+            BlendMode::SoftLight,
+            Color::from_rgb(0.40, 0.20, 0.80),
+            Color::from_rgb(0.20, 0.0, 0.40),
+            [65, 10, 196, 255],
+        ),
+        // W3C §10.2 ClipColor out-of-gamut clamping in all 4 HSL modes:
+        // - Color underflow (min(C) < 0): Lum(bg)=0.2, fg=(1,1,0) Lum=0.89,
+        //   d=-0.69 => C'=(0.31,0.31,-0.69) => ClipColor=(0.2247, 0.2247, 0) -> [57, 57, 0].
+        (
+            "Color ClipColor underflow min(C)<0",
+            BlendMode::Color,
+            Color::from_rgb(0.2, 0.2, 0.2),
+            Color::from_rgb(1.0, 1.0, 0.0),
+            [57, 57, 0, 255],
+        ),
+        // - Color overflow (max(C) > 1): Lum(bg)=0.8, fg=(0,0,1) Lum=0.11,
+        //   d=+0.69 => C'=(0.69,0.69,1.69) => ClipColor=(0.7753, 0.7753, 1) -> [198, 198, 255].
+        (
+            "Color ClipColor overflow max(C)>1",
+            BlendMode::Color,
+            Color::from_rgb(0.8, 0.8, 0.8),
+            Color::from_rgb(0.0, 0.0, 1.0),
+            [198, 198, 255, 255],
+        ),
+        // - Luminosity underflow (min(C) < 0): bg=(1,0.8,0) Lum=0.772, fg Lum=0.2,
+        //   d=-0.572 => C'=(0.428,0.228,-0.572) => ClipColor=(0.2591, 0.2073, 0) -> [66, 53, 0].
+        (
+            "Luminosity ClipColor underflow min(C)<0",
+            BlendMode::Luminosity,
+            Color::from_rgb(1.0, 0.8, 0.0),
+            Color::from_rgb(0.2, 0.2, 0.2),
+            [66, 53, 0, 255],
+        ),
+        // - Luminosity overflow (max(C) > 1): bg=(0,0,1) Lum=0.11, fg Lum=0.8,
+        //   d=+0.69 => C'=(0.69,0.69,1.69) => ClipColor=(0.7753, 0.7753, 1) -> [198, 198, 255].
+        (
+            "Luminosity ClipColor overflow max(C)>1",
+            BlendMode::Luminosity,
+            Color::from_rgb(0.0, 0.0, 1.0),
+            Color::from_rgb(0.8, 0.8, 0.8),
+            [198, 198, 255, 255],
+        ),
+        // - Hue overflow (max(C) > 1) + SetSat: bg=(0.8,0.8,0.2) Sat=0.6 Lum=0.734,
+        //   fg=(0,0.2,1) => SetSat=(0,0.12,0.6) Lum=0.1368 => C'=(0.5972,0.7172,1.1972)
+        //   => ClipColor=(0.6554, 0.7244, 1) -> [167, 185, 255].
+        (
+            "Hue SetSat + ClipColor overflow max(C)>1",
+            BlendMode::Hue,
+            Color::from_rgb(0.8, 0.8, 0.2),
+            Color::from_rgb(0.0, 0.2, 1.0),
+            [167, 185, 255, 255],
+        ),
+        // - Saturation underflow (min(C) < 0) + SetSat: bg=(0.6,0.4,0.2) Lum=0.438,
+        //   fg=(1,0,0) Sat=1 => SetSat=(1,0.5,0) Lum=0.595 => C'=(0.843,0.343,-0.157)
+        //   => ClipColor=(0.7361, 0.3681, 0) -> [188, 94, 0].
+        (
+            "Saturation SetSat + ClipColor underflow min(C)<0",
+            BlendMode::Saturation,
+            Color::from_rgb(0.6, 0.4, 0.2),
+            Color::from_rgb(1.0, 0.0, 0.0),
+            [188, 94, 0, 255],
+        ),
+        // Non-Normal blend modes MUST blend in encoded sRGB even on default linear wgpu:
+        // Screen(0.6, 0.6) = 0.84 -> 214 (linear light would yield 193, 21 levels off).
+        (
+            "Screen blends in encoded sRGB regardless of backend space",
+            BlendMode::Screen,
+            Color::from_rgb(0.6, 0.6, 0.6),
+            Color::from_rgb(0.6, 0.6, 0.6),
+            [214, 214, 214, 255],
+        ),
+        (
+            "Multiply blends in encoded sRGB regardless of backend space",
+            BlendMode::Multiply,
+            Color::from_rgb(0.6, 0.4, 0.8),
+            Color::from_rgb(0.6, 0.8, 0.4),
+            [92, 82, 82, 255],
+        ),
+    ];
+
+    for &(label, mode, bg, fg, golden) in opaque_vectors {
+        let oracle = expected_rgba8_in(mode, bg, fg, 1.0, space);
+        assert_eq!(
+            oracle, golden,
+            "{backend} oracle disagreed with hand-computed golden for {label}"
+        );
+        let shot = win.frame(stack![
+            solid(bg, 40.0, 40.0),
+            at(layer(solid(fg, 24.0, 24.0)).mix_blend_mode(mode), 8.0, 8.0,),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 40, 20, 20),
+            golden,
+            2,
+            &format!("{backend} golden {label}"),
+        );
+    }
+
+    // BlendMode::Normal follows the backend's compositing space:
+    // 50% green over opaque red -> [128, 128, 0, 255] in Space::Encoded
+    // (tiny-skia & wgpu web-colors) vs [188, 188, 0, 255] in Space::Linear
+    // (wgpu default: linear_to_srgb(0.5) * 255 = 187.52 -> 188).
+    {
+        let bg = Color::from_rgb(1.0, 0.0, 0.0);
+        let fg = Color::from_rgba(0.0, 1.0, 0.0, 0.5);
+        let golden = match space {
+            Space::Linear => [188, 188, 0, 255],
+            Space::Encoded => [128, 128, 0, 255],
+        };
+        assert_eq!(
+            expected_rgba8_in(BlendMode::Normal, bg, fg, 1.0, space),
+            golden,
+            "{backend} oracle disagreed with hand-computed Normal ({space:?}) golden"
+        );
+        let shot = win.frame(stack![
+            solid(bg, 40.0, 40.0),
+            at(
+                layer(solid(fg, 24.0, 24.0)).mix_blend_mode(BlendMode::Normal),
+                8.0,
+                8.0,
+            ),
+        ]);
+        assert_pixel_near(
+            pixel(&shot, 40, 20, 20),
+            golden,
+            2,
+            &format!("{backend} golden Normal follows compositing space ({space:?})"),
+        );
+    }
+
+    // Partial alpha (ab = 0.5, as = 0.5) for BOTH backdrop and source inside
+    // an isolated group over opaque black, exercising W3C §9.1:
+    //   ao = 0.5 + 0.5 * 0.5 = 0.75
+    //   co_premul = 0.25 * (cs + cb + B(cb, cs))
+    //
+    // Backdrop (0.8, 0.2, 0.4, 0.5), Source (0.2, 0.8, 0.6, 0.5):
+    // - Multiply: B=(0.16,0.16,0.24) => co_premul=(0.29,0.29,0.31)
+    //   -> Encoded over black: [74, 74, 79, 255]
+    //   -> Linear over black:  [86, 86, 92, 255]
+    // - Screen:   B=(0.84,0.84,0.76) => co_premul=(0.46,0.46,0.44)
+    //   -> Encoded over black: [117, 117, 112, 255]
+    //   -> Linear over black:  [137, 137, 131, 255]
+    {
+        let outer_bg = Color::BLACK;
+        let trans_bg = Color::from_rgba(0.8, 0.2, 0.4, 0.5);
+        let fg = Color::from_rgba(0.2, 0.8, 0.6, 0.5);
+        let partial_cases = [
+            (
+                "partial-alpha (ab=0.5,as=0.5) Multiply",
+                BlendMode::Multiply,
+                [74, 74, 79, 255],
+                [86, 86, 92, 255],
+            ),
+            (
+                "partial-alpha (ab=0.5,as=0.5) Screen",
+                BlendMode::Screen,
+                [117, 117, 112, 255],
+                [137, 137, 131, 255],
+            ),
+        ];
+        for (label, mode, encoded_golden, linear_golden) in partial_cases {
+            let golden = match space {
+                Space::Linear => linear_golden,
+                Space::Encoded => encoded_golden,
+            };
+            assert_eq!(
+                expected_isolated_over_opaque(mode, outer_bg, trans_bg, fg, space),
+                golden,
+                "{backend} oracle disagreed with hand-computed {label} ({space:?})"
+            );
+            let shot = win.frame(stack![
+                solid(outer_bg, 40.0, 40.0),
+                layer(stack![
+                    solid(trans_bg, 40.0, 40.0),
+                    at(layer(solid(fg, 24.0, 24.0)).mix_blend_mode(mode), 8.0, 8.0,),
+                ])
+                .isolation(Isolation::Isolate),
+            ]);
+            assert_pixel_near(
+                pixel(&shot, 40, 20, 20),
+                golden,
+                2,
+                &format!("{backend} golden {label} ({space:?})"),
             );
         }
     }
@@ -1986,6 +2269,12 @@ pub(super) fn assert_i5_tiled_isolate_keeps_toggle_invalidates_tiles(
 #[test]
 fn tiny_skia_all_16_blend_modes_match_w3c_reference() {
     assert_all_16_blend_modes(luminate_testkit::gpu::tiny_skia, "tiny-skia");
+}
+
+#[cfg(feature = "tiny-skia")]
+#[test]
+fn tiny_skia_w3c_blend_golden_edge_cases() {
+    assert_w3c_blend_golden_edge_cases(luminate_testkit::gpu::tiny_skia, "tiny-skia");
 }
 
 #[cfg(feature = "tiny-skia")]

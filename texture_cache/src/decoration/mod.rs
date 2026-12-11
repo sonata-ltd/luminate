@@ -880,88 +880,613 @@ impl<'a, Message: 'a, Theme: 'a, Renderer: DecorationRenderer + 'a> From<Decorat
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2, TAU};
+
+    use super::{
+        DecorationCache, DecorationLayer, DecorationPaint, DecorationRenderer, decoration,
+        visible_rect_to_pixels,
+    };
     use crate::FrameTarget;
     use crate::record::TextureRenderer;
-    use iced_animate::decoration::{DecorationStyle, StrokeCap, Wave};
+    use iced_animate::Anim;
+    use iced_animate::decoration::{DecorationLine, DecorationStyle, StrokeCap, Wave};
     use iced_animate::path::DashPattern;
     use iced_core::renderer::Headless;
-    use iced_core::{Color, Font, Pixels};
+    use iced_core::widget::{Tree, Widget};
+    use iced_core::{
+        Color, Event, Font, Length, Pixels, Point, Rectangle, Shell, Size, layout, mouse, renderer,
+    };
 
-    /// Computes the exact expected RGBA8 pixel composited over opaque `bg`
-    /// using `iced_animate::__internal::decoration::coverage` directly.
-    fn reference_pixel(
-        paint: &DecorationPaint,
-        scale: f32,
-        x: i32,
-        y: i32,
-        bg: Color,
-        linear: bool,
-    ) -> [u8; 4] {
-        let to_work = |v: f32| {
-            if linear {
-                crate::effect::srgb_to_linear(v)
-            } else {
-                v
-            }
-        };
-        let from_work = |v: f32| {
-            if linear {
-                crate::effect::linear_to_srgb(v)
-            } else {
-                v
-            }
-        };
+    const INV_PHI: f64 = 0.618_033_988_749_894_9;
+    const PIXEL_HALF_DIAG: f64 = FRAC_1_SQRT_2 + 1e-6;
 
-        let ref_px = [f64::from(x), f64::from(y)];
-        let cov = prepare_device_stroke(
-            paint.line(),
-            paint.start(),
-            paint.end(),
-            f64::from(scale),
-            [0.0, 0.0],
-            ref_px,
-        )
-        .map_or(0.0, |stroke| coverage(&stroke, [0.5, 0.5]));
-
-        let c = paint.line().color();
-        let src_a = (c.a * paint.opacity() * cov).clamp(0.0, 1.0);
-        let src_a = if src_a >= dither::OPAQUE { 1.0 } else { src_a };
-        let src_pre = [
-            to_work(c.r) * src_a,
-            to_work(c.g) * src_a,
-            to_work(c.b) * src_a,
-            src_a,
-        ];
-        let bg_pre = [
-            to_work(bg.r) * bg.a,
-            to_work(bg.g) * bg.a,
-            to_work(bg.b) * bg.a,
-            bg.a,
-        ];
-        let inv = 1.0 - src_pre[3];
-        let out_pre = [
-            (src_pre[0] + bg_pre[0] * inv).clamp(0.0, 1.0),
-            (src_pre[1] + bg_pre[1] * inv).clamp(0.0, 1.0),
-            (src_pre[2] + bg_pre[2] * inv).clamp(0.0, 1.0),
-            (src_pre[3] + bg_pre[3] * inv).clamp(0.0, 1.0),
-        ];
-
-        [
-            (from_work(out_pre[0]) * 255.0).round().clamp(0.0, 255.0) as u8,
-            (from_work(out_pre[1]) * 255.0).round().clamp(0.0, 255.0) as u8,
-            (from_work(out_pre[2]) * 255.0).round().clamp(0.0, 255.0) as u8,
-            (out_pre[3] * 255.0).round().clamp(0.0, 255.0) as u8,
-        ]
+    fn oracle_srgb_to_linear(e: f64) -> f64 {
+        if e <= 0.040_45 {
+            e / 12.92
+        } else {
+            ((e + 0.055) / 1.055).powf(2.4)
+        }
     }
 
-    fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
+    fn oracle_linear_to_srgb(l: f64) -> f64 {
+        if l <= 0.003_130_8 {
+            l * 12.92
+        } else {
+            1.055 * l.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    fn oracle_to_u8(v: f64) -> u8 {
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn overlap_1d(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
+        (a1.min(b1) - a0.max(b0)).max(0.0)
+    }
+
+    fn union_measure_1d(intervals: &mut Vec<(f64, f64)>, lo: f64, hi: f64) -> f64 {
+        if hi <= lo || intervals.is_empty() {
+            return 0.0;
+        }
+        intervals.retain_mut(|(a, b)| {
+            *a = a.max(lo);
+            *b = b.min(hi);
+            *b > *a
+        });
+        if intervals.is_empty() {
+            return 0.0;
+        }
+        intervals.sort_unstable_by(|x, y| x.0.total_cmp(&y.0));
+        let mut total = 0.0;
+        let (mut cur_a, mut cur_b) = intervals[0];
+        for &(a, b) in &intervals[1..] {
+            if a <= cur_b {
+                cur_b = cur_b.max(b);
+            } else {
+                total += cur_b - cur_a;
+                cur_a = a;
+                cur_b = b;
+            }
+        }
+        total + (cur_b - cur_a)
+    }
+
+    enum OracleStyle {
+        Solid,
+        Double {
+            sep: f64,
+        },
+        Dotted {
+            pitch: f64,
+            offset: f64,
+        },
+        Dashed {
+            pairs: Vec<(f64, f64)>,
+            period: f64,
+            offset: f64,
+        },
+        Wavy {
+            amp: f64,
+            lam: f64,
+            omega: f64,
+            phase_rad: f64,
+            max_speed: f64,
+        },
+    }
+
+    struct OracleStroke {
+        sx: f64,
+        sy: f64,
+        ux: f64,
+        uy: f64,
+        nx: f64,
+        ny: f64,
+        len: f64,
+        t: f64,
+        half_t: f64,
+        cap: StrokeCap,
+        clip_ends: bool,
+        style: OracleStyle,
+        axis_aligned: bool,
+    }
+
+    fn build_oracle_style(
+        line: &DecorationLine,
+        cap: StrokeCap,
+        t: f64,
+        scale64: f64,
+    ) -> Option<OracleStyle> {
+        let style = match line.style() {
+            DecorationStyle::Double { gap } => {
+                let g = gap.map_or(t, |v| f64::from(v.max(0.0)) * scale64);
+                OracleStyle::Double {
+                    sep: f64::midpoint(t, g),
+                }
+            }
+            DecorationStyle::Dotted { gap, offset } => {
+                if cap == StrokeCap::Butt {
+                    return None;
+                }
+                let g = gap.map_or(t, |v| f64::from(v.max(0.0)) * scale64);
+                OracleStyle::Dotted {
+                    pitch: t + g,
+                    offset: f64::from(*offset) * scale64,
+                }
+            }
+            DecorationStyle::Dashed { pattern, offset } => {
+                let resolved = match pattern {
+                    Some(p) => p.clone(),
+                    None => DashPattern::dashed(3.0 * line.thickness(), 2.0 * line.thickness()),
+                };
+                if resolved.is_solid() {
+                    OracleStyle::Solid
+                } else {
+                    let segs = resolved.segments();
+                    let expanded: Vec<f64> = if segs.len() % 2 == 1 {
+                        segs.iter()
+                            .chain(segs.iter())
+                            .map(|&v| f64::from(v) * scale64)
+                            .collect()
+                    } else {
+                        segs.iter().map(|&v| f64::from(v) * scale64).collect()
+                    };
+                    let period: f64 = expanded.iter().sum();
+                    let pairs = expanded
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|&[on, off]| (on, off))
+                        .collect();
+                    OracleStyle::Dashed {
+                        pairs,
+                        period,
+                        offset: (f64::from(resolved.offset()) + f64::from(*offset)) * scale64,
+                    }
+                }
+            }
+            DecorationStyle::Wavy { wave } => {
+                let w = wave.unwrap_or_else(|| Wave::for_thickness(line.thickness()));
+                let amp = f64::from(w.amplitude()) * scale64;
+                let lam = f64::from(w.wavelength()) * scale64;
+                if amp <= 0.0 || lam <= 0.0 {
+                    OracleStyle::Solid
+                } else {
+                    let omega = TAU / lam;
+                    OracleStyle::Wavy {
+                        amp,
+                        lam,
+                        omega,
+                        phase_rad: f64::from(w.phase()).rem_euclid(1.0) * TAU,
+                        max_speed: 1.0_f64.hypot(amp * omega),
+                    }
+                }
+            }
+            _ => OracleStyle::Solid,
+        };
+        Some(style)
+    }
+
+    impl OracleStroke {
+        fn build(paint: &DecorationPaint, scale: f32) -> Option<Self> {
+            let line = paint.line();
+            let scale64 = f64::from(scale);
+            let start = paint.start();
+            let end = paint.end();
+            if line.is_invisible() || !scale64.is_finite() || scale64 <= 0.0 {
+                return None;
+            }
+            let sx = f64::from(start.x) * scale64;
+            let sy = f64::from(start.y) * scale64;
+            let dx = (f64::from(end.x) - f64::from(start.x)) * scale64;
+            let dy = (f64::from(end.y) - f64::from(start.y)) * scale64;
+            let len = dx.hypot(dy);
+            if !(len.is_finite() && len > 0.0) {
+                return None;
+            }
+            let t = f64::from(line.thickness()) * scale64;
+            let half_t = 0.5 * t;
+            let ux = dx / len;
+            let uy = dy / len;
+            let cap = line.effective_cap();
+            let style = build_oracle_style(line, cap, t, scale64)?;
+            Some(Self {
+                sx,
+                sy,
+                ux,
+                uy,
+                nx: -uy,
+                ny: ux,
+                len,
+                t,
+                half_t,
+                cap,
+                clip_ends: line.clip_ends(),
+                style,
+                axis_aligned: ux.abs() < 1e-12 || uy.abs() < 1e-12,
+            })
+        }
+
+        fn to_local(&self, gx: f64, gy: f64) -> (f64, f64) {
+            let rx = gx - self.sx;
+            let ry = gy - self.sy;
+            (rx * self.ux + ry * self.uy, rx * self.nx + ry * self.ny)
+        }
+
+        fn pixel_coverage(&self, px: i32, py: i32) -> f64 {
+            let x0 = f64::from(px);
+            let y0 = f64::from(py);
+            if self.axis_aligned
+                && let Some(exact) = self.exact_rect_coverage(x0, y0)
+            {
+                return exact;
+            }
+            let (uc, vc) = self.to_local(x0 + 0.5, y0 + 0.5);
+            let max_v = match self.style {
+                OracleStyle::Double { sep } => sep + self.half_t,
+                OracleStyle::Wavy { amp, .. } => amp + self.half_t * SQRT_2,
+                _ => self.half_t,
+            };
+            let cap_ext = if self.clip_ends {
+                0.0
+            } else if matches!(self.style, OracleStyle::Wavy { .. }) {
+                self.half_t * SQRT_2
+            } else {
+                self.half_t
+            };
+            if vc.abs() > max_v + PIXEL_HALF_DIAG
+                || uc < -cap_ext - PIXEL_HALF_DIAG
+                || uc > self.len + cap_ext + PIXEL_HALF_DIAG
+            {
+                return 0.0;
+            }
+            let grid: u32 = if matches!(self.style, OracleStyle::Wavy { .. }) {
+                16
+            } else {
+                32
+            };
+            let inv_n = 1.0 / f64::from(grid);
+            let mut inside = 0_u32;
+            for iy in 0..grid {
+                let gy = y0 + (f64::from(iy) + 0.5) * inv_n;
+                for ix in 0..grid {
+                    let gx = x0 + (f64::from(ix) + 0.5) * inv_n;
+                    let (u, v) = self.to_local(gx, gy);
+                    if self.point_inside(u, v) {
+                        inside += 1;
+                    }
+                }
+            }
+            f64::from(inside) / f64::from(grid * grid)
+        }
+
+        fn exact_rect_coverage(&self, x0: f64, y0: f64) -> Option<f64> {
+            let (ua, va) = self.to_local(x0, y0);
+            let (ub, vb) = self.to_local(x0 + 1.0, y0 + 1.0);
+            let (u_lo, u_hi) = (ua.min(ub), ua.max(ub));
+            let (v_lo, v_hi) = (va.min(vb), va.max(vb));
+            match &self.style {
+                OracleStyle::Solid if self.clip_ends || self.cap != StrokeCap::Round => {
+                    let ext = if !self.clip_ends && self.cap == StrokeCap::Square {
+                        self.half_t
+                    } else {
+                        0.0
+                    };
+                    Some(
+                        overlap_1d(u_lo, u_hi, -ext, self.len + ext)
+                            * overlap_1d(v_lo, v_hi, -self.half_t, self.half_t),
+                    )
+                }
+                OracleStyle::Double { sep } if u_lo >= 0.0 && u_hi <= self.len => {
+                    let v_ov = overlap_1d(v_lo, v_hi, -sep - self.half_t, -sep + self.half_t)
+                        + overlap_1d(v_lo, v_hi, sep - self.half_t, sep + self.half_t);
+                    Some(v_ov.min(1.0))
+                }
+                OracleStyle::Dashed {
+                    pairs,
+                    period,
+                    offset,
+                } if self.cap != StrokeCap::Round => {
+                    let v_ov = overlap_1d(v_lo, v_hi, -self.half_t, self.half_t);
+                    if v_ov <= 0.0 {
+                        return Some(0.0);
+                    }
+                    let cap_ext = if self.cap == StrokeCap::Square {
+                        self.half_t
+                    } else {
+                        0.0
+                    };
+                    let (clip_lo, clip_hi) = if self.clip_ends || self.cap == StrokeCap::Butt {
+                        (u_lo.max(0.0), u_hi.min(self.len))
+                    } else {
+                        (u_lo, u_hi)
+                    };
+                    let cyc_lo = ((clip_lo - cap_ext + offset) / period).floor() as i64 - 1;
+                    let cyc_hi = ((clip_hi + cap_ext + offset) / period).floor() as i64 + 1;
+                    let mut ivs = Vec::new();
+                    for cyc in cyc_lo..=cyc_hi {
+                        let mut cur = (cyc as f64) * period - offset;
+                        for &(on_len, off_len) in pairs {
+                            let (ra, rb) = (cur, cur + on_len);
+                            cur += on_len + off_len;
+                            if self.clip_ends {
+                                ivs.push((ra - cap_ext, rb + cap_ext));
+                            } else {
+                                let (a, b) = (ra.max(0.0), rb.min(self.len));
+                                if b > a {
+                                    ivs.push((a - cap_ext, b + cap_ext));
+                                }
+                            }
+                        }
+                    }
+                    Some((union_measure_1d(&mut ivs, clip_lo, clip_hi) * v_ov).min(1.0))
+                }
+                _ => None,
+            }
+        }
+
+        fn point_inside(&self, u: f64, v: f64) -> bool {
+            if self.clip_ends && (u < 0.0 || u > self.len) {
+                return false;
+            }
+            let in_seg = |u: f64, v: f64, a: f64, b: f64, clip: bool| -> bool {
+                if v.abs() > self.half_t {
+                    return false;
+                }
+                if clip {
+                    return u >= a && u <= b;
+                }
+                match self.cap {
+                    StrokeCap::Butt => b > a && u >= a && u <= b,
+                    StrokeCap::Square => u >= a - self.half_t && u <= b + self.half_t,
+                    StrokeCap::Round => {
+                        let du = u - u.clamp(a, b);
+                        du * du + v * v <= self.half_t * self.half_t
+                    }
+                    _ => false,
+                }
+            };
+            match &self.style {
+                OracleStyle::Solid => in_seg(u, v, 0.0, self.len, self.clip_ends),
+                OracleStyle::Double { sep } => {
+                    in_seg(u, v - sep, 0.0, self.len, self.clip_ends)
+                        || in_seg(u, v + sep, 0.0, self.len, self.clip_ends)
+                }
+                OracleStyle::Dotted { pitch, offset } => {
+                    if v.abs() > self.half_t {
+                        return false;
+                    }
+                    if self.clip_ends {
+                        let k0 = ((u + offset) / pitch).round() as i64;
+                        ((k0 - 1)..=(k0 + 1)).any(|k| {
+                            let d = (k as f64) * pitch - offset;
+                            in_seg(u, v, d, d, false)
+                        })
+                    } else if self.len <= self.t {
+                        let m = 0.5 * self.len;
+                        in_seg(u, v, m, m, false)
+                    } else {
+                        let k_min = (offset / pitch - 1e-4).ceil() as i64;
+                        let k_max = ((self.len - self.t + offset) / pitch + 1e-4).floor() as i64;
+                        let k0 = ((u - self.half_t + offset) / pitch).round() as i64;
+                        (k0 - 1).max(k_min) <= (k0 + 1).min(k_max)
+                            && ((k0 - 1).max(k_min)..=(k0 + 1).min(k_max)).any(|k| {
+                                let d = self.half_t + (k as f64) * pitch - offset;
+                                in_seg(u, v, d, d, false)
+                            })
+                    }
+                }
+                OracleStyle::Dashed {
+                    pairs,
+                    period,
+                    offset,
+                } => {
+                    if v.abs() > self.half_t {
+                        return false;
+                    }
+                    let cap_ext = if self.cap == StrokeCap::Butt {
+                        0.0
+                    } else {
+                        self.half_t
+                    };
+                    let cyc_lo = ((u - cap_ext + offset) / period).floor() as i64 - 1;
+                    let cyc_hi = ((u + cap_ext + offset) / period).floor() as i64 + 1;
+                    for cyc in cyc_lo..=cyc_hi {
+                        let mut cur = (cyc as f64) * period - offset;
+                        for &(on_len, off_len) in pairs {
+                            let (ra, rb) = (cur, cur + on_len);
+                            cur += on_len + off_len;
+                            if self.clip_ends {
+                                if in_seg(u, v, ra, rb, false) {
+                                    return true;
+                                }
+                            } else {
+                                let (a, b) = (ra.max(0.0), rb.min(self.len));
+                                if b > a && in_seg(u, v, a, b, false) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    false
+                }
+                OracleStyle::Wavy {
+                    amp,
+                    lam,
+                    omega,
+                    phase_rad,
+                    max_speed,
+                } => self.point_in_wavy(u, v, *amp, *lam, *omega, *phase_rad, *max_speed),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn point_in_wavy(
+            &self,
+            u: f64,
+            v: f64,
+            amp: f64,
+            lam: f64,
+            omega: f64,
+            phase_rad: f64,
+            max_speed: f64,
+        ) -> bool {
+            let (w_lo, w_hi) = if self.clip_ends {
+                (u - self.half_t, u + self.half_t)
+            } else {
+                ((u - self.half_t).max(0.0), (u + self.half_t).min(self.len))
+            };
+            if w_hi < w_lo {
+                return false;
+            }
+            let half_t2 = self.half_t * self.half_t;
+            let dist_sq = |param: f64| -> f64 {
+                let du = param - u;
+                let dv = amp * (omega * param + phase_rad).sin() - v;
+                du * du + dv * dv
+            };
+            if dist_sq(u.clamp(w_lo, w_hi)) <= half_t2 {
+                return true;
+            }
+            let span = w_hi - w_lo;
+            let steps = ((span / (lam / 16.0))
+                .ceil()
+                .max((span * max_speed / self.half_t.max(0.25)).ceil())
+                .max(8.0) as usize)
+                .min(256);
+            let step = span / (steps as f64);
+            let prune = self.half_t + 0.5 * step * max_speed;
+            for idx in 0..steps {
+                let mut lo = w_lo + (idx as f64) * step;
+                let mut hi = if idx + 1 == steps { w_hi } else { lo + step };
+                let mid = f64::midpoint(lo, hi);
+                let dm = dist_sq(mid).sqrt();
+                if dm <= self.half_t {
+                    return true;
+                }
+                if dm > prune {
+                    continue;
+                }
+                let mut left = hi - INV_PHI * (hi - lo);
+                let mut right = lo + INV_PHI * (hi - lo);
+                let (mut f_left, mut f_right) = (dist_sq(left), dist_sq(right));
+                for _ in 0..24 {
+                    if f_left < f_right {
+                        hi = right;
+                        right = left;
+                        f_right = f_left;
+                        left = hi - INV_PHI * (hi - lo);
+                        f_left = dist_sq(left);
+                    } else {
+                        lo = left;
+                        left = right;
+                        f_left = f_right;
+                        right = lo + INV_PHI * (hi - lo);
+                        f_right = dist_sq(right);
+                    }
+                }
+                if dist_sq(f64::midpoint(lo, hi)) <= half_t2 {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Computes an independent geometric `f64` reference RGBA8 image for
+    /// `paint` composited over opaque `bg` in linear or encoded space, without
+    /// calling any product SDF evaluation or colour-transfer helper.
+    fn reference_frame(
+        paint: &DecorationPaint,
+        size: Size<u32>,
+        scale: f32,
+        bg: Color,
+        linear: bool,
+    ) -> Vec<u8> {
+        let to_work = |v: f64| {
+            if linear { oracle_srgb_to_linear(v) } else { v }
+        };
+        let from_work = |v: f64| {
+            if linear { oracle_linear_to_srgb(v) } else { v }
+        };
+        let bg_px = [
+            oracle_to_u8(f64::from(bg.r)),
+            oracle_to_u8(f64::from(bg.g)),
+            oracle_to_u8(f64::from(bg.b)),
+            oracle_to_u8(f64::from(bg.a)),
+        ];
+        let mut out = Vec::with_capacity((size.width * size.height * 4) as usize);
+        let oracle = OracleStroke::build(paint, scale);
+        let c = paint.line().color();
+        let color_a = (f64::from(c.a) * f64::from(paint.opacity())).clamp(0.0, 1.0);
+        let src_w = [
+            to_work(f64::from(c.r)),
+            to_work(f64::from(c.g)),
+            to_work(f64::from(c.b)),
+        ];
+        let bg_w = [
+            to_work(f64::from(bg.r)),
+            to_work(f64::from(bg.g)),
+            to_work(f64::from(bg.b)),
+        ];
+
+        for y in 0..size.height.cast_signed() {
+            for x in 0..size.width.cast_signed() {
+                let cov = oracle.as_ref().map_or(0.0, |o| o.pixel_coverage(x, y));
+                let alpha = (color_a * cov).clamp(0.0, 1.0);
+                if alpha <= 0.0 {
+                    out.extend_from_slice(&bg_px);
+                } else {
+                    let inv = 1.0 - alpha;
+                    let r = oracle_to_u8(from_work(
+                        (src_w[0] * alpha + bg_w[0] * inv).clamp(0.0, 1.0),
+                    ));
+                    let g = oracle_to_u8(from_work(
+                        (src_w[1] * alpha + bg_w[1] * inv).clamp(0.0, 1.0),
+                    ));
+                    let b = oracle_to_u8(from_work(
+                        (src_w[2] * alpha + bg_w[2] * inv).clamp(0.0, 1.0),
+                    ));
+                    out.extend_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+        out
+    }
+
+    fn diff_stats(a: &[u8], b: &[u8], level_cap: u8) -> (u8, usize) {
         assert_eq!(a.len(), b.len());
-        a.iter()
-            .zip(b.iter())
-            .map(|(&x, &y)| x.abs_diff(y))
-            .max()
-            .unwrap_or(0)
+        let mut max_d = 0_u8;
+        let mut over = 0_usize;
+        for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+            let d = pa
+                .iter()
+                .zip(pb.iter())
+                .map(|(&x, &y)| x.abs_diff(y))
+                .max()
+                .unwrap_or(0);
+            max_d = max_d.max(d);
+            if d > level_cap {
+                over += 1;
+            }
+        }
+        (max_d, over)
+    }
+
+    /// Returns `(max_levels, max_outliers_over_16)` comparing the single-sample
+    /// isotropic 1 px SDF renderer against the independent 2D geometric area
+    /// oracle: axis-aligned rectangular strokes match to `<= 2` levels, whereas
+    /// tight curved/diagonal strokes differ by up to `~10–20` levels on curved
+    /// edges and concave crest cusps.
+    fn geometric_oracle_tolerance(label: &str) -> (u8, usize) {
+        match label {
+            "solid horizontal"
+            | "double with round caps"
+            | "dashed default with square caps"
+            | "ext_dash >16 segments" => (2, 0),
+            "dotted default" => (12, 0),
+            "wavy diagonal with clip_ends" => (22, 4),
+            _ => (16, 0),
+        }
     }
 
     fn decoration_test_cases() -> Vec<(&'static str, DecorationPaint, Color)> {
@@ -1327,16 +1852,13 @@ mod tests {
         let size = Size::new(96, 48);
         for (label, paint, bg) in decoration_test_cases() {
             let pixels = render_decoration_cpu(&paint, size, 1.0, bg);
-            let mut expected = Vec::with_capacity(pixels.len());
-            for y in 0..size.height.cast_signed() {
-                for x in 0..size.width.cast_signed() {
-                    expected.extend_from_slice(&reference_pixel(&paint, 1.0, x, y, bg, false));
-                }
-            }
-            let diff = max_channel_diff(&pixels, &expected);
+            let expected = reference_frame(&paint, size, 1.0, bg, false);
+            let (limit, max_over16) = geometric_oracle_tolerance(label);
+            let (diff, over16) = diff_stats(&pixels, &expected, 16);
             assert!(
-                diff <= 2,
-                "{label}: CPU vs exact reference max diff {diff} > 2"
+                diff <= limit && over16 <= max_over16,
+                "{label}: CPU vs independent 2D geometric oracle max diff {diff} (limit {limit}), \
+                 {over16} px > 16 (limit {max_over16})"
             );
         }
 
@@ -1516,21 +2038,18 @@ mod tests {
 
         for (label, paint, bg) in decoration_test_cases() {
             let gpu_pixels = render_decoration_gpu(&mut gpu, &paint, size, 1.0, bg);
-            let mut expected_gpu = Vec::with_capacity(gpu_pixels.len());
-            for y in 0..size.height.cast_signed() {
-                for x in 0..size.width.cast_signed() {
-                    expected_gpu.extend_from_slice(&reference_pixel(&paint, 1.0, x, y, bg, linear));
-                }
-            }
-            let ref_diff = max_channel_diff(&gpu_pixels, &expected_gpu);
+            let expected_gpu = reference_frame(&paint, size, 1.0, bg, linear);
+            let (limit, max_over16) = geometric_oracle_tolerance(label);
+            let (ref_diff, over16) = diff_stats(&gpu_pixels, &expected_gpu, 16);
             assert!(
-                ref_diff <= 2,
-                "{label} (linear={linear}): GPU vs exact reference max diff {ref_diff} > 2"
+                ref_diff <= limit && over16 <= max_over16,
+                "{label} (linear={linear}): GPU vs independent 2D geometric oracle max diff \
+                 {ref_diff} (limit {limit}), {over16} px > 16 (limit {max_over16})"
             );
 
             if !linear {
                 let cpu_pixels = render_decoration_cpu(&paint, size, 1.0, bg);
-                let cross_diff = max_channel_diff(&gpu_pixels, &cpu_pixels);
+                let (cross_diff, _) = diff_stats(&gpu_pixels, &cpu_pixels, 0);
                 assert!(
                     cross_diff <= 2,
                     "{label} (web-colors): GPU vs CPU max diff {cross_diff} > 2"

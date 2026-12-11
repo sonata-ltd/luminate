@@ -16,6 +16,7 @@ use luminate_testkit::tolerance::{CROSS_BACKEND, assert_close, pixel};
 use super::accuracy::{
     AccuracyCase, assert_case_against_reference, assert_translucent_knockout_interior,
     fractional_scale_cases, inset_cases, multi_and_knockout_cases, outer_cases,
+    shadow_vs_reference_tolerance,
 };
 use super::interactions::{
     assert_backdrop_filter_invert_border_radius_with_shadows, assert_box_shadow_on_tiled_layer,
@@ -35,9 +36,11 @@ fn headless_wgpu() -> iced_texture_cache::Renderer {
 }
 
 /// Checks `case` on `wgpu` against:
-/// 1. The independent `f64` supersampled convolution reference in `wgpu`'s own
-///    blending space (`Space::Linear` by default, `Space::Encoded` under
-///    `iced_wgpu/web-colors`) within [`GPU_VS_REFERENCE`] (`<= 2` levels);
+/// 1. The independent undithered `f64` supersampled convolution reference in
+///    `wgpu`'s own blending space (`Space::Linear` by default, `Space::Encoded`
+///    under `iced_wgpu/web-colors`) within [`shadow_vs_reference_tolerance`]
+///    (`<= 3` levels in `Space::Encoded`, `<= 4` levels in `Space::Linear`,
+///    reflecting `GPU_VS_REFERENCE` plus triangular blue-noise dither);
 /// 2. `tiny-skia` within [`CROSS_BACKEND`] (`<= 8` levels):
 ///    - directly on raw RGBA8 bytes when both backends share `Space::Encoded`
 ///      (`iced_wgpu/web-colors`);
@@ -873,7 +876,6 @@ fn wgpu_large_high_blur_rounded_shadows_match_f64_reference_and_tiny_skia() {
     use iced_animate::Corners;
     use iced_animate::shadow::BoxShadowList;
     use iced_texture_cache::PixelSnap;
-    use luminate_testkit::tolerance::GPU_VS_REFERENCE;
 
     use super::reference::render_box_shadow_scene_f64;
 
@@ -1012,7 +1014,7 @@ fn wgpu_large_high_blur_rounded_shadows_match_f64_reference_and_tiny_skia() {
         assert_close(
             &gpu_shot,
             &want_gpu,
-            GPU_VS_REFERENCE,
+            shadow_vs_reference_tolerance(gpu_space),
             &format!("{} ({gpu_space:?}) against f64 reference", case.name),
         );
 
@@ -1034,7 +1036,7 @@ fn wgpu_large_high_blur_rounded_shadows_match_f64_reference_and_tiny_skia() {
             assert_close(
                 &cpu_shot,
                 &want_cpu,
-                GPU_VS_REFERENCE,
+                shadow_vs_reference_tolerance(Space::Encoded),
                 &format!("{} (tiny-skia) against f64 reference", case.name),
             );
             match gpu_space {

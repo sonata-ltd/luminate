@@ -18,7 +18,7 @@ use iced_texture_cache::{
     FrameTarget, Isolation, PixelSnap, Renderer, TextureRenderer, layer, stack,
 };
 use luminate_testkit::space::Space;
-use luminate_testkit::tolerance::{GPU_VS_REFERENCE, assert_close, pixel};
+use luminate_testkit::tolerance::{GPU_VS_REFERENCE, Tolerance, assert_close, pixel};
 
 use super::reference::render_box_shadow_scene_f64;
 use super::{El, Window, at, solid};
@@ -216,6 +216,24 @@ pub(super) fn inset_cases() -> Vec<AccuracyCase> {
             scale: 1.0,
         },
         AccuracyCase {
+            name: "inset_asymmetric_elliptical_corners",
+            border: BOX_RECT,
+            corners: Corners {
+                top_left: Vector::new(16.0, 10.0),
+                top_right: Vector::new(8.0, 14.0),
+                bottom_right: Vector::new(18.0, 12.0),
+                bottom_left: Vector::new(10.0, 16.0),
+            },
+            box_fill: None,
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(2.0, 3.0), Color::from_rgba(0.0, 0.0, 0.0, 0.6))
+                    .with_blur_radius(8.0)
+                    .inset(),
+            ),
+            bg: Color::WHITE,
+            scale: 1.0,
+        },
+        AccuracyCase {
             name: "inset_positive_spread",
             border: BOX_RECT,
             corners: Corners::from(14.0),
@@ -315,13 +333,37 @@ pub(super) fn multi_and_knockout_cases() -> Vec<AccuracyCase> {
     ]
 }
 
+/// Tolerance for comparing dithered `Layer::box_shadow` output against the
+/// undithered `f64` 2D discrete Gaussian convolution oracle:
+/// - `Space::Encoded` (`tiny-skia`, `wgpu` with `web-colors`): `<= 3` levels
+///   ([`GPU_VS_REFERENCE`] 2 levels + `<= 1` level from triangular blue-noise
+///   dither in `(-1, +1)` LSB).
+/// - `Space::Linear` (`wgpu` default): `<= 4` levels ([`GPU_VS_REFERENCE`] 2
+///   levels + up to 2 encoded levels when a `±1/255` linear-alpha dither step
+///   on a dark anti-aliased edge over a light background is amplified by the
+///   IEC 61966-2-1 sRGB encode curve).
+pub(super) const fn shadow_vs_reference_tolerance(space: Space) -> Tolerance {
+    match space {
+        Space::Encoded => Tolerance {
+            levels: GPU_VS_REFERENCE.levels + 1,
+            outliers: 0,
+            reason: "dithered shadow against undithered f64 reference (Encoded): <= 3 levels (GPU_VS_REFERENCE + <= 1 level triangular dither)",
+        },
+        Space::Linear => Tolerance {
+            levels: GPU_VS_REFERENCE.levels + 2,
+            outliers: 0,
+            reason: "dithered shadow against undithered f64 reference (Linear): <= 4 levels (GPU_VS_REFERENCE + linear-alpha dither amplified by sRGB encode)",
+        },
+    }
+}
+
 pub(super) fn assert_case_against_reference(case: &AccuracyCase, renderer: Renderer) -> Vec<u8> {
     let (got, space) = case.render(renderer);
     let want = case.reference(space);
     assert_close(
         &got,
         &want,
-        GPU_VS_REFERENCE,
+        shadow_vs_reference_tolerance(space),
         &format!("{} ({space:?}) against f64 reference", case.name),
     );
     got

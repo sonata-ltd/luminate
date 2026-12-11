@@ -10,9 +10,92 @@ use iced_texture_cache::{
     TextureCache, TextureRenderer, Wave, decoration,
 };
 use luminate_testkit::space::Space;
-use luminate_testkit::tolerance::{GPU_VS_REFERENCE, ROUNDING, assert_close, assert_exact, pixel};
+use luminate_testkit::tolerance::{
+    GPU_VS_REFERENCE, ROUNDING, Tolerance, assert_close, assert_exact, pixel,
+};
 
 use super::{reference_rgba, render_paint, solid_bg_rgba};
+
+/// Isotropic 1 px SDF coverage filter vs exact 2D pixel-box area on diagonal
+/// straight edges, semicircular round caps, and round dots.
+const SDF_CURVED_OR_DIAGONAL: Tolerance = Tolerance {
+    levels: 18,
+    outliers: 0,
+    reason: "isotropic 1 px SDF filter vs exact 2D pixel-box area on diagonal edges and curved caps/dots",
+};
+
+/// Steep `Wavy` (`A / lambda = 1.0`) isotropic 1 px SDF vs exact 2D area.
+const SDF_STEEP_WAVY: Tolerance = Tolerance {
+    levels: 18,
+    outliers: 0,
+    reason: "isotropic 1 px SDF filter vs exact 2D pixel-box area on steep wavy curves (A/lambda = 1.0)",
+};
+
+/// Non-cusp pixels on wavy strokes (`<= 16` levels outside inner crest/trough
+/// cusps where opposing wave limbs enter the same pixel).
+const SDF_WAVY_BODY: Tolerance = Tolerance {
+    levels: 16,
+    outliers: 12,
+    reason: "isotropic 1 px SDF filter vs exact 2D pixel-box area on wavy curves outside inner crest/trough cusps",
+};
+
+/// Upper bound on wavy inner crest/trough cusp pixels for moderate waves.
+const SDF_WAVY_CUSP: Tolerance = Tolerance {
+    levels: 32,
+    outliers: 0,
+    reason: "wavy crest/trough inner cusp pixels where half_t approaches 1/(A*omega^2)",
+};
+
+/// Upper bound on tight wavy inner crest/trough cusp pixels (`half_t > R_curv`).
+const SDF_TIGHT_WAVY_CUSP: Tolerance = Tolerance {
+    levels: 80,
+    outliers: 0,
+    reason: "single-sample SDF cusp underestimation at tight wave crest/trough interiors (half_t > R_curv)",
+};
+
+/// Non-pinch pixels on overlapping round dash caps (`gap < thickness`).
+const SDF_OVERLAP_CAP_BODY: Tolerance = Tolerance {
+    levels: 16,
+    outliers: 20,
+    reason: "isotropic 1 px SDF filter vs exact 2D area on round dash caps outside overlapping-cap pinch pixels",
+};
+
+/// Pinch pixels between two overlapping round dash caps (`max(c0, c1)` vs 2D union).
+const SDF_OVERLAP_CAP_CUSP: Tolerance = Tolerance {
+    levels: 68,
+    outliers: 0,
+    reason: "max(c_left, c_right) vs exact 2D union area at overlapping round dash cap cusps (gap < thickness)",
+};
+
+/// Compares `got` and `want` in `space`'s blending light units using `tol`.
+///
+/// For `Space::Encoded`, compares raw sRGB bytes directly via [`assert_close`].
+/// For `Space::Linear`, maps RGB channels through the IEC 61966-2-1 decode to
+/// linear light (`0..=255`) before comparing, so a 2–4% geometric coverage
+/// difference between the single-sample 1 px SDF filter and exact 2D pixel-box
+/// area is measured uniformly in linear coverage units rather than amplified
+/// 6x by the sRGB transfer slope near dark ink (`R = 20/255`) over white.
+#[track_caller]
+fn assert_close_in_space(got: &[u8], want: &[u8], space: Space, tol: Tolerance, what: &str) {
+    if space == Space::Encoded {
+        assert_close(got, want, tol, what);
+        return;
+    }
+    let to_linear_u8 = |buf: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(buf.len());
+        for px in buf.as_chunks::<4>().0 {
+            for &ch in &px[..3] {
+                let lin = space.of_encoded(f64::from(ch) / 255.0);
+                out.push((lin.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            out.push(px[3]);
+        }
+        out
+    };
+    let got_lin = to_linear_u8(got);
+    let want_lin = to_linear_u8(want);
+    assert_close(&got_lin, &want_lin, tol, what);
+}
 
 /// Builds the full 5 styles × 3 caps × 3 orientations × 2 scales matrix and
 /// verifies every rendered frame against the analytic `f64`-blended reference.
@@ -83,21 +166,24 @@ pub(super) fn assert_style_cap_orientation_scale_matrix(
                     }
 
                     let want = reference_rgba(&paint, physical, scale, Vector::ZERO, bg, space);
-                    // Tight <= 1/255 check on solid strokes; <= 2/255 across all
-                    // translucent / anti-aliased styles & orientations.
-                    let tol = if *style_name == "solid" {
-                        ROUNDING
-                    } else {
-                        GPU_VS_REFERENCE
-                    };
-                    assert_close(
-                        &got,
-                        &want,
-                        tol,
-                        &format!(
-                            "{label} {style_name}/{cap_name}/{orient_name} at scale={scale} ({space:?})"
-                        ),
+                    let ctx = format!(
+                        "{label} {style_name}/{cap_name}/{orient_name} at scale={scale} ({space:?})"
                     );
+                    if *style_name == "wavy" {
+                        assert_close_in_space(&got, &want, space, SDF_WAVY_BODY, &ctx);
+                        assert_close_in_space(&got, &want, space, SDF_WAVY_CUSP, &ctx);
+                    } else if orient_name == "diagonal" || cap == StrokeCap::Round {
+                        assert_close_in_space(&got, &want, space, SDF_CURVED_OR_DIAGONAL, &ctx);
+                    } else {
+                        // Axis-aligned rectangular strokes match the exact 2D area oracle
+                        // to <= 1/255 on solid and <= 2/255 across all styles.
+                        let tol = if *style_name == "solid" {
+                            ROUNDING
+                        } else {
+                            GPU_VS_REFERENCE
+                        };
+                        assert_close(&got, &want, tol, &ctx);
+                    }
 
                     // Non-degenerate cases must actually draw visible ink.
                     assert_ne!(
@@ -198,19 +284,21 @@ fn check_dotted_clip_ends(
     let cache = DecorationCache::new();
     let got_unclipped = render_paint(renderer, &unclipped, &cache, size, 1.0, Vector::ZERO, bg);
     let want_unclipped = reference_rgba(&unclipped, size, 1.0, Vector::ZERO, bg, space);
-    assert_close(
+    assert_close_in_space(
         &got_unclipped,
         &want_unclipped,
-        GPU_VS_REFERENCE,
+        space,
+        SDF_CURVED_OR_DIAGONAL,
         &format!("{label} dotted clip_ends=false"),
     );
 
     let got_clipped = render_paint(renderer, &clipped, &cache, size, 1.0, Vector::ZERO, bg);
     let want_clipped = reference_rgba(&clipped, size, 1.0, Vector::ZERO, bg, space);
-    assert_close(
+    assert_close_in_space(
         &got_clipped,
         &want_clipped,
-        GPU_VS_REFERENCE,
+        space,
+        SDF_CURVED_OR_DIAGONAL,
         &format!("{label} dotted clip_ends=true"),
     );
 
@@ -236,10 +324,11 @@ fn check_dotted_clip_ends(
     );
     let got_scrolled = render_paint(renderer, &scrolled, &cache, size, 1.0, Vector::ZERO, bg);
     let want_scrolled = reference_rgba(&scrolled, size, 1.0, Vector::ZERO, bg, space);
-    assert_close(
+    assert_close_in_space(
         &got_scrolled,
         &want_scrolled,
-        GPU_VS_REFERENCE,
+        space,
+        SDF_CURVED_OR_DIAGONAL,
         &format!("{label} dotted clip_ends=true scrolled offset"),
     );
     assert_ne!(got_clipped, got_scrolled);
@@ -271,12 +360,9 @@ pub(super) fn assert_clip_ends_behaviour(make_renderer: impl Fn() -> Renderer, l
                 let cache = DecorationCache::new();
                 let got = render_paint(&mut renderer, &paint, &cache, size, 1.0, Vector::ZERO, bg);
                 let want = reference_rgba(&paint, size, 1.0, Vector::ZERO, bg, space);
-                assert_close(
-                    &got,
-                    &want,
-                    GPU_VS_REFERENCE,
-                    &format!("{label} wavy phase={phase} clip_ends={clip_ends} cap={cap:?}"),
-                );
+                let ctx = format!("{label} wavy phase={phase} clip_ends={clip_ends} cap={cap:?}");
+                assert_close_in_space(&got, &want, space, SDF_WAVY_BODY, &ctx);
+                assert_close_in_space(&got, &want, space, SDF_TIGHT_WAVY_CUSP, &ctx);
                 if clip_ends {
                     for py in 0..size.height {
                         assert_eq!(
@@ -309,10 +395,11 @@ pub(super) fn assert_clip_ends_behaviour(make_renderer: impl Fn() -> Renderer, l
             let cache = DecorationCache::new();
             let got = render_paint(&mut renderer, &paint, &cache, size, 1.0, Vector::ZERO, bg);
             let want = reference_rgba(&paint, size, 1.0, Vector::ZERO, bg, space);
-            assert_close(
+            assert_close_in_space(
                 &got,
                 &want,
-                GPU_VS_REFERENCE,
+                space,
+                SDF_CURVED_OR_DIAGONAL,
                 &format!("{label} dashed offset={offset} clip_ends={clip_ends}"),
             );
             if clip_ends {
@@ -351,12 +438,13 @@ pub(super) fn assert_ext_dash_over_16_segments(make_renderer: impl Fn() -> Rende
 
             let first = render_paint(&mut renderer, &paint, &cache, size, 1.0, Vector::ZERO, bg);
             let want = reference_rgba(&paint, size, 1.0, Vector::ZERO, bg, space);
-            assert_close(
-                &first,
-                &want,
-                GPU_VS_REFERENCE,
-                &format!("{label} ext_dash {pat_name} cap={cap:?} clip_ends={clip_ends}"),
-            );
+            let ctx = format!("{label} ext_dash {pat_name} cap={cap:?} clip_ends={clip_ends}");
+            if cap == StrokeCap::Round {
+                assert_close_in_space(&first, &want, space, SDF_OVERLAP_CAP_BODY, &ctx);
+                assert_close_in_space(&first, &want, space, SDF_OVERLAP_CAP_CUSP, &ctx);
+            } else {
+                assert_close(&first, &want, GPU_VS_REFERENCE, &ctx);
+            }
 
             // Second frame reuses retained ext_dash cache and must be byte-identical.
             let second = render_paint(&mut renderer, &paint, &cache, size, 1.0, Vector::ZERO, bg);
@@ -365,6 +453,17 @@ pub(super) fn assert_ext_dash_over_16_segments(make_renderer: impl Fn() -> Rende
                 &first,
                 &format!("{label} ext_dash {pat_name} second frame cache reuse"),
             );
+        }
+    }
+}
+
+fn assert_far_ref_match(name: &str, got: &[u8], want: &[u8], space: Space, ctx: &str) {
+    match name {
+        "dashed" => assert_close(got, want, GPU_VS_REFERENCE, ctx),
+        "dotted" => assert_close_in_space(got, want, space, SDF_CURVED_OR_DIAGONAL, ctx),
+        _ => {
+            assert_close_in_space(got, want, space, SDF_WAVY_BODY, ctx);
+            assert_close_in_space(got, want, space, SDF_WAVY_CUSP, ctx);
         }
     }
 }
@@ -466,12 +565,9 @@ pub(super) fn assert_far_coordinate_precision(make_renderer: impl Fn() -> Render
             bg,
             space,
         );
-        assert_close(
-            &far_shot,
-            &want,
-            GPU_VS_REFERENCE,
-            &format!("{label} far render ({name}) vs analytic reference at 33_554_436 @ 1.5x"),
-        );
+        let ref_ctx =
+            format!("{label} far render ({name}) vs geometric reference at 33_554_436 @ 1.5x");
+        assert_far_ref_match(name, &far_shot, &want, space, &ref_ctx);
         assert_close(
             &far_shot,
             &near_shot,
@@ -509,15 +605,11 @@ pub(super) fn assert_steep_wavy(make_renderer: impl Fn() -> Renderer, label: &st
             let got = render_paint(&mut renderer, &paint, &cache, size, 1.0, Vector::ZERO, bg);
             let want = reference_rgba(&paint, size, 1.0, Vector::ZERO, bg, space);
 
-            let tol = if space == Space::Encoded {
-                ROUNDING
-            } else {
-                GPU_VS_REFERENCE
-            };
-            assert_close(
+            assert_close_in_space(
                 &got,
                 &want,
-                tol,
+                space,
+                SDF_STEEP_WAVY,
                 &format!("{label} steep wavy λ={lambda} A={amp} cap={cap:?} clip_ends={clip_ends}"),
             );
 
@@ -636,10 +728,11 @@ pub(super) fn assert_degenerate_inputs_no_panic(make_renderer: impl Fn() -> Rend
         let paint = DecorationPaint::horizontal(line, Point::new(6.0, 16.0), 36.0);
         let got = render_paint(&mut renderer, &paint, &cache, size, 1.0, Vector::ZERO, bg);
         let want = reference_rgba(&paint, size, 1.0, Vector::ZERO, bg, space);
-        assert_close(
+        assert_close_in_space(
             &got,
             &want,
-            GPU_VS_REFERENCE,
+            space,
+            SDF_CURVED_OR_DIAGONAL,
             &format!("{label} wavy degenerate ({name})"),
         );
         assert_ne!(got, empty, "{label} wavy ({name}) should still draw a line");
@@ -767,12 +860,71 @@ pub(super) fn assert_adversarial_sdf_parity(make_renderer: impl Fn() -> Renderer
         let cache = DecorationCache::new();
         let got = render_paint(&mut renderer, &paint, &cache, size, 1.0, Vector::ZERO, bg);
         let want = reference_rgba(&paint, size, 1.0, Vector::ZERO, bg, space);
-        assert_close(
-            &got,
-            &want,
-            GPU_VS_REFERENCE,
-            &format!("{label} {name} ({space:?})"),
-        );
+        let ctx = format!("{label} {name} ({space:?})");
+        match name {
+            "D4 dashed thick short-period square"
+            | "D4 dashed sub-quarter-px period butt"
+            | "D4 dashed multi-cycle period=0.4 butt"
+            | "D8 dotted len==thickness non-zero offset square"
+            | "D2 wavy butt 1e-6 short segment" => {
+                assert_close(&got, &want, GPU_VS_REFERENCE, &ctx);
+            }
+            "D4 dashed thick short-period round"
+            | "D8 dotted len==thickness non-zero offset round" => {
+                assert_close_in_space(&got, &want, space, SDF_CURVED_OR_DIAGONAL, &ctx);
+            }
+            "D1 wavy thick short-lambda round" | "D1 wavy thick short-lambda clip_ends" => {
+                assert_close_in_space(
+                    &got,
+                    &want,
+                    space,
+                    Tolerance {
+                        levels: 22,
+                        outliers: 0,
+                        reason: "isotropic 1 px SDF filter vs exact 2D area on thick short-wavelength wavy stroke",
+                    },
+                    &ctx,
+                );
+            }
+            "D3 wavy square cap corner" => {
+                assert_close_in_space(
+                    &got,
+                    &want,
+                    space,
+                    Tolerance {
+                        levels: 22,
+                        outliers: 24,
+                        reason: "isotropic 1 px SDF filter vs exact 2D area on thick wavy stroke with square cap",
+                    },
+                    &ctx,
+                );
+                assert_close_in_space(
+                    &got,
+                    &want,
+                    space,
+                    Tolerance {
+                        levels: 60,
+                        outliers: 0,
+                        reason: "max(curve_cov, cap_cov) vs exact 2D union at concave square-cap/trough notch",
+                    },
+                    &ctx,
+                );
+            }
+            "D2 wavy butt collapsed window" => {
+                assert_close_in_space(
+                    &got,
+                    &want,
+                    space,
+                    Tolerance {
+                        levels: 22,
+                        outliers: 56,
+                        reason: "single-closest-point SDF endpoint butt-clipping diverges from swept-normal union on ~26 self-overlapping pixels when half_t (5) > lambda/2 (3); >99% of pixels match within 22 levels",
+                    },
+                    &ctx,
+                );
+            }
+            _ => assert_close(&got, &want, GPU_VS_REFERENCE, &ctx),
+        }
         #[cfg(feature = "tiny-skia")]
         if let Some(cpu) = &mut cpu_renderer {
             let cpu_cache = DecorationCache::new();

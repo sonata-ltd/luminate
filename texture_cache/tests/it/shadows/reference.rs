@@ -9,10 +9,9 @@
 #![allow(clippy::many_single_char_names, clippy::cast_possible_wrap)]
 
 use iced::Color;
-use iced_animate::__internal::dither::{self, Storage};
 use iced_animate::Corners;
 use iced_animate::shadow::BoxShadowList;
-use luminate_testkit::space::Space;
+use luminate_testkit::space::{Space, linear_limit};
 
 /// Rounded rectangle in device pixels (`[left, top, right, bottom]`, radii
 /// `[tl, tr, br, bl]` each `[rx, ry]`).
@@ -348,33 +347,31 @@ fn premul_over(src: [f64; 4], dst: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-fn quantise_shadow_pass(
-    premul: [f64; 4],
-    flat: bool,
-    x: i32,
-    y: i32,
-    anchor: [i32; 2],
-    space: Space,
-) -> [f64; 4] {
-    if premul[3] <= 0.0 {
+/// Independent pure-`f64` 8-bit quantisation of one premultiplied shadow pass
+/// in `space` (no blue-noise dithering, no product `dither` helpers).
+///
+/// Applies the independent IEC 61966-2-1 linear-to-sRGB transfer for
+/// `Space::Linear`, clamps channels to `[0, 1]`, caps premultiplied RGB at
+/// alpha, and rounds to the nearest 8-bit level.
+fn quantise_shadow_pass(premul: [f64; 4], space: Space) -> [f64; 4] {
+    let a = premul[3].clamp(0.0, 1.0);
+    if a <= 0.0 {
         return [0.0; 4];
     }
-    let noise = (!flat).then(|| {
-        let u = (x - anchor[0]).rem_euclid(64);
-        let v = (y - anchor[1]).rem_euclid(64);
-        [0, 1, 2, 3].map(|ch| dither::noise(u, v, ch))
-    });
-    let storage = match space {
-        Space::Encoded => Storage::AsComputed,
-        Space::Linear => Storage::Srgb,
+    let qa = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+    let rgb_cap = match space {
+        Space::Encoded => qa,
+        Space::Linear => linear_limit(qa),
     };
-    let q = dither::quantise(premul.map(|v| v as f32), noise, storage);
-    [
-        space.of_encoded(f64::from(q[0]) / 255.0),
-        space.of_encoded(f64::from(q[1]) / 255.0),
-        space.of_encoded(f64::from(q[2]) / 255.0),
-        f64::from(q[3]) / 255.0,
-    ]
+    let mut out = [0.0_f64; 4];
+    for ch in 0..3 {
+        let clamped = premul[ch].clamp(0.0, a);
+        let encoded = space.to_encoded(clamped).clamp(0.0, 1.0);
+        let q = (encoded * 255.0).round().clamp(0.0, f64::from(rgb_cap)) as u8;
+        out[ch] = space.of_encoded(f64::from(q) / 255.0);
+    }
+    out[3] = f64::from(qa) / 255.0;
+    out
 }
 
 fn composite_outer_pass(
@@ -382,27 +379,21 @@ fn composite_outer_pass(
     outer_grids: &[([f64; 4], Vec<f64>)],
     idx: usize,
     outer_mask: f64,
-    pos: [i32; 2],
-    anchor: [i32; 2],
     space: Space,
 ) -> [f64; 4] {
     if outer_mask <= 0.0 || outer_grids.is_empty() {
         return dst;
     }
     let mut acc = [0.0_f64; 4];
-    let mut flat = (outer_mask - 1.0).abs() <= 1e-9;
     for (col, grid) in outer_grids {
         let a_sh = grid[idx].clamp(0.0, 1.0);
-        if a_sh > 1e-6 && a_sh < 1.0 - 1e-6 {
-            flat = false;
-        }
         let src_a = (col[3] * a_sh).clamp(0.0, 1.0);
         if src_a > 0.0 {
             acc = premul_over([col[0] * src_a, col[1] * src_a, col[2] * src_a, src_a], acc);
         }
     }
     let masked = acc.map(|v| v * outer_mask);
-    let stored = quantise_shadow_pass(masked, flat, pos[0], pos[1], anchor, space);
+    let stored = quantise_shadow_pass(masked, space);
     premul_over(stored, dst)
 }
 
@@ -411,40 +402,34 @@ fn composite_inset_pass(
     inset_grids: &[([f64; 4], Option<Vec<f64>>)],
     idx: usize,
     cov: f64,
-    pos: [i32; 2],
-    anchor: [i32; 2],
     space: Space,
 ) -> [f64; 4] {
     if cov <= 0.0 || inset_grids.is_empty() {
         return dst;
     }
     let mut acc = [0.0_f64; 4];
-    let mut flat = (cov - 1.0).abs() <= 1e-9;
     for (col, grid) in inset_grids {
         let a_shadow = match grid {
             Some(g) => (1.0 - g[idx]).clamp(0.0, 1.0),
             None => 1.0,
         };
-        if a_shadow > 1e-6 && a_shadow < 1.0 - 1e-6 {
-            flat = false;
-        }
         let src_a = (col[3] * a_shadow).clamp(0.0, 1.0);
         if src_a > 0.0 {
             acc = premul_over([col[0] * src_a, col[1] * src_a, col[2] * src_a, src_a], acc);
         }
     }
     let masked = acc.map(|v| v * cov);
-    let stored = quantise_shadow_pass(masked, flat, pos[0], pos[1], anchor, space);
+    let stored = quantise_shadow_pass(masked, space);
     premul_over(stored, dst)
 }
 
 /// Renders a complete `Layer` box-shadow scene in `f64`:
 /// 1. Opaque `bg`,
 /// 2. Outer shadows in reverse CSS order (first in list on top) masked by
-///    `1 - box_cov`, quantised with the deterministic blue-noise dither,
+///    `1 - box_cov`, quantised to 8-bit without dithering,
 /// 3. Optional `box_fill` (opaque or translucent) masked by `box_cov`,
-/// 4. Inset shadows in reverse CSS order masked by `box_cov`, quantised with
-///    the deterministic blue-noise dither.
+/// 4. Inset shadows in reverse CSS order masked by `box_cov`, quantised to
+///    8-bit without dithering.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_box_shadow_scene_f64(
     width: usize,
@@ -472,10 +457,6 @@ pub(super) fn render_box_shadow_scene_f64(
         ],
         radii: norm_logical.map(|c| [c[0] * scale, c[1] * scale]),
     };
-    let anchor = [
-        (border.rect[0].round() as i64).rem_euclid(64) as i32,
-        (border.rect[1].round() as i64).rem_euclid(64) as i32,
-    ];
 
     let n = width * height;
     let mut box_cov = vec![0.0_f64; n];
@@ -489,7 +470,8 @@ pub(super) fn render_box_shadow_scene_f64(
     let mut outer_grids = Vec::new();
     let mut inset_grids = Vec::new();
     for s in shadows.shadows().iter().rev() {
-        if s.is_invisible() {
+        let color = s.color();
+        if !color.a.is_finite() || color.a <= 0.0 {
             continue;
         }
         let offset = [
@@ -497,8 +479,15 @@ pub(super) fn render_box_shadow_scene_f64(
             f64::from(s.offset().y) * scale,
         ];
         let spread = f64::from(s.spread()) * scale;
-        let sigma = f64::from(s.sigma()) * scale;
-        let col = color_in_space(s.color(), space);
+        // W3C CSS Backgrounds 3 §7.1: Gaussian standard deviation is half the
+        // CSS blur radius.
+        let blur_radius = f64::from(s.blur_radius());
+        let sigma = if blur_radius.is_finite() && blur_radius > 0.0 {
+            0.5 * blur_radius * scale
+        } else {
+            0.0
+        };
+        let col = color_in_space(color, space);
         let shape = spread_shape(&border, offset, spread, s.is_inset());
         if s.is_inset() {
             let grid = shape.map(|sh| convolve_shape_grid(&sh, width, height, sigma));
@@ -520,9 +509,7 @@ pub(super) fn render_box_shadow_scene_f64(
 
     let mut rgba = Vec::with_capacity(n * 4);
     for (idx, &cov) in box_cov.iter().enumerate() {
-        let pos = [(idx % width) as i32, (idx / width) as i32];
-        let mut dst =
-            composite_outer_pass(bg_pre, &outer_grids, idx, 1.0 - cov, pos, anchor, space);
+        let mut dst = composite_outer_pass(bg_pre, &outer_grids, idx, 1.0 - cov, space);
         if let Some(fill) = fill_col
             && cov > 0.0
         {
@@ -532,7 +519,7 @@ pub(super) fn render_box_shadow_scene_f64(
                 dst,
             );
         }
-        dst = composite_inset_pass(dst, &inset_grids, idx, cov, pos, anchor, space);
+        dst = composite_inset_pass(dst, &inset_grids, idx, cov, space);
 
         let r = (space.to_encoded(dst[0].clamp(0.0, 1.0)) * 255.0)
             .round()

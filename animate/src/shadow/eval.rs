@@ -1345,10 +1345,111 @@ impl ShadowRowPlan {
 mod tests {
     use super::*;
 
-    /// Exact point-in-`RoundedRect` test in `f64` for the brute-force
+    /// Independent `f64` rounded rectangle for the brute-force supersampled
+    /// reference oracle (shares no spread or normalisation code with product
+    /// `spread_shape` / `spread_radii_f64` / `normalise_radii_f64`).
+    struct RefRoundedRect {
+        rect: [f64; 4],
+        radii: [[f64; 2]; 4],
+    }
+
+    /// Independent W3C CSS Backgrounds 3 §5.5 corner-radius overlap
+    /// normalisation in `f64`.
+    fn ref_normalise_radii_f64(width: f64, height: f64, raw: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
+        let mut radii = raw.map(|corner| [corner[0].max(0.0), corner[1].max(0.0)]);
+        if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
+            return [[0.0; 2]; 4];
+        }
+        let top_sum = radii[0][0] + radii[1][0];
+        let bottom_sum = radii[3][0] + radii[2][0];
+        let left_sum = radii[0][1] + radii[3][1];
+        let right_sum = radii[1][1] + radii[2][1];
+        let mut factor = 1.0_f64;
+        if top_sum > width {
+            factor = factor.min(width / top_sum);
+        }
+        if bottom_sum > width {
+            factor = factor.min(width / bottom_sum);
+        }
+        if left_sum > height {
+            factor = factor.min(height / left_sum);
+        }
+        if right_sum > height {
+            factor = factor.min(height / right_sum);
+        }
+        if factor < 1.0 {
+            for corner in &mut radii {
+                corner[0] *= factor;
+                corner[1] *= factor;
+            }
+        }
+        radii
+    }
+
+    /// Builds an independent `f64` [`RefRoundedRect`] from raw `RoundedRect`
+    /// fields, normalising radii independently via W3C CSS Backgrounds 3 §5.5.
+    fn ref_from_rounded_rect(shape: &RoundedRect) -> RefRoundedRect {
+        let rect = shape.rect.map(f64::from);
+        let width = rect[2] - rect[0];
+        let height = rect[3] - rect[1];
+        let raw_radii = shape.radii.map(|corner| corner.map(f64::from));
+        RefRoundedRect {
+            rect,
+            radii: ref_normalise_radii_f64(width, height, raw_radii),
+        }
+    }
+
+    /// Independent W3C CSS Backgrounds 3 §5.5 & §7.1.1 spread shape in `f64`
+    /// (uses the cubic continuity formula `r + d * (1 + (r / d - 1)^3)` for
+    /// `0 < r < d` when expanding).
+    fn ref_spread_shape_f64(
+        border: &RefRoundedRect,
+        offset: [f64; 2],
+        spread: f64,
+        inset: bool,
+    ) -> Option<RefRoundedRect> {
+        let [left, top, right, bottom] = border.rect;
+        let width = right - left;
+        let height = bottom - top;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let delta = if inset { -spread } else { spread };
+        let new_left = left + offset[0] - delta;
+        let new_top = top + offset[1] - delta;
+        let new_right = right + offset[0] + delta;
+        let new_bottom = bottom + offset[1] + delta;
+        let new_width = new_right - new_left;
+        let new_height = new_bottom - new_top;
+        if new_width <= 0.0 || new_height <= 0.0 {
+            return None;
+        }
+        let base = ref_normalise_radii_f64(width, height, border.radii);
+        let adjust = |radius: f64| -> f64 {
+            if delta > 0.0 {
+                if radius <= 0.0 {
+                    0.0
+                } else if radius < delta {
+                    let t = radius / delta - 1.0;
+                    radius + delta * (1.0 + t * t * t)
+                } else {
+                    radius + delta
+                }
+            } else {
+                (radius + delta).max(0.0)
+            }
+        };
+        let adjusted = base.map(|corner| corner.map(adjust));
+        Some(RefRoundedRect {
+            rect: [new_left, new_top, new_right, new_bottom],
+            radii: ref_normalise_radii_f64(new_width, new_height, adjusted),
+        })
+    }
+
+    /// Exact point-in-rounded-rectangle test in `f64` for the brute-force
     /// supersampled reference.
-    fn point_in_rounded_rect_f64(shape: &RoundedRect, x: f64, y: f64) -> bool {
-        let [l, t, r, b] = shape.rect.map(f64::from);
+    fn point_in_rounded_rect_f64(shape: &RefRoundedRect, x: f64, y: f64) -> bool {
+        let [l, t, r, b] = shape.rect;
         if x < l || x > r || y < t || y > b {
             return false;
         }
@@ -1359,8 +1460,8 @@ mod tests {
             (l, b, shape.radii[3], true, false),
         ];
         for (ex, ey, rad, left, top) in corners {
-            let rx = f64::from(rad[0]);
-            let ry = f64::from(rad[1]);
+            let rx = rad[0];
+            let ry = rad[1];
             if rx <= 0.0 || ry <= 0.0 {
                 continue;
             }
@@ -1383,7 +1484,7 @@ mod tests {
     /// [cy - half, cy + half]` via `micro × micro` supersampling in `f64`, with
     /// fast corner-agreement rejection for wholly-inside / wholly-outside cells.
     fn reference_cell_coverage_f64(
-        shape: &RoundedRect,
+        shape: &RefRoundedRect,
         cx: f64,
         cy: f64,
         half: f64,
@@ -1399,7 +1500,7 @@ mod tests {
             return 1.0;
         }
         // Wholly outside the bounding box implies zero coverage.
-        let [l, t, r, b] = shape.rect.map(f64::from);
+        let [l, t, r, b] = shape.rect;
         if cx + half <= l || cx - half >= r || cy + half <= t || cy - half >= b {
             return 0.0;
         }
@@ -1413,8 +1514,8 @@ mod tests {
                 (l, b, shape.radii[3], true, false),
             ];
             for (ex, ey, rad, left, top) in corners {
-                let rx = f64::from(rad[0]);
-                let ry = f64::from(rad[1]);
+                let rx = rad[0];
+                let ry = rad[1];
                 if rx <= 0.0 || ry <= 0.0 {
                     continue;
                 }
@@ -1452,7 +1553,7 @@ mod tests {
 
     /// Supersampled `f64` area coverage of `shape` over the 1×1 pixel square
     /// centred at `(px, py)`.
-    fn reference_coverage_f64(shape: &RoundedRect, px: f64, py: f64, sub: usize) -> f64 {
+    fn reference_coverage_f64(shape: &RefRoundedRect, px: f64, py: f64, sub: usize) -> f64 {
         reference_cell_coverage_f64(shape, px, py, 0.5, sub)
     }
 
@@ -1465,7 +1566,7 @@ mod tests {
     /// separable 2D `f64` Gaussian convolution on the sub-pixel grid, and
     /// averages the `M × M` sub-pixels inside each pixel square.
     fn reference_shadow_grid_f64(
-        shape: &RoundedRect,
+        shape: &RefRoundedRect,
         x0: i32,
         y0: i32,
         w: usize,
@@ -1566,8 +1667,8 @@ mod tests {
     /// Reference `box_shadow_alpha` grid in `f64`.
     #[allow(clippy::too_many_arguments)]
     fn reference_box_shadow_alpha_grid_f64(
-        border_box: &RoundedRect,
-        shadow_shape: Option<&RoundedRect>,
+        border_box: &RefRoundedRect,
+        shadow_shape: Option<&RefRoundedRect>,
         x0: i32,
         y0: i32,
         w: usize,
@@ -2064,14 +2165,25 @@ mod tests {
     }
 
     fn check_alpha_case(case: &AlphaCase, sigmas: &[f32]) -> f64 {
+        // Product spread geometry fed ONLY into product `box_shadow_alpha`.
         let shadow_shape = spread_shape(&case.border_box, case.offset, case.spread, case.inset);
+        // Independent W3C CSS Backgrounds 3 §5.5 & §7.1.1 spread geometry fed
+        // into the `f64` reference convolution oracle so bugs in `spread_shape`
+        // or `spread_radii_f64` surface as genuine mismatches.
+        let ref_border = ref_from_rounded_rect(&case.border_box);
+        let ref_shadow_shape = ref_spread_shape_f64(
+            &ref_border,
+            case.offset.map(f64::from),
+            f64::from(case.spread),
+            case.inset,
+        );
         let (x0, y0, w, h) = case.window;
         let mut max_levels = 0.0_f64;
 
         for &sigma in sigmas {
             let ref_grid = reference_box_shadow_alpha_grid_f64(
-                &case.border_box,
-                shadow_shape.as_ref(),
+                &ref_border,
+                ref_shadow_shape.as_ref(),
                 x0,
                 y0,
                 w,
@@ -2122,11 +2234,12 @@ mod tests {
         window: (i32, i32, usize, usize),
         sigmas: &[f32],
     ) -> f64 {
+        let ref_shape = ref_from_rounded_rect(shape);
         let (x0, y0, w, h) = window;
         let mut max_levels = 0.0_f64;
         for &sigma in sigmas {
             let ref_grid = reference_shadow_grid_f64(
-                shape,
+                &ref_shape,
                 x0,
                 y0,
                 w,

@@ -3,10 +3,12 @@
 //! `iced_wgpu/web-colors`).
 //!
 //! Contracts checked:
-//! - Analytic rounded-rectangle box shadows against an independent brute-force
-//!   supersampled `f64` 2D Gaussian convolution (`reference`), within
-//!   [`luminate_testkit::tolerance::GPU_VS_REFERENCE`] (`<= 2` levels) on both
-//!   backends, and cross-backend parity within
+//! - Analytic rounded-rectangle box shadows against an independent undithered
+//!   brute-force supersampled `f64` 2D Gaussian convolution (`reference`),
+//!   within [`accuracy::shadow_vs_reference_tolerance`] (`<= 3` levels in
+//!   `Space::Encoded`, `<= 4` levels in `Space::Linear`, accounting for
+//!   [`luminate_testkit::tolerance::GPU_VS_REFERENCE`] plus triangular
+//!   blue-noise dithering), and cross-backend parity within
 //!   [`luminate_testkit::tolerance::CROSS_BACKEND`];
 //! - `Layer::ink_overflow` on both `live_at_rest` and cached layers;
 //! - Culled discovery keeping offscreen layers whose outer `box_shadow` or

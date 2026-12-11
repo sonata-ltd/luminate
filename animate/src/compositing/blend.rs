@@ -745,18 +745,33 @@ mod tests {
             }
         }
 
-        // Straight composite matches premultiplied composite
-        let cb = Color::from_rgba(0.4, 0.6, 0.8, 0.5);
-        let cs = Color::from_rgba(0.8, 0.2, 0.4, 0.6);
-        let straight = composite_srgb(BlendMode::Multiply, cb, cs);
-        let premul = composite_srgb_premul(
+        // Explicit hand-computed W3C §9.1 partial-alpha (ab = 0.5, as = 0.5)
+        // golden vectors:
+        //   ao = 0.5 + 0.5 * 0.5 = 0.75
+        //   co_premul = (1 - 0.5) * 0.5 * cs + (1 - 0.5) * 0.5 * cb + 0.5 * 0.5 * B(cb, cs)
+        //             = 0.25 * (cs + cb + B(cb, cs))
+        // Backdrop cb = [0.8, 0.2, 0.4], ab = 0.5 => premul = [0.4, 0.1, 0.2, 0.5]
+        // Source   cs = [0.2, 0.8, 0.6], as = 0.5 => premul = [0.1, 0.4, 0.3, 0.5]
+        let bp = [0.4_f64, 0.1, 0.2, 0.5];
+        let sp = [0.1_f64, 0.4, 0.3, 0.5];
+        // Multiply: B = [0.16, 0.16, 0.24] => co_premul = [0.29, 0.29, 0.31, 0.75]
+        let mul = composite_srgb_premul_f64(BlendMode::Multiply, bp, sp);
+        assert!(approx3([mul[0], mul[1], mul[2]], [0.29, 0.29, 0.31], 1e-12));
+        assert!(approx(mul[3], 0.75, 1e-12));
+        // Screen: B = [0.84, 0.84, 0.76] => co_premul = [0.46, 0.46, 0.44, 0.75]
+        let scr = composite_srgb_premul_f64(BlendMode::Screen, bp, sp);
+        assert!(approx3([scr[0], scr[1], scr[2]], [0.46, 0.46, 0.44], 1e-12));
+        assert!(approx(scr[3], 0.75, 1e-12));
+        // Straight composite matches the same hand-computed Multiply vector
+        // (unpremultiplied: [0.29/0.75, 0.29/0.75, 0.31/0.75, 0.75]).
+        let straight = composite_srgb(
             BlendMode::Multiply,
-            [cb.r * cb.a, cb.g * cb.a, cb.b * cb.a, cb.a],
-            [cs.r * cs.a, cs.g * cs.a, cs.b * cs.a, cs.a],
+            Color::from_rgba(0.8, 0.2, 0.4, 0.5),
+            Color::from_rgba(0.2, 0.8, 0.6, 0.5),
         );
-        assert!((straight.a - premul[3]).abs() < 1e-6);
-        assert!((straight.r * straight.a - premul[0]).abs() < 1e-6);
-        assert!((straight.g * straight.a - premul[1]).abs() < 1e-6);
-        assert!((straight.b * straight.a - premul[2]).abs() < 1e-6);
+        assert!((f64::from(straight.a) - 0.75).abs() < 1e-6);
+        assert!((f64::from(straight.r) - 0.29 / 0.75).abs() < 1e-6);
+        assert!((f64::from(straight.g) - 0.29 / 0.75).abs() < 1e-6);
+        assert!((f64::from(straight.b) - 0.31 / 0.75).abs() < 1e-6);
     }
 }

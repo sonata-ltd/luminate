@@ -31,8 +31,6 @@ use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{container, space};
 use iced::{Color, Event, Padding, Rectangle, Size, Vector, mouse, window};
-use iced_animate::__internal::decoration::{coverage, prepare_device_stroke};
-use iced_animate::__internal::dither;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{force_tiles, force_tiles_setting};
 use iced_texture_cache::{
@@ -43,6 +41,7 @@ use luminate_testkit::space::Space;
 mod accuracy;
 #[cfg(feature = "wgpu")]
 mod gpu;
+mod reference;
 mod scene;
 
 pub(super) type El<'a> = iced_texture_cache::Element<'a, ()>;
@@ -178,8 +177,9 @@ pub(super) fn render_paint(
     renderer.screenshot_frame(target, bg).expect("screenshot")
 }
 
-/// Computes the exact analytic reference RGBA8 frame for `paint` composited
-/// over opaque `bg` in `space`, at `scale` with optional logical `translation`.
+/// Computes the independent geometric `f64`-blended reference RGBA8 frame for
+/// `paint` composited over opaque `bg` in `space`, at `scale` with optional
+/// logical `translation`.
 pub(super) fn reference_rgba(
     paint: &DecorationPaint,
     size: Size<u32>,
@@ -188,63 +188,7 @@ pub(super) fn reference_rgba(
     bg: Color,
     space: Space,
 ) -> Vec<u8> {
-    let scale64 = f64::from(scale);
-    let offset = [
-        f64::from(translation.x) * scale64,
-        f64::from(translation.y) * scale64,
-    ];
-    let color = paint.line().color();
-    let opacity = paint.opacity();
-    let bg_u8 = [
-        (f64::from(bg.r) * 255.0).round().clamp(0.0, 255.0) as u8,
-        (f64::from(bg.g) * 255.0).round().clamp(0.0, 255.0) as u8,
-        (f64::from(bg.b) * 255.0).round().clamp(0.0, 255.0) as u8,
-        255_u8,
-    ];
-    let src_u8 = [
-        (f64::from(color.r) * 255.0).round().clamp(0.0, 255.0) as u8,
-        (f64::from(color.g) * 255.0).round().clamp(0.0, 255.0) as u8,
-        (f64::from(color.b) * 255.0).round().clamp(0.0, 255.0) as u8,
-    ];
-    let mut out = Vec::with_capacity((size.width * size.height * 4) as usize);
-
-    for py in 0..size.height {
-        for px in 0..size.width {
-            let ref_px = [f64::from(px), f64::from(py)];
-            let cov = prepare_device_stroke(
-                paint.line(),
-                paint.start(),
-                paint.end(),
-                scale64,
-                offset,
-                ref_px,
-            )
-            .map_or(0.0, |stroke| coverage(&stroke, [0.5, 0.5]));
-            let mut src_a = (color.a * opacity * cov).clamp(0.0, 1.0);
-            if src_a >= dither::OPAQUE {
-                src_a = 1.0;
-            }
-            if src_a <= 0.0 {
-                out.extend_from_slice(&bg_u8);
-            } else {
-                let alpha = f64::from(src_a);
-                let red = space
-                    .over(src_u8[0], alpha, bg_u8[0])
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                let green = space
-                    .over(src_u8[1], alpha, bg_u8[1])
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                let blue = space
-                    .over(src_u8[2], alpha, bg_u8[2])
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-                out.extend_from_slice(&[red, green, blue, 255]);
-            }
-        }
-    }
-    out
+    reference::reference_rgba(paint, size, scale, translation, bg, space)
 }
 
 /// Fills a uniform opaque `bg` buffer of `size`.

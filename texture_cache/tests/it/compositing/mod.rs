@@ -22,6 +22,8 @@
 //!   compositing and full cross-feature interaction matrix (`backdrop_filter` +
 //!   `border_radius` + `clip_path` + `mask` + `box_shadow` + `text_shadow` +
 //!   `filter` + `mix_blend_mode` + `genie` + `Preserve3d`).
+//! - [`reference`]: independent, from-first-principles `f64` W3C Compositing
+//!   and Blending Level 1 (§9 & §10) and IEC 61966-2-1 sRGB reference oracle.
 //! - [`gpu`]: real-GPU `#[ignore]` suite (`compositing::gpu::*`), wired into
 //!   CI for both default linear `wgpu` and `iced_wgpu/web-colors`.
 #![allow(
@@ -38,14 +40,12 @@ use iced::advanced::renderer::{self, Headless};
 use iced::time::Instant;
 use iced::widget::{container, space};
 use iced::{Color, Event, Padding, Point, Rectangle, Size, mouse, window};
-use iced_animate::compositing::blend::composite_srgb_premul_f64;
 use iced_test::runtime::user_interface::{self, UserInterface};
 use iced_texture_cache::testing::{
     force_surface_tiles, force_surface_tiles_setting, force_tiles, force_tiles_setting,
     simulate_max_texture_size, simulated_max_texture_size,
 };
-use iced_texture_cache::{BlendMode, FrameTarget, Renderer, TextureRenderer as _};
-use luminate_testkit::space::Space;
+use iced_texture_cache::{FrameTarget, Renderer, TextureRenderer as _};
 
 mod blend;
 mod clip_path;
@@ -53,6 +53,9 @@ mod clip_path;
 mod gpu;
 mod interactions;
 mod mask;
+mod reference;
+
+use reference::{expected_isolated_over_opaque, expected_rgba8, expected_rgba8_in};
 
 pub(super) type El<'a> = iced_texture_cache::Element<'a, ()>;
 
@@ -277,48 +280,6 @@ pub(super) fn at<'a>(content: impl Into<El<'a>>, x: f32, y: f32) -> El<'a> {
             left: x,
         })
         .into()
-}
-
-/// Converts a straight sRGB [`Color`] with extra group `opacity` to
-/// premultiplied sRGB `[f64; 4]`.
-pub(super) fn premul_srgb(c: Color, opacity: f32) -> [f64; 4] {
-    let a = f64::from(c.a) * f64::from(opacity);
-    [
-        f64::from(c.r) * a,
-        f64::from(c.g) * a,
-        f64::from(c.b) * a,
-        a,
-    ]
-}
-
-/// Quantises the expected RGBA8 pixel for compositing `fg` (at `opacity`) over
-/// opaque `bg` under `mode`. Non-normal blend modes always blend in encoded
-/// sRGB per CSS Compositing 1 §9–11; `BlendMode::Normal` uses the renderer's
-/// native `source-over` blending space (`space`).
-pub(super) fn expected_rgba8_in(
-    mode: BlendMode,
-    bg: Color,
-    fg: Color,
-    opacity: f32,
-    space: Space,
-) -> [u8; 4] {
-    if mode.is_normal() && space == Space::Linear {
-        let a = f64::from(fg.a) * f64::from(opacity);
-        let ch = |fg_c: f32, bg_c: f32| {
-            let s = space.of_encoded(f64::from(fg_c));
-            let d = space.of_encoded(f64::from(bg_c));
-            (space.to_encoded((s * a + d * (1.0 - a)).clamp(0.0, 1.0)) * 255.0).round() as u8
-        };
-        return [ch(fg.r, bg.r), ch(fg.g, bg.g), ch(fg.b, bg.b), 255];
-    }
-    expected_rgba8(mode, bg, fg, opacity)
-}
-
-/// Quantises a premultiplied sRGB `[f64; 4]` result to `[u8; 4]` RGBA8.
-pub(super) fn expected_rgba8(mode: BlendMode, bg: Color, fg: Color, opacity: f32) -> [u8; 4] {
-    let out = composite_srgb_premul_f64(mode, premul_srgb(bg, 1.0), premul_srgb(fg, opacity));
-    let q = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-    [q(out[0]), q(out[1]), q(out[2]), q(out[3])]
 }
 
 pub(super) fn assert_pixel_near(got: [u8; 4], want: [u8; 4], max_diff: u8, label: &str) {

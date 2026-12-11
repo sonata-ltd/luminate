@@ -18,8 +18,6 @@ use std::rc::Rc;
 use iced_animate::__internal::dither;
 use iced_animate::__internal::geometry::{self, RoundedRect};
 use iced_animate::__internal::shadow::{ShadowRowPlan, spread_shape_f64};
-#[cfg(test)]
-use iced_animate::__internal::shadow::{rounded_rect_shadow, spread_shape};
 use iced_animate::Corners;
 use iced_animate::gradient::Encoding;
 use iced_animate::shadow::{BLUR_OUTSET_SIGMAS, BoxShadow, BoxShadowList};
@@ -989,120 +987,456 @@ mod tests {
     use iced_core::renderer::Headless;
     use iced_core::{Color, Font, Pixels, Point, Size, Vector};
 
-    /// Computes the exact expected RGBA8 pixel (straight or premultiplied as
-    /// `screenshot_frame` returns — note `screenshot_frame` composites over
-    /// `bg` and returns RGBA8!) at `(x, y)` using `iced_animate::__internal::shadow`
-    /// directly in the given blend space (`linear == true` for `GAMMA_CORRECTION`
-    /// wgpu, `linear == false` for `tiny-skia` and `web-colors`).
-    fn reference_pixel(
-        paint: &ShadowPaint,
-        scale: f32,
-        x: i32,
-        y: i32,
-        bg: Color,
-        linear: bool,
-    ) -> [u8; 4] {
-        let to_work = |v: f32| {
-            if linear {
-                crate::effect::srgb_to_linear(v)
-            } else {
-                v
-            }
-        };
-        let from_work = |v: f32| {
-            if linear {
-                crate::effect::linear_to_srgb(v)
-            } else {
-                v
-            }
-        };
+    /// Independent IEC 61966-2-1 sRGB-to-linear transfer in `f64`.
+    fn ref_srgb_to_linear(encoded: f64) -> f64 {
+        let e = encoded.clamp(0.0, 1.0);
+        if e <= 0.040_45 {
+            e / 12.92
+        } else {
+            ((e + 0.055) / 1.055).powf(2.4)
+        }
+    }
 
-        let bb = paint.border_box();
-        let border = RoundedRect {
-            rect: [
-                bb.x * scale,
-                bb.y * scale,
-                (bb.x + bb.width) * scale,
-                (bb.y + bb.height) * scale,
-            ],
-            radii: geometry::normalise_radii(bb.width, bb.height, paint.corners().radii())
-                .map(|r| r.map(|v| v * scale)),
-        };
-        let p = [x as f32 + 0.5, y as f32 + 0.5];
-        let is_inset = paint.mode() == ShadowMode::Inset;
-        let box_cov = geometry::coverage(&border, p, 1.0);
-        let mask = if is_inset { box_cov } else { 1.0 - box_cov };
+    /// Independent IEC 61966-2-1 linear-to-sRGB transfer in `f64`.
+    fn ref_linear_to_srgb(linear: f64) -> f64 {
+        let lin = linear.clamp(0.0, 1.0);
+        if lin <= 0.003_130_8 {
+            lin * 12.92
+        } else {
+            1.055 * lin.powf(1.0 / 2.4) - 0.055
+        }
+    }
 
-        let mut acc = [0.0_f32; 4];
-        if mask > 0.0 {
-            for s in paint.shadows().shadows().iter().rev() {
-                if s.is_inset() != is_inset || s.is_invisible() {
-                    continue;
-                }
-                let shape = spread_shape(
-                    &border,
-                    [s.offset().x * scale, s.offset().y * scale],
-                    s.spread() * scale,
-                    is_inset,
-                );
-                let a_shadow = if is_inset {
-                    match &shape {
-                        Some(cutout) => (1.0 - rounded_rect_shadow(cutout, p, s.sigma() * scale))
-                            .clamp(0.0, 1.0),
-                        None => 1.0,
-                    }
+    /// Independent rounded rectangle in device pixels (`[left, top, right,
+    /// bottom]`, radii `[tl, tr, br, bl]` each `[rx, ry]`).
+    #[derive(Clone, Copy)]
+    struct RefRect {
+        rect: [f64; 4],
+        radii: [[f64; 2]; 4],
+    }
+
+    /// Independent W3C CSS Backgrounds 3 §5.5 radius overlap normalisation in
+    /// `f64`.
+    fn ref_normalise_radii(width: f64, height: f64, raw: [[f64; 2]; 4]) -> [[f64; 2]; 4] {
+        let mut radii = raw.map(|corner| [corner[0].max(0.0), corner[1].max(0.0)]);
+        if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
+            return [[0.0; 2]; 4];
+        }
+        let top_sum = radii[0][0] + radii[1][0];
+        let bottom_sum = radii[3][0] + radii[2][0];
+        let left_sum = radii[0][1] + radii[3][1];
+        let right_sum = radii[1][1] + radii[2][1];
+        let mut factor = 1.0_f64;
+        if top_sum > width {
+            factor = factor.min(width / top_sum);
+        }
+        if bottom_sum > width {
+            factor = factor.min(width / bottom_sum);
+        }
+        if left_sum > height {
+            factor = factor.min(height / left_sum);
+        }
+        if right_sum > height {
+            factor = factor.min(height / right_sum);
+        }
+        if factor < 1.0 {
+            for corner in &mut radii {
+                corner[0] *= factor;
+                corner[1] *= factor;
+            }
+        }
+        radii
+    }
+
+    /// Independent W3C CSS Backgrounds 3 §7.1.1 spread shape in `f64`.
+    fn ref_spread_shape(
+        border: &RefRect,
+        offset: [f64; 2],
+        spread: f64,
+        inset: bool,
+    ) -> Option<RefRect> {
+        let [left, top, right, bottom] = border.rect;
+        let width = right - left;
+        let height = bottom - top;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let delta = if inset { -spread } else { spread };
+        let new_left = left + offset[0] - delta;
+        let new_top = top + offset[1] - delta;
+        let new_right = right + offset[0] + delta;
+        let new_bottom = bottom + offset[1] + delta;
+        let new_width = new_right - new_left;
+        let new_height = new_bottom - new_top;
+        if new_width <= 0.0 || new_height <= 0.0 {
+            return None;
+        }
+        let base = ref_normalise_radii(width, height, border.radii);
+        let adjust = |radius: f64| -> f64 {
+            if delta > 0.0 {
+                if radius <= 0.0 {
+                    0.0
+                } else if radius < delta {
+                    let ratio_minus_one = radius / delta - 1.0;
+                    radius + delta * (1.0 + ratio_minus_one.powi(3))
                 } else {
-                    match &shape {
-                        Some(sh) => rounded_rect_shadow(sh, p, s.sigma() * scale),
-                        None => 0.0,
-                    }
-                };
-                let c = s.color();
-                let src_a = (c.a * a_shadow).clamp(0.0, 1.0);
-                if src_a > 0.0 {
-                    let inv = 1.0 - src_a;
-                    acc[0] = to_work(c.r) * src_a + acc[0] * inv;
-                    acc[1] = to_work(c.g) * src_a + acc[1] * inv;
-                    acc[2] = to_work(c.b) * src_a + acc[2] * inv;
-                    acc[3] = src_a + acc[3] * inv;
+                    radius + delta
+                }
+            } else {
+                (radius + delta).max(0.0)
+            }
+        };
+        let adjusted = base.map(|corner| corner.map(adjust));
+        Some(RefRect {
+            rect: [new_left, new_top, new_right, new_bottom],
+            radii: ref_normalise_radii(new_width, new_height, adjusted),
+        })
+    }
+
+    /// Exact point-in-rounded-rectangle membership in `f64`.
+    fn ref_point_in_rounded_rect(shape: &RefRect, px: f64, py: f64) -> bool {
+        let [left, top, right, bottom] = shape.rect;
+        if px < left || px > right || py < top || py > bottom {
+            return false;
+        }
+        let [tl, tr, br, bl] = shape.radii;
+        if tl[0] > 0.0 && tl[1] > 0.0 && px < left + tl[0] && py < top + tl[1] {
+            let dx = (left + tl[0] - px) / tl[0];
+            let dy = (top + tl[1] - py) / tl[1];
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if tr[0] > 0.0 && tr[1] > 0.0 && px > right - tr[0] && py < top + tr[1] {
+            let dx = (px - (right - tr[0])) / tr[0];
+            let dy = (top + tr[1] - py) / tr[1];
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if br[0] > 0.0 && br[1] > 0.0 && px > right - br[0] && py > bottom - br[1] {
+            let dx = (px - (right - br[0])) / br[0];
+            let dy = (py - (bottom - br[1])) / br[1];
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        if bl[0] > 0.0 && bl[1] > 0.0 && px < left + bl[0] && py > bottom - bl[1] {
+            let dx = (left + bl[0] - px) / bl[0];
+            let dy = (py - (bottom - bl[1])) / bl[1];
+            if dx * dx + dy * dy > 1.0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Horizontal cross-section `[x_left, x_right]` of `shape` at row `py` in
+    /// `f64`.
+    fn ref_row_span(shape: &RefRect, py: f64) -> (f64, f64) {
+        let [left, top, right, bottom] = shape.rect;
+        let [tl, tr, br, bl] = shape.radii;
+        let corner_inset = |dy: f64, rx: f64, ry: f64| -> f64 {
+            if dy <= 0.0 {
+                rx
+            } else if dy >= ry {
+                0.0
+            } else {
+                let u = (ry - dy) / ry;
+                rx * (1.0 - (1.0 - u * u).max(0.0).sqrt())
+            }
+        };
+        let x_left = if tl[0] > 0.0 && tl[1] > 0.0 && py < top + tl[1] {
+            left + corner_inset(py - top, tl[0], tl[1])
+        } else if bl[0] > 0.0 && bl[1] > 0.0 && py > bottom - bl[1] {
+            left + corner_inset(bottom - py, bl[0], bl[1])
+        } else {
+            left
+        };
+        let x_right = if tr[0] > 0.0 && tr[1] > 0.0 && py < top + tr[1] {
+            right - corner_inset(py - top, tr[0], tr[1])
+        } else if br[0] > 0.0 && br[1] > 0.0 && py > bottom - br[1] {
+            right - corner_inset(bottom - py, br[0], br[1])
+        } else {
+            right
+        };
+        (x_left, x_right)
+    }
+
+    /// High-accuracy `f64` area coverage of `shape` over square
+    /// `[cx - half, cx + half] × [cy - half, cy + half]`.
+    fn ref_cell_coverage(shape: &RefRect, cx: f64, cy: f64, half: f64, slices: usize) -> f64 {
+        let [left, top, right, bottom] = shape.rect;
+        let x0 = cx - half;
+        let x1 = cx + half;
+        let y0 = cy - half;
+        let y1 = cy + half;
+        if x1 <= left || x0 >= right || y1 <= top || y0 >= bottom {
+            return 0.0;
+        }
+        let c00 = ref_point_in_rounded_rect(shape, x0, y0);
+        let c10 = ref_point_in_rounded_rect(shape, x1, y0);
+        let c01 = ref_point_in_rounded_rect(shape, x0, y1);
+        let c11 = ref_point_in_rounded_rect(shape, x1, y1);
+        if c00 && c10 && c01 && c11 {
+            return 1.0;
+        }
+        let ya = y0.max(top);
+        let yb = y1.min(bottom);
+        if yb <= ya {
+            return 0.0;
+        }
+        let dy = (yb - ya) / slices as f64;
+        let mut area = 0.0_f64;
+        for slice in 0..slices {
+            let py = ya + (slice as f64 + 0.5) * dy;
+            let (xl, xr) = ref_row_span(shape, py);
+            let lo = xl.max(x0);
+            let hi = xr.min(x1);
+            if hi > lo {
+                area += (hi - lo) * dy;
+            }
+        }
+        (area / (4.0 * half * half)).clamp(0.0, 1.0)
+    }
+
+    /// Brute-force supersampled `f64` separable 2D discrete Gaussian
+    /// convolution of `shape` over `[0..width) × [0..height)`.
+    fn ref_convolve_shape_grid(
+        shape: &RefRect,
+        width: usize,
+        height: usize,
+        sigma: f64,
+    ) -> Vec<f64> {
+        if sigma <= 1e-4 {
+            let mut out = vec![0.0_f64; width * height];
+            for row in 0..height {
+                for col in 0..width {
+                    out[row * width + col] =
+                        ref_cell_coverage(shape, col as f64 + 0.5, row as f64 + 0.5, 0.5, 64);
                 }
             }
-            for ch in &mut acc {
-                *ch *= mask;
+            return out;
+        }
+
+        let sub: usize = if sigma <= 0.5 {
+            8
+        } else if sigma <= 2.5 {
+            4
+        } else if sigma <= 6.0 {
+            2
+        } else {
+            1
+        };
+        let inv_sub = 1.0 / sub as f64;
+        let sigma_sub = sigma * sub as f64;
+        let radius_sub = (5.0 * sigma_sub).ceil() as usize;
+
+        let kernel_len = 2 * radius_sub + 1;
+        let mut kernel = vec![0.0_f64; kernel_len];
+        let mut kernel_sum = 0.0_f64;
+        for (idx, slot) in kernel.iter_mut().enumerate() {
+            let dist = idx as f64 - radius_sub as f64;
+            let weight = (-0.5 * (dist / sigma_sub).powi(2)).exp();
+            *slot = weight;
+            kernel_sum += weight;
+        }
+        for slot in &mut kernel {
+            *slot /= kernel_sum;
+        }
+
+        let sub_width = width * sub;
+        let sub_height = height * sub;
+        let pad_width = sub_width + 2 * radius_sub;
+        let pad_height = sub_height + 2 * radius_sub;
+
+        let half_cell = 0.5 * inv_sub;
+        let mut mask = vec![0.0_f64; pad_width * pad_height];
+        for py in 0..pad_height {
+            let cy = (py as f64 - radius_sub as f64 + 0.5) * inv_sub;
+            let row_off = py * pad_width;
+            for px in 0..pad_width {
+                let cx = (px as f64 - radius_sub as f64 + 0.5) * inv_sub;
+                mask[row_off + px] = ref_cell_coverage(shape, cx, cy, half_cell, 12);
             }
         }
 
-        // Composite premultiplied shadow over `bg`.
-        let bg_a = bg.a;
+        let mut horiz = vec![0.0_f64; sub_width * pad_height];
+        for py in 0..pad_height {
+            let in_row = &mask[py * pad_width..(py + 1) * pad_width];
+            let out_row = &mut horiz[py * sub_width..(py + 1) * sub_width];
+            for (sx, dst) in out_row.iter_mut().enumerate() {
+                let mut acc = 0.0_f64;
+                for (k, &kw) in kernel.iter().enumerate() {
+                    acc += in_row[sx + k] * kw;
+                }
+                *dst = acc;
+            }
+        }
+
+        let inv_area = 1.0 / (sub * sub) as f64;
+        let mut out = vec![0.0_f64; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                let mut sum = 0.0_f64;
+                for sy in 0..sub {
+                    let y_idx = row * sub + sy;
+                    for sx in 0..sub {
+                        let x_idx = col * sub + sx;
+                        let mut acc = 0.0_f64;
+                        for (k, &kw) in kernel.iter().enumerate() {
+                            acc += horiz[(y_idx + k) * sub_width + x_idx] * kw;
+                        }
+                        sum += acc;
+                    }
+                }
+                out[row * width + col] = sum * inv_area;
+            }
+        }
+        out
+    }
+
+    /// Independent from-first-principles `f64` 2D discrete Gaussian convolution
+    /// reference image for `paint` composited over opaque `bg` (`linear == true`
+    /// for `GAMMA_CORRECTION` `wgpu`, `linear == false` for `tiny-skia` and
+    /// `web-colors`). Shares zero shadow evaluation, geometry, transfer, or
+    /// dithering code with the product implementation.
+    #[allow(clippy::too_many_lines)]
+    fn reference_shadow_image(
+        paint: &ShadowPaint,
+        size: Size<u32>,
+        scale: f32,
+        bg: Color,
+        linear: bool,
+    ) -> Vec<u8> {
+        let to_work = |value: f64| {
+            if linear {
+                ref_srgb_to_linear(value)
+            } else {
+                value
+            }
+        };
+        let from_work = |value: f64| {
+            if linear {
+                ref_linear_to_srgb(value)
+            } else {
+                value
+            }
+        };
+
+        let width = size.width as usize;
+        let height = size.height as usize;
+        let scale_f64 = f64::from(scale);
+        let bb = paint.border_box();
+        let raw_radii = paint
+            .corners()
+            .radii()
+            .map(|corner| [f64::from(corner[0]), f64::from(corner[1])]);
+        let norm_radii = ref_normalise_radii(f64::from(bb.width), f64::from(bb.height), raw_radii);
+        let border = RefRect {
+            rect: [
+                f64::from(bb.x) * scale_f64,
+                f64::from(bb.y) * scale_f64,
+                (f64::from(bb.x) + f64::from(bb.width)) * scale_f64,
+                (f64::from(bb.y) + f64::from(bb.height)) * scale_f64,
+            ],
+            radii: norm_radii.map(|corner| [corner[0] * scale_f64, corner[1] * scale_f64]),
+        };
+
+        let is_inset = paint.mode() == ShadowMode::Inset;
+        let pixel_count = width * height;
+        let mut box_cov = vec![0.0_f64; pixel_count];
+        for row in 0..height {
+            for col in 0..width {
+                box_cov[row * width + col] =
+                    ref_cell_coverage(&border, col as f64 + 0.5, row as f64 + 0.5, 0.5, 64);
+            }
+        }
+
+        let mut layers: Vec<([f64; 4], Option<Vec<f64>>)> = Vec::new();
+        for shadow in paint.shadows().shadows().iter().rev() {
+            let color = shadow.color();
+            if shadow.is_inset() != is_inset || !color.a.is_finite() || color.a <= 0.0 {
+                continue;
+            }
+            let offset = [
+                f64::from(shadow.offset().x) * scale_f64,
+                f64::from(shadow.offset().y) * scale_f64,
+            ];
+            let spread = f64::from(shadow.spread()) * scale_f64;
+            // W3C CSS Backgrounds 3 §7.1: Gaussian standard deviation is half
+            // the CSS blur radius.
+            let blur_radius = f64::from(shadow.blur_radius());
+            let sigma = if blur_radius.is_finite() && blur_radius > 0.0 {
+                0.5 * blur_radius * scale_f64
+            } else {
+                0.0
+            };
+            let work_color = [
+                to_work(f64::from(color.r)),
+                to_work(f64::from(color.g)),
+                to_work(f64::from(color.b)),
+                f64::from(color.a),
+            ];
+            let shape = ref_spread_shape(&border, offset, spread, is_inset);
+            let grid = shape.map(|sh| ref_convolve_shape_grid(&sh, width, height, sigma));
+            layers.push((work_color, grid));
+        }
+
+        let bg_a = f64::from(bg.a);
         let bg_pre = [
-            to_work(bg.r) * bg_a,
-            to_work(bg.g) * bg_a,
-            to_work(bg.b) * bg_a,
+            to_work(f64::from(bg.r)) * bg_a,
+            to_work(f64::from(bg.g)) * bg_a,
+            to_work(f64::from(bg.b)) * bg_a,
             bg_a,
         ];
-        let inv_s = 1.0 - acc[3];
-        let out_pre = [
-            (acc[0] + bg_pre[0] * inv_s).clamp(0.0, 1.0),
-            (acc[1] + bg_pre[1] * inv_s).clamp(0.0, 1.0),
-            (acc[2] + bg_pre[2] * inv_s).clamp(0.0, 1.0),
-            (acc[3] + bg_pre[3] * inv_s).clamp(0.0, 1.0),
-        ];
 
-        // `screenshot_frame` returns premultiplied sRGB-encoded bytes on wgpu
-        // and straight-or-premultiplied? Let's verify against opaque bg (`bg.a == 1.0`)
-        // or transparent bg (`bg.a == 0.0`):
-        // On opaque bg (`out_pre[3] == 1.0`), straight == premultiplied!
-        // On transparent bg (`bg.a == 0.0`), `iced_tiny_skia` `screenshot` returns
-        // straight RGBA (unpremultiplied from pixmap) while `iced_wgpu` `screenshot`
-        // returns raw surface bytes (premultiplied).
-        // Therefore `reference_pixel` returns premultiplied surface bytes when
-        // `bg.a == 1.0` (which equals straight!) or for `bg.a < 1.0` premultiplied.
-        [
-            (from_work(out_pre[0]) * 255.0).round().clamp(0.0, 255.0) as u8,
-            (from_work(out_pre[1]) * 255.0).round().clamp(0.0, 255.0) as u8,
-            (from_work(out_pre[2]) * 255.0).round().clamp(0.0, 255.0) as u8,
-            (out_pre[3] * 255.0).round().clamp(0.0, 255.0) as u8,
-        ]
+        let mut out = Vec::with_capacity(pixel_count * 4);
+        for (idx, &cov) in box_cov.iter().enumerate() {
+            let mask = if is_inset { cov } else { 1.0 - cov };
+            let mut acc = [0.0_f64; 4];
+            if mask > 0.0 {
+                for (work_color, grid) in &layers {
+                    let shadow_alpha = if is_inset {
+                        match grid {
+                            Some(g) => (1.0 - g[idx]).clamp(0.0, 1.0),
+                            None => 1.0,
+                        }
+                    } else {
+                        match grid {
+                            Some(g) => g[idx].clamp(0.0, 1.0),
+                            None => 0.0,
+                        }
+                    };
+                    let src_a = (work_color[3] * shadow_alpha).clamp(0.0, 1.0);
+                    if src_a > 0.0 {
+                        let inv = 1.0 - src_a;
+                        acc[0] = work_color[0] * src_a + acc[0] * inv;
+                        acc[1] = work_color[1] * src_a + acc[1] * inv;
+                        acc[2] = work_color[2] * src_a + acc[2] * inv;
+                        acc[3] = src_a + acc[3] * inv;
+                    }
+                }
+                for ch in &mut acc {
+                    *ch *= mask;
+                }
+            }
+
+            let inv_s = 1.0 - acc[3];
+            let out_pre = [
+                (acc[0] + bg_pre[0] * inv_s).clamp(0.0, 1.0),
+                (acc[1] + bg_pre[1] * inv_s).clamp(0.0, 1.0),
+                (acc[2] + bg_pre[2] * inv_s).clamp(0.0, 1.0),
+                (acc[3] + bg_pre[3] * inv_s).clamp(0.0, 1.0),
+            ];
+            out.extend_from_slice(&[
+                (from_work(out_pre[0]) * 255.0).round().clamp(0.0, 255.0) as u8,
+                (from_work(out_pre[1]) * 255.0).round().clamp(0.0, 255.0) as u8,
+                (from_work(out_pre[2]) * 255.0).round().clamp(0.0, 255.0) as u8,
+                (out_pre[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+        out
     }
 
     fn max_channel_diff(a: &[u8], b: &[u8]) -> u8 {
@@ -1337,16 +1671,11 @@ mod tests {
         let size = Size::new(96, 96);
         for (label, paint, bg) in shadow_test_cases() {
             let pixels = render_shadow_cpu(&paint, size, 1.0, bg);
-            let mut expected = Vec::with_capacity(pixels.len());
-            for y in 0..size.height.cast_signed() {
-                for x in 0..size.width.cast_signed() {
-                    expected.extend_from_slice(&reference_pixel(&paint, 1.0, x, y, bg, false));
-                }
-            }
+            let expected = reference_shadow_image(&paint, size, 1.0, bg, false);
             let diff = max_channel_diff(&pixels, &expected);
             assert!(
                 diff <= 2,
-                "{label}: CPU vs exact reference max diff {diff} > 2"
+                "{label}: CPU vs independent 2D Gaussian convolution reference max diff {diff} > 2"
             );
         }
 
@@ -1489,16 +1818,11 @@ mod tests {
 
         for (label, paint, bg) in shadow_test_cases() {
             let gpu_pixels = render_shadow_gpu(&mut gpu, &paint, size, 1.0, bg);
-            let mut expected_gpu = Vec::with_capacity(gpu_pixels.len());
-            for y in 0..size.height.cast_signed() {
-                for x in 0..size.width.cast_signed() {
-                    expected_gpu.extend_from_slice(&reference_pixel(&paint, 1.0, x, y, bg, linear));
-                }
-            }
+            let expected_gpu = reference_shadow_image(&paint, size, 1.0, bg, linear);
             let ref_diff = max_channel_diff(&gpu_pixels, &expected_gpu);
             assert!(
                 ref_diff <= 2,
-                "{label} (linear={linear}): GPU vs exact reference max diff {ref_diff} > 2"
+                "{label} (linear={linear}): GPU vs independent 2D Gaussian convolution reference max diff {ref_diff} > 2"
             );
 
             // Under `web-colors` (`!GAMMA_CORRECTION`), both backends blend in
@@ -2048,10 +2372,8 @@ mod tests {
                     let al = f32::from(a) / 255.0;
                     let inv = 1.0 - al;
                     let comp = |c: u8| {
-                        let lin = (f32::from(c) / 255.0 + inv).clamp(0.0, 1.0);
-                        (crate::effect::linear_to_srgb(lin) * 255.0)
-                            .round()
-                            .clamp(0.0, 255.0) as u8
+                        let lin = (f64::from(c) / 255.0 + f64::from(inv)).clamp(0.0, 1.0);
+                        (ref_linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8
                     };
                     out.extend_from_slice(&[comp(r), comp(g), comp(b), 255]);
                 }
