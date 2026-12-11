@@ -26,32 +26,44 @@ const FRAC_1_SQRT_PI: f32 = 0.564_189_6;
 /// arbitrarily large `σ`.
 const BOX_FILTER_MAX_SIGMA: f32 = 4.0;
 
-/// Number of vertical quadrature bins per curved corner band.
-const CORNER_BAND_SAMPLES: usize = 20;
+/// Maximum number of vertical quadrature bins per curved corner band.
+const MAX_CORNER_BAND_SAMPLES: usize = 20;
 
-/// Fast `erf(x)` approximation (Abramowitz & Stegun 7.1.26, max error
-/// `1.5e-7`), with exact odd symmetry (`erf(-x) == -erf(x)`, `erf(0) == 0`)
-/// and saturation to `±1.0` for `|x| >= 6.0`.
+/// Fast `erf(a)` approximation for finite non-negative `a >= 0.0`
+/// (Abramowitz & Stegun 7.1.28, max error `3e-7`), using zero `exp()` calls:
+/// a degree-6 Horner polynomial followed by four squarings and one reciprocal.
+///
+/// Clamping `a` to `6.0` prevents `t^16` overflow for large arguments while
+/// evaluating to exact `1.0_f32` at `a >= 6.0` and exact `0.0_f32` at `a == 0.0`.
+#[inline]
+fn erf_approx_nonneg(a: f32) -> f32 {
+    const C1: f32 = 0.070_523_08;
+    const C2: f32 = 0.042_282_014;
+    const C3: f32 = 0.009_270_527;
+    const C4: f32 = 0.000_152_014_3;
+    const C5: f32 = 0.000_276_567_2;
+    const C6: f32 = 0.000_043_063_8;
+
+    let x = a.min(6.0);
+    let t = 1.0 + x * (C1 + x * (C2 + x * (C3 + x * (C4 + x * (C5 + x * C6)))));
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let t8 = t4 * t4;
+    let t16 = t8 * t8;
+    1.0 - 1.0 / t16
+}
+
+/// Fast `erf(x)` approximation (Abramowitz & Stegun 7.1.28, max error
+/// `3e-7`, zero `exp()` calls), with exact odd symmetry
+/// (`erf(-x) == -erf(x)`, `erf(0) == 0`) and saturation to `±1.0` for
+/// `|x| >= 6.0`.
+#[inline]
 #[must_use]
 pub fn erf_approx(x: f32) -> f32 {
-    const P: f32 = 0.327_591_1;
-    const A1: f32 = 0.254_829_6;
-    const A2: f32 = -0.284_496_74;
-    const A3: f32 = 1.421_413_7;
-    const A4: f32 = -1.453_152;
-    const A5: f32 = 1.061_405_4;
-
     if x.is_nan() || x == 0.0 {
         return 0.0;
     }
-    let a = x.abs();
-    let y = if a >= 6.0 {
-        1.0
-    } else {
-        let t = 1.0 / (1.0 + P * a);
-        let poly = ((((A5 * t + A4) * t + A3) * t + A2) * t + A1) * t;
-        (1.0 - poly * (-a * a).exp()).clamp(0.0, 1.0)
-    };
+    let y = erf_approx_nonneg(x.abs());
     if x < 0.0 { -y } else { y }
 }
 
@@ -185,51 +197,60 @@ fn erf_antiderivative(u: f32) -> f32 {
     if a >= 6.0 {
         a
     } else {
-        a * erf_approx(a) + FRAC_1_SQRT_PI * (-a * a).exp()
+        a * erf_approx_nonneg(a) + FRAC_1_SQRT_PI * (-a * a).exp()
     }
 }
 
-/// Signed 1D cumulative Gaussian edge value at offset `a = p - edge`:
+/// Signed 1D cumulative Gaussian edge value at offset `a = p - edge`, using
+/// precomputed `s = sigma * √2` and `inv_s = 1 / s`.
 ///
 /// - For `sigma < BOX_FILTER_MAX_SIGMA`: exact pixel-box average
 ///   `∫_{a - 0.5}^{a + 0.5} ½ erf(u / (σ√2)) du`, which converges smoothly to
 ///   exact 1D pixel coverage `a.clamp(-0.5, 0.5)` as `σ -> 0+`.
-/// - For `sigma >= BOX_FILTER_MAX_SIGMA`: `½ erf(a / (σ√2))`.
+/// - For `sigma >= BOX_FILTER_MAX_SIGMA`: `½ erf(a / (σ√2))`, branchless and
+///   free of `exp()`.
 ///
 /// Guaranteed odd-symmetric (`cdf_edge(-a, σ) == -cdf_edge(a, σ)`) and bounded
 /// in `[-0.5, 0.5]`.
 #[inline]
-fn cdf_edge(a: f32, sigma: f32) -> f32 {
-    if a == 0.0 {
-        return 0.0;
-    }
-    let s = sigma * SQRT_2;
-    let inv_s = 1.0 / s;
-    let b = a.abs();
-    let mag = if sigma < BOX_FILTER_MAX_SIGMA {
+fn cdf_edge_with(a: f32, sigma: f32, s: f32, inv_s: f32) -> f32 {
+    if sigma < BOX_FILTER_MAX_SIGMA {
+        if a == 0.0 {
+            return 0.0;
+        }
+        let b = a.abs();
         let u_minus = (b - 0.5) * inv_s;
-        if u_minus >= 6.0 {
+        let mag = if u_minus >= 6.0 {
             0.5
         } else {
             let u_plus = (b + 0.5) * inv_s;
             let f_plus = erf_antiderivative(u_plus);
             let f_minus = erf_antiderivative(u_minus);
             (0.5 * s * (f_plus - f_minus)).clamp(0.0, 0.5)
-        }
+        };
+        if a < 0.0 { -mag } else { mag }
     } else {
-        0.5 * erf_approx(b * inv_s)
-    };
+        cdf_edge_large(a, inv_s)
+    }
+}
+
+/// Fast branchless, zero-`exp()` signed 1D Gaussian edge value for
+/// `sigma >= BOX_FILTER_MAX_SIGMA`: `½ erf(a · inv_s)`.
+#[inline]
+fn cdf_edge_large(a: f32, inv_s: f32) -> f32 {
+    let mag = 0.5 * erf_approx_nonneg(a.abs() * inv_s);
     if a < 0.0 { -mag } else { mag }
 }
 
 /// Exact 1D (pixel-box-averaged for small `σ`) Gaussian integral over `[lo, hi]`
-/// evaluated at `p`.
+/// evaluated at `p`, using precomputed `s` and `inv_s`.
 #[inline]
-fn cdf_interval(p: f32, lo: f32, hi: f32, sigma: f32) -> f32 {
+fn cdf_interval_with(p: f32, lo: f32, hi: f32, sigma: f32, s: f32, inv_s: f32) -> f32 {
     if hi <= lo {
         return 0.0;
     }
-    (cdf_edge(p - lo, sigma) - cdf_edge(p - hi, sigma)).clamp(0.0, 1.0)
+    (cdf_edge_with(p - lo, sigma, s, inv_s) - cdf_edge_with(p - hi, sigma, s, inv_s))
+        .clamp(0.0, 1.0)
 }
 
 /// Horizontal inset from a vertical box edge into a corner ellipse of radii
@@ -252,68 +273,164 @@ fn corner_x_inset(dy: f32, rx: f32, ry: f32) -> f32 {
     }
 }
 
+/// Left horizontal edge `x_l(y)` of `shape` at row `y` (`t <= y <= b`).
+#[inline]
+fn row_x_left(shape: &RoundedRect, y: f32) -> f32 {
+    let [l, t, _, b] = shape.rect;
+    let [tl, _, _, bl] = shape.radii;
+    if tl[0] > 0.0 && tl[1] > 0.0 && y < t + tl[1] {
+        l + corner_x_inset(y - t, tl[0], tl[1])
+    } else if bl[0] > 0.0 && bl[1] > 0.0 && y > b - bl[1] {
+        l + corner_x_inset(b - y, bl[0], bl[1])
+    } else {
+        l
+    }
+}
+
+/// Right horizontal edge `x_r(y)` of `shape` at row `y` (`t <= y <= b`).
+#[inline]
+fn row_x_right(shape: &RoundedRect, y: f32) -> f32 {
+    let [_, t, r, b] = shape.rect;
+    let [_, tr, br, _] = shape.radii;
+    if tr[0] > 0.0 && tr[1] > 0.0 && y < t + tr[1] {
+        r - corner_x_inset(y - t, tr[0], tr[1])
+    } else if br[0] > 0.0 && br[1] > 0.0 && y > b - br[1] {
+        r - corner_x_inset(b - y, br[0], br[1])
+    } else {
+        r
+    }
+}
+
 /// Horizontal cross-section `[x_left, x_right]` of `shape` at row `y`
 /// (`t <= y <= b`). Handles all four elliptical corners independently so even
 /// asymmetric opposite corners whose vertical radii exceed the box height
 /// evaluate without overlap.
 #[inline]
 fn row_x_bounds(shape: &RoundedRect, y: f32) -> (f32, f32) {
-    let [l, t, r, b] = shape.rect;
-    let [tl, tr, br, bl] = shape.radii;
+    (row_x_left(shape, y), row_x_right(shape, y))
+}
 
-    let x_l = if tl[0] > 0.0 && tl[1] > 0.0 && y < t + tl[1] {
-        l + corner_x_inset(y - t, tl[0], tl[1])
-    } else if bl[0] > 0.0 && bl[1] > 0.0 && y > b - bl[1] {
-        l + corner_x_inset(b - y, bl[0], bl[1])
-    } else {
-        l
-    };
-
-    let x_r = if tr[0] > 0.0 && tr[1] > 0.0 && y < t + tr[1] {
-        r - corner_x_inset(y - t, tr[0], tr[1])
-    } else if br[0] > 0.0 && br[1] > 0.0 && y > b - br[1] {
-        r - corner_x_inset(b - y, br[0], br[1])
-    } else {
-        r
-    };
-
-    (x_l, x_r)
+/// Adaptive quadrature bin count for a curved corner band `[a, c]`.
+///
+/// Depends solely on the band geometry and `sigma` (independent of `px`) so
+/// per-row CPU plans and GPU subgroups share the exact same bin count without
+/// horizontal divergence.
+#[inline]
+fn band_sample_count(shape: &RoundedRect, a: f32, c: f32, sigma: f32) -> usize {
+    let (xl_a, xr_a) = row_x_bounds(shape, a);
+    let (xl_c, xr_c) = row_x_bounds(shape, c);
+    let dx = (xl_a - xl_c).abs().max((xr_c - xr_a).abs());
+    let dy = c - a;
+    let scale = sigma.max(0.5);
+    let metric = (dx / scale).max(0.5 * dy / scale);
+    (2.0 + 1.5 * metric)
+        .ceil()
+        .clamp(3.0, MAX_CORNER_BAND_SAMPLES as f32) as usize
 }
 
 /// Integrates a top-anchored curved band `[a, c]` (`t <= a < c`) using
-/// [`CORNER_BAND_SAMPLES`] bins spaced uniformly in `s = √(y - t)` (which
-/// removes the `√(y - t)` edge-tangent singularity at `y = t`) with exact
-/// telescoping Gaussian bin weights.
+/// adaptive bins spaced uniformly in `s = √(y - t)` (which removes the
+/// `√(y - t)` edge-tangent singularity at `y = t`) with exact telescoping
+/// Gaussian bin weights and single-side horizontal saturation.
+#[allow(clippy::too_many_arguments)]
 fn integrate_top_band(
     shape: &RoundedRect,
     px: f32,
     py: f32,
     sigma: f32,
+    s: f32,
+    inv_s: f32,
+    reach: f32,
     t: f32,
     a: f32,
     c: f32,
+    left_curved: bool,
+    right_curved: bool,
 ) -> f32 {
     if c <= a {
         return 0.0;
     }
+    let [l, _, r, _] = shape.rect;
+    if !left_curved && !right_curved {
+        let y_cov = cdf_interval_with(py, a, c, sigma, s, inv_s);
+        if px >= l + reach && px <= r - reach {
+            return y_cov;
+        }
+        return y_cov * cdf_interval_with(px, l, r, sigma, s, inv_s);
+    }
+
+    let n = band_sample_count(shape, a, c, sigma);
     let s0 = (a - t).max(0.0).sqrt();
     let s1 = (c - t).max(0.0).sqrt();
-    let ds = (s1 - s0) / CORNER_BAND_SAMPLES as f32;
-    let mut cdf_prev = cdf_edge(py - a, sigma);
+    let ds = (s1 - s0) / n as f32;
+    let mut cdf_prev = cdf_edge_with(py - a, sigma, s, inv_s);
     let mut acc = 0.0_f32;
-    for k in 0..CORNER_BAND_SAMPLES {
+
+    if left_curved && !right_curved {
+        let cdf_r = if px <= r - reach {
+            -0.5
+        } else {
+            cdf_edge_with(px - r, sigma, s, inv_s)
+        };
+        for k in 0..n {
+            let sk = s0 + (k as f32) * ds;
+            let sk1 = if k + 1 == n {
+                s1
+            } else {
+                s0 + ((k + 1) as f32) * ds
+            };
+            let v_next = if k + 1 == n { c } else { t + sk1 * sk1 };
+            let cdf_next = cdf_edge_with(py - v_next, sigma, s, inv_s);
+            let w = cdf_prev - cdf_next;
+            if w > 0.0 {
+                let s_mid = 0.5 * (sk + sk1);
+                let y_mid = t + s_mid * s_mid;
+                let x_l = row_x_left(shape, y_mid);
+                let x_cov = (cdf_edge_with(px - x_l, sigma, s, inv_s) - cdf_r).clamp(0.0, 1.0);
+                acc += w * x_cov;
+            }
+            cdf_prev = cdf_next;
+        }
+        return acc;
+    }
+
+    if !left_curved && right_curved {
+        let cdf_l = if px >= l + reach {
+            0.5
+        } else {
+            cdf_edge_with(px - l, sigma, s, inv_s)
+        };
+        for k in 0..n {
+            let sk = s0 + (k as f32) * ds;
+            let sk1 = if k + 1 == n {
+                s1
+            } else {
+                s0 + ((k + 1) as f32) * ds
+            };
+            let v_next = if k + 1 == n { c } else { t + sk1 * sk1 };
+            let cdf_next = cdf_edge_with(py - v_next, sigma, s, inv_s);
+            let w = cdf_prev - cdf_next;
+            if w > 0.0 {
+                let s_mid = 0.5 * (sk + sk1);
+                let y_mid = t + s_mid * s_mid;
+                let x_r = row_x_right(shape, y_mid);
+                let x_cov = (cdf_l - cdf_edge_with(px - x_r, sigma, s, inv_s)).clamp(0.0, 1.0);
+                acc += w * x_cov;
+            }
+            cdf_prev = cdf_next;
+        }
+        return acc;
+    }
+
+    for k in 0..n {
         let sk = s0 + (k as f32) * ds;
-        let sk1 = if k + 1 == CORNER_BAND_SAMPLES {
+        let sk1 = if k + 1 == n {
             s1
         } else {
             s0 + ((k + 1) as f32) * ds
         };
-        let v_next = if k + 1 == CORNER_BAND_SAMPLES {
-            c
-        } else {
-            t + sk1 * sk1
-        };
-        let cdf_next = cdf_edge(py - v_next, sigma);
+        let v_next = if k + 1 == n { c } else { t + sk1 * sk1 };
+        let cdf_next = cdf_edge_with(py - v_next, sigma, s, inv_s);
         let w = cdf_prev - cdf_next;
         if w > 0.0 {
             // `x(y)` is linear in `s = sqrt(y - t)` near `y = t`, so the
@@ -322,7 +439,7 @@ fn integrate_top_band(
             let y_mid = t + s_mid * s_mid;
             let (x_l, x_r) = row_x_bounds(shape, y_mid);
             if x_r > x_l {
-                acc += w * cdf_interval(px, x_l, x_r, sigma);
+                acc += w * cdf_interval_with(px, x_l, x_r, sigma, s, inv_s);
             }
         }
         cdf_prev = cdf_next;
@@ -333,51 +450,151 @@ fn integrate_top_band(
 /// Integrates a bottom-anchored curved band `[a, c]` (`a < c <= b`), iterating
 /// from `c` down to `a` in `s = √(b - y)` so its arithmetic is the exact
 /// vertical mirror of [`integrate_top_band`].
+#[allow(clippy::too_many_arguments)]
 fn integrate_bottom_band(
     shape: &RoundedRect,
     px: f32,
     py: f32,
     sigma: f32,
+    s: f32,
+    inv_s: f32,
+    reach: f32,
     b: f32,
     a: f32,
     c: f32,
+    left_curved: bool,
+    right_curved: bool,
 ) -> f32 {
     if c <= a {
         return 0.0;
     }
+    let [l, _, r, _] = shape.rect;
+    if !left_curved && !right_curved {
+        let y_cov = cdf_interval_with(py, a, c, sigma, s, inv_s);
+        if px >= l + reach && px <= r - reach {
+            return y_cov;
+        }
+        return y_cov * cdf_interval_with(px, l, r, sigma, s, inv_s);
+    }
+
+    let n = band_sample_count(shape, a, c, sigma);
     let s0 = (b - c).max(0.0).sqrt();
     let s1 = (b - a).max(0.0).sqrt();
-    let ds = (s1 - s0) / CORNER_BAND_SAMPLES as f32;
+    let ds = (s1 - s0) / n as f32;
     // Since `cdf_edge` is odd, `cdf(py - v_lo) - cdf(py - v_hi)` equals
     // `cdf(v_hi - py) - cdf(v_lo - py)`, making this bitwise symmetric with
     // `integrate_top_band` under vertical reflection.
-    let mut cdf_prev = cdf_edge(c - py, sigma);
+    let mut cdf_prev = cdf_edge_with(c - py, sigma, s, inv_s);
     let mut acc = 0.0_f32;
-    for k in 0..CORNER_BAND_SAMPLES {
+
+    if left_curved && !right_curved {
+        let cdf_r = if px <= r - reach {
+            -0.5
+        } else {
+            cdf_edge_with(px - r, sigma, s, inv_s)
+        };
+        for k in 0..n {
+            let sk = s0 + (k as f32) * ds;
+            let sk1 = if k + 1 == n {
+                s1
+            } else {
+                s0 + ((k + 1) as f32) * ds
+            };
+            let v_next = if k + 1 == n { a } else { b - sk1 * sk1 };
+            let cdf_next = cdf_edge_with(v_next - py, sigma, s, inv_s);
+            let w = cdf_prev - cdf_next;
+            if w > 0.0 {
+                let s_mid = 0.5 * (sk + sk1);
+                let y_mid = b - s_mid * s_mid;
+                let x_l = row_x_left(shape, y_mid);
+                let x_cov = (cdf_edge_with(px - x_l, sigma, s, inv_s) - cdf_r).clamp(0.0, 1.0);
+                acc += w * x_cov;
+            }
+            cdf_prev = cdf_next;
+        }
+        return acc;
+    }
+
+    if !left_curved && right_curved {
+        let cdf_l = if px >= l + reach {
+            0.5
+        } else {
+            cdf_edge_with(px - l, sigma, s, inv_s)
+        };
+        for k in 0..n {
+            let sk = s0 + (k as f32) * ds;
+            let sk1 = if k + 1 == n {
+                s1
+            } else {
+                s0 + ((k + 1) as f32) * ds
+            };
+            let v_next = if k + 1 == n { a } else { b - sk1 * sk1 };
+            let cdf_next = cdf_edge_with(v_next - py, sigma, s, inv_s);
+            let w = cdf_prev - cdf_next;
+            if w > 0.0 {
+                let s_mid = 0.5 * (sk + sk1);
+                let y_mid = b - s_mid * s_mid;
+                let x_r = row_x_right(shape, y_mid);
+                let x_cov = (cdf_l - cdf_edge_with(px - x_r, sigma, s, inv_s)).clamp(0.0, 1.0);
+                acc += w * x_cov;
+            }
+            cdf_prev = cdf_next;
+        }
+        return acc;
+    }
+
+    for k in 0..n {
         let sk = s0 + (k as f32) * ds;
-        let sk1 = if k + 1 == CORNER_BAND_SAMPLES {
+        let sk1 = if k + 1 == n {
             s1
         } else {
             s0 + ((k + 1) as f32) * ds
         };
-        let v_next = if k + 1 == CORNER_BAND_SAMPLES {
-            a
-        } else {
-            b - sk1 * sk1
-        };
-        let cdf_next = cdf_edge(v_next - py, sigma);
+        let v_next = if k + 1 == n { a } else { b - sk1 * sk1 };
+        let cdf_next = cdf_edge_with(v_next - py, sigma, s, inv_s);
         let w = cdf_prev - cdf_next;
         if w > 0.0 {
             let s_mid = 0.5 * (sk + sk1);
             let y_mid = b - s_mid * s_mid;
             let (x_l, x_r) = row_x_bounds(shape, y_mid);
             if x_r > x_l {
-                acc += w * cdf_interval(px, x_l, x_r, sigma);
+                acc += w * cdf_interval_with(px, x_l, x_r, sigma, s, inv_s);
             }
         }
         cdf_prev = cdf_next;
     }
     acc
+}
+
+/// Returns each corner's active `(rx, ry)` radii (`[0.0, 0.0]` when either axis
+/// is `<= 1e-4`), plus `(max_l_rx, max_r_rx)` across left and right corners.
+#[inline]
+fn active_corner_radii(shape: &RoundedRect) -> ([[f32; 2]; 4], f32, f32) {
+    let active = |rad: [f32; 2]| -> [f32; 2] {
+        if rad[0] > 1e-4 && rad[1] > 1e-4 {
+            rad
+        } else {
+            [0.0, 0.0]
+        }
+    };
+    let radii = shape.radii.map(active);
+    let max_l_rx = radii[0][0].max(radii[3][0]);
+    let max_r_rx = radii[1][0].max(radii[2][0]);
+    (radii, max_l_rx, max_r_rx)
+}
+
+/// Computes non-overlapping `(top_end, bot_start)` band boundaries for a shape
+/// spanning `[t, b]` with active corner `radii`.
+#[inline]
+fn curved_band_bounds(t: f32, b: f32, radii: [[f32; 2]; 4]) -> (f32, f32) {
+    let y_top = (t + radii[0][1].max(radii[1][1])).min(b);
+    let y_bot = (b - radii[3][1].max(radii[2][1])).max(t);
+    if y_top <= y_bot {
+        (y_top, y_bot)
+    } else {
+        let mid = 0.5 * (y_top + y_bot);
+        (mid, mid)
+    }
 }
 
 /// Evaluates the 2D Gaussian-convolved alpha of `shape` (in device pixels) at
@@ -393,7 +610,9 @@ fn integrate_bottom_band(
 /// - For general elliptical rounded rectangles, decomposes `[t, b]` into a
 ///   top curved band, an exact closed-form middle straight band (when present),
 ///   and a bottom curved band — clamping overlapping opposite-corner bands
-///   cleanly at their midpoint so there is never double counting.
+///   cleanly at their midpoint so there is never double counting, and
+///   collapsing bands horizontally whenever `p.x` lies beyond Gaussian reach
+///   of the active corners.
 #[must_use]
 pub fn rounded_rect_shadow(shape: &RoundedRect, p: [f32; 2], sigma: f32) -> f32 {
     let [l, t, r, b] = shape.rect;
@@ -408,65 +627,88 @@ pub fn rounded_rect_shadow(shape: &RoundedRect, p: [f32; 2], sigma: f32) -> f32 
     }
 
     let [px, py] = p;
-    let is_rect = shape.radii.iter().all(|rad| rad[0].min(rad[1]) <= 1e-4);
-    if is_rect {
-        return (cdf_interval(px, l, r, sigma) * cdf_interval(py, t, b, sigma)).clamp(0.0, 1.0);
+    let reach = 0.5 + BLUR_OUTSET_SIGMAS * sigma;
+    if px <= l - reach || px >= r + reach || py <= t - reach || py >= b + reach {
+        return 0.0;
     }
 
-    let [tl, tr, br, bl] = shape.radii;
-    let tl_ry = if tl[0] > 1e-4 && tl[1] > 1e-4 {
-        tl[1]
-    } else {
-        0.0
-    };
-    let tr_ry = if tr[0] > 1e-4 && tr[1] > 1e-4 {
-        tr[1]
-    } else {
-        0.0
-    };
-    let br_ry = if br[0] > 1e-4 && br[1] > 1e-4 {
-        br[1]
-    } else {
-        0.0
-    };
-    let bl_ry = if bl[0] > 1e-4 && bl[1] > 1e-4 {
-        bl[1]
-    } else {
-        0.0
-    };
+    let s = sigma * SQRT_2;
+    let inv_s = 1.0 / s;
+    let ([tl, tr, br, bl], max_l_rx, max_r_rx) = active_corner_radii(shape);
 
-    let y_top = (t + tl_ry.max(tr_ry)).min(b);
-    let y_bot = (b - bl_ry.max(br_ry)).max(t);
-    let (top_end, bot_start) = if y_top <= y_bot {
-        (y_top, y_bot)
-    } else {
-        let mid = 0.5 * (y_top + y_bot);
-        (mid, mid)
-    };
+    // Square rectangle: exact separable closed form (preserves bitwise diagonal
+    // symmetry), with interior early-out when strictly inside both axes' reach.
+    if max_l_rx == 0.0 && max_r_rx == 0.0 {
+        if px >= l + reach && px <= r - reach && py >= t + reach && py <= b - reach {
+            return 1.0;
+        }
+        return (cdf_interval_with(px, l, r, sigma, s, inv_s)
+            * cdf_interval_with(py, t, b, sigma, s, inv_s))
+        .clamp(0.0, 1.0);
+    }
+    // Exact full horizontal collapse for rounded rectangles when `px` lies
+    // strictly beyond Gaussian reach of every curved corner on both sides.
+    if px >= l + max_l_rx + reach && px <= r - max_r_rx - reach {
+        if py >= t + reach && py <= b - reach {
+            return 1.0;
+        }
+        return cdf_interval_with(py, t, b, sigma, s, inv_s);
+    }
 
-    let reach = 0.5 + BLUR_OUTSET_SIGMAS * sigma;
+    let (top_end, bot_start) = curved_band_bounds(t, b, [tl, tr, br, bl]);
     let win_lo = py - reach;
     let win_hi = py + reach;
-
     let mut total = 0.0_f32;
 
-    // Middle straight band: exact closed form, zero loops.
-    if bot_start > top_end {
-        total += cdf_interval(py, top_end, bot_start, sigma) * cdf_interval(px, l, r, sigma);
+    if bot_start > top_end && win_hi > top_end && win_lo < bot_start {
+        let mid_y = cdf_interval_with(py, top_end, bot_start, sigma, s, inv_s);
+        total += if px >= l + reach && px <= r - reach {
+            mid_y
+        } else {
+            mid_y * cdf_interval_with(px, l, r, sigma, s, inv_s)
+        };
     }
 
-    // Top curved band.
     let top_a = t.max(win_lo);
     let top_c = top_end.min(win_hi);
     if top_c > top_a {
-        total += integrate_top_band(shape, px, py, sigma, t, top_a, top_c);
+        let top_l_rx = if top_c > b - bl[1] { max_l_rx } else { tl[0] };
+        let top_r_rx = if top_c > b - br[1] { max_r_rx } else { tr[0] };
+        total += integrate_top_band(
+            shape,
+            px,
+            py,
+            sigma,
+            s,
+            inv_s,
+            reach,
+            t,
+            top_a,
+            top_c,
+            top_l_rx > 0.0 && px < l + top_l_rx + reach,
+            top_r_rx > 0.0 && px > r - top_r_rx - reach,
+        );
     }
 
-    // Bottom curved band.
     let bot_a = bot_start.max(win_lo);
     let bot_c = b.min(win_hi);
     if bot_c > bot_a {
-        total += integrate_bottom_band(shape, px, py, sigma, b, bot_a, bot_c);
+        let bot_l_rx = if bot_a < t + tl[1] { max_l_rx } else { bl[0] };
+        let bot_r_rx = if bot_a < t + tr[1] { max_r_rx } else { br[0] };
+        total += integrate_bottom_band(
+            shape,
+            px,
+            py,
+            sigma,
+            s,
+            inv_s,
+            reach,
+            b,
+            bot_a,
+            bot_c,
+            bot_l_rx > 0.0 && px < l + bot_l_rx + reach,
+            bot_r_rx > 0.0 && px > r - bot_r_rx - reach,
+        );
     }
 
     total.clamp(0.0, 1.0)
@@ -506,6 +748,595 @@ pub fn box_shadow_alpha(
         match shadow_shape {
             Some(shape) => (rounded_rect_shadow(shape, p, sigma) * outside).clamp(0.0, 1.0),
             None => 0.0,
+        }
+    }
+}
+
+/// One precomputed vertical quadrature sample along a curved corner band.
+#[derive(Debug, Clone, Copy, Default)]
+struct BandSample {
+    /// Exact telescoping Gaussian vertical weight (`> 0.0`).
+    w: f32,
+    /// Left horizontal boundary `x_l(y_mid)` at this sample row.
+    x_l: f32,
+    /// Right horizontal boundary `x_r(y_mid)` at this sample row.
+    x_r: f32,
+}
+
+/// Precomputed vertical state for one curved corner band on a single scanline.
+#[derive(Debug, Clone, Copy)]
+struct BandRowPlan {
+    /// Total vertical Gaussian weight `cdf_interval(py, a, c, sigma)` used when
+    /// `px` collapses horizontally outside both curved corners.
+    y_total: f32,
+    /// Maximum active left corner horizontal radius in `[a, c]` (`0.0` if square).
+    left_rx: f32,
+    /// Maximum active right corner horizontal radius in `[a, c]` (`0.0` if square).
+    right_rx: f32,
+    /// Number of active samples (`w > 0.0`) populated in `samples[..len]`.
+    len: usize,
+    /// Hoisted `(w_k, x_l_k, x_r_k)` quadrature samples.
+    samples: [BandSample; MAX_CORNER_BAND_SAMPLES],
+}
+
+impl BandRowPlan {
+    const EMPTY: Self = Self {
+        y_total: 0.0,
+        left_rx: 0.0,
+        right_rx: 0.0,
+        len: 0,
+        samples: [BandSample {
+            w: 0.0,
+            x_l: 0.0,
+            x_r: 0.0,
+        }; MAX_CORNER_BAND_SAMPLES],
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_top(
+        shape: &RoundedRect,
+        py: f32,
+        sigma: f32,
+        s: f32,
+        inv_s: f32,
+        t: f32,
+        a: f32,
+        c: f32,
+        left_rx: f32,
+        right_rx: f32,
+    ) -> Self {
+        let mut plan = Self::EMPTY;
+        if c <= a {
+            return plan;
+        }
+        plan.y_total = cdf_interval_with(py, a, c, sigma, s, inv_s);
+        plan.left_rx = left_rx;
+        plan.right_rx = right_rx;
+        let n = band_sample_count(shape, a, c, sigma);
+        let s0 = (a - t).max(0.0).sqrt();
+        let s1 = (c - t).max(0.0).sqrt();
+        let ds = (s1 - s0) / n as f32;
+        let mut cdf_prev = cdf_edge_with(py - a, sigma, s, inv_s);
+        for k in 0..n {
+            let sk = s0 + (k as f32) * ds;
+            let sk1 = if k + 1 == n {
+                s1
+            } else {
+                s0 + ((k + 1) as f32) * ds
+            };
+            let v_next = if k + 1 == n { c } else { t + sk1 * sk1 };
+            let cdf_next = cdf_edge_with(py - v_next, sigma, s, inv_s);
+            let w = cdf_prev - cdf_next;
+            if w > 0.0 {
+                let s_mid = 0.5 * (sk + sk1);
+                let y_mid = t + s_mid * s_mid;
+                let (x_l, x_r) = row_x_bounds(shape, y_mid);
+                plan.samples[plan.len] = BandSample { w, x_l, x_r };
+                plan.len += 1;
+            }
+            cdf_prev = cdf_next;
+        }
+        plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_bottom(
+        shape: &RoundedRect,
+        py: f32,
+        sigma: f32,
+        s: f32,
+        inv_s: f32,
+        b: f32,
+        a: f32,
+        c: f32,
+        left_rx: f32,
+        right_rx: f32,
+    ) -> Self {
+        let mut plan = Self::EMPTY;
+        if c <= a {
+            return plan;
+        }
+        plan.y_total = cdf_interval_with(py, a, c, sigma, s, inv_s);
+        plan.left_rx = left_rx;
+        plan.right_rx = right_rx;
+        let n = band_sample_count(shape, a, c, sigma);
+        let s0 = (b - c).max(0.0).sqrt();
+        let s1 = (b - a).max(0.0).sqrt();
+        let ds = (s1 - s0) / n as f32;
+        let mut cdf_prev = cdf_edge_with(c - py, sigma, s, inv_s);
+        for k in 0..n {
+            let sk = s0 + (k as f32) * ds;
+            let sk1 = if k + 1 == n {
+                s1
+            } else {
+                s0 + ((k + 1) as f32) * ds
+            };
+            let v_next = if k + 1 == n { a } else { b - sk1 * sk1 };
+            let cdf_next = cdf_edge_with(v_next - py, sigma, s, inv_s);
+            let w = cdf_prev - cdf_next;
+            if w > 0.0 {
+                let s_mid = 0.5 * (sk + sk1);
+                let y_mid = b - s_mid * s_mid;
+                let (x_l, x_r) = row_x_bounds(shape, y_mid);
+                plan.samples[plan.len] = BandSample { w, x_l, x_r };
+                plan.len += 1;
+            }
+            cdf_prev = cdf_next;
+        }
+        plan
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_x(
+        &self,
+        px: f32,
+        l: f32,
+        r: f32,
+        sigma: f32,
+        s: f32,
+        inv_s: f32,
+        reach: f32,
+        rect_x_cov: f32,
+    ) -> f32 {
+        if self.y_total <= 0.0 {
+            return 0.0;
+        }
+        let left_curved = self.left_rx > 0.0 && px < l + self.left_rx + reach;
+        let right_curved = self.right_rx > 0.0 && px > r - self.right_rx - reach;
+        if !left_curved && !right_curved {
+            return self.y_total * rect_x_cov;
+        }
+        let samples = &self.samples[..self.len];
+        if sigma >= BOX_FILTER_MAX_SIGMA {
+            if left_curved && !right_curved {
+                let cdf_r = if px <= r - reach {
+                    -0.5
+                } else {
+                    cdf_edge_large(px - r, inv_s)
+                };
+                let mut acc = 0.0_f32;
+                for sample in samples {
+                    acc +=
+                        sample.w * (cdf_edge_large(px - sample.x_l, inv_s) - cdf_r).clamp(0.0, 1.0);
+                }
+                return acc;
+            }
+            if !left_curved && right_curved {
+                let cdf_l = if px >= l + reach {
+                    0.5
+                } else {
+                    cdf_edge_large(px - l, inv_s)
+                };
+                let mut acc = 0.0_f32;
+                for sample in samples {
+                    acc +=
+                        sample.w * (cdf_l - cdf_edge_large(px - sample.x_r, inv_s)).clamp(0.0, 1.0);
+                }
+                return acc;
+            }
+            let mut acc = 0.0_f32;
+            for sample in samples {
+                if sample.x_r > sample.x_l {
+                    let x_cov = (cdf_edge_large(px - sample.x_l, inv_s)
+                        - cdf_edge_large(px - sample.x_r, inv_s))
+                    .clamp(0.0, 1.0);
+                    acc += sample.w * x_cov;
+                }
+            }
+            acc
+        } else {
+            if left_curved && !right_curved {
+                let cdf_r = if px <= r - reach {
+                    -0.5
+                } else {
+                    cdf_edge_with(px - r, sigma, s, inv_s)
+                };
+                let mut acc = 0.0_f32;
+                for sample in samples {
+                    acc += sample.w
+                        * (cdf_edge_with(px - sample.x_l, sigma, s, inv_s) - cdf_r).clamp(0.0, 1.0);
+                }
+                return acc;
+            }
+            if !left_curved && right_curved {
+                let cdf_l = if px >= l + reach {
+                    0.5
+                } else {
+                    cdf_edge_with(px - l, sigma, s, inv_s)
+                };
+                let mut acc = 0.0_f32;
+                for sample in samples {
+                    acc += sample.w
+                        * (cdf_l - cdf_edge_with(px - sample.x_r, sigma, s, inv_s)).clamp(0.0, 1.0);
+                }
+                return acc;
+            }
+            let mut acc = 0.0_f32;
+            for sample in samples {
+                if sample.x_r > sample.x_l {
+                    acc +=
+                        sample.w * cdf_interval_with(px, sample.x_l, sample.x_r, sigma, s, inv_s);
+                }
+            }
+            acc
+        }
+    }
+}
+
+/// Scanline-precomputed evaluator for [`rounded_rect_shadow`] along a fixed
+/// horizontal row `py`.
+///
+/// Hoists all vertical `cdf_edge` evaluations, corner-band sample positions,
+/// and ellipse `sqrt` calculations out of the horizontal pixel loop while
+/// remaining mathematically equivalent (`<= 1e-6`) to [`rounded_rect_shadow`].
+#[derive(Debug, Clone)]
+pub struct ShadowRowPlan(RowPlanInner);
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+enum RowPlanInner {
+    /// Scanline lies outside the shape's vertical Gaussian reach (`0.0` everywhere).
+    Empty,
+    /// Unblurred shape (`sigma <= 1e-4` or `NaN`): evaluates exact pixel coverage.
+    Sharp {
+        shape: RoundedRect,
+        py: f32,
+        straight_y: bool,
+        rect_y_cov: f32,
+        is_square: bool,
+    },
+    /// Scanline does not intersect any curved corner band (either all corners
+    /// are square, or `py` lies strictly inside the middle straight section).
+    Separable {
+        l: f32,
+        r: f32,
+        max_l_rx: f32,
+        max_r_rx: f32,
+        y_cov: f32,
+        full_y: f32,
+        y_full: bool,
+        sigma: f32,
+        s: f32,
+        inv_s: f32,
+        reach: f32,
+    },
+    /// Scanline overlaps at least one curved corner band.
+    Curved {
+        l: f32,
+        r: f32,
+        max_l_rx: f32,
+        max_r_rx: f32,
+        full_y: f32,
+        y_full: bool,
+        mid_y: f32,
+        top: BandRowPlan,
+        bot: BandRowPlan,
+        sigma: f32,
+        s: f32,
+        inv_s: f32,
+        reach: f32,
+    },
+}
+
+impl ShadowRowPlan {
+    /// Builds a scanline plan for evaluating `rounded_rect_shadow(shape, [px, py], sigma)`
+    /// across all `px` on row `py`.
+    #[must_use]
+    pub fn new(shape: &RoundedRect, py: f32, sigma: f32) -> Self {
+        let [l, t, r, b] = shape.rect;
+        if !(r > l && b > t) || (sigma.is_infinite() && sigma.is_sign_positive()) {
+            return Self(RowPlanInner::Empty);
+        }
+        if sigma.is_nan() || sigma <= 1e-4 {
+            return Self::new_sharp(shape, py);
+        }
+
+        let reach = 0.5 + BLUR_OUTSET_SIGMAS * sigma;
+        if py <= t - reach || py >= b + reach {
+            return Self(RowPlanInner::Empty);
+        }
+
+        let s = sigma * SQRT_2;
+        let inv_s = 1.0 / s;
+        let ([tl, tr, br, bl], max_l_rx, max_r_rx) = active_corner_radii(shape);
+        let y_full = py >= t + reach && py <= b - reach;
+
+        let make_separable = |max_l_rx, max_r_rx, y_cov, full_y| {
+            Self(RowPlanInner::Separable {
+                l,
+                r,
+                max_l_rx,
+                max_r_rx,
+                y_cov,
+                full_y,
+                y_full,
+                sigma,
+                s,
+                inv_s,
+                reach,
+            })
+        };
+
+        if max_l_rx == 0.0 && max_r_rx == 0.0 {
+            let full_y = cdf_interval_with(py, t, b, sigma, s, inv_s);
+            if full_y <= 0.0 {
+                return Self(RowPlanInner::Empty);
+            }
+            return make_separable(0.0, 0.0, full_y, full_y);
+        }
+
+        let full_y = if y_full {
+            1.0
+        } else {
+            cdf_interval_with(py, t, b, sigma, s, inv_s)
+        };
+        let (top_end, bot_start) = curved_band_bounds(t, b, [tl, tr, br, bl]);
+        let win_lo = py - reach;
+        let win_hi = py + reach;
+
+        let mid_y = if bot_start > top_end && win_hi > top_end && win_lo < bot_start {
+            cdf_interval_with(py, top_end, bot_start, sigma, s, inv_s)
+        } else {
+            0.0
+        };
+
+        let top_a = t.max(win_lo);
+        let top_c = top_end.min(win_hi);
+        let bot_a = bot_start.max(win_lo);
+        let bot_c = b.min(win_hi);
+
+        if top_c <= top_a && bot_c <= bot_a {
+            if mid_y <= 0.0 && full_y <= 0.0 {
+                return Self(RowPlanInner::Empty);
+            }
+            return make_separable(max_l_rx, max_r_rx, mid_y, full_y);
+        }
+
+        let top = if top_c > top_a {
+            let top_l_rx = if top_c > b - bl[1] { max_l_rx } else { tl[0] };
+            let top_r_rx = if top_c > b - br[1] { max_r_rx } else { tr[0] };
+            BandRowPlan::new_top(
+                shape, py, sigma, s, inv_s, t, top_a, top_c, top_l_rx, top_r_rx,
+            )
+        } else {
+            BandRowPlan::EMPTY
+        };
+        let bot = if bot_c > bot_a {
+            let bot_l_rx = if bot_a < t + tl[1] { max_l_rx } else { bl[0] };
+            let bot_r_rx = if bot_a < t + tr[1] { max_r_rx } else { br[0] };
+            BandRowPlan::new_bottom(
+                shape, py, sigma, s, inv_s, b, bot_a, bot_c, bot_l_rx, bot_r_rx,
+            )
+        } else {
+            BandRowPlan::EMPTY
+        };
+
+        Self(RowPlanInner::Curved {
+            l,
+            r,
+            max_l_rx,
+            max_r_rx,
+            full_y,
+            y_full,
+            mid_y,
+            top,
+            bot,
+            sigma,
+            s,
+            inv_s,
+            reach,
+        })
+    }
+
+    fn new_sharp(shape: &RoundedRect, py: f32) -> Self {
+        let [_, t, _, b] = shape.rect;
+        if py + 0.5 <= t || py - 0.5 >= b {
+            return Self(RowPlanInner::Empty);
+        }
+        let rect_y_cov = ((py + 0.5).min(b) - (py - 0.5).max(t)).clamp(0.0, 1.0);
+        let is_square = shape.radii.iter().all(|rad| {
+            !rad[0].is_finite()
+                || !rad[1].is_finite()
+                || rad[0].min(rad[1]) <= geometry::SQUARE_CORNER
+        });
+        let max_top_ry = shape.radii[0][1].max(shape.radii[1][1]);
+        let max_bot_ry = shape.radii[2][1].max(shape.radii[3][1]);
+        let straight_y = is_square || (py - 0.5 >= t + max_top_ry && py + 0.5 <= b - max_bot_ry);
+        Self(RowPlanInner::Sharp {
+            shape: *shape,
+            py,
+            straight_y,
+            rect_y_cov,
+            is_square,
+        })
+    }
+
+    /// Evaluates [`rounded_rect_shadow`] at pixel centre `[px, py]` using this
+    /// scanline plan.
+    #[inline]
+    #[must_use]
+    pub fn eval_x(&self, px: f32) -> f32 {
+        match &self.0 {
+            RowPlanInner::Empty => 0.0,
+            RowPlanInner::Sharp {
+                shape,
+                py,
+                straight_y,
+                rect_y_cov,
+                is_square,
+            } => {
+                if *straight_y || *is_square {
+                    let [l, _, r, _] = shape.rect;
+                    let cx = ((px + 0.5).min(r) - (px - 0.5).max(l)).clamp(0.0, 1.0);
+                    (cx * *rect_y_cov).clamp(0.0, 1.0)
+                } else {
+                    geometry::coverage(shape, [px, *py], 1.0)
+                }
+            }
+            RowPlanInner::Separable {
+                l,
+                r,
+                max_l_rx,
+                max_r_rx,
+                y_cov,
+                full_y,
+                y_full,
+                sigma,
+                s,
+                inv_s,
+                reach,
+            } => {
+                if px <= *l - *reach || px >= *r + *reach {
+                    return 0.0;
+                }
+                if *max_l_rx == 0.0 && *max_r_rx == 0.0 {
+                    if *y_full && px >= *l + *reach && px <= *r - *reach {
+                        return 1.0;
+                    }
+                    let x_cov = if *sigma >= BOX_FILTER_MAX_SIGMA {
+                        (cdf_edge_large(px - *l, *inv_s) - cdf_edge_large(px - *r, *inv_s))
+                            .clamp(0.0, 1.0)
+                    } else {
+                        cdf_interval_with(px, *l, *r, *sigma, *s, *inv_s)
+                    };
+                    return (*y_cov * x_cov).clamp(0.0, 1.0);
+                }
+                if px >= *l + *max_l_rx + *reach && px <= *r - *max_r_rx - *reach {
+                    return if *y_full { 1.0 } else { *full_y };
+                }
+                let x_cov = if px >= *l + *reach && px <= *r - *reach {
+                    1.0
+                } else if *sigma >= BOX_FILTER_MAX_SIGMA {
+                    (cdf_edge_large(px - *l, *inv_s) - cdf_edge_large(px - *r, *inv_s))
+                        .clamp(0.0, 1.0)
+                } else {
+                    cdf_interval_with(px, *l, *r, *sigma, *s, *inv_s)
+                };
+                (*y_cov * x_cov).clamp(0.0, 1.0)
+            }
+            RowPlanInner::Curved {
+                l,
+                r,
+                max_l_rx,
+                max_r_rx,
+                full_y,
+                y_full,
+                mid_y,
+                top,
+                bot,
+                sigma,
+                s,
+                inv_s,
+                reach,
+            } => {
+                if px <= *l - *reach || px >= *r + *reach {
+                    return 0.0;
+                }
+                if px >= *l + *max_l_rx + *reach && px <= *r - *max_r_rx - *reach {
+                    return if *y_full { 1.0 } else { *full_y };
+                }
+                let rect_x_cov = if px >= *l + *reach && px <= *r - *reach {
+                    1.0
+                } else if *sigma >= BOX_FILTER_MAX_SIGMA {
+                    (cdf_edge_large(px - *l, *inv_s) - cdf_edge_large(px - *r, *inv_s))
+                        .clamp(0.0, 1.0)
+                } else {
+                    cdf_interval_with(px, *l, *r, *sigma, *s, *inv_s)
+                };
+                let mut total = *mid_y * rect_x_cov;
+                if top.y_total > 0.0 {
+                    total += top.eval_x(px, *l, *r, *sigma, *s, *inv_s, *reach, rect_x_cov);
+                }
+                if bot.y_total > 0.0 {
+                    total += bot.eval_x(px, *l, *r, *sigma, *s, *inv_s, *reach, rect_x_cov);
+                }
+                total.clamp(0.0, 1.0)
+            }
+        }
+    }
+
+    /// Returns `true` when this scanline is guaranteed to evaluate to `0.0` at
+    /// every horizontal position `px`.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        matches!(self.0, RowPlanInner::Empty)
+    }
+
+    /// Returns a conservative horizontal interval `[x_min, x_max]` on this
+    /// scanline where [`eval_x`](Self::eval_x) is guaranteed to equal `1.0`,
+    /// or `None` when no such interval exists.
+    #[inline]
+    #[must_use]
+    pub fn full_interior_x_range(&self) -> Option<(f32, f32)> {
+        match &self.0 {
+            RowPlanInner::Empty => None,
+            RowPlanInner::Sharp {
+                shape,
+                straight_y,
+                rect_y_cov,
+                is_square,
+                ..
+            } => {
+                if *rect_y_cov < 1.0 {
+                    return None;
+                }
+                let [l, _, r, _] = shape.rect;
+                let (lo, hi) = if *straight_y || *is_square {
+                    (l + 0.5, r - 0.5)
+                } else {
+                    let max_l = shape.radii[0][0].max(shape.radii[3][0]).max(0.0);
+                    let max_r = shape.radii[1][0].max(shape.radii[2][0]).max(0.0);
+                    (l + max_l + 0.5, r - max_r - 0.5)
+                };
+                (lo <= hi).then_some((lo, hi))
+            }
+            RowPlanInner::Separable {
+                l,
+                r,
+                max_l_rx,
+                max_r_rx,
+                y_full,
+                reach,
+                ..
+            }
+            | RowPlanInner::Curved {
+                l,
+                r,
+                max_l_rx,
+                max_r_rx,
+                y_full,
+                reach,
+                ..
+            } => {
+                if !*y_full {
+                    return None;
+                }
+                let lo = *l + *max_l_rx + *reach;
+                let hi = *r - *max_r_rx - *reach;
+                (lo <= hi).then_some((lo, hi))
+            }
         }
     }
 }
@@ -1492,5 +2323,271 @@ mod tests {
         eprintln!(
             "max f64 convolution error across all shadow cases: {global_max_levels:.4} / 255 levels"
         );
+    }
+
+    #[test]
+    fn erf_approx_dense_accuracy_and_huge_saturation() {
+        // Huge arguments must saturate cleanly to ±1.0 with zero NaN / inf.
+        for x in [6.0_f32, 10.0, 100.0, 1e6, 1e30, f32::MAX, f32::INFINITY] {
+            let pos = erf_approx(x);
+            let neg = erf_approx(-x);
+            assert!(pos.is_finite() && pos == 1.0, "erf({x}) = {pos}");
+            assert!(neg.is_finite() && neg == -1.0, "erf(-{x}) = {neg}");
+        }
+        assert_eq!(erf_approx(0.0), 0.0);
+        assert_eq!(erf_approx(-0.0), 0.0);
+        assert_eq!(erf_approx(f32::NAN), 0.0);
+
+        // Dense sweep against high-precision f64 Simpson integral of 2/√π exp(-t²).
+        let erf_f64 = |x: f64| -> f64 {
+            let n = 400_usize;
+            let h = x / n as f64;
+            let mut sum = 1.0 + (-x * x).exp();
+            for i in 1..n {
+                let t = i as f64 * h;
+                let w = if i % 2 == 0 { 2.0 } else { 4.0 };
+                sum += w * (-t * t).exp();
+            }
+            (2.0 / std::f64::consts::PI.sqrt()) * sum * (h / 3.0)
+        };
+
+        let mut worst = 0.0_f64;
+        for step in 0..=600 {
+            let x = step as f32 * 0.01;
+            let got = erf_approx(x);
+            let want = erf_f64(f64::from(x));
+            let err = (f64::from(got) - want).abs();
+            worst = worst.max(err);
+            assert!(
+                err < 2e-6,
+                "erf_approx({x}) = {got}, ref = {want}, err = {err:e}"
+            );
+            assert_eq!(erf_approx(-x), -got, "odd symmetry at {x}");
+        }
+        eprintln!("max erf_approx error over [0, 6]: {worst:.3e}");
+    }
+
+    #[test]
+    fn horizontal_collapse_seam_is_continuous_and_monotonic() {
+        let cases = [
+            (
+                "uniform_r24_sigma8",
+                RoundedRect {
+                    rect: [0.0, 0.0, 400.0, 300.0],
+                    radii: [[24.0, 24.0]; 4],
+                },
+                8.0_f32,
+            ),
+            (
+                "uniform_r48_sigma16",
+                RoundedRect {
+                    rect: [0.0, 0.0, 500.0, 400.0],
+                    radii: [[48.0, 48.0]; 4],
+                },
+                16.0_f32,
+            ),
+            (
+                "elliptical_sigma32",
+                RoundedRect {
+                    rect: [0.0, 0.0, 600.0, 400.0],
+                    radii: [[36.0, 14.0], [18.0, 32.0], [28.0, 20.0], [12.0, 24.0]],
+                },
+                32.0_f32,
+            ),
+            (
+                "small_sigma2",
+                RoundedRect {
+                    rect: [0.0, 0.0, 200.0, 150.0],
+                    radii: [[20.0, 20.0]; 4],
+                },
+                2.0_f32,
+            ),
+        ];
+
+        for (name, shape, sigma) in cases {
+            let reach = 0.5 + BLUR_OUTSET_SIGMAS * sigma;
+            let [l, t, r, b] = shape.rect;
+            let seams_x = [
+                l + shape.radii[0][0] + reach,
+                l + shape.radii[3][0] + reach,
+                r - shape.radii[1][0] - reach,
+                r - shape.radii[2][0] - reach,
+            ];
+            for &sx in &seams_x {
+                for &py in &[t - 4.0, t + 0.5, t + 10.5, 0.5 * (t + b), b - 10.5, b - 0.5] {
+                    let left_v = rounded_rect_shadow(&shape, [sx - 1e-3, py], sigma);
+                    let mid_v = rounded_rect_shadow(&shape, [sx, py], sigma);
+                    let right_v = rounded_rect_shadow(&shape, [sx + 1e-3, py], sigma);
+                    let jump = (left_v - mid_v)
+                        .abs()
+                        .max((mid_v - right_v).abs())
+                        .max((left_v - right_v).abs());
+                    let jump_levels = jump * 255.0;
+                    assert!(
+                        jump_levels < 0.5,
+                        "{name} at seam x={sx}, y={py}: jump={jump_levels:.4} levels ({left_v} -> {mid_v} -> {right_v})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn high_blur_and_varied_radii_match_f64_convolution_within_one_level() {
+        let sigmas: &[f32] = &[8.0, 16.0, 32.0];
+        let cases = [
+            AlphaCase {
+                name: "outer_r12_high_blur",
+                border_box: RoundedRect {
+                    rect: [40.0, 40.0, 160.0, 120.0],
+                    radii: [[12.0, 12.0]; 4],
+                },
+                offset: [0.0, 4.0],
+                spread: 0.0,
+                inset: false,
+                window: (16, 16, 168, 132),
+            },
+            AlphaCase {
+                name: "outer_r24_high_blur",
+                border_box: RoundedRect {
+                    rect: [40.0, 40.0, 160.0, 120.0],
+                    radii: [[24.0, 24.0]; 4],
+                },
+                offset: [0.0, 4.0],
+                spread: 0.0,
+                inset: false,
+                window: (16, 16, 168, 132),
+            },
+            AlphaCase {
+                name: "outer_r48_high_blur",
+                border_box: RoundedRect {
+                    rect: [40.0, 40.0, 180.0, 148.0],
+                    radii: [[48.0, 48.0]; 4],
+                },
+                offset: [0.0, 4.0],
+                spread: 0.0,
+                inset: false,
+                window: (16, 16, 188, 160),
+            },
+            AlphaCase {
+                name: "inset_r24_high_blur",
+                border_box: RoundedRect {
+                    rect: [20.0, 20.0, 140.0, 100.0],
+                    radii: [[24.0, 24.0]; 4],
+                },
+                offset: [0.0, 4.0],
+                spread: 0.0,
+                inset: true,
+                window: (16, 16, 128, 88),
+            },
+            AlphaCase {
+                name: "elliptical_high_blur",
+                border_box: RoundedRect {
+                    rect: [30.0, 30.0, 150.0, 110.0],
+                    radii: [[36.0, 12.0], [12.0, 36.0], [28.0, 16.0], [16.0, 28.0]],
+                },
+                offset: [2.0, 3.0],
+                spread: 0.0,
+                inset: false,
+                window: (12, 12, 156, 120),
+            },
+            AlphaCase {
+                name: "nonuniform_inset_high_blur",
+                border_box: RoundedRect {
+                    rect: [20.0, 20.0, 140.0, 110.0],
+                    radii: [[8.0, 8.0], [16.0, 16.0], [24.0, 24.0], [32.0, 32.0]],
+                },
+                offset: [3.0, 2.0],
+                spread: 2.0,
+                inset: true,
+                window: (16, 16, 128, 98),
+            },
+        ];
+
+        let mut worst = 0.0_f64;
+        for ac in &cases {
+            let err = check_alpha_case(ac, sigmas);
+            eprintln!("  high-blur `{}`: max error = {err:.4} / 255", ac.name);
+            worst = worst.max(err);
+        }
+        eprintln!("max high-blur f64 convolution error: {worst:.4} / 255 levels");
+        assert!(worst <= 1.0);
+    }
+
+    #[test]
+    fn row_plan_matches_scalar_rounded_rect_shadow_within_1e6() {
+        let shapes = [
+            (
+                "square",
+                RoundedRect {
+                    rect: [20.25, 18.5, 140.75, 96.25],
+                    radii: [[0.0; 2]; 4],
+                },
+            ),
+            (
+                "uniform_r24",
+                RoundedRect {
+                    rect: [20.0, 20.0, 180.0, 120.0],
+                    radii: [[24.0, 24.0]; 4],
+                },
+            ),
+            (
+                "circle",
+                RoundedRect {
+                    rect: [10.0, 10.0, 90.0, 90.0],
+                    radii: [[40.0, 40.0]; 4],
+                },
+            ),
+            (
+                "nonuniform",
+                RoundedRect {
+                    rect: [15.0, 15.0, 155.0, 115.0],
+                    radii: [[0.0, 0.0], [16.0, 16.0], [28.0, 28.0], [12.0, 12.0]],
+                },
+            ),
+            (
+                "elliptical",
+                RoundedRect {
+                    rect: [10.0, 10.0, 170.0, 110.0],
+                    radii: [[36.0, 12.0], [14.0, 30.0], [24.0, 18.0], [10.0, 22.0]],
+                },
+            ),
+            (
+                "overlapping_60_0_60_0",
+                RoundedRect {
+                    rect: [0.0, 0.0, 100.0, 100.0],
+                    radii: [[60.0, 60.0], [0.0, 0.0], [60.0, 60.0], [0.0, 0.0]],
+                },
+            ),
+        ];
+
+        let sigmas = [0.0_f32, 0.25, 1.0, 3.5, 4.0, 8.0, 16.0, 32.0];
+        for (name, shape) in shapes {
+            for &sigma in &sigmas {
+                for y in -10..140 {
+                    let py = y as f32 + 0.5;
+                    let plan = ShadowRowPlan::new(&shape, py, sigma);
+                    let interior = plan.full_interior_x_range();
+                    for x in -10..200 {
+                        let px = x as f32 + 0.5;
+                        let scalar = rounded_rect_shadow(&shape, [px, py], sigma);
+                        let planned = plan.eval_x(px);
+                        assert!(
+                            (scalar - planned).abs() <= 1e-6,
+                            "RowPlan mismatch on `{name}` sigma={sigma} at ({px},{py}): scalar={scalar}, plan={planned}"
+                        );
+                        if let Some((lo, hi)) = interior
+                            && px >= lo
+                            && px <= hi
+                        {
+                            assert_eq!(
+                                planned, 1.0,
+                                "full_interior_x_range violated on `{name}` sigma={sigma} at ({px},{py}): got {planned}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

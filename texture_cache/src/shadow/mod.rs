@@ -17,9 +17,9 @@ use std::rc::Rc;
 
 use iced_animate::__internal::dither;
 use iced_animate::__internal::geometry::{self, RoundedRect};
+use iced_animate::__internal::shadow::{ShadowRowPlan, spread_shape_f64};
 #[cfg(test)]
-use iced_animate::__internal::shadow::spread_shape;
-use iced_animate::__internal::shadow::{box_shadow_alpha, rounded_rect_shadow, spread_shape_f64};
+use iced_animate::__internal::shadow::{rounded_rect_shadow, spread_shape};
 use iced_animate::Corners;
 use iced_animate::gradient::Encoding;
 use iced_animate::shadow::{BLUR_OUTSET_SIGMAS, BoxShadow, BoxShadowList};
@@ -428,72 +428,344 @@ fn build_cell_draw(
     }
 }
 
+/// Scanline-hoisted border-box coverage helper for `shade_rect`.
 #[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
-fn shade_pixel(draw: &CellDraw, p_rel: [f32; 2], is_inset: bool) -> Option<([f32; 4], bool)> {
-    if draw.terms.is_empty() {
-        return None;
+struct BorderRowInfo<'a> {
+    border_box: &'a RoundedRect,
+    py: f32,
+    l: f32,
+    r: f32,
+    max_l_rx: f32,
+    max_r_rx: f32,
+    box_y_cov: f32,
+    straight_y: bool,
+}
+
+#[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+impl<'a> BorderRowInfo<'a> {
+    #[inline]
+    fn new(border_box: &'a RoundedRect, py: f32) -> Self {
+        let [l, t, r, b] = border_box.rect;
+        let box_y_cov = ((py + 0.5).min(b) - (py - 0.5).max(t)).clamp(0.0, 1.0);
+        let finite_rad = |rad: [f32; 2]| -> [f32; 2] {
+            if rad[0].is_finite()
+                && rad[1].is_finite()
+                && rad[0].min(rad[1]) > geometry::SQUARE_CORNER
+            {
+                rad
+            } else {
+                [0.0, 0.0]
+            }
+        };
+        let tl = finite_rad(border_box.radii[0]);
+        let tr = finite_rad(border_box.radii[1]);
+        let br = finite_rad(border_box.radii[2]);
+        let bl = finite_rad(border_box.radii[3]);
+        let max_l_rx = tl[0].max(bl[0]);
+        let max_r_rx = tr[0].max(br[0]);
+        let max_top_ry = tl[1].max(tr[1]);
+        let max_bot_ry = bl[1].max(br[1]);
+        let is_square = max_l_rx == 0.0 && max_r_rx == 0.0;
+        let straight_y = is_square || (py - 0.5 >= t + max_top_ry && py + 0.5 <= b - max_bot_ry);
+        Self {
+            border_box,
+            py,
+            l,
+            r,
+            max_l_rx,
+            max_r_rx,
+            box_y_cov,
+            straight_y,
+        }
     }
-    let (c, flat) = if let [only] = draw.terms.as_slice() {
-        let a_final = box_shadow_alpha(
-            &draw.border_box,
-            only.shape.as_ref(),
-            p_rel,
-            only.sigma,
-            is_inset,
-        );
-        if a_final <= 0.0 {
+
+    #[inline]
+    fn eval_x(&self, px: f32) -> f32 {
+        if self.box_y_cov <= 0.0 {
+            return 0.0;
+        }
+        if self.straight_y {
+            let cx = ((px + 0.5).min(self.r) - (px - 0.5).max(self.l)).clamp(0.0, 1.0);
+            return (cx * self.box_y_cov).clamp(0.0, 1.0);
+        }
+        if px - 0.5 >= self.l + self.max_l_rx && px + 0.5 <= self.r - self.max_r_rx {
+            return self.box_y_cov;
+        }
+        geometry::coverage(self.border_box, [px, self.py], 1.0)
+    }
+
+    /// Conservative relative-X interval `[lo, hi]` where `eval_x(px) == 1.0`.
+    #[inline]
+    fn interior_x_range(&self) -> Option<(f32, f32)> {
+        if self.box_y_cov < 1.0 {
             return None;
         }
-        let src_a = (only.color[3] * a_final).clamp(0.0, 1.0);
-        (
-            [
-                only.color[0] * src_a,
-                only.color[1] * src_a,
-                only.color[2] * src_a,
-                src_a,
-            ],
-            a_final == 1.0,
-        )
-    } else {
-        let box_cov = geometry::coverage(&draw.border_box, p_rel, 1.0);
-        let mask = if is_inset { box_cov } else { 1.0 - box_cov };
-        if mask <= 0.0 {
-            return None;
+        let (lo, hi) = if self.straight_y {
+            (self.l + 0.5, self.r - 0.5)
+        } else {
+            (self.l + self.max_l_rx + 0.5, self.r - self.max_r_rx - 0.5)
+        };
+        (lo <= hi).then_some((lo, hi))
+    }
+}
+
+/// Converts a relative-X interval `[lo_rel, hi_rel]` into a clamped slice index
+/// range `[skip_lo, skip_hi)` within a horizontal cell span starting at device
+/// pixel `span_x0` of length `span_len`.
+#[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+#[inline]
+fn rel_range_to_indices(
+    range: Option<(f32, f32)>,
+    ref_x: f64,
+    span_x0: i64,
+    span_len: usize,
+) -> (usize, usize) {
+    let Some((lo_rel, hi_rel)) = range else {
+        return (0, 0);
+    };
+    if !(lo_rel.is_finite() && hi_rel.is_finite() && lo_rel <= hi_rel) {
+        return (0, 0);
+    }
+    // Pixel index `i` has `px = (span_x0 + i) + 0.5 - ref_x`.
+    // Require `px >= lo_rel` and `px <= hi_rel` with a 1e-3 guard against f32 rounding.
+    let start_f = (f64::from(lo_rel) + ref_x - 0.5 - span_x0 as f64 + 1e-3).ceil();
+    let end_f = (f64::from(hi_rel) + ref_x - 0.5 - span_x0 as f64 - 1e-3).floor() + 1.0;
+    let lo = start_f.clamp(0.0, span_len as f64) as usize;
+    let hi = end_f.clamp(0.0, span_len as f64) as usize;
+    if lo < hi { (lo, hi) } else { (0, 0) }
+}
+
+/// Shades a single horizontal cell span (`[span_x0 .. span_x0 + span_len)`) on
+/// row `y`, writing only non-zero pixels via `write_pixel(local_idx, rgba8)`.
+#[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_possible_wrap,
+    reason = "cell span length is bounded by CELL (4096)"
+)]
+fn shade_cell_span<F: FnMut(usize, [u8; 4])>(
+    device: &Device,
+    draw: &CellDraw,
+    y: i64,
+    span_x0: i64,
+    span_len: usize,
+    is_inset: bool,
+    storage: dither::Storage,
+    mut write_pixel: F,
+) {
+    if draw.terms.is_empty() || span_len == 0 {
+        return;
+    }
+    let py = (y as f64 + 0.5 - draw.reference[1]) as f32;
+    let border_row = BorderRowInfo::new(&draw.border_box, py);
+    let ref_x = draw.reference[0];
+    let y_i32 = y as i32;
+
+    let mut emit = |idx: usize, x: i64, c: [f32; 4], flat: bool| {
+        if c[3] > 0.0 {
+            let noise = (device.dither && !flat).then(|| device.noise(x as i32, y_i32));
+            let q = dither::quantise(c, noise, storage);
+            if q[3] > 0 || q[0] > 0 || q[1] > 0 || q[2] > 0 {
+                write_pixel(idx, q);
+            }
         }
-        let mut acc = [0.0_f32; 4];
-        let mut flat = mask == 1.0;
-        for term in &draw.terms {
-            let a_shadow = if is_inset {
-                match &term.shape {
-                    Some(cutout) => {
-                        (1.0 - rounded_rect_shadow(cutout, p_rel, term.sigma)).clamp(0.0, 1.0)
+    };
+
+    if let [only] = draw.terms.as_slice() {
+        let plan = only
+            .shape
+            .as_ref()
+            .map(|shape| ShadowRowPlan::new(shape, py, only.sigma));
+
+        if is_inset {
+            if border_row.box_y_cov <= 0.0 {
+                return;
+            }
+            // Clamp active indices to pixels overlapping the border box horizontally.
+            let bx0 = ((f64::from(border_row.l) + ref_x - 0.5 - span_x0 as f64).floor() - 1.0)
+                .clamp(0.0, span_len as f64) as usize;
+            let bx1 = ((f64::from(border_row.r) + ref_x - 0.5 - span_x0 as f64).ceil() + 2.0)
+                .clamp(0.0, span_len as f64) as usize;
+            if bx0 >= bx1 {
+                return;
+            }
+            let interior = plan.as_ref().and_then(ShadowRowPlan::full_interior_x_range);
+            let (raw_skip_lo, raw_skip_hi) =
+                rel_range_to_indices(interior, ref_x, span_x0, span_len);
+            let skip_lo = raw_skip_lo.clamp(bx0, bx1);
+            let skip_hi = raw_skip_hi.clamp(bx0, bx1);
+            let segs: [(usize, usize); 2] = if skip_lo < skip_hi {
+                [(bx0, skip_lo), (skip_hi, bx1)]
+            } else {
+                [(bx0, bx1), (0, 0)]
+            };
+            let color = only.color;
+            for (s0, s1) in segs {
+                for idx in s0..s1 {
+                    let x = span_x0 + idx as i64;
+                    let px = (x as f64 + 0.5 - ref_x) as f32;
+                    let box_cov = border_row.eval_x(px);
+                    if box_cov <= 0.0 {
+                        continue;
                     }
-                    None => 1.0,
+                    let inner = match &plan {
+                        Some(p) => (1.0 - p.eval_x(px)).clamp(0.0, 1.0),
+                        None => 1.0,
+                    };
+                    let a_final = (inner * box_cov).clamp(0.0, 1.0);
+                    if a_final <= 0.0 {
+                        continue;
+                    }
+                    let src_a = (color[3] * a_final).clamp(0.0, 1.0);
+                    emit(
+                        idx,
+                        x,
+                        [color[0] * src_a, color[1] * src_a, color[2] * src_a, src_a],
+                        a_final == 1.0,
+                    );
+                }
+            }
+        } else {
+            let Some(plan) = plan else {
+                return;
+            };
+            if plan.is_empty() {
+                return;
+            }
+            let (skip_lo, skip_hi) =
+                rel_range_to_indices(border_row.interior_x_range(), ref_x, span_x0, span_len);
+            let segs: [(usize, usize); 2] = if skip_lo < skip_hi {
+                [(0, skip_lo), (skip_hi, span_len)]
+            } else {
+                [(0, span_len), (0, 0)]
+            };
+            let color = only.color;
+            for (s0, s1) in segs {
+                for idx in s0..s1 {
+                    let x = span_x0 + idx as i64;
+                    let px = (x as f64 + 0.5 - ref_x) as f32;
+                    let outside = 1.0 - border_row.eval_x(px);
+                    if outside <= 0.0 {
+                        continue;
+                    }
+                    let a_shadow = plan.eval_x(px);
+                    let a_final = (a_shadow * outside).clamp(0.0, 1.0);
+                    if a_final <= 0.0 {
+                        continue;
+                    }
+                    let src_a = (color[3] * a_final).clamp(0.0, 1.0);
+                    emit(
+                        idx,
+                        x,
+                        [color[0] * src_a, color[1] * src_a, color[2] * src_a, src_a],
+                        a_final == 1.0,
+                    );
+                }
+            }
+        }
+        return;
+    }
+
+    // Multi-term path.
+    if is_inset && border_row.box_y_cov <= 0.0 {
+        return;
+    }
+    let plans: Vec<Option<ShadowRowPlan>> = draw
+        .terms
+        .iter()
+        .map(|term| {
+            term.shape
+                .as_ref()
+                .map(|shape| ShadowRowPlan::new(shape, py, term.sigma))
+        })
+        .collect();
+
+    if !is_inset
+        && plans
+            .iter()
+            .all(|p| p.as_ref().is_none_or(ShadowRowPlan::is_empty))
+    {
+        return;
+    }
+
+    let (active_lo, active_hi, skip_range) = if is_inset {
+        let bx0 = ((f64::from(border_row.l) + ref_x - 0.5 - span_x0 as f64).floor() - 1.0)
+            .clamp(0.0, span_len as f64) as usize;
+        let bx1 = ((f64::from(border_row.r) + ref_x - 0.5 - span_x0 as f64).ceil() + 2.0)
+            .clamp(0.0, span_len as f64) as usize;
+        let mut inter: Option<(f32, f32)> = Some((f32::NEG_INFINITY, f32::INFINITY));
+        for plan in &plans {
+            if let Some((lo, hi)) = plan.as_ref().and_then(ShadowRowPlan::full_interior_x_range) {
+                if let Some((cur_lo, cur_hi)) = inter {
+                    let nl = cur_lo.max(lo);
+                    let nh = cur_hi.min(hi);
+                    inter = (nl <= nh).then_some((nl, nh));
                 }
             } else {
-                match &term.shape {
-                    Some(shape) => rounded_rect_shadow(shape, p_rel, term.sigma),
-                    None => 0.0,
-                }
-            };
-            if a_shadow > 0.0 && a_shadow < 1.0 {
-                flat = false;
-            }
-            let src_a = (term.color[3] * a_shadow).clamp(0.0, 1.0);
-            if src_a > 0.0 {
-                let inv = 1.0 - src_a;
-                acc[0] = term.color[0] * src_a + acc[0] * inv;
-                acc[1] = term.color[1] * src_a + acc[1] * inv;
-                acc[2] = term.color[2] * src_a + acc[2] * inv;
-                acc[3] = src_a + acc[3] * inv;
+                inter = None;
+                break;
             }
         }
-        (
-            [acc[0] * mask, acc[1] * mask, acc[2] * mask, acc[3] * mask],
-            flat,
-        )
+        (bx0, bx1, inter)
+    } else {
+        (0, span_len, border_row.interior_x_range())
     };
-    (c[3] > 0.0).then_some((c, flat))
+    if active_lo >= active_hi {
+        return;
+    }
+    let (raw_skip_lo, raw_skip_hi) = rel_range_to_indices(skip_range, ref_x, span_x0, span_len);
+    let skip_lo = raw_skip_lo.clamp(active_lo, active_hi);
+    let skip_hi = raw_skip_hi.clamp(active_lo, active_hi);
+    let segs: [(usize, usize); 2] = if skip_lo < skip_hi {
+        [(active_lo, skip_lo), (skip_hi, active_hi)]
+    } else {
+        [(active_lo, active_hi), (0, 0)]
+    };
+
+    for (s0, s1) in segs {
+        for idx in s0..s1 {
+            let x = span_x0 + idx as i64;
+            let px = (x as f64 + 0.5 - ref_x) as f32;
+            let box_cov = border_row.eval_x(px);
+            let mask = if is_inset { box_cov } else { 1.0 - box_cov };
+            if mask <= 0.0 {
+                continue;
+            }
+            let mut acc = [0.0_f32; 4];
+            let mut flat = mask == 1.0;
+            for (term, plan) in draw.terms.iter().zip(&plans) {
+                let a_shadow = if is_inset {
+                    match plan {
+                        Some(p) => (1.0 - p.eval_x(px)).clamp(0.0, 1.0),
+                        None => 1.0,
+                    }
+                } else {
+                    match plan {
+                        Some(p) => p.eval_x(px),
+                        None => 0.0,
+                    }
+                };
+                if a_shadow > 0.0 && a_shadow < 1.0 {
+                    flat = false;
+                }
+                let src_a = (term.color[3] * a_shadow).clamp(0.0, 1.0);
+                if src_a > 0.0 {
+                    let inv = 1.0 - src_a;
+                    acc[0] = term.color[0] * src_a + acc[0] * inv;
+                    acc[1] = term.color[1] * src_a + acc[1] * inv;
+                    acc[2] = term.color[2] * src_a + acc[2] * inv;
+                    acc[3] = src_a + acc[3] * inv;
+                }
+            }
+            emit(
+                idx,
+                x,
+                [acc[0] * mask, acc[1] * mask, acc[2] * mask, acc[3] * mask],
+                flat,
+            );
+        }
+    }
 }
 
 impl Device {
@@ -521,7 +793,7 @@ impl Device {
     ///
     /// Each pixel is measured from the centre of its [`CELL`]-pixel device cell
     /// so split strips produce bit-identical bytes.
-    #[cfg_attr(not(any(feature = "tiny-skia", test)), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code))]
     #[allow(
         clippy::cast_possible_wrap,
         reason = "pixel and cell indices are far below i64::MAX"
@@ -543,8 +815,9 @@ impl Device {
         }
         let is_inset = self.mode == ShadowMode::Inset;
         let cell = |v: i64| v.div_euclid(CELL);
-        let (cx0, cy0) = (cell(i64::from(rect[0])), cell(i64::from(rect[1])));
-        let columns = (cell(i64::from(rect[2]) - 1) - cx0 + 1) as usize;
+        let (x0, x1) = (i64::from(rect[0]), i64::from(rect[2]));
+        let (cx0, cy0) = (cell(x0), cell(i64::from(rect[1])));
+        let columns = (cell(x1 - 1) - cx0 + 1) as usize;
         let rows = (cell(i64::from(rect[3]) - 1) - cy0 + 1) as usize;
         let centre = |c: i64| (c * CELL + CELL / 2) as f64;
 
@@ -561,20 +834,19 @@ impl Device {
         let shade_row = |row: usize, pixels: &mut [[u8; 4]]| {
             let y = i64::from(rect[1]) + row as i64;
             let cy = (cell(y) - cy0) as usize;
-            for (i, pixel) in pixels.iter_mut().enumerate() {
-                let x = i64::from(rect[0]) + i as i64;
-                let draw = &draws[cy * columns + (cell(x) - cx0) as usize];
-                let p_rel = [
-                    (x as f64 + 0.5 - draw.reference[0]) as f32,
-                    (y as f64 + 0.5 - draw.reference[1]) as f32,
-                ];
-                *pixel = match shade_pixel(draw, p_rel, is_inset) {
-                    None => [0; 4],
-                    Some((c, flat)) => {
-                        let noise = (self.dither && !flat).then(|| self.noise(x as i32, y as i32));
-                        dither::quantise(c, noise, storage)
-                    }
-                };
+            for col in 0..columns {
+                let span_x0 = x0.max((cx0 + col as i64) * CELL);
+                let span_x1 = x1.min((cx0 + col as i64 + 1) * CELL);
+                if span_x1 <= span_x0 {
+                    continue;
+                }
+                let off = (span_x0 - x0) as usize;
+                let len = (span_x1 - span_x0) as usize;
+                let slice = &mut pixels[off..off + len];
+                let draw = &draws[cy * columns + col];
+                shade_cell_span(self, draw, y, span_x0, len, is_inset, storage, |idx, q| {
+                    slice[idx] = q;
+                });
             }
         };
 
@@ -586,6 +858,94 @@ impl Device {
             out.par_chunks_mut(width)
                 .enumerate()
                 .for_each(|(row, pixels)| shade_row(row, pixels));
+        }
+        out
+    }
+
+    /// Evaluates straight (unpremultiplied) RGBA8 bytes of `shadows` over
+    /// device pixels `rect` directly into a flat `Vec<u8>` inside the parallel
+    /// row loop, avoiding a second allocation and single-threaded post-pass
+    /// when uploading strips to `tiny-skia`.
+    #[cfg(feature = "tiny-skia")]
+    #[allow(
+        clippy::cast_possible_wrap,
+        reason = "pixel and cell indices are far below i64::MAX"
+    )]
+    pub(crate) fn shade_rect_straight(
+        &self,
+        shadows: &BoxShadowList,
+        rect: [i32; 4],
+        encoding: Encoding,
+        storage: dither::Storage,
+    ) -> Vec<u8> {
+        use rayon::prelude::*;
+
+        let width = usize::try_from(i64::from(rect[2]) - i64::from(rect[0])).unwrap_or(0);
+        let height = usize::try_from(i64::from(rect[3]) - i64::from(rect[1])).unwrap_or(0);
+        let pixel_count = width * height;
+        let mut out = vec![0_u8; pixel_count * 4];
+        if out.is_empty() {
+            return out;
+        }
+        let is_inset = self.mode == ShadowMode::Inset;
+        let cell = |v: i64| v.div_euclid(CELL);
+        let (x0, x1) = (i64::from(rect[0]), i64::from(rect[2]));
+        let (cx0, cy0) = (cell(x0), cell(i64::from(rect[1])));
+        let columns = (cell(x1 - 1) - cx0 + 1) as usize;
+        let rows = (cell(i64::from(rect[3]) - 1) - cy0 + 1) as usize;
+        let centre = |c: i64| (c * CELL + CELL / 2) as f64;
+
+        let draws: Vec<CellDraw> = (0..columns * rows)
+            .map(|k| {
+                let reference = [
+                    centre(cx0 + (k % columns) as i64),
+                    centre(cy0 + (k / columns) as i64),
+                ];
+                build_cell_draw(self, shadows, reference, encoding)
+            })
+            .collect();
+
+        let shade_row = |row: usize, row_bytes: &mut [u8]| {
+            let y = i64::from(rect[1]) + row as i64;
+            let cy = (cell(y) - cy0) as usize;
+            for col in 0..columns {
+                let span_x0 = x0.max((cx0 + col as i64) * CELL);
+                let span_x1 = x1.min((cx0 + col as i64 + 1) * CELL);
+                if span_x1 <= span_x0 {
+                    continue;
+                }
+                let off = (span_x0 - x0) as usize;
+                let len = (span_x1 - span_x0) as usize;
+                let slice = &mut row_bytes[off * 4..(off + len) * 4];
+                let draw = &draws[cy * columns + col];
+                shade_cell_span(
+                    self,
+                    draw,
+                    y,
+                    span_x0,
+                    len,
+                    is_inset,
+                    storage,
+                    |idx, [r, g, b, a]| {
+                        let base = idx * 4;
+                        slice[base] = software::unpremultiply(r, a);
+                        slice[base + 1] = software::unpremultiply(g, a);
+                        slice[base + 2] = software::unpremultiply(b, a);
+                        slice[base + 3] = a;
+                    },
+                );
+            }
+        };
+
+        let row_stride = width * 4;
+        if pixel_count < 4096 {
+            for (row, row_bytes) in out.chunks_mut(row_stride).enumerate() {
+                shade_row(row, row_bytes);
+            }
+        } else {
+            out.par_chunks_mut(row_stride)
+                .enumerate()
+                .for_each(|(row, row_bytes)| shade_row(row, row_bytes));
         }
         out
     }

@@ -860,3 +860,220 @@ fn site6_oversized_windowed_text_shadow_stays_on_gpu() {
         "Site 6 tiled GPU text_shadow differed from untiled reference by {worst} levels across {diffs} px"
     );
 }
+
+/// Real-GPU parity regression test for large & high-blur rounded box shadows
+/// (outer & inset, `600×400` and `200×120`, `blur = 32, 64`, `r = 12, 24, 48`,
+/// and non-uniform `[8, 16, 24, 32]`), exercising the 4-quad hollow frame,
+/// horizontal collapse, single-side corner saturation, and adaptive quadrature.
+#[test]
+#[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
+fn wgpu_large_high_blur_rounded_shadows_match_f64_reference_and_tiny_skia() {
+    use iced::Rectangle;
+    use iced_animate::Corners;
+    use iced_animate::shadow::BoxShadowList;
+    use iced_texture_cache::PixelSnap;
+    use luminate_testkit::tolerance::GPU_VS_REFERENCE;
+
+    use super::reference::render_box_shadow_scene_f64;
+
+    struct LargeCase {
+        name: &'static str,
+        canvas: Size,
+        border: Rectangle,
+        corners: Corners,
+        shadows: BoxShadowList,
+    }
+
+    let nonuniform = Corners {
+        top_left: Vector::new(8.0, 8.0),
+        top_right: Vector::new(16.0, 16.0),
+        bottom_right: Vector::new(24.0, 24.0),
+        bottom_left: Vector::new(32.0, 32.0),
+    };
+
+    let cases = [
+        LargeCase {
+            name: "outer_200x120_blur32_r12",
+            canvas: Size::new(320.0, 240.0),
+            border: Rectangle::new(Point::new(60.0, 60.0), Size::new(200.0, 120.0)),
+            corners: Corners::from(12.0),
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(0.0, 4.0), Color::from_rgba(0.0, 0.0, 0.0, 0.45))
+                    .with_blur_radius(32.0),
+            ),
+        },
+        LargeCase {
+            name: "outer_200x120_blur64_r48",
+            canvas: Size::new(440.0, 360.0),
+            border: Rectangle::new(Point::new(120.0, 120.0), Size::new(200.0, 120.0)),
+            corners: Corners::from(48.0),
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(0.0, 4.0), Color::from_rgba(0.05, 0.1, 0.3, 0.5))
+                    .with_blur_radius(64.0),
+            ),
+        },
+        LargeCase {
+            name: "inset_200x120_blur32_r24",
+            canvas: Size::new(240.0, 160.0),
+            border: Rectangle::new(Point::new(20.0, 20.0), Size::new(200.0, 120.0)),
+            corners: Corners::from(24.0),
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(2.0, 4.0), Color::from_rgba(0.0, 0.0, 0.0, 0.55))
+                    .with_blur_radius(32.0)
+                    .inset(),
+            ),
+        },
+        LargeCase {
+            name: "inset_200x120_blur64_r48",
+            canvas: Size::new(240.0, 160.0),
+            border: Rectangle::new(Point::new(20.0, 20.0), Size::new(200.0, 120.0)),
+            corners: Corners::from(48.0),
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(0.0, 4.0), Color::from_rgba(0.2, 0.1, 0.4, 0.55))
+                    .with_blur_radius(64.0)
+                    .inset(),
+            ),
+        },
+        LargeCase {
+            name: "outer_600x400_blur32_r24_hollow",
+            canvas: Size::new(720.0, 520.0),
+            border: Rectangle::new(Point::new(60.0, 60.0), Size::new(600.0, 400.0)),
+            corners: Corners::from(24.0),
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(0.0, 4.0), Color::from_rgba(0.0, 0.0, 0.0, 0.4))
+                    .with_blur_radius(32.0),
+            ),
+        },
+        LargeCase {
+            name: "inset_600x400_blur32_r48_hollow",
+            canvas: Size::new(640.0, 440.0),
+            border: Rectangle::new(Point::new(20.0, 20.0), Size::new(600.0, 400.0)),
+            corners: Corners::from(48.0),
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(0.0, 4.0), Color::from_rgba(0.0, 0.0, 0.0, 0.5))
+                    .with_blur_radius(32.0)
+                    .inset(),
+            ),
+        },
+        LargeCase {
+            name: "outer_nonuniform_8_16_24_32_blur32",
+            canvas: Size::new(340.0, 260.0),
+            border: Rectangle::new(Point::new(70.0, 70.0), Size::new(200.0, 120.0)),
+            corners: nonuniform,
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(3.0, 5.0), Color::from_rgba(0.1, 0.2, 0.5, 0.5))
+                    .with_blur_radius(32.0),
+            ),
+        },
+        LargeCase {
+            name: "inset_nonuniform_8_16_24_32_blur32",
+            canvas: Size::new(240.0, 160.0),
+            border: Rectangle::new(Point::new(20.0, 20.0), Size::new(200.0, 120.0)),
+            corners: nonuniform,
+            shadows: BoxShadowList::from(
+                BoxShadow::new(Vector::new(3.0, 5.0), Color::from_rgba(0.1, 0.2, 0.5, 0.5))
+                    .with_blur_radius(32.0)
+                    .inset(),
+            ),
+        },
+    ];
+
+    for case in &cases {
+        let build = || -> El<'static> {
+            at(
+                layer(space().width(case.border.width).height(case.border.height))
+                    .pixel_snap(PixelSnap::Never)
+                    .border_radius(case.corners)
+                    .box_shadow(case.shadows.clone()),
+                case.border.x,
+                case.border.y,
+            )
+        };
+        let bg = Color::WHITE;
+        let gpu_renderer = headless_wgpu();
+        let gpu_space = Space::of(&gpu_renderer);
+        let mut gpu_win = Window::new(gpu_renderer, case.canvas, bg);
+        let gpu_shot = gpu_win.frame(build());
+
+        let w = case.canvas.width as usize;
+        let h = case.canvas.height as usize;
+        let want_gpu = render_box_shadow_scene_f64(
+            w,
+            h,
+            1.0,
+            bg,
+            case.border,
+            case.corners,
+            None,
+            &case.shadows,
+            gpu_space,
+        );
+        assert_close(
+            &gpu_shot,
+            &want_gpu,
+            GPU_VS_REFERENCE,
+            &format!("{} ({gpu_space:?}) against f64 reference", case.name),
+        );
+
+        #[cfg(feature = "tiny-skia")]
+        {
+            let mut cpu_win = Window::new(luminate_testkit::gpu::tiny_skia(), case.canvas, bg);
+            let cpu_shot = cpu_win.frame(build());
+            let want_cpu = render_box_shadow_scene_f64(
+                w,
+                h,
+                1.0,
+                bg,
+                case.border,
+                case.corners,
+                None,
+                &case.shadows,
+                Space::Encoded,
+            );
+            assert_close(
+                &cpu_shot,
+                &want_cpu,
+                GPU_VS_REFERENCE,
+                &format!("{} (tiny-skia) against f64 reference", case.name),
+            );
+            match gpu_space {
+                Space::Encoded => {
+                    assert_close(
+                        &gpu_shot,
+                        &cpu_shot,
+                        CROSS_BACKEND,
+                        &format!("{} wgpu (web-colors) against tiny-skia", case.name),
+                    );
+                }
+                Space::Linear => {
+                    let mut worst_same = 0_u8;
+                    for ((g, c), (rl, re)) in gpu_shot
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(cpu_shot.as_chunks::<4>().0)
+                        .zip(
+                            want_gpu
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .zip(want_cpu.as_chunks::<4>().0),
+                        )
+                    {
+                        if rl == re {
+                            for ch in 0..4 {
+                                worst_same = worst_same.max(g[ch].abs_diff(c[ch]));
+                            }
+                        }
+                    }
+                    assert!(
+                        worst_same <= CROSS_BACKEND.levels,
+                        "{}: wgpu vs tiny-skia diverged by {worst_same} levels",
+                        case.name
+                    );
+                }
+            }
+        }
+    }
+}

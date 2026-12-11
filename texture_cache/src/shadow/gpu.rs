@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use iced_animate::shadow::BLUR_OUTSET_SIGMAS;
 use iced_core::{Color, Rectangle};
 use iced_graphics::Viewport;
 use iced_wgpu::primitive::{Pipeline, Primitive};
@@ -27,20 +28,28 @@ const SHRINK_IDLE_FRAMES: u32 = 4;
 const FLAG_DITHER: u32 = 1;
 const FLAG_BORDER_CORNERS: u32 = 8;
 const FLAG_INSET: u32 = 16;
+const FLAG_HOLLOW: u32 = 32;
 
 const TERM_COLLAPSED: u32 = 1;
 const TERM_SHARP: u32 = 2;
 const TERM_SQUARE: u32 = 4;
 
+/// Minimum interior hole area (in device pixels) to emit a 4-quad hollow frame
+/// instead of a single quad.
+const MIN_HOLLOW_HOLE_PIXELS: i64 = 4096;
+
 /// The box-shadow shader.
 pub(crate) const SHADER: &str = include_str!("../shader/shadow.wgsl");
 
-/// Per-draw uniform parameters (`112` bytes, aligned to dynamic uniform stride).
+/// Per-draw uniform parameters (`128` bytes, aligned to dynamic uniform stride).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
     /// Tight quad in device pixels: `[left, top, right, bottom]`.
     quad: [f32; 4],
+    /// Conservative opaque/empty inner hole in device pixels when
+    /// `FLAG_HOLLOW` is set: `[left, top, right, bottom]`.
+    hole: [f32; 4],
     /// `[ref_x, ref_y, 2.0 / target_w, 2.0 / target_h]`.
     ref_target: [f32; 4],
     /// Border box relative to `ref`: `[left, top, right, bottom]`.
@@ -56,7 +65,7 @@ struct Params {
 }
 
 const PARAMS_SIZE: u64 = std::mem::size_of::<Params>() as u64;
-const _: () = assert!(PARAMS_SIZE == 112);
+const _: () = assert!(PARAMS_SIZE == 128);
 
 /// One shadow term in the per-frame storage buffer (`80` bytes).
 #[repr(C)]
@@ -184,6 +193,130 @@ impl ShadowPrimitive {
 struct PreparedDraw {
     dynamic_offset: u32,
     target_size: (f32, f32),
+    vertex_count: u32,
+}
+
+/// Converts a floating-point `[l, t, r, b]` interior rectangle into a
+/// conservative integer pixel rectangle strictly inside `shown`.
+fn clamp_hole_to_shown(bounds: [f64; 4], shown: [i32; 4]) -> Option<[i32; 4]> {
+    if !bounds.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let to_i32 = |v: f64| v.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let hl = to_i32(bounds[0].ceil()).max(shown[0]);
+    let ht = to_i32(bounds[1].ceil()).max(shown[1]);
+    let hr = to_i32(bounds[2].floor()).min(shown[2]);
+    let hb = to_i32(bounds[3].floor()).min(shown[3]);
+    (hl < hr && ht < hb).then_some([hl, ht, hr, hb])
+}
+
+/// Area of a pixel rectangle `[l, t, r, b]`.
+fn hole_area(h: [i32; 4]) -> i64 {
+    (i64::from(h[2]) - i64::from(h[0])).max(0) * (i64::from(h[3]) - i64::from(h[1])).max(0)
+}
+
+/// Largest conservative integer-pixel rectangle inside `shown` where every
+/// pixel square `[x, x + 1] × [y, y + 1]` is guaranteed to lie wholly inside
+/// the rounded rectangle `(rect, radii)` (`rounded_rect_coverage == 1.0`).
+///
+/// Tests horizontal-inset, vertical-inset, and 45°-diagonal-inset inscribed
+/// rectangles and returns the candidate with greatest area.
+fn inscribed_rounded_hole(
+    rect: [f64; 4],
+    radii: [[f64; 2]; 4],
+    shown: [i32; 4],
+) -> Option<[i32; 4]> {
+    const EPS: f64 = 1e-4;
+    // Strictly larger than `1 - 1/√2 ≈ 0.29289322` so every corner of the
+    // inscribed rectangle lies strictly inside each quarter-ellipse.
+    const DIAG_INSET: f64 = 0.293;
+
+    let [l, t, r, b] = rect;
+    let max_l_rx = radii[0][0].max(radii[3][0]).max(0.0);
+    let max_r_rx = radii[1][0].max(radii[2][0]).max(0.0);
+    let max_t_ry = radii[0][1].max(radii[1][1]).max(0.0);
+    let max_b_ry = radii[2][1].max(radii[3][1]).max(0.0);
+
+    let candidates = [
+        // Horizontal inset clear of all four corners.
+        [l + max_l_rx + EPS, t + EPS, r - max_r_rx - EPS, b - EPS],
+        // Vertical inset clear of all four corners.
+        [l + EPS, t + max_t_ry + EPS, r - EPS, b - max_b_ry - EPS],
+        // 45°-diagonal inset clear of all four corner ellipses.
+        [
+            l + max_l_rx * DIAG_INSET + EPS,
+            t + max_t_ry * DIAG_INSET + EPS,
+            r - max_r_rx * DIAG_INSET - EPS,
+            b - max_b_ry * DIAG_INSET - EPS,
+        ],
+    ];
+
+    let mut best: Option<[i32; 4]> = None;
+    let mut best_area = 0_i64;
+    for cand in candidates {
+        if let Some(h) = clamp_hole_to_shown(cand, shown) {
+            let area = hole_area(h);
+            if area > best_area {
+                best_area = area;
+                best = Some(h);
+            }
+        }
+    }
+    best
+}
+
+/// Computes a conservative integer-pixel interior hole inside `shown` where
+/// every inset shadow term is guaranteed to evaluate `rounded_rect_shadow == 1.0`
+/// (hence `a_shadow == 0.0` and `fs_main` discards).
+fn compute_inset_hole(terms: &[ShadowTerm], ref_px: [f64; 2], shown: [i32; 4]) -> Option<[i32; 4]> {
+    let mut acc = shown;
+    for term in terms {
+        if (term.flags & TERM_COLLAPSED) != 0 || !term.sigma.is_finite() || term.sigma > 1e35 {
+            return None;
+        }
+        let rect_dev = [
+            ref_px[0] + f64::from(term.rect[0]),
+            ref_px[1] + f64::from(term.rect[1]),
+            ref_px[0] + f64::from(term.rect[2]),
+            ref_px[1] + f64::from(term.rect[3]),
+        ];
+        let term_hole = if (term.flags & TERM_SHARP) != 0 {
+            let radii = [
+                [f64::from(term.r01[0]), f64::from(term.r01[1])],
+                [f64::from(term.r01[2]), f64::from(term.r01[3])],
+                [f64::from(term.r23[0]), f64::from(term.r23[1])],
+                [f64::from(term.r23[2]), f64::from(term.r23[3])],
+            ];
+            inscribed_rounded_hole(rect_dev, radii, acc)?
+        } else {
+            let reach = 0.5 + f64::from(BLUR_OUTSET_SIGMAS) * f64::from(term.sigma);
+            let active_rx = |rx: f32, ry: f32| -> f64 {
+                if rx > 1e-4 && ry > 1e-4 {
+                    f64::from(rx)
+                } else {
+                    0.0
+                }
+            };
+            let max_l_rx =
+                active_rx(term.r01[0], term.r01[1]).max(active_rx(term.r23[2], term.r23[3]));
+            let max_r_rx =
+                active_rx(term.r01[2], term.r01[3]).max(active_rx(term.r23[0], term.r23[1]));
+            // `+ 1.0` safety margin ensures every pixel centre `x + 0.5 - ref_x`
+            // strictly satisfies `px >= l + max_l_rx + reach` in `f32`.
+            let margin = 1.0;
+            clamp_hole_to_shown(
+                [
+                    rect_dev[0] + max_l_rx + reach + margin,
+                    rect_dev[1] + reach + margin,
+                    rect_dev[2] - max_r_rx - reach - margin,
+                    rect_dev[3] - reach - margin,
+                ],
+                acc,
+            )?
+        };
+        acc = intersect(acc, term_hole)?;
+    }
+    (hole_area(acc) >= MIN_HOLLOW_HOLE_PIXELS).then_some(acc)
 }
 
 /// Growable/shrinkable dynamic uniform buffer for per-draw [`Params`].
@@ -755,6 +888,13 @@ impl Primitive for ShadowPrimitive {
             return;
         };
 
+        let hole = if is_inset {
+            compute_inset_hole(&terms, ref_px, shown)
+        } else {
+            inscribed_rounded_hole(border_f64, border_radii_f64, shown)
+                .filter(|&h| hole_area(h) >= MIN_HOLLOW_HOLE_PIXELS)
+        };
+
         let anchor = [
             dither_phase(border_f64[0]) as f32,
             dither_phase(border_f64[1]) as f32,
@@ -769,6 +909,13 @@ impl Primitive for ShadowPrimitive {
         if is_inset {
             flags |= FLAG_INSET;
         }
+        let (hole_f32, vertex_count) = match hole {
+            Some(h) => {
+                flags |= FLAG_HOLLOW;
+                ([h[0] as f32, h[1] as f32, h[2] as f32, h[3] as f32], 24)
+            }
+            None => ([0.0; 4], 6),
+        };
 
         let params = Params {
             quad: [
@@ -777,6 +924,7 @@ impl Primitive for ShadowPrimitive {
                 shown[2] as f32,
                 shown[3] as f32,
             ],
+            hole: hole_f32,
             ref_target: [
                 ref_px[0] as f32,
                 ref_px[1] as f32,
@@ -808,6 +956,7 @@ impl Primitive for ShadowPrimitive {
         pipeline.prepared[slot] = Some(PreparedDraw {
             dynamic_offset,
             target_size: (target.width as f32, target.height as f32),
+            vertex_count,
         });
     }
 
@@ -830,7 +979,7 @@ impl Primitive for ShadowPrimitive {
         render_pass.set_pipeline(&shaded.pipeline);
         render_pass.set_bind_group(0, &pipeline.uniforms.group, &[prepared.dynamic_offset]);
         render_pass.set_bind_group(1, &shaded.store.group, &[]);
-        render_pass.draw(0..6, 0..1);
+        render_pass.draw(0..prepared.vertex_count, 0..1);
         true
     }
 }

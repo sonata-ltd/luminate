@@ -10,6 +10,7 @@
 
 struct Params {
     quad: vec4<f32>,         // tight quad in device px: [l, t, r, b]
+    hole: vec4<f32>,         // conservative opaque/empty inner hole: [l, t, r, b]
     ref_target: vec4<f32>,   // [ref_x, ref_y, 2.0 / target_w, 2.0 / target_h]
     border_rect: vec4<f32>,  // border_box relative to ref: [l, t, r, b]
     border_r01: vec4<f32>,   // border_box radii: [tl.x, tl.y, tr.x, tr.y]
@@ -38,7 +39,7 @@ const SQRT_2: f32 = 1.41421356;
 const FRAC_1_SQRT_PI: f32 = 0.5641896;
 const BOX_FILTER_MAX_SIGMA: f32 = 4.0;
 const BLUR_OUTSET_SIGMAS: f32 = 3.5;
-const CORNER_BAND_SAMPLES: u32 = 20u;
+const MAX_CORNER_BAND_SAMPLES: u32 = 20u;
 const DIAGONAL: f32 = 0.70710677;
 const SQUARE_CORNER: f32 = 0.00000095367431640625;
 const OPAQUE: f32 = 0.999755859375;
@@ -48,6 +49,7 @@ const FLAG_SRGB8: u32 = 2u;
 const FLAG_UNORM8: u32 = 4u;
 const FLAG_BORDER_CORNERS: u32 = 8u;
 const FLAG_INSET: u32 = 16u;
+const FLAG_HOLLOW: u32 = 32u;
 
 const TERM_COLLAPSED: u32 = 1u;
 const TERM_SHARP: u32 = 2u;
@@ -57,8 +59,22 @@ struct VertexOut { @builtin(position) position: vec4<f32> }
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> VertexOut {
-    let x = select(params.quad.x, params.quad.z, vid == 1u || vid == 3u || vid == 4u);
-    let y = select(params.quad.y, params.quad.w, vid == 2u || vid == 4u || vid == 5u);
+    var q = params.quad;
+    if (params.info.z & FLAG_HOLLOW) != 0u {
+        let strip = vid / 6u;
+        if strip == 0u {
+            q = vec4<f32>(params.quad.x, params.quad.y, params.quad.z, params.hole.y);
+        } else if strip == 1u {
+            q = vec4<f32>(params.quad.x, params.hole.w, params.quad.z, params.quad.w);
+        } else if strip == 2u {
+            q = vec4<f32>(params.quad.x, params.hole.y, params.hole.x, params.hole.w);
+        } else {
+            q = vec4<f32>(params.hole.z, params.hole.y, params.quad.z, params.hole.w);
+        }
+    }
+    let v = vid % 6u;
+    let x = select(q.x, q.z, v == 1u || v == 3u || v == 4u);
+    let y = select(q.y, q.w, v == 2u || v == 4u || v == 5u);
     return VertexOut(vec4<f32>(
         x * params.ref_target.z - 1.0,
         1.0 - y * params.ref_target.w,
@@ -121,6 +137,14 @@ fn rect_coverage_unit(p: vec2<f32>, r: vec4<f32>) -> f32 {
 fn rounded_rect_coverage(p: vec2<f32>, cr: vec4<f32>, r01: vec4<f32>, r23: vec4<f32>) -> f32 {
     var cover = rect_coverage_unit(p, cr);
     if cover <= 0.0 { return 0.0; }
+    let max_l_rx = max(r01.x, r23.z);
+    let max_r_rx = max(r01.z, r23.x);
+    let max_t_ry = max(r01.y, r01.w);
+    let max_b_ry = max(r23.y, r23.w);
+    if (p.x - 0.5 >= cr.x + max_l_rx && p.x + 0.5 <= cr.z - max_r_rx)
+        || (p.y - 0.5 >= cr.y + max_t_ry && p.y + 0.5 <= cr.w - max_b_ry) {
+        return cover;
+    }
     let xp = vec2<f32>(p.x - 0.5, p.x + 0.5);
     let xn = vec2<f32>(-(p.x + 0.5), -(p.x - 0.5));
     let yp = vec2<f32>(p.y - 0.5, p.y + 0.5);
@@ -138,55 +162,54 @@ fn rounded_rect_coverage(p: vec2<f32>, cr: vec4<f32>, r01: vec4<f32>, r23: vec4<
 
 // --- Closed-form Gaussian rounded-rect shadow (matches animate/src/shadow/eval.rs) ---
 
-fn erf_approx(x: f32) -> f32 {
-    const P: f32 = 0.3275911;
-    const A1: f32 = 0.2548296;
-    const A2: f32 = -0.28449674;
-    const A3: f32 = 1.4214137;
-    const A4: f32 = -1.453152;
-    const A5: f32 = 1.0614054;
-    if x == 0.0 { return 0.0; }
-    let a = abs(x);
-    var y: f32 = 1.0;
-    if a < 6.0 {
-        let t = 1.0 / (1.0 + P * a);
-        let poly = ((((A5 * t + A4) * t + A3) * t + A2) * t + A1) * t;
-        y = clamp(1.0 - poly * exp(-a * a), 0.0, 1.0);
-    }
-    return select(y, -y, x < 0.0);
+// Abramowitz & Stegun 7.1.28: zero exp(), max error 3e-7, exact saturation at a >= 6.0.
+fn erf_approx_nonneg(a: f32) -> f32 {
+    const C1: f32 = 0.07052308;
+    const C2: f32 = 0.042282014;
+    const C3: f32 = 0.009270527;
+    const C4: f32 = 0.0001520143;
+    const C5: f32 = 0.0002765672;
+    const C6: f32 = 0.0000430638;
+    let x = min(a, 6.0);
+    let t = 1.0 + x * (C1 + x * (C2 + x * (C3 + x * (C4 + x * (C5 + x * C6)))));
+    let t2 = t * t;
+    let t4 = t2 * t2;
+    let t8 = t4 * t4;
+    let t16 = t8 * t8;
+    return 1.0 - 1.0 / t16;
 }
 
 fn erf_antiderivative(u: f32) -> f32 {
     let a = abs(u);
     if a >= 6.0 { return a; }
-    return a * erf_approx(a) + FRAC_1_SQRT_PI * exp(-a * a);
+    return a * erf_approx_nonneg(a) + FRAC_1_SQRT_PI * exp(-a * a);
 }
 
-fn cdf_edge(a: f32, sigma: f32) -> f32 {
-    if a == 0.0 { return 0.0; }
-    let s = sigma * SQRT_2;
-    let inv_s = 1.0 / s;
-    let b = abs(a);
-    var mag: f32;
+fn cdf_edge_large(a: f32, inv_s: f32) -> f32 {
+    let mag = 0.5 * erf_approx_nonneg(abs(a) * inv_s);
+    return select(mag, -mag, a < 0.0);
+}
+
+fn cdf_edge_with(a: f32, sigma: f32, s: f32, inv_s: f32) -> f32 {
     if sigma < BOX_FILTER_MAX_SIGMA {
+        if a == 0.0 { return 0.0; }
+        let b = abs(a);
         let u_minus = (b - 0.5) * inv_s;
-        if u_minus >= 6.0 {
-            mag = 0.5;
-        } else {
+        var mag: f32 = 0.5;
+        if u_minus < 6.0 {
             let u_plus = (b + 0.5) * inv_s;
             let f_plus = erf_antiderivative(u_plus);
             let f_minus = erf_antiderivative(u_minus);
             mag = clamp(0.5 * s * (f_plus - f_minus), 0.0, 0.5);
         }
-    } else {
-        mag = 0.5 * erf_approx(b * inv_s);
+        return select(mag, -mag, a < 0.0);
     }
-    return select(mag, -mag, a < 0.0);
+    return cdf_edge_large(a, inv_s);
 }
 
-fn cdf_interval(p: f32, lo: f32, hi: f32, sigma: f32) -> f32 {
+fn cdf_interval_with(p: f32, lo: f32, hi: f32, sigma: f32, s: f32, inv_s: f32) -> f32 {
     if hi <= lo { return 0.0; }
-    return clamp(cdf_edge(p - lo, sigma) - cdf_edge(p - hi, sigma), 0.0, 1.0);
+    return clamp(cdf_edge_with(p - lo, sigma, s, inv_s) - cdf_edge_with(p - hi, sigma, s, inv_s), 0.0, 1.0);
 }
 
 fn corner_x_inset(dy: f32, rx: f32, ry: f32) -> f32 {
@@ -200,99 +223,107 @@ fn corner_x_inset(dy: f32, rx: f32, ry: f32) -> f32 {
     return rx * (u * u) / (1.0 + sqrt(max(1.0 - u * u, 0.0)));
 }
 
-fn row_x_bounds(rect: vec4<f32>, r01: vec4<f32>, r23: vec4<f32>, y: f32) -> vec2<f32> {
+fn row_x_left(rect: vec4<f32>, r01: vec4<f32>, r23: vec4<f32>, y: f32) -> f32 {
     let l = rect.x;
+    let t = rect.y;
+    let b = rect.w;
+    let tl = r01.xy;
+    let bl = r23.zw;
+    if tl.x > 0.0 && tl.y > 0.0 && y < t + tl.y {
+        return l + corner_x_inset(y - t, tl.x, tl.y);
+    } else if bl.x > 0.0 && bl.y > 0.0 && y > b - bl.y {
+        return l + corner_x_inset(b - y, bl.x, bl.y);
+    }
+    return l;
+}
+
+fn row_x_right(rect: vec4<f32>, r01: vec4<f32>, r23: vec4<f32>, y: f32) -> f32 {
     let t = rect.y;
     let r = rect.z;
     let b = rect.w;
-    let tl = r01.xy;
     let tr = r01.zw;
     let br = r23.xy;
-    let bl = r23.zw;
-
-    var x_l = l;
-    if tl.x > 0.0 && tl.y > 0.0 && y < t + tl.y {
-        x_l = l + corner_x_inset(y - t, tl.x, tl.y);
-    } else if bl.x > 0.0 && bl.y > 0.0 && y > b - bl.y {
-        x_l = l + corner_x_inset(b - y, bl.x, bl.y);
-    }
-
-    var x_r = r;
     if tr.x > 0.0 && tr.y > 0.0 && y < t + tr.y {
-        x_r = r - corner_x_inset(y - t, tr.x, tr.y);
+        return r - corner_x_inset(y - t, tr.x, tr.y);
     } else if br.x > 0.0 && br.y > 0.0 && y > b - br.y {
-        x_r = r - corner_x_inset(b - y, br.x, br.y);
+        return r - corner_x_inset(b - y, br.x, br.y);
     }
-
-    return vec2<f32>(x_l, x_r);
+    return r;
 }
 
-fn integrate_top_band(
+fn band_sample_count(rect: vec4<f32>, r01: vec4<f32>, r23: vec4<f32>, a: f32, c: f32, sigma: f32) -> u32 {
+    let xl_a = row_x_left(rect, r01, r23, a);
+    let xr_a = row_x_right(rect, r01, r23, a);
+    let xl_c = row_x_left(rect, r01, r23, c);
+    let xr_c = row_x_right(rect, r01, r23, c);
+    let dx = max(abs(xl_a - xl_c), abs(xr_c - xr_a));
+    let dy = c - a;
+    let scale = max(sigma, 0.5);
+    let metric = max(dx / scale, 0.5 * dy / scale);
+    return u32(clamp(ceil(2.0 + 1.5 * metric), 3.0, f32(MAX_CORNER_BAND_SAMPLES)));
+}
+
+fn integrate_band(
     rect: vec4<f32>,
     r01: vec4<f32>,
     r23: vec4<f32>,
     p: vec2<f32>,
     sigma: f32,
-    t: f32,
+    s: f32,
+    inv_s: f32,
+    reach: f32,
+    is_top: bool,
     a: f32,
     c: f32,
+    left_curved: bool,
+    right_curved: bool,
 ) -> f32 {
     if c <= a { return 0.0; }
-    let s0 = sqrt(max(a - t, 0.0));
-    let s1 = sqrt(max(c - t, 0.0));
-    let ds = (s1 - s0) / f32(CORNER_BAND_SAMPLES);
-    var cdf_prev = cdf_edge(p.y - a, sigma);
-    var acc: f32 = 0.0;
-    for (var k = 0u; k < CORNER_BAND_SAMPLES; k = k + 1u) {
-        let sk = s0 + f32(k) * ds;
-        let is_last = k + 1u == CORNER_BAND_SAMPLES;
-        let sk1 = select(s0 + f32(k + 1u) * ds, s1, is_last);
-        let v_next = select(t + sk1 * sk1, c, is_last);
-        let cdf_next = cdf_edge(p.y - v_next, sigma);
-        let w = cdf_prev - cdf_next;
-        if w > 0.0 {
-            let s_mid = 0.5 * (sk + sk1);
-            let y_mid = t + s_mid * s_mid;
-            let xr = row_x_bounds(rect, r01, r23, y_mid);
-            if xr.y > xr.x {
-                acc += w * cdf_interval(p.x, xr.x, xr.y, sigma);
-            }
+    let l = rect.x;
+    let r = rect.z;
+    if !left_curved && !right_curved {
+        let y_cov = cdf_interval_with(p.y, a, c, sigma, s, inv_s);
+        if p.x >= l + reach && p.x <= r - reach {
+            return y_cov;
         }
-        cdf_prev = cdf_next;
+        return y_cov * cdf_interval_with(p.x, l, r, sigma, s, inv_s);
     }
-    return acc;
-}
 
-fn integrate_bottom_band(
-    rect: vec4<f32>,
-    r01: vec4<f32>,
-    r23: vec4<f32>,
-    p: vec2<f32>,
-    sigma: f32,
-    b: f32,
-    a: f32,
-    c: f32,
-) -> f32 {
-    if c <= a { return 0.0; }
-    let s0 = sqrt(max(b - c, 0.0));
-    let s1 = sqrt(max(b - a, 0.0));
-    let ds = (s1 - s0) / f32(CORNER_BAND_SAMPLES);
-    var cdf_prev = cdf_edge(c - p.y, sigma);
+    let n = band_sample_count(rect, r01, r23, a, c, sigma);
+    let y_sign = select(-1.0, 1.0, is_top);
+    let anchor = select(rect.w, rect.y, is_top);
+    let v_start = select(c, a, is_top);
+    let v_end = select(a, c, is_top);
+    let s0 = sqrt(max((v_start - anchor) * y_sign, 0.0));
+    let s1 = sqrt(max((v_end - anchor) * y_sign, 0.0));
+    let ds = (s1 - s0) / f32(n);
+
+    let cdf_l_const = select(cdf_edge_with(p.x - l, sigma, s, inv_s), 0.5, p.x >= l + reach);
+    let cdf_r_const = select(cdf_edge_with(p.x - r, sigma, s, inv_s), -0.5, p.x <= r - reach);
+
+    var cdf_prev = cdf_edge_with((p.y - v_start) * y_sign, sigma, s, inv_s);
     var acc: f32 = 0.0;
-    for (var k = 0u; k < CORNER_BAND_SAMPLES; k = k + 1u) {
+    for (var k = 0u; k < n; k = k + 1u) {
         let sk = s0 + f32(k) * ds;
-        let is_last = k + 1u == CORNER_BAND_SAMPLES;
+        let is_last = k + 1u == n;
         let sk1 = select(s0 + f32(k + 1u) * ds, s1, is_last);
-        let v_next = select(b - sk1 * sk1, a, is_last);
-        let cdf_next = cdf_edge(v_next - p.y, sigma);
+        let v_next = select(anchor + y_sign * sk1 * sk1, v_end, is_last);
+        let cdf_next = cdf_edge_with((p.y - v_next) * y_sign, sigma, s, inv_s);
         let w = cdf_prev - cdf_next;
         if w > 0.0 {
             let s_mid = 0.5 * (sk + sk1);
-            let y_mid = b - s_mid * s_mid;
-            let xr = row_x_bounds(rect, r01, r23, y_mid);
-            if xr.y > xr.x {
-                acc += w * cdf_interval(p.x, xr.x, xr.y, sigma);
+            let y_mid = anchor + y_sign * s_mid * s_mid;
+            var cdf_l = cdf_l_const;
+            if left_curved {
+                let x_l = row_x_left(rect, r01, r23, y_mid);
+                cdf_l = cdf_edge_with(p.x - x_l, sigma, s, inv_s);
             }
+            var cdf_r = cdf_r_const;
+            if right_curved {
+                let x_r = row_x_right(rect, r01, r23, y_mid);
+                cdf_r = cdf_edge_with(p.x - x_r, sigma, s, inv_s);
+            }
+            acc += w * clamp(cdf_l - cdf_r, 0.0, 1.0);
         }
         cdf_prev = cdf_next;
     }
@@ -312,18 +343,52 @@ fn rounded_rect_shadow(term: ShadowTerm, p: vec2<f32>) -> f32 {
     // Defensive guard mirroring `eval.rs`: an infinitely diffused finite shape
     // has zero density everywhere (`gpu.rs` clamps finite sigmas to `1e35`).
     if !(sigma <= 1e35) { return 0.0; }
+
+    let reach = 0.5 + BLUR_OUTSET_SIGMAS * sigma;
+    if p.x <= l - reach || p.x >= r + reach || p.y <= t - reach || p.y >= b + reach {
+        return 0.0;
+    }
+
+    let s = sigma * SQRT_2;
+    let inv_s = 1.0 / s;
+
     if (term.flags & TERM_SQUARE) != 0u {
-        return clamp(cdf_interval(p.x, l, r, sigma) * cdf_interval(p.y, t, b, sigma), 0.0, 1.0);
+        if p.x >= l + reach && p.x <= r - reach && p.y >= t + reach && p.y <= b - reach {
+            return 1.0;
+        }
+        return clamp(
+            cdf_interval_with(p.x, l, r, sigma, s, inv_s)
+                * cdf_interval_with(p.y, t, b, sigma, s, inv_s),
+            0.0,
+            1.0,
+        );
     }
 
     let tl = term.r01.xy;
     let tr = term.r01.zw;
     let br = term.r23.xy;
     let bl = term.r23.zw;
-    let tl_ry = select(0.0, tl.y, tl.x > 1e-4 && tl.y > 1e-4);
-    let tr_ry = select(0.0, tr.y, tr.x > 1e-4 && tr.y > 1e-4);
-    let br_ry = select(0.0, br.y, br.x > 1e-4 && br.y > 1e-4);
-    let bl_ry = select(0.0, bl.y, bl.x > 1e-4 && bl.y > 1e-4);
+    let tl_active = tl.x > 1e-4 && tl.y > 1e-4;
+    let tr_active = tr.x > 1e-4 && tr.y > 1e-4;
+    let br_active = br.x > 1e-4 && br.y > 1e-4;
+    let bl_active = bl.x > 1e-4 && bl.y > 1e-4;
+    let tl_rx = select(0.0, tl.x, tl_active);
+    let tl_ry = select(0.0, tl.y, tl_active);
+    let tr_rx = select(0.0, tr.x, tr_active);
+    let tr_ry = select(0.0, tr.y, tr_active);
+    let br_rx = select(0.0, br.x, br_active);
+    let br_ry = select(0.0, br.y, br_active);
+    let bl_rx = select(0.0, bl.x, bl_active);
+    let bl_ry = select(0.0, bl.y, bl_active);
+
+    let max_l_rx = max(tl_rx, bl_rx);
+    let max_r_rx = max(tr_rx, br_rx);
+    if p.x >= l + max_l_rx + reach && p.x <= r - max_r_rx - reach {
+        if p.y >= t + reach && p.y <= b - reach {
+            return 1.0;
+        }
+        return cdf_interval_with(p.y, t, b, sigma, s, inv_s);
+    }
 
     let y_top = min(t + max(tl_ry, tr_ry), b);
     let y_bot = max(b - max(bl_ry, br_ry), t);
@@ -335,23 +400,40 @@ fn rounded_rect_shadow(term: ShadowTerm, p: vec2<f32>) -> f32 {
         bot_start = mid;
     }
 
-    let reach = 0.5 + BLUR_OUTSET_SIGMAS * sigma;
     let win_lo = p.y - reach;
     let win_hi = p.y + reach;
 
     var total: f32 = 0.0;
-    if bot_start > top_end {
-        total += cdf_interval(p.y, top_end, bot_start, sigma) * cdf_interval(p.x, l, r, sigma);
+    if bot_start > top_end && win_hi > top_end && win_lo < bot_start {
+        let mid_y = cdf_interval_with(p.y, top_end, bot_start, sigma, s, inv_s);
+        if p.x >= l + reach && p.x <= r - reach {
+            total += mid_y;
+        } else {
+            total += mid_y * cdf_interval_with(p.x, l, r, sigma, s, inv_s);
+        }
     }
-    let top_a = max(t, win_lo);
-    let top_c = min(top_end, win_hi);
-    if top_c > top_a {
-        total += integrate_top_band(term.rect, term.r01, term.r23, p, sigma, t, top_a, top_c);
-    }
-    let bot_a = max(bot_start, win_lo);
-    let bot_c = min(b, win_hi);
-    if bot_c > bot_a {
-        total += integrate_bottom_band(term.rect, term.r01, term.r23, p, sigma, b, bot_a, bot_c);
+    for (var band = 0u; band < 2u; band = band + 1u) {
+        let is_top = band == 0u;
+        let ba = select(max(bot_start, win_lo), max(t, win_lo), is_top);
+        let bc = select(min(b, win_hi), min(top_end, win_hi), is_top);
+        if bc > ba {
+            let bl_active_rx = select(
+                select(bl_rx, max(bl_rx, tl_rx), ba < t + tl_ry),
+                select(tl_rx, max(tl_rx, bl_rx), bc > b - bl_ry),
+                is_top,
+            );
+            let br_active_rx = select(
+                select(br_rx, max(br_rx, tr_rx), ba < t + tr_ry),
+                select(tr_rx, max(tr_rx, br_rx), bc > b - br_ry),
+                is_top,
+            );
+            let left_curved = bl_active_rx > 0.0 && p.x < l + bl_active_rx + reach;
+            let right_curved = br_active_rx > 0.0 && p.x > r - br_active_rx - reach;
+            total += integrate_band(
+                term.rect, term.r01, term.r23, p, sigma, s, inv_s, reach, is_top, ba, bc,
+                left_curved, right_curved,
+            );
+        }
     }
     return clamp(total, 0.0, 1.0);
 }
