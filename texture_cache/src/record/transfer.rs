@@ -93,8 +93,46 @@ struct PendingTransfer {
     versions: ReadbackReservations,
 }
 
+struct ReadyPart {
+    pending: Arc<Mutex<PendingTransfer>>,
+    index: usize,
+    buffer: Arc<wgpu::Buffer>,
+    copy_size: u64,
+    row: u32,
+    size: Size<u32>,
+    scale: f32,
+    format: wgpu::TextureFormat,
+    mapped: bool,
+}
+
+/// Ensures every registered `map_async` callback delivers a [`ReadyPart`] to
+/// the pump worker even if `wgpu` drops the closure without invoking it.
+struct MapCallbackGuard {
+    inner: Arc<PumpInner>,
+    part: Option<ReadyPart>,
+}
+
+impl MapCallbackGuard {
+    fn finish(mut self, mapped: bool) {
+        if let Some(mut part) = self.part.take() {
+            part.mapped = mapped;
+            self.inner.push_ready(part);
+        }
+    }
+}
+
+impl Drop for MapCallbackGuard {
+    fn drop(&mut self) {
+        if let Some(mut part) = self.part.take() {
+            part.mapped = false;
+            self.inner.push_ready(part);
+        }
+    }
+}
+
 struct PumpQueue {
-    pending: Vec<(Arc<Mutex<PendingTransfer>>, Option<wgpu::SubmissionIndex>)>,
+    pending: Vec<Arc<Mutex<PendingTransfer>>>,
+    ready: Vec<ReadyPart>,
     closed: bool,
 }
 
@@ -104,12 +142,41 @@ struct PumpInner {
     staging: Arc<StagingPool>,
 }
 
+impl PumpInner {
+    fn push_ready(&self, part: ReadyPart) {
+        let orphan = {
+            let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queue.closed {
+                Some(part)
+            } else {
+                queue.ready.push(part);
+                self.wake.notify_one();
+                None
+            }
+        };
+        if let Some(part) = orphan
+            && part.mapped
+        {
+            part.buffer.unmap();
+        }
+    }
+}
+
 /// Per-device parked-when-idle GPU readback completion driver.
 ///
 /// Lazily starts at most one background thread per `wgpu::Device` on the
 /// first foreign transfer, parks on a `Condvar` whenever zero readbacks
-/// are in flight, and waits on GPU submission fences with bounded backoff
-/// only while readbacks are actually pending.
+/// are in flight, and drives pending readbacks with non-blocking
+/// [`wgpu::PollType::Poll`] calls separated by bounded `Condvar` sleeps
+/// (holding no `wgpu` locks across the sleep, so the UI thread's
+/// `queue.submit`, `surface.present` and resource destruction are never
+/// stalled behind a blocking fence wait).
+///
+/// Mapping callbacks stay minimal — they only hand off readiness to the
+/// pump worker and wake it — so byte unpacking, colour swizzling, unmapping,
+/// staging-buffer reuse and publication completion always execute on the
+/// worker thread even when the UI thread's own `device.poll` triggers the
+/// callback.
 pub(crate) struct TransferPump {
     inner: Arc<PumpInner>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -121,6 +188,7 @@ impl TransferPump {
             inner: Arc::new(PumpInner {
                 queue: Mutex::new(PumpQueue {
                     pending: Vec::new(),
+                    ready: Vec::new(),
                     closed: false,
                 }),
                 wake: Condvar::new(),
@@ -134,12 +202,26 @@ impl TransferPump {
         self.inner.staging.acquire(device, copy_size)
     }
 
-    fn staging_pool(&self) -> Arc<StagingPool> {
-        Arc::clone(&self.inner.staging)
+    fn ensure_worker(&self, device: &wgpu::Device) -> bool {
+        let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if worker_slot.is_some() {
+            return true;
+        }
+        let inner = Arc::clone(&self.inner);
+        let device = device.clone();
+        let Ok(handle) = std::thread::Builder::new()
+            .name("luminate-publication-transfer".into())
+            .spawn(move || run_transfer_pump(&inner, &device))
+        else {
+            return false;
+        };
+        *worker_slot = Some(handle);
+        true
     }
 
-    /// Encodes copies for `recorded`, registers map callbacks and enqueues the
-    /// pending multipart transfer for completion on the pump thread.
+    /// Encodes copies for `recorded`, registers lightweight map callbacks and
+    /// enqueues the pending multipart transfer for completion on the pump
+    /// worker thread.
     pub(super) fn submit_readback(
         &self,
         device: &wgpu::Device,
@@ -157,6 +239,10 @@ impl TransferPump {
             job,
             versions,
         }));
+        if !self.ensure_worker(device) {
+            fail_pending_transfer(&pending, "the GPU completion worker could not start");
+            return false;
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("iced_texture_cache publication transfer"),
         });
@@ -176,144 +262,209 @@ impl TransferPump {
             encode_staging_copy(&mut encoder, view.texture(), size, &buffer);
             maps.push((index, buffer, copy_size, row, size, scale, format));
         }
-        let submission = queue.submit([encoder.finish()]);
-        let staging = self.staging_pool();
+        let _ = queue.submit([encoder.finish()]);
         for (index, buffer, copy_size, row, size, scale, format) in maps {
-            let mapped = Arc::clone(&buffer);
-            let pending = Arc::clone(&pending);
-            let staging = Arc::clone(&staging);
+            let guard = MapCallbackGuard {
+                inner: Arc::clone(&self.inner),
+                part: Some(ReadyPart {
+                    pending: Arc::clone(&pending),
+                    index,
+                    buffer: Arc::clone(&buffer),
+                    copy_size,
+                    row,
+                    size,
+                    scale,
+                    format,
+                    mapped: false,
+                }),
+            };
+            // Keep the `map_async` callback minimal: `wgpu` executes it on
+            // whichever thread calls `device.poll(...)` first after the GPU
+            // fence signals (which may be the UI thread). Unpacking, colour
+            // swizzling, unmapping and publication completion run strictly
+            // on the pump worker thread.
             buffer
                 .slice(..copy_size)
                 .map_async(wgpu::MapMode::Read, move |result| {
-                    let image = result.ok().map(|()| {
-                        let mapped_bytes = mapped.slice(..copy_size).get_mapped_range();
-                        let mut bytes =
-                            Vec::with_capacity(size.width as usize * size.height as usize * 4);
-                        for y in 0..size.height {
-                            let start = y as usize * row as usize;
-                            bytes.extend_from_slice(
-                                &mapped_bytes[start..start + size.width as usize * 4],
-                            );
-                        }
-                        transfer_rgba(format, &mut bytes);
-                        drop(mapped_bytes);
-                        mapped.unmap();
-                        crate::TransferImage {
-                            size,
-                            scale,
-                            encoding: crate::WGPU_TRANSFER_ENCODING,
-                            bytes: Arc::from(bytes),
-                        }
-                    });
-                    if image.is_some() {
-                        staging.release(mapped);
-                    }
-                    finish_transfer_part(&pending, index, image);
+                    guard.finish(result.is_ok());
                 });
         }
-        self.enqueue(device, pending, submission)
+        self.enqueue(pending)
     }
 
-    fn enqueue(
-        &self,
-        device: &wgpu::Device,
-        pending: Arc<Mutex<PendingTransfer>>,
-        submission: wgpu::SubmissionIndex,
-    ) -> bool {
-        let mut worker_slot = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
-        if worker_slot.is_none() {
-            let inner = Arc::clone(&self.inner);
-            let device = device.clone();
-            let Ok(handle) = std::thread::Builder::new()
-                .name("luminate-publication-transfer".into())
-                .spawn(move || run_transfer_pump(&inner, &device))
-            else {
-                fail_pending_transfer(&pending, "the GPU completion worker could not start");
-                return false;
-            };
-            *worker_slot = Some(handle);
+    fn enqueue(&self, pending: Arc<Mutex<PendingTransfer>>) -> bool {
+        let mut queue = self
+            .inner
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if queue.closed {
+            drop(queue);
+            fail_pending_transfer(&pending, "the GPU completion worker closed");
+            return false;
         }
-        {
-            let mut queue = self
-                .inner
-                .queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if queue.closed {
-                drop(queue);
-                fail_pending_transfer(&pending, "the GPU completion worker closed");
-                return false;
-            }
-            queue.pending.push((pending, Some(submission)));
-            self.inner.wake.notify_one();
-        }
+        queue.pending.push(pending);
+        self.inner.wake.notify_one();
         true
     }
 }
 
+fn process_ready_part(staging: &StagingPool, part: ReadyPart) {
+    debug_assert_eq!(
+        std::thread::current().name(),
+        Some("luminate-publication-transfer")
+    );
+    let ReadyPart {
+        pending,
+        index,
+        buffer,
+        copy_size,
+        row,
+        size,
+        scale,
+        format,
+        mapped,
+    } = part;
+    let should_unpack = mapped && {
+        let state = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        !state.failed && state.transfer.is_some()
+    };
+    let image = if should_unpack {
+        let mapped_bytes = buffer.slice(..copy_size).get_mapped_range();
+        let mut bytes = Vec::with_capacity(size.width as usize * size.height as usize * 4);
+        for y in 0..size.height {
+            let start = y as usize * row as usize;
+            bytes.extend_from_slice(&mapped_bytes[start..start + size.width as usize * 4]);
+        }
+        transfer_rgba(format, &mut bytes);
+        drop(mapped_bytes);
+        buffer.unmap();
+        staging.release(buffer);
+        Some(crate::TransferImage {
+            size,
+            scale,
+            encoding: crate::WGPU_TRANSFER_ENCODING,
+            bytes: Arc::from(bytes),
+        })
+    } else {
+        if mapped {
+            buffer.unmap();
+            staging.release(buffer);
+        }
+        None
+    };
+    finish_transfer_part(&pending, index, image);
+}
+
+fn fail_on_close(
+    batch: Vec<Arc<Mutex<PendingTransfer>>>,
+    queued: Vec<Arc<Mutex<PendingTransfer>>>,
+    ready: Vec<ReadyPart>,
+) {
+    for part in ready {
+        if part.mapped {
+            part.buffer.unmap();
+        }
+        fail_pending_transfer(&part.pending, "the device closed before GPU completion");
+    }
+    for pending in batch.into_iter().chain(queued) {
+        fail_pending_transfer(&pending, "the device closed before GPU completion");
+    }
+}
+
 fn run_transfer_pump(inner: &PumpInner, device: &wgpu::Device) {
+    const INITIAL_BACKOFF_MS: u64 = 1;
+    const MAX_BACKOFF_MS: u64 = 4;
+
+    let mut batch: Vec<Arc<Mutex<PendingTransfer>>> = Vec::new();
+    let mut backoff_ms = INITIAL_BACKOFF_MS;
+
     loop {
-        let mut batch = {
+        let ready = {
             let mut queue = inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
-            while queue.pending.is_empty() && !queue.closed {
+            while batch.is_empty()
+                && queue.pending.is_empty()
+                && queue.ready.is_empty()
+                && !queue.closed
+            {
                 queue = inner
                     .wake
                     .wait(queue)
                     .unwrap_or_else(PoisonError::into_inner);
             }
             if queue.closed {
-                for (pending, _) in queue.pending.drain(..) {
-                    fail_pending_transfer(&pending, "the device closed before GPU completion");
-                }
+                let queued = std::mem::take(&mut queue.pending);
+                let ready = std::mem::take(&mut queue.ready);
+                drop(queue);
+                fail_on_close(batch, queued, ready);
                 return;
             }
-            std::mem::take(&mut queue.pending)
+            if !queue.pending.is_empty() {
+                batch.append(&mut queue.pending);
+                backoff_ms = INITIAL_BACKOFF_MS;
+            }
+            std::mem::take(&mut queue.ready)
         };
-        let mut backoff_ms: u64 = 1;
-        loop {
-            let latest_submission = batch.iter().rev().find_map(|(_, sub)| sub.clone());
-            let poll_result = if let Some(submission_index) = latest_submission {
-                device.poll(wgpu::PollType::Wait {
-                    submission_index: Some(submission_index),
-                    timeout: Some(std::time::Duration::from_millis(backoff_ms.min(16))),
-                })
-            } else {
-                device.poll(wgpu::PollType::Poll)
-            };
-            match poll_result {
-                Ok(_) | Err(wgpu::PollError::Timeout) => {}
-                Err(error) => {
-                    let why = format!("GPU completion poll returned {error:?}");
-                    for (pending, _) in batch {
-                        fail_pending_transfer(&pending, &why);
-                    }
-                    break;
-                }
+
+        let mut made_progress = !ready.is_empty();
+        for part in ready {
+            process_ready_part(&inner.staging, part);
+        }
+
+        let before = batch.len();
+        batch.retain(|pending| {
+            pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remaining
+                != 0
+        });
+        if batch.len() != before {
+            made_progress = true;
+        }
+
+        if batch.is_empty() {
+            backoff_ms = INITIAL_BACKOFF_MS;
+            continue;
+        }
+
+        if made_progress {
+            backoff_ms = INITIAL_BACKOFF_MS;
+        }
+
+        // Never call `PollType::Wait` here: in wgpu 27 `Device::maintain`
+        // holds both `device.snatchable_lock.read()` and `device.fence.read()`
+        // across the blocking Vulkan fence wait, stalling the UI thread's
+        // `queue.submit`, `surface.present` and resource destruction.
+        // `PollType::Poll` checks fence state non-blockingly and drops both
+        // locks before firing mapping callbacks.
+        if let Err(error) = device.poll(wgpu::PollType::Poll) {
+            let why = format!("GPU completion poll returned {error:?}");
+            for pending in batch.drain(..) {
+                fail_pending_transfer(&pending, &why);
             }
-            batch.retain(|(pending, _)| {
-                pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remaining
-                    != 0
-            });
-            {
-                let mut queue = inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
-                if queue.closed {
-                    for (pending, _) in batch.into_iter().chain(queue.pending.drain(..)) {
-                        fail_pending_transfer(&pending, "the device closed before GPU completion");
-                    }
-                    return;
-                }
-                if !queue.pending.is_empty() {
-                    batch.append(&mut queue.pending);
-                    backoff_ms = 1;
-                }
-            }
-            if batch.is_empty() {
-                break;
-            }
-            backoff_ms = backoff_ms.saturating_mul(2).min(16);
+            backoff_ms = INITIAL_BACKOFF_MS;
+            continue;
+        }
+
+        let queue = inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let wait = std::time::Duration::from_millis(backoff_ms);
+        let (mut queue, wait_result) = inner
+            .wake
+            .wait_timeout_while(queue, wait, |queue| {
+                !queue.closed && queue.ready.is_empty() && queue.pending.is_empty()
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if queue.closed {
+            let queued = std::mem::take(&mut queue.pending);
+            let ready = std::mem::take(&mut queue.ready);
+            drop(queue);
+            fail_on_close(batch, queued, ready);
+            return;
+        }
+        drop(queue);
+        if wait_result.timed_out() {
+            backoff_ms = backoff_ms.saturating_mul(2).min(MAX_BACKOFF_MS);
         }
     }
 }
@@ -481,16 +632,9 @@ mod tests {
         assert_eq!(bgra, [33, 22, 11, 44, 77, 66, 55, 88]);
     }
 
-    /// A pooled staging buffer read back many times, alternating between two
-    /// textures, returns each texture's bytes exactly. The copies leave each
-    /// row's padding unwritten; on non-coherent memory (Intel ANV) wgpu's
-    /// CPU zero-fill of those bytes could write a stale cache line back over
-    /// the last texels of a later copy.
-    #[test]
-    #[ignore = "needs a GPU"]
-    fn pooled_staging_reads_back_every_texel_on_reuse() {
+    fn test_gpu(label: &'static str) -> crate::record::GpuContext {
         use iced_test::futures::futures::executor::block_on;
-        let gpu = block_on(async {
+        block_on(async {
             let instance = {
                 let _probe = crate::compositor::ProbeLock::acquire();
                 wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -508,55 +652,347 @@ mod tests {
                 crate::compositor::headless_format(),
                 None,
                 iced_graphics::Shell::headless(),
-                "staging reuse test",
+                label,
             )
             .await
             .ok()
         })
-        .expect("a GPU adapter");
+        .expect("a GPU adapter")
+    }
+
+    fn upload_test_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: Size<u32>,
+        format: wgpu::TextureFormat,
+        seed: u8,
+    ) -> (wgpu::Texture, Arc<wgpu::TextureView>, Vec<u8>) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("transfer pump test texture"),
+            size: wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let raw_bytes: Vec<u8> = (0..size.width * size.height * 4)
+            .map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed))
+            .collect();
+        queue.write_texture(
+            texture.as_image_copy(),
+            &raw_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size.width * 4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let mut expected_rgba = raw_bytes;
+        transfer_rgba(format, &mut expected_rgba);
+        (texture, view, expected_rgba)
+    }
+
+    struct TestPublication {
+        domain: Arc<crate::publication::Domain>,
+        publisher_store: usize,
+        reader_store: usize,
+        _publisher_reg: crate::publication::StoreRegistration,
+        _reader_reg: crate::publication::StoreRegistration,
+        publisher: crate::effect::Publisher,
+        _claim: crate::publication::Claim,
+        source: crate::TextureCache,
+    }
+
+    impl TestPublication {
+        fn new() -> Self {
+            let domain = crate::publication::Domain::new();
+            let publisher_store = 401;
+            let reader_store = 402;
+            let publisher_reg = domain.register_store(publisher_store);
+            let reader_reg = domain.register_store(reader_store);
+            let publisher = crate::effect::Publisher::window(iced_core::window::Id::unique());
+            let claim = domain.claim(publisher_store, publisher);
+            let source = crate::TextureCache::new();
+            assert!(domain.demand(reader_store, &source, Some(publisher)));
+            Self {
+                domain,
+                publisher_store,
+                reader_store,
+                _publisher_reg: publisher_reg,
+                _reader_reg: reader_reg,
+                publisher,
+                _claim: claim,
+                source,
+            }
+        }
+
+        fn begin(
+            &self,
+            content: u64,
+            part_sizes: &[Size<u32>],
+        ) -> (
+            crate::TransferSnapshot,
+            Arc<crate::publication::Readback>,
+            ReadbackReservations,
+        ) {
+            let mut x = 0.0_f32;
+            let mut max_h = 1.0_f32;
+            let mut parts = Vec::with_capacity(part_sizes.len());
+            for size in part_sizes {
+                let w = size.width as f32;
+                let h = size.height as f32;
+                parts.push(crate::node::Part {
+                    rect: Rectangle::new(Point::new(x, 0.0), Size::new(w, h)),
+                    size: *size,
+                    own: Some([x, 0.0, x + w, h]),
+                    grid: (0, 0),
+                });
+                x += w;
+                max_h = max_h.max(h);
+            }
+            let announcement = crate::TransferSnapshot {
+                source: self.source.id(),
+                version: version(content),
+                held: Some(crate::node::SourceHeld {
+                    extent: Rectangle::new(Point::ORIGIN, Size::new(x.max(1.0), max_h)),
+                    layout_origin: Point::ORIGIN,
+                    scale: 1.0,
+                    window_scale: 1.0,
+                    parts,
+                    to_root: Homography::IDENTITY,
+                    placed: true,
+                    source_frame: content,
+                }),
+                images: Arc::from([]),
+                gpu_images: None,
+            };
+            assert!(
+                self.domain
+                    .publish_transfer(self.publisher_store, announcement.clone())
+            );
+            let job = crate::publication::Readback::begin(
+                &self.domain,
+                self.publisher_store,
+                &announcement,
+            )
+            .expect("readback job starts for demanded source");
+            let versions = Arc::new(Mutex::new(HashMap::from([(
+                self.source.id(),
+                Arc::clone(&job),
+            )])));
+            (announcement, job, versions)
+        }
+
+        fn resolved(&self) -> Option<Arc<crate::TransferSnapshot>> {
+            self.domain.start_boundary(self.reader_store);
+            self.domain
+                .resolved_transfer_at_boundary(
+                    self.reader_store,
+                    self.source.id(),
+                    Some(self.publisher),
+                )
+                .expect("demanded source stays valid")
+                .map(|resolved| resolved.snapshot)
+        }
+
+        fn wait_resolved(
+            &self,
+            expected_content: u64,
+            timeout: std::time::Duration,
+        ) -> Arc<crate::TransferSnapshot> {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(snapshot) = self.resolved()
+                    && snapshot.version.content == expected_content
+                {
+                    return snapshot;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for transfer version {expected_content}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+
+    struct GpuBusyWorkload {
+        pipeline: wgpu::ComputePipeline,
+        bind_group: wgpu::BindGroup,
+        workgroups: u32,
+        calibrated_ms: f64,
+    }
+
+    impl GpuBusyWorkload {
+        fn calibrated(device: &wgpu::Device, queue: &wgpu::Queue, target_ms: f64) -> Self {
+            const WORKGROUPS: u32 = 64;
+            const WORKGROUP_SIZE: u32 = 64;
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("transfer pump busy workload"),
+                source: wgpu::ShaderSource::Wgsl(
+                    r"
+struct Params {
+    iterations: u32,
+}
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read_write> out: array<u32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+    var x: u32 = id.x * 1664525u + 1013904223u;
+    for (var i: u32 = 0u; i < params.iterations; i = i + 1u) {
+        x = x * 1664525u + 1013904223u;
+        x = x ^ (x >> 13u);
+    }
+    out[id.x] = x;
+}
+"
+                    .into(),
+                ),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("transfer pump busy workload"),
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+            let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("busy workload params"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("busy workload output"),
+                size: u64::from(WORKGROUPS * WORKGROUP_SIZE) * 4,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("busy workload bind group"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: out_buf.as_entire_binding(),
+                    },
+                ],
+            });
+
+            let run_once = |iterations: u32| -> f64 {
+                let mut uniform = [0_u8; 16];
+                uniform[..4].copy_from_slice(&iterations.to_ne_bytes());
+                queue.write_buffer(&params_buf, 0, &uniform);
+                let mut encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("busy workload pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&pipeline);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.dispatch_workgroups(WORKGROUPS, 1, 1);
+                }
+                let start = std::time::Instant::now();
+                let _ = queue.submit([encoder.finish()]);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                start.elapsed().as_secs_f64() * 1_000.0
+            };
+
+            // Warm up once before calibrating.
+            let _ = run_once(1_000);
+            let mut iterations: u32 = 4_000;
+            let mut measured_ms = 0.0;
+            for _ in 0..16 {
+                measured_ms = run_once(iterations);
+                if measured_ms >= target_ms * 0.85 && measured_ms <= target_ms * 1.6 {
+                    break;
+                }
+                let ratio = (target_ms / measured_ms.max(0.05)).clamp(0.25, 4.0);
+                let next =
+                    ((f64::from(iterations) * ratio).round() as u64).clamp(1_000, 40_000_000);
+                iterations = next as u32;
+            }
+            let mut uniform = [0_u8; 16];
+            uniform[..4].copy_from_slice(&iterations.to_ne_bytes());
+            queue.write_buffer(&params_buf, 0, &uniform);
+
+            Self {
+                pipeline,
+                bind_group,
+                workgroups: WORKGROUPS,
+                calibrated_ms: measured_ms,
+            }
+        }
+
+        fn submit(&self, device: &wgpu::Device, queue: &wgpu::Queue) {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("busy workload pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(self.workgroups, 1, 1);
+            }
+            let _ = queue.submit([encoder.finish()]);
+        }
+    }
+
+    fn summarize_us(label: &str, samples_us: &mut [u128]) -> (f64, f64, f64) {
+        assert_ne!(samples_us, []);
+        samples_us.sort_unstable();
+        let at = |p: f64| {
+            let idx = (((samples_us.len() - 1) as f64) * p).round() as usize;
+            samples_us[idx.min(samples_us.len() - 1)] as f64 / 1_000.0
+        };
+        let (p50, p95, max) = (at(0.50), at(0.95), at(1.00));
+        eprintln!("  {label}: p50 = {p50:.3} ms, p95 = {p95:.3} ms, max = {max:.3} ms");
+        (p50, p95, max)
+    }
+
+    /// A pooled staging buffer read back many times, alternating between two
+    /// textures, returns each texture's bytes exactly. The copies leave each
+    /// row's padding unwritten; on non-coherent memory (Intel ANV) wgpu's
+    /// CPU zero-fill of those bytes could write a stale cache line back over
+    /// the last texels of a later copy.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn pooled_staging_reads_back_every_texel_on_reuse() {
+        let gpu = test_gpu("staging reuse test");
         let (device, queue) = (&gpu.device, &gpu.queue);
         // 3 texels wide: 12 data bytes in each 256-byte row, so every row
         // and the end of the mapped range carry unwritten padding.
         let size = Size::new(3, 5);
-        let texture = |seed: u8| {
-            let texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d {
-                    width: size.width,
-                    height: size.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let bytes: Vec<u8> = (0..size.width * size.height * 4)
-                .map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed))
-                .collect();
-            queue.write_texture(
-                texture.as_image_copy(),
-                &bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(size.width * 4),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: size.width,
-                    height: size.height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            (texture, bytes)
-        };
-        let sources = [texture(1), texture(101)];
+        let sources = [
+            upload_test_texture(device, queue, size, wgpu::TextureFormat::Rgba8Unorm, 1),
+            upload_test_texture(device, queue, size, wgpu::TextureFormat::Rgba8Unorm, 101),
+        ];
         let pool = StagingPool::new();
         let (row, copy_size) = staging_layout(size);
         for round in 0..64 {
-            let (texture, expected) = &sources[round % 2];
+            let (texture, _, expected) = &sources[round % 2];
             let buffer = pool.acquire(device, copy_size);
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -702,5 +1138,395 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&complete.snapshot, &selected.snapshot));
+    }
+
+    #[test]
+    fn closing_a_transfer_pump_while_in_backoff_wakes_immediately_and_fails_pending() {
+        let pub_ctx = TestPublication::new();
+        let (announcement, job, versions) = pub_ctx.begin(1, &[Size::new(2, 2)]);
+        let pending = Arc::new(Mutex::new(PendingTransfer {
+            transfer: Some(announcement),
+            images: vec![None],
+            remaining: 1,
+            failed: false,
+            job,
+            versions: Arc::clone(&versions),
+        }));
+
+        let pump = TransferPump::new();
+        let inner = Arc::clone(&pump.inner);
+        let (entered_sleep, wait_sleep) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut batch = vec![pending];
+            let queue = inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            entered_sleep
+                .send(())
+                .expect("test waits until worker enters backoff sleep");
+            let (mut queue, _) = inner
+                .wake
+                .wait_timeout_while(queue, std::time::Duration::from_secs(10), |queue| {
+                    !queue.closed && queue.ready.is_empty() && queue.pending.is_empty()
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            assert!(queue.closed, "drop must interrupt wait_timeout_while");
+            let queued = std::mem::take(&mut queue.pending);
+            let ready = std::mem::take(&mut queue.ready);
+            drop(queue);
+            fail_on_close(std::mem::take(&mut batch), queued, ready);
+        });
+        *pump.worker.lock().unwrap() = Some(worker);
+        wait_sleep.recv().expect("worker entered backoff sleep");
+
+        let start = std::time::Instant::now();
+        drop(pump);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(250),
+            "dropping TransferPump must wake the backoff sleep immediately, not wait on the timer"
+        );
+        assert!(
+            versions.lock().unwrap().is_empty(),
+            "closing must release in-flight readback reservations"
+        );
+        assert!(
+            pub_ctx.resolved().is_none(),
+            "cancelled readback must not publish a payload"
+        );
+    }
+
+    /// Single-frame / headless publication: with zero UI-thread `device.poll`
+    /// calls, the pump worker drives completion via non-blocking
+    /// `PollType::Poll` and publishes byte-exact canonical RGBA parts for both
+    /// RGBA and BGRA textures.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn transfer_pump_completes_readback_without_ui_polling() {
+        let gpu = test_gpu("transfer pump worker poll test");
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let pump = TransferPump::new();
+        let pub_ctx = TestPublication::new();
+
+        let size_a = Size::new(5, 4);
+        let size_b = Size::new(7, 3);
+        let (_tex_a, view_a, expected_a) = upload_test_texture(
+            device,
+            queue,
+            size_a,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            13,
+        );
+        let (_tex_b, view_b, expected_b) = upload_test_texture(
+            device,
+            queue,
+            size_b,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+            79,
+        );
+
+        let (announcement, job, versions) = pub_ctx.begin(1, &[size_a, size_b]);
+        assert!(pump.submit_readback(
+            device,
+            queue,
+            announcement,
+            job,
+            Arc::clone(&versions),
+            vec![
+                ReadbackPart {
+                    view: view_a,
+                    size: size_a,
+                    scale: 1.0,
+                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                },
+                ReadbackPart {
+                    view: view_b,
+                    size: size_b,
+                    scale: 1.0,
+                    format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                },
+            ],
+        ));
+
+        // Zero `device.poll` calls on this thread: the pump worker alone drives completion.
+        let snapshot = pub_ctx.wait_resolved(1, std::time::Duration::from_secs(2));
+        assert_eq!(snapshot.images.len(), 2);
+        assert_eq!(snapshot.images[0].bytes.as_ref(), expected_a.as_slice());
+        assert_eq!(snapshot.images[1].bytes.as_ref(), expected_b.as_slice());
+        assert!(versions.lock().unwrap().is_empty());
+    }
+
+    /// When the UI thread calls `device.poll(...)`, `wgpu` executes `map_async`
+    /// callbacks on the UI thread. The callback must only record readiness and
+    /// wake the worker; unpacking, BGRA→RGBA swizzling, unmapping and
+    /// publication completion must execute strictly on the pump worker thread.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn transfer_pump_ui_poll_offloads_unpacking_to_worker_thread() {
+        let gpu = test_gpu("transfer pump ui offload test");
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let pump = TransferPump::new();
+        let pub_ctx = TestPublication::new();
+
+        // Phase 1: force the `map_async` callback to run synchronously on this
+        // (UI) thread BEFORE the worker is spawned, proving it only queues a
+        // `ReadyPart` without unpacking or completing the publication.
+        let size = Size::new(19, 13);
+        let (tex, view, expected) =
+            upload_test_texture(device, queue, size, wgpu::TextureFormat::Bgra8UnormSrgb, 41);
+        let (announcement, job, versions) = pub_ctx.begin(1, &[size]);
+        let pending = Arc::new(Mutex::new(PendingTransfer {
+            transfer: Some(announcement),
+            images: vec![None],
+            remaining: 1,
+            failed: false,
+            job,
+            versions: Arc::clone(&versions),
+        }));
+        let (row, copy_size) = staging_layout(size);
+        let buffer = pump.acquire_staging(device, copy_size);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encode_staging_copy(&mut encoder, &tex, size, &buffer);
+        let _ = queue.submit([encoder.finish()]);
+        let guard = MapCallbackGuard {
+            inner: Arc::clone(&pump.inner),
+            part: Some(ReadyPart {
+                pending: Arc::clone(&pending),
+                index: 0,
+                buffer: Arc::clone(&buffer),
+                copy_size,
+                row,
+                size,
+                scale: 1.0,
+                format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                mapped: false,
+            }),
+        };
+        buffer
+            .slice(..copy_size)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                guard.finish(result.is_ok());
+            });
+
+        // Drive the mapping callback strictly on this UI thread.
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(
+            pump.inner.queue.lock().unwrap().ready.len(),
+            1,
+            "UI-thread map_async callback must hand off ReadyPart to the worker queue"
+        );
+        assert!(
+            pub_ctx.resolved().is_none(),
+            "UI-thread map_async callback must not unpack or complete publication on the UI thread"
+        );
+
+        // Now start the worker and enqueue: the worker drains `ready`,
+        // unpacks/swizzles on `"luminate-publication-transfer"` and completes.
+        assert!(pump.ensure_worker(device));
+        assert!(pump.enqueue(pending));
+        let snapshot = pub_ctx.wait_resolved(1, std::time::Duration::from_secs(2));
+        assert_eq!(snapshot.images[0].bytes.as_ref(), expected.as_slice());
+        assert!(versions.lock().unwrap().is_empty());
+
+        // Phase 2: with the worker running, submit several readbacks while the
+        // UI thread polls `PollType::Poll` concurrently.
+        for round in 2_u64..=9 {
+            let (announcement, job, versions) = pub_ctx.begin(round, &[size]);
+            assert!(pump.submit_readback(
+                device,
+                queue,
+                announcement,
+                job,
+                Arc::clone(&versions),
+                vec![ReadbackPart {
+                    view: Arc::clone(&view),
+                    size,
+                    scale: 1.0,
+                    format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                }],
+            ));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let snapshot = loop {
+                let _ = device.poll(wgpu::PollType::Poll);
+                if let Some(snapshot) = pub_ctx.resolved()
+                    && snapshot.version.content == round
+                {
+                    break snapshot;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for round {round}"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            };
+            assert_eq!(snapshot.images[0].bytes.as_ref(), expected.as_slice());
+            assert!(versions.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Dropping `TransferPump` while a GPU readback is queued behind a slow
+    /// workload must wake the worker immediately (not waiting on the GPU fence
+    /// or backoff timers), release the reservation, and let any late callback
+    /// unmap cleanly when the device finishes later.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn drop_with_in_flight_gpu_readback_completes_promptly_without_deadlock() {
+        let gpu = test_gpu("transfer pump in-flight drop test");
+        assert!(
+            gpu.compute,
+            "GPU compute shaders required for workload test"
+        );
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let workload = GpuBusyWorkload::calibrated(device, queue, 25.0);
+        let pub_ctx = TestPublication::new();
+
+        let size = Size::new(8, 8);
+        let (_tex, view, _) =
+            upload_test_texture(device, queue, size, wgpu::TextureFormat::Rgba8UnormSrgb, 9);
+        let (announcement, job, versions) = pub_ctx.begin(1, &[size]);
+
+        let pump = TransferPump::new();
+        // Queue heavy GPU work first so the readback stays in flight when `pump` drops.
+        workload.submit(device, queue);
+        workload.submit(device, queue);
+        assert!(pump.submit_readback(
+            device,
+            queue,
+            announcement,
+            job,
+            Arc::clone(&versions),
+            vec![ReadbackPart {
+                view,
+                size,
+                scale: 1.0,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            }],
+        ));
+
+        let drop_start = std::time::Instant::now();
+        drop(pump);
+        let drop_elapsed = drop_start.elapsed();
+        assert!(
+            drop_elapsed < std::time::Duration::from_millis(50),
+            "dropping TransferPump with in-flight GPU work took {drop_elapsed:?} (expected < 50 ms)"
+        );
+        assert!(
+            versions.lock().unwrap().is_empty(),
+            "in-flight readback reservation must be released on drop"
+        );
+
+        // Let the GPU finish so orphaned `map_async` callbacks fire after drop.
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(
+            pub_ctx.resolved().is_none(),
+            "late callbacks after TransferPump::drop must not publish cancelled work"
+        );
+    }
+
+    /// Real-GPU Vulkan contention regression test for Issue 15:
+    /// while `TransferPump` polls an in-flight readback queued behind a
+    /// calibrated ~12 ms GPU workload, UI-thread `queue.submit` (`device.fence`
+    /// write lock) and `buffer.destroy` (`device.snatchable_lock` write lock)
+    /// must remain sub-millisecond rather than stalling for 4–15 ms behind a
+    /// blocking `PollType::Wait`.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn transfer_pump_does_not_stall_ui_submit_or_destroy_under_gpu_load() {
+        const ROUNDS: u64 = 12;
+
+        let gpu = test_gpu("transfer pump contention regression test");
+        assert!(
+            gpu.compute,
+            "GPU compute shaders required for workload test"
+        );
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let workload = GpuBusyWorkload::calibrated(device, queue, 12.0);
+        let pump = TransferPump::new();
+        let pub_ctx = TestPublication::new();
+
+        let size = Size::new(16, 16);
+        let (_tex, view, expected) =
+            upload_test_texture(device, queue, size, wgpu::TextureFormat::Bgra8UnormSrgb, 29);
+
+        let mut submit_us = Vec::new();
+        let mut destroy_us = Vec::new();
+        let mut readback_us = Vec::new();
+
+        for round in 1..=ROUNDS {
+            let (announcement, job, versions) = pub_ctx.begin(round, &[size]);
+            // Queue the ~12 ms compute workload immediately before the readback
+            // so the pump worker must poll across the full GPU execution window.
+            workload.submit(device, queue);
+            let readback_start = std::time::Instant::now();
+            assert!(pump.submit_readback(
+                device,
+                queue,
+                announcement,
+                job,
+                Arc::clone(&versions),
+                vec![ReadbackPart {
+                    view: Arc::clone(&view),
+                    size,
+                    scale: 1.0,
+                    format: wgpu::TextureFormat::Bgra8UnormSrgb,
+                }],
+            ));
+
+            // Concurrently hammer UI-thread `queue.submit` and `buffer.destroy`
+            // while the GPU workload + readback are in flight.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let snapshot = loop {
+                let encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                let cmd = encoder.finish();
+                let t0 = std::time::Instant::now();
+                let _ = queue.submit([cmd]);
+                submit_us.push(t0.elapsed().as_micros());
+
+                let temp = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ui destroy probe"),
+                    size: 256,
+                    usage: wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let t1 = std::time::Instant::now();
+                temp.destroy();
+                destroy_us.push(t1.elapsed().as_micros());
+
+                if let Some(snapshot) = pub_ctx.resolved()
+                    && snapshot.version.content == round
+                {
+                    break snapshot;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for readback in round {round}"
+                );
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            };
+            readback_us.push(readback_start.elapsed().as_micros());
+            assert_eq!(snapshot.images[0].bytes.as_ref(), expected.as_slice());
+            assert!(versions.lock().unwrap().is_empty());
+        }
+
+        eprintln!(
+            "Issue 15 contention test (calibrated GPU workload = {:.2} ms, rounds = {ROUNDS}, samples = {}):",
+            workload.calibrated_ms,
+            submit_us.len()
+        );
+        let (_, submit_p95, submit_max) = summarize_us("UI queue.submit ", &mut submit_us);
+        let (_, destroy_p95, destroy_max) = summarize_us("UI buffer.destroy", &mut destroy_us);
+        let _ = summarize_us("Readback total  ", &mut readback_us);
+
+        assert!(
+            submit_us.len() >= 50,
+            "expected >= 50 concurrent UI probes while GPU was busy, got {}",
+            submit_us.len()
+        );
+        assert!(
+            submit_p95 < 1.0 && submit_max < 2.0,
+            "UI queue.submit stalled under TransferPump polling: p95={submit_p95:.3} ms, max={submit_max:.3} ms"
+        );
+        assert!(
+            destroy_p95 < 1.0 && destroy_max < 2.0,
+            "UI buffer.destroy stalled under TransferPump polling: p95={destroy_p95:.3} ms, max={destroy_max:.3} ms"
+        );
     }
 }
