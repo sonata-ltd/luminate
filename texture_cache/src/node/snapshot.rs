@@ -16,12 +16,13 @@ use crate::texture_cache::{TextureCache, TextureCacheId};
 use super::frame::{capturing, frame, pushed, scoped};
 use super::{
     Damage, Node, Picture, RUNTIMES, ReadInstance, Reader, Registry, Shared, SnapshotVersion,
-    SourceHeld, SourceRead, Strategy, TileKey, TiledSource, as_last_drawn, backdrop_stamp, clipped,
-    context_entry, context_pieces, draw_own_plane, drawn_elsewhere, ensure_runtime, find_layer,
-    footprint, hash_clip_polygon, hash_context_plane, hash_entry_placement, hash_opt_picture,
-    hash_picture, is_closing, layer_entry, lock, matrix_of, matrix_of_homography, member_frame,
-    note_foreign, overflowing, prune_runtimes, reader_layer, registry_of, release_closing, render,
-    resolve, shared_id, then, tile_generations, to_root, total_records,
+    SourceHeld, SourceRead, Strategy, TileKey, TiledSource, as_last_drawn, backdrop_source_stamp,
+    clipped, context_entry, context_pieces, draw_own_plane, drawn_elsewhere, ensure_runtime,
+    find_layer, footprint, hash_attachment, hash_clip_polygon, hash_context_plane,
+    hash_entry_placement, hash_opt_picture, hash_picture, is_backdrop_root, is_closing,
+    layer_entry, lock, matrix_of, matrix_of_homography, member_frame, note_foreign, overflowing,
+    prefix_stamp, prune_runtimes, reader_layer, registry_of, release_closing, render, resolve,
+    shared_id, then, tile_generations, to_root, total_records,
 };
 
 /// Runs `f` as one more backdrop capture being drawn (`Behind::draw`): a
@@ -4746,24 +4747,37 @@ pub(super) fn note_result(snapshot: &mut Snapshot, boundary: u64, changed: bool)
 pub(super) fn snapshot_inputs(source: &TextureCache, store: usize) -> Option<u64> {
     use std::hash::{Hash, Hasher};
     fn walk(root: &Rc<Node>, hasher: &mut std::collections::hash_map::DefaultHasher) {
-        let mut stack = vec![Rc::clone(root)];
-        while let Some(node) = stack.pop() {
+        let mut root_prefix: Option<u64> = None;
+        let mut stack = vec![(Rc::clone(root), true)];
+        while let Some((node, escapes_root)) = stack.pop() {
             node.damage_state.version.get().hash(hasher);
             let own = node.own.borrow().clone();
             (own.id(), own.record_count()).hash(hasher);
-            tile_generations(&node, None).hash(hasher);
+            if node.tile_state.tiles.borrow().is_empty() {
+                0_u8.hash(hasher);
+            } else {
+                1_u8.hash(hasher);
+                tile_generations(&node, None).hash(hasher);
+            }
             let picture = node.picture.get();
             hash_opt_picture(picture.as_ref(), hasher);
+            hash_attachment(node.attachment.get(), hasher);
             if let Some(picture) = &picture
                 && let Some((_, backdrop)) = &picture.effects.backdrop
             {
                 let fed = backdrop.source().is_some();
                 if !fed {
-                    backdrop_stamp(&node).hash(hasher);
+                    if escapes_root {
+                        root_prefix
+                            .get_or_insert_with(|| prefix_stamp(root))
+                            .hash(hasher);
+                    }
+                    backdrop_source_stamp(&node).hash(hasher);
                 }
             }
+            let child_escapes = escapes_root && !picture.as_ref().is_some_and(is_backdrop_root);
             let members = node.members.borrow();
-            stack.extend(members.iter().rev().cloned());
+            stack.extend(members.iter().rev().map(|m| (Rc::clone(m), child_escapes)));
         }
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();

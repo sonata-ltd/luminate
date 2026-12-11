@@ -507,7 +507,7 @@ pub(super) fn grouped_glass_elements(
                     // outputs (`N > 1`, e.g. disconnected `drop_shadow`) never
                     // duplicate the `Reader` role or multiply additive `masks.r`
                     // coverage by `N`. All `N` `filter.output_planes` are emitted
-                    // as `GroupRole::Picture` in `prepare_group_planes`.
+                    // as `GroupRole::Picture` in `eval::prepare_group_planes_for_*`.
                     let mut outer = filter.output_planes[0].clone();
                     outer.bounds = filter.output_bounds;
                     outer.content = filter.output_bounds;
@@ -666,46 +666,46 @@ pub(super) fn snapshot_blur_support(
     .then_some(support)
 }
 
-/// Every immutable snapshot window as one logical standalone Reader group.
-/// Overlapping gutters are replacement samples of the same canonical source
-/// lattice; the group identity ensures the pane is filtered and folded once.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn frosted_live_element(
+fn named_glass_element(
     source: crate::node::NamedGlassSource,
+    identity: crate::TextureCacheId,
     root: crate::TextureCacheId,
     bounds: Rectangle,
     transform: Transform,
     opacity: f32,
     frost: &Frost,
+    quality: crate::FilterQuality,
+    clip: Option<crate::clip::ClipPolygon>,
+    filter_support: Option<Rectangle>,
+    sample_only: bool,
     block: u32,
 ) -> crate::glass_graph::RunElement {
     let cache = source.cache.clone();
     let mut plane = crate::ContextPlane::new(cache.clone(), bounds, bounds, transform.to_matrix());
     plane.opacity = 1.0;
     plane.corners = frost.corners;
-    plane.filter = source.filter;
+    plane.filter = quality;
     plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
     plane.op = crate::glass_graph::RunOp::Glass {
         opacity,
         blend: iced_animate::compositing::BlendMode::Normal,
     };
     plane.block = block;
-    let reader = Box::new(plane.clone());
-    let identity = {
-        use std::hash::{Hash as _, Hasher as _};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        cache.id().sort_key().hash(&mut hasher);
-        [bounds.x, bounds.y, bounds.width, bounds.height]
-            .map(f32::to_bits)
-            .hash(&mut hasher);
-        transform
-            .to_matrix()
-            .to_array()
-            .map(f32::to_bits)
-            .hash(&mut hasher);
-        frost.radius.to_bits().hash(&mut hasher);
-        crate::TextureCacheId::synthetic(hasher.finish())
+    plane.clip = clip;
+    let reader = if let Some(support) = filter_support {
+        let mut reader = crate::ContextPlane::new(
+            cache.clone(),
+            support,
+            support,
+            iced_animate::transform::Matrix3d::IDENTITY,
+        );
+        reader.support = plane.support;
+        Box::new(reader)
+    } else {
+        Box::new(plane.clone())
     };
+    plane.sample_only = sample_only;
     plane.glass = Some(crate::glass_graph::GlassPlane {
         identity,
         root,
@@ -721,6 +721,41 @@ pub(super) fn frosted_live_element(
         filtered: None,
     });
     crate::glass_graph::RunElement { plane, block }
+}
+
+/// Every immutable snapshot window as one logical standalone Reader group.
+/// Overlapping gutters are replacement samples of the same canonical source
+/// lattice; the group identity ensures the pane is filtered and folded once.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn frosted_live_element(
+    source: crate::node::NamedGlassSource,
+    root: crate::TextureCacheId,
+    bounds: Rectangle,
+    transform: Transform,
+    opacity: f32,
+    frost: &Frost,
+    block: u32,
+) -> crate::glass_graph::RunElement {
+    let identity = {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        source.cache.id().sort_key().hash(&mut hasher);
+        [bounds.x, bounds.y, bounds.width, bounds.height]
+            .map(f32::to_bits)
+            .hash(&mut hasher);
+        transform
+            .to_matrix()
+            .to_array()
+            .map(f32::to_bits)
+            .hash(&mut hasher);
+        frost.radius.to_bits().hash(&mut hasher);
+        crate::TextureCacheId::synthetic(hasher.finish())
+    };
+    let quality = source.filter;
+    named_glass_element(
+        source, identity, root, bounds, transform, opacity, frost, quality, None, None, false,
+        block,
+    )
 }
 
 #[allow(
@@ -742,51 +777,24 @@ pub(super) fn frosted_snapshot_elements(
         .into_iter()
         .enumerate()
         .map(|(index, source)| {
-            let cache = source.cache.clone();
-            let destination_clip = source.destination_clip.clone();
-            let mut plane =
-                crate::ContextPlane::new(cache.clone(), bounds, bounds, transform.to_matrix());
-            plane.opacity = 1.0;
-            plane.corners = frost.corners;
-            plane.filter = input.quality;
-            plane.support = Some(crate::glass_graph::FLAT_SUPPORT);
-            plane.op = crate::glass_graph::RunOp::Glass {
-                opacity,
-                blend: iced_animate::compositing::BlendMode::Normal,
-            };
-            plane.block = block;
-            plane.clip = destination_clip;
-            let reader = if let Some(support) = filter_support {
-                let mut reader = crate::ContextPlane::new(
-                    cache.clone(),
-                    support,
-                    support,
-                    iced_animate::transform::Matrix3d::IDENTITY,
-                );
-                reader.support = plane.support;
-                Box::new(reader)
-            } else {
-                Box::new(plane.clone())
-            };
-            // Every source window is retained for one logical backdrop
-            // sample. Only the first carries the pane's final Reader role;
-            // the rest are data witnesses, never duplicate full-pane draws.
-            plane.sample_only = index != 0;
-            plane.glass = Some(crate::glass_graph::GlassPlane {
-                identity: input.identity,
+            let clip = source.destination_clip.clone();
+            // Every source window is retained for one logical backdrop sample.
+            // Only the first carries the pane's final Reader role; the rest are
+            // data witnesses, never duplicate full-pane draws.
+            named_glass_element(
+                source,
+                input.identity,
                 root,
-                backdrop: crate::glass_graph::GlassBackdrop::Named(source),
-                reader,
-                source: cache,
-                picture: None,
-                post_filter: None,
-                picture_version: 0,
-                publication: None,
-                frost: frost.clone(),
-                mirror: false,
-                filtered: None,
-            });
-            crate::glass_graph::RunElement { plane, block }
+                bounds,
+                transform,
+                opacity,
+                frost,
+                input.quality,
+                clip,
+                filter_support,
+                index != 0,
+                block,
+            )
         })
         .collect()
 }

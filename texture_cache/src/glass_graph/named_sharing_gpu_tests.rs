@@ -184,11 +184,11 @@ fn named_mut(run: &mut Run) -> &mut crate::node::NamedGlassSource {
 
 fn bytes(store: &WgpuCacheStore, picture: &Picture) -> Vec<u8> {
     let region = picture.stored.region;
-    let dimensions = size(region).unwrap();
+    let dimensions = region.size().unwrap();
     let mut rgba = vec![0; (dimensions.width * dimensions.height * 4) as usize];
     let mut owners = vec![false; (dimensions.width * dimensions.height) as usize];
     for part in picture.stored.parts.iter() {
-        let storage_size = size(part.storage).unwrap();
+        let storage_size = part.storage.size().unwrap();
         let bytes = crate::renderer::read_back(store.gpu(), part.view.render(), storage_size);
         for y in part.owned.y0..part.owned.y1 {
             for x in part.owned.x0..part.owned.x1 {

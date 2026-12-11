@@ -1632,21 +1632,6 @@ pub(crate) struct Prepared {
     reads: std::cell::RefCell<Vec<Option<SampleRead>>>,
 }
 
-#[cfg(feature = "tiny-skia")]
-impl Prepared {
-    /// Lightweight sampling context for [`sample_at`]: initialises only the
-    /// device transform and lazy per-plane reads, without building fragments,
-    /// spending `order_budget`, or locking any plane's `BudgetSlot`.
-    pub(crate) fn for_sampling(to_device: Affine, planes: usize) -> Self {
-        Self {
-            device: Rectangle::default(),
-            to_device,
-            fragments: Vec::new(),
-            reads: std::cell::RefCell::new(vec![None; planes]),
-        }
-    }
-}
-
 /// Orders `planes` (in `painting_order` when given; `marker` names the
 /// glass marker plane, if any) and prepares the fragments that land in
 /// `clip`, in device pixels, for CPU rasterisation. `None` when nothing does.
@@ -1933,23 +1918,42 @@ struct IsoLayer {
     accum: Vec<[f64; 4]>,
 }
 
-/// Premultiplied encoded RGBA8 compositing of `prepared` directly into `rgba`
+/// Rounds one premultiplied `f64` RGBA sample once into encoded RGBA8,
+/// clamping RGB channels to the rounded alpha so premultiplication holds.
+#[cfg(feature = "tiny-skia")]
+#[inline]
+pub(crate) fn f64_to_rgba8(value: [f64; 4]) -> [u8; 4] {
+    let a = (value[3].clamp(0.0, 1.0) * 255.0 + 0.5)
+        .floor()
+        .clamp(0.0, 255.0) as u8;
+    let ch = |v: f64| {
+        ((v.clamp(0.0, 1.0) * 255.0 + 0.5)
+            .floor()
+            .clamp(0.0, f64::from(a))) as u8
+    };
+    [ch(value[0]), ch(value[1]), ch(value[2]), a]
+}
+
+/// Premultiplied `f64` compositing of `prepared` directly into `accum`
 /// (in-place, sized `size` at global device origin `grid`), supporting
-/// ordinary `Over`/`Blend`/`Glass` planes and grouped glass (`GroupMode`).
+/// ordinary `Over`/`Blend`/`Glass` planes, grouped glass (`GroupMode`),
+/// and any inner CSS `isolation: isolate` scopes nested beyond
+/// `active_isolation`.
 #[cfg(feature = "tiny-skia")]
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::cast_possible_wrap
 )]
-pub(crate) fn composite_over(
+pub(crate) fn composite_over_f64(
     prepared: &Prepared,
     planes: &[ContextPlane],
     groups: &[Option<Group>],
     sample_rgba: &dyn Fn(usize, i32, i32) -> [f64; 4],
-    rgba: &mut [u8],
+    accum: &mut [[f64; 4]],
     size: Size<u32>,
     grid: (i32, i32),
+    active_isolation: &[u32],
 ) {
     let width = size.width as usize;
     let height = size.height as usize;
@@ -1966,20 +1970,6 @@ pub(crate) fn composite_over(
 
     let rw = (rx1 - rx0) as usize;
     let rh = (ry1 - ry0) as usize;
-    let mut accum = vec![[0.0_f64; 4]; rw * rh];
-    for py in ry0..ry1 {
-        let src_row = (py - grid.1) as usize * width;
-        let dst_row = (py - ry0) as usize * rw;
-        for px in rx0..rx1 {
-            let at = (src_row + (px - grid.0) as usize) * 4;
-            accum[dst_row + (px - rx0) as usize] = [
-                f64::from(rgba[at]) / 255.0,
-                f64::from(rgba[at + 1]) / 255.0,
-                f64::from(rgba[at + 2]) / 255.0,
-                f64::from(rgba[at + 3]) / 255.0,
-            ];
-        }
-    }
 
     let from_devices: Vec<Option<Homography>> = planes
         .iter()
@@ -1987,27 +1977,40 @@ pub(crate) fn composite_over(
         .collect();
 
     let mut iso_stack: Vec<IsoLayer> = Vec::new();
-    let pop_isolation = |iso_stack: &mut Vec<IsoLayer>, accum: &mut [[f64; 4]]| {
+    let pop_isolation = |iso_stack: &mut Vec<IsoLayer>, base: &mut [[f64; 4]]| {
         if let Some(layer) = iso_stack.pop() {
-            let parent = iso_stack
-                .last_mut()
-                .map_or(accum, |parent| parent.accum.as_mut_slice());
-            for (d, s) in parent.iter_mut().zip(&layer.accum) {
-                let keep = (1.0 - s[3]).clamp(0.0, 1.0);
-                for c in 0..4 {
-                    d[c] = s[c] + keep * d[c];
+            if let Some(parent) = iso_stack.last_mut() {
+                for (d, s) in parent.accum.iter_mut().zip(&layer.accum) {
+                    let keep = (1.0 - s[3]).clamp(0.0, 1.0);
+                    for c in 0..4 {
+                        d[c] = s[c] + keep * d[c];
+                    }
+                }
+            } else {
+                for py in ry0..ry1 {
+                    let src_row = (py - ry0) as usize * rw;
+                    let dst_row = (py - grid.1) as usize * width;
+                    for px in rx0..rx1 {
+                        let s = layer.accum[src_row + (px - rx0) as usize];
+                        let d = &mut base[dst_row + (px - grid.0) as usize];
+                        let keep = (1.0 - s[3]).clamp(0.0, 1.0);
+                        for c in 0..4 {
+                            d[c] = s[c] + keep * d[c];
+                        }
+                    }
                 }
             }
         }
     };
-    let sync_isolation = |iso_stack: &mut Vec<IsoLayer>, accum: &mut [[f64; 4]], want: &[u32]| {
+    let sync_isolation = |iso_stack: &mut Vec<IsoLayer>, base: &mut [[f64; 4]], want: &[u32]| {
+        let want = want.strip_prefix(active_isolation).unwrap_or(want);
         let lcp = iso_stack
             .iter()
             .zip(want)
             .take_while(|(layer, w)| layer.id == **w)
             .count();
         while iso_stack.len() > lcp {
-            pop_isolation(iso_stack, accum);
+            pop_isolation(iso_stack, base);
         }
         while iso_stack.len() < want.len() {
             let id = want[iso_stack.len()];
@@ -2021,11 +2024,12 @@ pub(crate) fn composite_over(
     let mut idx = 0;
     while idx < prepared.fragments.len() {
         let first_plane = prepared.fragments[idx].plane;
-        sync_isolation(&mut iso_stack, &mut accum, &planes[first_plane].isolation);
-        let target_accum: &mut [[f64; 4]] = match iso_stack.last_mut() {
-            Some(layer) => layer.accum.as_mut_slice(),
-            None => accum.as_mut_slice(),
-        };
+        sync_isolation(&mut iso_stack, accum, &planes[first_plane].isolation);
+        let (target_accum, target_stride, target_origin): (&mut [[f64; 4]], usize, (i32, i32)) =
+            match iso_stack.last_mut() {
+                Some(layer) => (layer.accum.as_mut_slice(), rw, (rx0, ry0)),
+                None => (accum, width, grid),
+            };
         if let Some(group) = groups.get(first_plane).copied().flatten() {
             // Collect all contiguous fragments belonging to this group identity.
             let start = idx;
@@ -2059,7 +2063,7 @@ pub(crate) fn composite_over(
             let opacity = f64::from(group.opacity.clamp(0.0, 1.0));
             for py in by0..by1 {
                 let cy = f64::from(py) + 0.5;
-                let dst_row = (py - ry0) as usize * rw;
+                let dst_row = (py - target_origin.1) as usize * target_stride;
                 for px in bx0..bx1 {
                     let cx = f64::from(px) + 0.5;
                     let mut r_cov = 0.0_f64;
@@ -2123,7 +2127,7 @@ pub(crate) fn composite_over(
                     };
                     let source = value.map(|v| v * opacity);
                     let keep_pane = (1.0 - source[3]).clamp(0.0, 1.0);
-                    let dst_idx = dst_row + (px - rx0) as usize;
+                    let dst_idx = dst_row + (px - target_origin.0) as usize;
                     let dst = &mut target_accum[dst_idx];
                     if group.blend.is_normal() {
                         for c in 0..4 {
@@ -2152,7 +2156,7 @@ pub(crate) fn composite_over(
             let from_dev = from_devices[frag.plane];
             for py in fy0..fy1 {
                 let cy = f64::from(py) + 0.5;
-                let dst_row = (py - ry0) as usize * rw;
+                let dst_row = (py - target_origin.1) as usize * target_stride;
                 for px in fx0..fx1 {
                     let cx = f64::from(px) + 0.5;
                     let ec = frag.edge_coverage(cx, cy);
@@ -2164,7 +2168,7 @@ pub(crate) fn composite_over(
                         continue;
                     }
                     let src = sample_rgba(frag.plane, px, py);
-                    let dst_idx = dst_row + (px - rx0) as usize;
+                    let dst_idx = dst_row + (px - target_origin.0) as usize;
                     let dst = &mut target_accum[dst_idx];
                     match pl.op {
                         RunOp::Over => {
@@ -2201,25 +2205,72 @@ pub(crate) fn composite_over(
     }
 
     while !iso_stack.is_empty() {
-        pop_isolation(&mut iso_stack, &mut accum);
+        pop_isolation(&mut iso_stack, accum);
     }
+}
+
+/// Premultiplied encoded RGBA8 compositing of `prepared` directly into `rgba`
+/// (in-place, sized `size` at global device origin `grid`), supporting
+/// ordinary `Over`/`Blend`/`Glass` planes and grouped glass (`GroupMode`).
+#[cfg(feature = "tiny-skia")]
+#[allow(clippy::too_many_arguments, clippy::cast_possible_wrap)]
+pub(crate) fn composite_over(
+    prepared: &Prepared,
+    planes: &[ContextPlane],
+    groups: &[Option<Group>],
+    sample_rgba: &dyn Fn(usize, i32, i32) -> [f64; 4],
+    rgba: &mut [u8],
+    size: Size<u32>,
+    grid: (i32, i32),
+) {
+    let width = size.width as usize;
+    let height = size.height as usize;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let rx0 = (prepared.device.x as i32).max(grid.0);
+    let ry0 = (prepared.device.y as i32).max(grid.1);
+    let rx1 = ((prepared.device.x + prepared.device.width) as i32).min(grid.0 + width as i32);
+    let ry1 = ((prepared.device.y + prepared.device.height) as i32).min(grid.1 + height as i32);
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return;
+    }
+
+    let rw = (rx1 - rx0) as usize;
+    let rh = (ry1 - ry0) as usize;
+    let mut accum = vec![[0.0_f64; 4]; rw * rh];
+    for py in ry0..ry1 {
+        let src_row = (py - grid.1) as usize * width;
+        let dst_row = (py - ry0) as usize * rw;
+        for px in rx0..rx1 {
+            let at = (src_row + (px - grid.0) as usize) * 4;
+            accum[dst_row + (px - rx0) as usize] = [
+                f64::from(rgba[at]) / 255.0,
+                f64::from(rgba[at + 1]) / 255.0,
+                f64::from(rgba[at + 2]) / 255.0,
+                f64::from(rgba[at + 3]) / 255.0,
+            ];
+        }
+    }
+
+    composite_over_f64(
+        prepared,
+        planes,
+        groups,
+        sample_rgba,
+        &mut accum,
+        Size::new(rw as u32, rh as u32),
+        (rx0, ry0),
+        &[],
+    );
 
     // Store, rounding once.
     for py in ry0..ry1 {
         let dst_row = (py - ry0) as usize * rw;
         let grid_row = (py - grid.1) as usize * width;
         for px in rx0..rx1 {
-            let value = accum[dst_row + (px - rx0) as usize];
             let at = (grid_row + (px - grid.0) as usize) * 4;
-            let a = (value[3].clamp(0.0, 1.0) * 255.0 + 0.5)
-                .floor()
-                .clamp(0.0, 255.0) as u8;
-            let ch = |v: f64| {
-                ((v.clamp(0.0, 1.0) * 255.0 + 0.5)
-                    .floor()
-                    .clamp(0.0, f64::from(a))) as u8
-            };
-            rgba[at..at + 4].copy_from_slice(&[ch(value[0]), ch(value[1]), ch(value[2]), a]);
+            rgba[at..at + 4].copy_from_slice(&f64_to_rgba8(accum[dst_row + (px - rx0) as usize]));
         }
     }
 }

@@ -1,8 +1,8 @@
 //! Deferred WGPU glass runs: capture immutable inputs at draw time, then
-//! evaluate against the actual prefix after previous iced work completes.
+//! evaluate directly onto the target via the unified O(N) paint-order evaluator.
 use super::{Affine, Rectangle, Size, WgpuCacheStore, WgpuRenderer, empty_reader};
-use crate::context_gpu::{FrozenSources, RetainedOptions, RootPrefix};
-use crate::glass_graph::{ReaderFailure, ResolveError, Tile, admit_run_with};
+use crate::context_gpu::FrozenSources;
+use crate::glass_graph::{ResolveError, Tile, admit_run_with};
 use iced_wgpu::wgpu;
 
 #[derive(Clone)]
@@ -15,262 +15,14 @@ pub(super) struct DeferredGlass {
     named_keys: crate::glass_graph::gpu::named_cache::Keys,
 }
 
-type ResolvedPicture = (crate::TextureCacheId, crate::glass_graph::gpu::Picture, u64);
-type ResolvedPictures = [ResolvedPicture];
-type NativeSample = Option<(
-    std::sync::Arc<wgpu::TextureView>,
-    crate::context_gpu::PlaneParams,
-)>;
-
-struct GlassRender<'a> {
-    deferred: &'a DeferredGlass,
-    pictures: &'a ResolvedPictures,
-}
-
-#[derive(Default)]
-struct ExpandedGlass {
-    planes: Vec<crate::ContextPlane>,
-    roles: Vec<crate::glass_graph::GroupPlane>,
-    samples: Vec<NativeSample>,
-}
-
-impl GlassRender<'_> {
-    fn canonical_samples(
-        &self,
-        prepared: &crate::glass_graph::PreparedGroups,
-    ) -> Result<Vec<NativeSample>, ReaderFailure> {
-        let views = prepared
-            .planes
-            .iter()
-            .zip(&prepared.roles)
-            .map(|(plane, role)| {
-                let Some(group) = &role.group else {
-                    return Ok(self
-                        .deferred
-                        .frozen
-                        .views
-                        .get(&plane.cache.id())
-                        .map(|(view, size)| (view.read(), *size)));
-                };
-                if group.mode == crate::glass_graph::GroupMode::FilteredGroup
-                    && group.role == crate::glass_graph::GroupRole::Picture
-                {
-                    let glass = self.deferred.run.elements[role.original]
-                        .plane
-                        .glass
-                        .as_ref()
-                        .expect("filtered group payload");
-                    let picture = self
-                        .pictures
-                        .iter()
-                        .find(|(identity, _, _)| *identity == glass.identity)
-                        .map(|(_, picture, _)| picture)
-                        .ok_or_else(|| {
-                            ResolveError::MissingNested {
-                                glass: group.identity,
-                                px: self.deferred.grid[0],
-                                py: self.deferred.grid[1],
-                            }
-                            .for_reader(glass.identity)
-                        })?;
-                    let post = role
-                        .post
-                        .and_then(|post| picture.post.get(post))
-                        .ok_or_else(|| {
-                            ResolveError::MissingNested {
-                                glass: group.identity,
-                                px: self.deferred.grid[0],
-                                py: self.deferred.grid[1],
-                            }
-                            .for_reader(glass.identity)
-                        })?;
-                    return Ok(post.stored.singular().map(|part| {
-                        (
-                            part.view.read(),
-                            Size::new(
-                                u32::try_from(part.storage.x1 - part.storage.x0).unwrap_or(0),
-                                u32::try_from(part.storage.y1 - part.storage.y0).unwrap_or(0),
-                            ),
-                        )
-                    }));
-                }
-                Ok(self
-                    .deferred
-                    .frozen
-                    .views
-                    .get(&plane.cache.id())
-                    .map(|(view, size)| (view.read(), *size)))
-            })
-            .collect::<Result<Vec<_>, ReaderFailure>>()?;
-        let canonical = {
-            let _span = crate::timing::cpu_span("GPU DeferredGlass shading reads");
-            crate::context_gpu::ContextPrimitive::shading_reads(
-                &prepared.planes,
-                self.deferred.to_device,
-                &views,
-            )
-        };
-        Ok(canonical)
-    }
-    fn expand_reader(
-        &self,
-        index: usize,
-        role: &crate::glass_graph::GroupPlane,
-        prepared: &crate::glass_graph::PreparedGroups,
-        canonical: &[NativeSample],
-        expanded: &mut ExpandedGlass,
-    ) -> Result<(), ResolveError> {
-        let glass = self.deferred.run.elements[role.original]
-            .plane
-            .glass
-            .as_ref()
-            .expect("reader payload");
-        let group = role.group.as_ref().expect("expanded Reader role");
-        let picture = self
-            .pictures
-            .iter()
-            .find(|(identity, _, _)| *identity == glass.identity)
-            .map(|(_, picture, _)| picture)
-            .ok_or(ResolveError::MissingNested {
-                glass: index,
-                px: self.deferred.grid[0],
-                py: self.deferred.grid[1],
-            })?;
-        let (reader_planes, reader_samples) = crate::glass_graph::gpu::multipart_role(
-            &picture.stored,
-            &prepared.planes[index],
-            self.deferred.to_device,
-            crate::glass_graph::gpu::RetainedMap::GlobalF,
-            canonical[index].as_ref().map(|(_, params)| params),
-        )?;
-        // A standalone Reader without a picture or post-filter and with normal
-        // blend mode composites its filtered backdrop directly via hardware
-        // premultiplied source-over (W3C Filter Effects 2 §2.1 Step 7).
-        // Check every role because the Reader and Picture may be separate.
-        let standalone_over = group.blend.is_normal()
-            && glass.picture.is_none()
-            && glass.post_filter.is_none()
-            && !prepared.roles.iter().any(|candidate| {
-                candidate.group.as_ref().is_some_and(|candidate| {
-                    candidate.identity == group.identity
-                        && candidate.role == crate::glass_graph::GroupRole::Picture
-                })
-            });
-        for (mut plane, mut sample) in reader_planes.into_iter().zip(reader_samples) {
-            let mut final_role = role.clone();
-            if standalone_over {
-                let opacity = group.opacity.clamp(0.0, 1.0);
-                plane.opacity = opacity;
-                if let Some((_, params)) = sample.as_mut() {
-                    params.extra[0] = opacity;
-                }
-                final_role.group = None;
-            }
-            expanded.planes.push(plane);
-            expanded.roles.push(final_role);
-            expanded.samples.push(sample);
-        }
-        Ok(())
-    }
-    fn expand_picture(
-        &self,
-        index: usize,
-        role: &crate::glass_graph::GroupPlane,
-        prepared: &crate::glass_graph::PreparedGroups,
-        canonical: &[NativeSample],
-        expanded: &mut ExpandedGlass,
-    ) -> Result<(), ResolveError> {
-        let glass = self.deferred.run.elements[role.original]
-            .plane
-            .glass
-            .as_ref()
-            .expect("filtered picture payload");
-        let picture = self
-            .pictures
-            .iter()
-            .find(|(identity, _, _)| *identity == glass.identity)
-            .map(|(_, picture, _)| picture)
-            .ok_or(ResolveError::MissingNested {
-                glass: index,
-                px: self.deferred.grid[0],
-                py: self.deferred.grid[1],
-            })?;
-        let post = role.post.and_then(|post| picture.post.get(post)).ok_or(
-            ResolveError::MissingNested {
-                glass: index,
-                px: self.deferred.grid[0],
-                py: self.deferred.grid[1],
-            },
-        )?;
-        if post.stored.singular().is_some() {
-            expanded.planes.push(prepared.planes[index].clone());
-            expanded.roles.push(role.clone());
-            expanded.samples.push(canonical[index].clone());
-            return Ok(());
-        }
-        let (picture_planes, picture_samples) = crate::glass_graph::gpu::multipart_role(
-            &post.stored,
-            &prepared.planes[index],
-            self.deferred.to_device,
-            crate::glass_graph::gpu::RetainedMap::RoleG,
-            canonical[index].as_ref().map(|(_, params)| params),
-        )?;
-        for (plane, sample) in picture_planes.into_iter().zip(picture_samples) {
-            expanded.planes.push(plane);
-            expanded.roles.push(role.clone());
-            expanded.samples.push(sample);
-        }
-        Ok(())
-    }
-    fn expand(&self) -> Result<ExpandedGlass, ReaderFailure> {
-        let prepared = {
-            let _span = crate::timing::cpu_span("GPU DeferredGlass prepare group planes");
-            crate::glass_graph::prepare_group_planes(&self.deferred.run).map_err(|error| {
-                crate::glass_graph::attribute_run_error(&self.deferred.run, error)
-            })?
-        };
-        let canonical = self.canonical_samples(&prepared)?;
-        let mut expanded = ExpandedGlass::default();
-        let expand_span = crate::timing::cpu_span("GPU DeferredGlass expand retained roles");
-        for (index, role) in prepared.roles.iter().enumerate() {
-            let group = role.group.as_ref();
-            let expanded_role =
-                if group.is_some_and(|group| group.role == crate::glass_graph::GroupRole::Reader) {
-                    self.expand_reader(index, role, &prepared, &canonical, &mut expanded)
-                } else if group.is_some_and(|group| {
-                    group.mode == crate::glass_graph::GroupMode::FilteredGroup
-                        && group.role == crate::glass_graph::GroupRole::Picture
-                }) {
-                    self.expand_picture(index, role, &prepared, &canonical, &mut expanded)
-                } else {
-                    expanded.planes.push(prepared.planes[index].clone());
-                    expanded.roles.push(role.clone());
-                    expanded.samples.push(canonical[index].clone());
-                    continue;
-                };
-            expanded_role.map_err(|error| {
-                error.for_reader(
-                    self.deferred.run.elements[role.original]
-                        .plane
-                        .glass
-                        .as_ref()
-                        .expect("group payload")
-                        .identity,
-                )
-            })?;
-        }
-        drop(expand_span);
-        Ok(expanded)
-    }
-}
-
 impl WgpuRenderer {
     /// Resolves the pooled mip window of every minified named snapshot
     /// read in `run` (`NamedSource::mip`), over the device region the
     /// named backdrop draws, as the software path does at evaluation: the
     /// deferred GPU evaluation has no renderer to reduce mips with.
     fn resolve_named_mips(&mut self, run: &mut crate::glass_graph::Run, to_device: Affine) {
-        let mut regions: Vec<(crate::TextureCacheId, Tile)> = Vec::new();
+        let mut regions: std::collections::HashMap<crate::TextureCacheId, Tile> =
+            std::collections::HashMap::new();
         let mut reads = Vec::new();
         for (index, element) in run.elements.iter().enumerate() {
             let Some(glass) = &element.plane.glass else {
@@ -292,19 +44,15 @@ impl WgpuRenderer {
                 continue;
             };
             for (_, region) in pieces {
-                match regions.iter_mut().find(|(id, _)| *id == glass.identity) {
-                    Some((_, union)) => *union = union.union(region),
-                    None => regions.push((glass.identity, region)),
-                }
+                regions
+                    .entry(glass.identity)
+                    .and_modify(|union| *union = union.union(region))
+                    .or_insert(region);
             }
             reads.push((index, glass.identity));
         }
         for (index, identity) in reads {
-            let Some(region) = regions
-                .iter()
-                .find(|(id, _)| *id == identity)
-                .map(|(_, region)| *region)
-            else {
+            let Some(&region) = regions.get(&identity) else {
                 continue;
             };
             let Some(crate::glass_graph::GlassBackdrop::Named(named)) = run.elements[index]
@@ -315,34 +63,15 @@ impl WgpuRenderer {
             else {
                 continue;
             };
-            let Some(sampling) = named.snapshot.clone() else {
-                continue;
-            };
             let Ok(plane) = crate::glass_graph::named_source_plane(named) else {
                 continue;
             };
-            let Some(read) = crate::sampling::WindowRead::new(&plane, to_device, named.size) else {
-                continue;
-            };
-            let device = Rectangle::new(
-                iced_core::Point::new(region.x0 as f32, region.y0 as f32),
-                Size::new(
-                    region.x0.abs_diff(region.x1) as f32,
-                    region.y0.abs_diff(region.y1) as f32,
-                ),
-            );
-            let centre = (
-                f32::midpoint(region.x0 as f32, region.x1 as f32),
-                f32::midpoint(region.y0 as f32, region.y1 as f32),
-            );
-            let Some((mip, bounds)) = sampling.resolve_mip_window(
+            let Some((mip, bounds)) = crate::glass_graph::eval::resolve_mip_window_for(
                 self,
-                &read.read,
-                read.domain,
-                read.grid,
-                device,
-                centre,
-                plane.layer(),
+                &plane,
+                to_device,
+                named.size,
+                region.to_rect(),
             ) else {
                 continue;
             };
@@ -356,59 +85,6 @@ impl WgpuRenderer {
                     origin: mip.origin,
                     level_size: mip.level_size,
                 });
-            }
-        }
-    }
-
-    /// Resolves pooled mip windows on non-glass deferred planes carrying a
-    /// version-owned snapshot (matching `draw_context_gpu`).
-    fn resolve_plane_mips(
-        &mut self,
-        run: &mut crate::glass_graph::Run,
-        to_device: Affine,
-        shown: Rectangle,
-    ) {
-        for element in &mut run.elements {
-            let plane = &mut element.plane;
-            if plane.glass.is_some() {
-                continue;
-            }
-            let Some(sampling) = plane.snapshot.clone() else {
-                continue;
-            };
-            let Some((_, texture_size)) = self.store.read_view_and_size(plane.cache.id()) else {
-                continue;
-            };
-            let Some(current_read) =
-                crate::sampling::WindowRead::new(plane, to_device, texture_size)
-            else {
-                continue;
-            };
-            let projected = (iced_animate::transform::Homography::from(to_device)
-                * plane.transform.flatten())
-            .map_bounds(plane.layer());
-            let Some(raster) = projected.and_then(|projected| projected.intersection(&shown))
-            else {
-                continue;
-            };
-            let centre = (
-                raster.x + raster.width * 0.5,
-                raster.y + raster.height * 0.5,
-            );
-            if let Some((mip, mip_bounds)) = sampling.resolve_mip_window(
-                self,
-                &current_read.read,
-                current_read.domain,
-                current_read.grid,
-                raster,
-                centre,
-                plane.layer(),
-            ) {
-                plane.bounds = mip_bounds;
-                plane.window = None;
-                plane.sample_grid = None;
-                plane.mip_window = Some((mip.origin, mip.level_size));
-                plane.cache = mip.cache;
             }
         }
     }
@@ -429,7 +105,14 @@ impl WgpuRenderer {
             return;
         };
         self.resolve_named_mips(&mut run, to_device);
-        self.resolve_plane_mips(&mut run, to_device, shown);
+        crate::glass_graph::eval::resolve_plane_mips(
+            self,
+            run.elements.iter_mut().map(|element| &mut element.plane),
+            to_device,
+            shown,
+            true,
+            |renderer, id| renderer.store.read_view_and_size(id).map(|(_, size)| size),
+        );
         let named_keys =
             crate::glass_graph::gpu::named_cache::Keys::new(&self.store, &run, to_device);
         let mut frozen = FrozenSources::default();
@@ -493,293 +176,57 @@ impl WgpuRenderer {
 }
 
 impl DeferredGlass {
-    pub(super) fn grid(&self) -> [i32; 2] {
-        self.grid
-    }
-
-    pub(super) fn needs_root_prefix(&self) -> bool {
-        self.run.elements.iter().any(|element| {
-            element.plane.glass.as_ref().is_some_and(|glass| {
-                matches!(glass.backdrop, crate::glass_graph::GlassBackdrop::Root)
-            })
-        })
-    }
-
-    pub(super) fn trace_prefix_provenance(
-        &self,
-        ordinal: usize,
-        prefix_is_clear: bool,
-        target: &wgpu::TextureView,
-        background: iced_core::Color,
-    ) {
-        log::trace!(
-            target: "iced_texture_cache::glass",
-            "GPU glass segment {ordinal}: root={:?} elements={} prefix_is_clear={prefix_is_clear} \
-             target={:?} background={background:?} grid={:?} shown={:?}",
-            self.run.root.id(),
-            self.run.elements.len(),
-            target.texture().size(),
-            self.grid,
-            self.shown,
-        );
-    }
-
-    fn output_region(&self, size: Size<u32>) -> Tile {
-        // Add the complete unsigned extent before narrowing the selected
-        // endpoint. The minimum is within i32: the shown endpoint is i32,
-        // while an i32 origin plus a nonnegative extent cannot go below it.
-        let end = |shown: f32, origin: i32, extent: u32| {
-            i32::try_from(i64::from(shown.ceil() as i32).min(i64::from(origin) + i64::from(extent)))
-                .expect("shown output endpoint fits the signed target lattice")
-        };
-        Tile::new(
-            (self.shown.x.floor() as i32).max(self.grid[0]),
-            (self.shown.y.floor() as i32).max(self.grid[1]),
-            end(self.shown.x + self.shown.width, self.grid[0], size.width),
-            end(self.shown.y + self.shown.height, self.grid[1], size.height),
-        )
-    }
-
-    fn publish_pictures(
-        &self,
-        store: &std::sync::Arc<WgpuCacheStore>,
-        pictures: &ResolvedPictures,
-    ) -> Result<(), ReaderFailure> {
-        let _span = crate::timing::cpu_span("GPU DeferredGlass publish pictures");
-        let mut publications = Vec::new();
-        for (identity, picture, semantic_version) in pictures {
-            let payload = self
-                .run
-                .elements
-                .iter()
-                .filter_map(|element| element.plane.glass.as_ref())
-                .find(|glass| glass.identity == *identity)
-                .expect("evaluated glass identity belongs to its run");
-            let Some(publication) = payload.publication.clone() else {
-                continue;
-            };
-            if matches!(
-                payload.backdrop,
-                crate::glass_graph::GlassBackdrop::Prepared(_)
-                    | crate::glass_graph::GlassBackdrop::NamedPrepared(_)
-            ) {
-                // A capture replays an immutable prior F in another lattice;
-                // it must not replace the live pane's publication with that
-                // partial capture, nor change the token seen by later parts.
-                continue;
-            }
-            let mut parts = Vec::with_capacity(picture.stored.parts.len());
-            for part in picture.stored.parts.iter() {
-                let width = u32::try_from(part.storage.x1 - part.storage.x0).ok();
-                let height = u32::try_from(part.storage.y1 - part.storage.y0).ok();
-                let Some(size) = width
-                    .zip(height)
-                    .map(|(width, height)| Size::new(width, height))
-                else {
-                    return Err(ResolveError::InvalidPicture {
-                        region: picture.stored.region,
-                        bytes: 0,
-                    }
-                    .for_reader(*identity));
-                };
-                let cache = crate::TextureCache::new();
-                if !store.store_glass_view(&cache, part.view.clone(), size) {
-                    return Err(ResolveError::Allocation {
-                        region: picture.stored.region,
-                        bytes: 0,
-                    }
-                    .for_reader(*identity));
-                }
-                parts.push(crate::glass_graph::GlassPicturePart {
-                    cache,
-                    to_device: crate::read::Map64::translate(
-                        f64::from(part.storage.x0),
-                        f64::from(part.storage.y0),
-                    ),
-                    size,
-                    storage: [
-                        part.storage.x0,
-                        part.storage.y0,
-                        part.storage.x1,
-                        part.storage.y1,
-                    ],
-                    owned: [part.owned.x0, part.owned.y0, part.owned.x1, part.owned.y1],
-                });
-            }
-            let (source_epoch, placement_epoch) = match &payload.backdrop {
-                crate::glass_graph::GlassBackdrop::Named(named) => {
-                    (named.epoch, named.placement_epoch)
-                }
-                crate::glass_graph::GlassBackdrop::Prepared(published)
-                | crate::glass_graph::GlassBackdrop::NamedPrepared(published) => {
-                    (published.source_epoch, published.placement_epoch)
-                }
-                crate::glass_graph::GlassBackdrop::NamedTransparent
-                | crate::glass_graph::GlassBackdrop::Root => (*semantic_version, 0),
-            };
-            publications.push((
-                publication,
-                crate::glass_graph::PublishedGlass {
-                    reader_to_device: crate::read::Map64::from_affine(self.to_device)
-                        .then_after(crate::read::Map64::from_plane(payload.reader.transform)),
-                    picture: crate::glass_graph::GlassPicture {
-                        parts,
-                        region: [
-                            picture.stored.region.x0,
-                            picture.stored.region.y0,
-                            picture.stored.region.x1,
-                            picture.stored.region.y1,
-                        ],
-                        post: Vec::new(),
-                    },
-                    source_epoch,
-                    placement_epoch,
-                    semantic_version: *semantic_version,
-                },
-            ));
-        }
-        for (publication, picture) in publications {
-            publication.publish(picture);
-        }
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prepare_frame(
-        &self,
-        store: &std::sync::Arc<WgpuCacheStore>,
-        cache: &mut crate::glass_graph::RunCache<crate::glass_graph::gpu::Picture>,
-        frame: u64,
-        target: &wgpu::TextureView,
-        prefix: &mut Option<RootPrefix>,
-        budget: &mut iced_animate::transform::scene::Budget,
-    ) -> Result<(Tile, ExpandedGlass), ReaderFailure> {
-        let size = Size::new(target.texture().width(), target.texture().height());
-        if !self.run.has_glass() {
-            let region = self.output_region(size);
-            let expanded = if region.x1 > region.x0 && region.y1 > region.y0 {
-                GlassRender {
-                    deferred: self,
-                    pictures: &[],
-                }
-                .expand()?
-            } else {
-                ExpandedGlass::default()
-            };
-            return Ok((region, expanded));
-        }
-        let whole = Tile::from_grid(self.grid, size)?;
-        let scene =
-            crate::glass_graph::gpu::prepare_scene(&self.run, self.to_device, whole, &self.frozen)?;
-        // Copy only the part of the target the root backdrops read.
-        if let Some(needed) = crate::glass_graph::root_input_region(&self.run, &scene)
-            .and_then(|needed| needed.intersect(whole))
-        {
-            let covered = prefix.as_ref().is_some_and(|held| {
-                Tile::from_grid(held.grid, held.size)
-                    .is_ok_and(|held| held.intersect(needed) == Some(needed))
-            });
-            if !covered {
-                let _span = crate::timing::cpu_span("GPU DeferredGlass capture prefix");
-                *prefix = Some(RootPrefix::capture_window(
-                    store.gpu(),
-                    target,
-                    self.grid,
-                    [needed.x0.abs_diff(whole.x0), needed.y0.abs_diff(whole.y0)],
-                    Size::new(needed.x0.abs_diff(needed.x1), needed.y0.abs_diff(needed.y1)),
-                ));
-            }
-        }
-        let pictures = {
-            let _span = crate::timing::cpu_span("GPU DeferredGlass evaluate run");
-            crate::glass_graph::gpu::evaluate_run_with_named_keys(
-                store,
-                cache,
-                frame,
-                &self.run,
-                &scene,
-                self.to_device,
-                prefix.as_ref(),
-                &self.frozen,
-                &self.named_keys,
-                budget,
-            )?
-        };
-        // Publication commits only after every backdrop of the run has
-        // evaluated. The registered cache holds the GPU view itself.
-        let region = self.output_region(size);
-        let expanded = if region.x1 > region.x0 && region.y1 > region.y0 {
-            GlassRender {
-                deferred: self,
-                pictures: &pictures,
-            }
-            .expand()?
-        } else {
-            ExpandedGlass::default()
-        };
-        self.publish_pictures(store, &pictures)?;
-        Ok((region, expanded))
-    }
-
-    /// Evaluates and draws the run over `target`. `retained_prefix` is a
-    /// copy of the whole target when the caller already holds one.
-    #[allow(clippy::too_many_arguments)]
+    /// Evaluates and draws the run directly over `target` via the unified O(N)
+    /// paint-order evaluator.
     pub(super) fn render(
         &self,
         store: &std::sync::Arc<WgpuCacheStore>,
         cache: &mut crate::glass_graph::RunCache<crate::glass_graph::gpu::Picture>,
         frame: u64,
         target: &wgpu::TextureView,
-        retained_prefix: Option<RootPrefix>,
         budget: &mut iced_animate::transform::scene::Budget,
     ) -> Result<(), ResolveError> {
         let _render_span = crate::timing::cpu_span("GPU DeferredGlass render total");
-        let mut prefix = retained_prefix;
-        let Some((
-            region,
-            ExpandedGlass {
-                planes,
-                roles,
-                samples,
-            },
-        )) = admit_run_with(&self.run, |elements| {
+        let size = Size::new(target.texture().width(), target.texture().height());
+        let whole = Tile::from_grid(self.grid, size)?;
+        let output_region = Tile::from_shown(self.shown, whole).unwrap_or(Tile::new(0, 0, 0, 0));
+        let budget_before = *budget;
+        let _ = admit_run_with(&self.run, |elements| {
+            *budget = budget_before;
             let candidate = match elements {
-                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(self),
+                std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(&self.run),
                 std::borrow::Cow::Owned(elements) => {
-                    let mut cloned = self.clone();
-                    cloned.run.elements.clone_from(elements);
-                    std::borrow::Cow::Owned(cloned)
+                    std::borrow::Cow::Owned(crate::glass_graph::Run {
+                        root: self.run.root.clone(),
+                        elements: elements.clone(),
+                        clip: self.run.clip,
+                    })
                 }
             };
-            candidate.prepare_frame(store, cache, frame, target, &mut prefix, budget)
-        })?
-        else {
-            return Ok(());
-        };
-        if region.x1 <= region.x0 || region.y1 <= region.y0 {
-            return Ok(());
-        }
-        let painting: Vec<usize> = roles.iter().map(|role| role.painting).collect();
-        let ops: Vec<_> = planes.iter().map(|p| p.op).collect();
-        let groups: Vec<_> = roles.iter().map(|role| role.group).collect();
-        let _span = crate::timing::cpu_span("GPU DeferredGlass render retained");
-        crate::context_gpu::render_retained_planes(
-            store.gpu(),
-            &RetainedOptions {
-                planes: &planes,
-                to_device: self.to_device,
-                painting_order: Some(&painting),
-                marker: None,
-                ops: &ops,
-                groups: &groups,
-                shaded: &samples,
-                clear_target: false,
-                region,
-                grid: self.grid,
-            },
-            target,
-            budget,
-        );
+            let prepared = crate::glass_graph::eval::prepare_paint_run(
+                &candidate,
+                self.to_device,
+                whole,
+                |id| self.frozen.scales.get(&id).copied(),
+            )?;
+            let mut backend = crate::glass_graph::gpu::GpuBackend::new(
+                store,
+                target,
+                self.grid,
+                output_region,
+                &self.frozen,
+                &self.named_keys,
+                budget,
+            )?;
+            crate::glass_graph::eval::evaluate_paint_run(
+                &mut backend,
+                &candidate,
+                &prepared,
+                cache,
+                frame,
+                self.to_device,
+            )
+        })?;
         Ok(())
     }
 }
@@ -787,7 +234,7 @@ impl DeferredGlass {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glass_graph::{GlassBackdrop, GlassPlane, Run, RunElement, RunOp};
+    use crate::glass_graph::{GlassBackdrop, GlassPlane, ReaderFailure, Run, RunElement, RunOp};
     use iced_animate::filter::FilterList;
     use iced_animate::transform::Matrix3d;
     use iced_core::Point;

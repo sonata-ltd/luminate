@@ -16,8 +16,9 @@ use crate::texture_cache::TextureCache;
 use super::{
     Area, AreaKey, Attachment, ContextPart, NodeId, Picture, PictureCell, ReadInstance, Reader,
     ReaderDeclaration, ReaderSelection, Strategy, SurfaceEvidence, Tile, TileEntry, TileKey,
-    backdrop_stamp, hash_attachment, hash_opt_picture, matrix_of, placing, reads_placed,
-    same_content, same_picture, then,
+    ancestor_placement_stamp, backdrop_source_stamp, backdrop_stamp, hash_attachment,
+    hash_opt_picture, is_backdrop_root, matrix_of, placing, prefix_stamp, reads_placed,
+    same_content, same_picture, then, tile_generations,
 };
 
 /// One chunk of a picture filtered past one texture: the window it read,
@@ -1100,51 +1101,145 @@ pub(super) fn as_last_drawn<T>(source: &Rc<Node>, frame: u64, f: impl FnOnce() -
 }
 
 impl Node {
-    pub(super) fn own_total_version(&self) -> u64 {
-        // A backdrop filter's pane draws what lies behind it: a surface
-        // holding it is as stale as that is (`prefix_stamp`).
+    /// This node's own version plus its direct backdrop source stamp (named
+    /// source snapshot / placement or ancestor tiles under reach), without
+    /// walking preceding siblings (`prefix_stamp`).
+    pub(super) fn own_structural_version(&self) -> u64 {
         match self.picture.get() {
             Some(picture) if picture.effects.backdrop.is_some() => self
                 .damage_state
                 .version
                 .get()
-                .wrapping_add(backdrop_stamp(self)),
+                .wrapping_add(backdrop_source_stamp(self)),
             _ => self.damage_state.version.get(),
         }
     }
 
-    /// Iteratively folds `root_own` with the `total_version` of every member
-    /// in `root_members`, without holding any `RefCell` borrow across child
-    /// visits or risking call-stack overflow on deep trees.
-    pub(super) fn fold_member_versions(root_own: u64, root_members: Vec<Rc<Node>>) -> u64 {
+    /// Iteratively folds `root_own` with every member in `self`'s subtree in
+    /// one linear O(|T|) paint-order pass, without holding any `RefCell`
+    /// borrow across child visits or risking call-stack overflow on deep
+    /// trees.
+    #[allow(clippy::too_many_lines)]
+    fn fold_subtree_version(&self, root_own: u64, include_root_backdrop: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+
         struct Frame {
             acc: u64,
             members: Vec<Rc<Node>>,
             next: usize,
+            child_escapes: bool,
         }
-        if root_members.is_empty() {
-            return root_own;
+
+        let root_picture = self.picture.get();
+        let mut root_prefix: Option<u64> = None;
+        let mut root_acc = root_own;
+        if include_root_backdrop
+            && let Some(picture) = root_picture.as_ref()
+            && let Some((_, backdrop)) = &picture.effects.backdrop
+        {
+            let stamp = if backdrop.source().is_some() {
+                backdrop_stamp(self)
+            } else {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                let prefix = *root_prefix.get_or_insert_with(|| prefix_stamp(self));
+                prefix.hash(&mut hasher);
+                backdrop_source_stamp(self).hash(&mut hasher);
+                hasher.finish()
+            };
+            root_acc = root_acc.wrapping_add(stamp);
         }
+
+        let root_members = {
+            let members = self.members.borrow();
+            if members.is_empty() {
+                return root_acc;
+            }
+            members.clone()
+        };
+
+        let root_child_escapes = !root_picture.as_ref().is_some_and(is_backdrop_root);
+        let mut prefix_hasher = std::collections::hash_map::DefaultHasher::new();
+        {
+            let own = self.own.borrow().clone();
+            (own.id(), own.record_count()).hash(&mut prefix_hasher);
+            (self.lifecycle_state.strategy.get() as u8).hash(&mut prefix_hasher);
+        }
+
         let mut stack = vec![Frame {
-            acc: root_own,
+            acc: root_acc,
             members: root_members,
             next: 0,
+            child_escapes: root_child_escapes,
         }];
+
         while let Some(top) = stack.last_mut() {
             if top.next < top.members.len() {
                 let child = Rc::clone(&top.members[top.next]);
+                let child_escapes_parent = top.child_escapes;
                 top.next += 1;
-                // A member replaced by one of equal version folds apart.
-                let child_own = child.own_total_version() ^ child.id.raw().rotate_left(32);
-                let child_members = child.members.borrow().clone();
-                if child_members.is_empty() {
-                    top.acc = top.acc.wrapping_add(child_own).wrapping_mul(31);
+
+                let child_picture = child.picture.get();
+                let mut child_version = child.damage_state.version.get();
+                let mut child_source = 0_u64;
+                if let Some(picture) = child_picture.as_ref()
+                    && let Some((_, backdrop)) = &picture.effects.backdrop
+                {
+                    child_source = backdrop_source_stamp(&child);
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    if backdrop.source().is_some() {
+                        ancestor_placement_stamp(&child).hash(&mut hasher);
+                    } else {
+                        prefix_hasher.finish().hash(&mut hasher);
+                        hash_attachment(child.attachment.get(), &mut hasher);
+                        if child_escapes_parent {
+                            let prefix = *root_prefix.get_or_insert_with(|| prefix_stamp(self));
+                            prefix.hash(&mut hasher);
+                            self.damage_state.version.get().hash(&mut hasher);
+                            hash_opt_picture(root_picture.as_ref(), &mut hasher);
+                        }
+                    }
+                    child_source.hash(&mut hasher);
+                    child_version = child_version.wrapping_add(hasher.finish());
+                }
+
+                // Advance running paint-order prefix for any later Root glass pane.
+                child.id.hash(&mut prefix_hasher);
+                child.damage_state.version.get().hash(&mut prefix_hasher);
+                child_source.hash(&mut prefix_hasher);
+                {
+                    let own = child.own.borrow().clone();
+                    (own.id(), own.record_count()).hash(&mut prefix_hasher);
+                }
+                if child.tile_state.tiles.borrow().is_empty() {
+                    0_u8.hash(&mut prefix_hasher);
                 } else {
+                    1_u8.hash(&mut prefix_hasher);
+                    tile_generations(&child, None).hash(&mut prefix_hasher);
+                }
+                hash_attachment(child.attachment.get(), &mut prefix_hasher);
+                (child.lifecycle_state.strategy.get() as u8).hash(&mut prefix_hasher);
+
+                // A member replaced by one of equal version folds apart.
+                let child_own = child_version ^ child.id.raw().rotate_left(32);
+                let next_members = {
+                    let members = child.members.borrow();
+                    if members.is_empty() {
+                        None
+                    } else {
+                        Some(members.clone())
+                    }
+                };
+                if let Some(child_members) = next_members {
+                    let next_escapes = child_escapes_parent
+                        && !child_picture.as_ref().is_some_and(is_backdrop_root);
                     stack.push(Frame {
                         acc: child_own,
                         members: child_members,
                         next: 0,
+                        child_escapes: next_escapes,
                     });
+                } else {
+                    top.acc = top.acc.wrapping_add(child_own).wrapping_mul(31);
                 }
             } else {
                 let done = stack.pop().expect("non-empty stack").acc;
@@ -1156,16 +1251,14 @@ impl Node {
                 }
             }
         }
-        root_own
+        root_acc
     }
 
     /// The versions of this node and everything below it, folded with each
     /// member's identity: what a surface or a context built from them
     /// depends on. A hint only: the exact witness is `SurfaceEvidence`.
     pub(crate) fn total_version(&self) -> u64 {
-        let own = self.own_total_version();
-        let members = self.members.borrow().clone();
-        Self::fold_member_versions(own, members)
+        self.fold_subtree_version(self.damage_state.version.get(), true)
     }
 
     /// The version of this node's picture and members without the selected
@@ -1173,9 +1266,7 @@ impl Node {
     /// their own visual operations are part of this picture. This is the
     /// stamp of the P-only surface used by grouped composition runs.
     pub(super) fn picture_version(&self) -> u64 {
-        let own = self.damage_state.content_version.get();
-        let members = self.members.borrow().clone();
-        Self::fold_member_versions(own, members)
+        self.fold_subtree_version(self.damage_state.content_version.get(), false)
     }
 
     /// What a filter of its picture (its own texture, or its group surface)
@@ -1188,16 +1279,7 @@ impl Node {
         if reads_placed(self) {
             return self.total_version();
         }
-        let own = match self.picture.get() {
-            Some(picture) if picture.effects.backdrop.is_some() => self
-                .damage_state
-                .content_version
-                .get()
-                .wrapping_add(backdrop_stamp(self)),
-            _ => self.damage_state.content_version.get(),
-        };
-        let members = self.members.borrow().clone();
-        Self::fold_member_versions(own, members)
+        self.fold_subtree_version(self.damage_state.content_version.get(), true)
     }
 
     /// A retained list or texture holds the snapshot and paint its pane last
@@ -2432,5 +2514,386 @@ mod scene_graph_invariants_tests {
         assert!(node.mask_state.whole_stamp.get().is_none());
         assert!(node.mask_state.chunks.borrow().is_empty());
         assert_ne!(node.mask_state.whole.borrow().id(), whole_old);
+    }
+}
+
+#[cfg(test)]
+mod stamp_version_linearity_tests {
+    use super::*;
+    use crate::effect::Backdrop;
+    use crate::filter::FilterQuality;
+    use crate::geometry::CompositeGeometry;
+    use crate::node::render::surface_stamp;
+    use crate::node::snapshot::{Held, Snapshot, SnapshotContent, snapshot_inputs};
+    use crate::node::{
+        DemandRegion, SnapshotStore, TiledSource, VisualEffects, lock, with_store_runtime_mut,
+    };
+    use iced_animate::filter::{Filter, FilterList};
+    use iced_animate::transform::scene::BackfaceVisibility;
+    use iced_animate::values::Length;
+
+    fn make_picture(bounds: Rectangle, effects: VisualEffects, grouped: bool) -> Picture {
+        Picture {
+            layout_origin: bounds.position(),
+            geometry: CompositeGeometry {
+                physical: Size::new(bounds.width.max(1.0) as u32, bounds.height.max(1.0) as u32),
+                texture_scale: 1.0,
+                cache_bounds: bounds,
+                content_bounds: bounds,
+                inset_x: 0.0,
+                inset_y: 0.0,
+            },
+            content: bounds,
+            crop: None,
+            composite: Composite::new(FilterQuality::Bilinear),
+            children: Matrix3d::IDENTITY,
+            perspective: None,
+            preserves: false,
+            grouped,
+            backface: BackfaceVisibility::Visible,
+            hidden: false,
+            grown_from: None,
+            effects,
+        }
+    }
+
+    fn root_glass_picture(bounds: Rectangle) -> Picture {
+        let effects = VisualEffects {
+            backdrop: Some((
+                FilterList::from(Filter::Blur(Length::px(6.0))),
+                Backdrop::root().into(),
+            )),
+            ..VisualEffects::default()
+        };
+        make_picture(bounds, effects, true)
+    }
+
+    fn named_glass_picture(bounds: Rectangle, source: &TextureCache) -> Picture {
+        let effects = VisualEffects {
+            backdrop: Some((
+                FilterList::from(Filter::Blur(Length::px(6.0))),
+                Backdrop::of(source.clone()).into(),
+            )),
+            ..VisualEffects::default()
+        };
+        make_picture(bounds, effects, true)
+    }
+
+    fn attach_child(parent: &Rc<Node>, child: &Rc<Node>) {
+        *child.parent.borrow_mut() = Rc::downgrade(parent);
+        parent.members.borrow_mut().push(Rc::clone(child));
+    }
+
+    fn register_layer(store: &SnapshotStore, cache: &TextureCache, node: &Rc<Node>) {
+        with_store_runtime_mut(store, |runtime| {
+            let _ = runtime.layers.insert(
+                cache.id(),
+                TiledSource {
+                    node: Rc::downgrade(node),
+                    node_id: node.id,
+                    to_device: Homography::IDENTITY,
+                    space: None,
+                    device_scale: 1.0,
+                    frame: 1,
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn thirty_sibling_root_glass_panes_are_linear_under_backdrop_root_and_non_root_groups() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        for is_backdrop_root_group in [true, false] {
+            let store = SnapshotStore::new();
+
+            // Outer ancestor with an earlier sibling so non-backdrop-root
+            // groups genuinely exercise `prefix_stamp(parent)`.
+            let outer = Node::new(TextureCache::new());
+            outer.set_picture(
+                Some(&make_picture(bounds, VisualEffects::default(), false)),
+                1,
+            );
+            let outer_sibling = Node::new(TextureCache::new());
+            outer_sibling.set_picture(
+                Some(&make_picture(bounds, VisualEffects::default(), false)),
+                1,
+            );
+            attach_child(&outer, &outer_sibling);
+
+            let parent_cache = TextureCache::new();
+            let parent = Node::new(parent_cache.clone());
+            let mut parent_effects = VisualEffects::default();
+            if is_backdrop_root_group {
+                parent_effects.opacity = 0.95;
+            }
+            let parent_pic = make_picture(bounds, parent_effects, is_backdrop_root_group);
+            parent.set_picture(Some(&parent_pic), 1);
+            attach_child(&outer, &parent);
+            register_layer(&store, &parent_cache, &parent);
+
+            let mut panes = Vec::with_capacity(30);
+            for _ in 0..30 {
+                let pane = Node::new(TextureCache::new());
+                pane.set_picture(Some(&root_glass_picture(bounds)), 1);
+                attach_child(&parent, &pane);
+                panes.push(pane);
+            }
+
+            // Before the O(2^N) -> O(N) fix, 30 sibling `Backdrop::root()` panes
+            // triggered ~2^30 recursive calls; now every stamp and version runs
+            // in linear time.
+            let started = std::time::Instant::now();
+            let total = parent.total_version();
+            let filtered = parent.filtered_version();
+            let picture = parent.picture_version();
+            let last_prefix = prefix_stamp(panes.last().expect("30 panes"));
+            let surface = surface_stamp(&parent, &parent_pic, bounds, bounds, &|_| 0);
+            let inputs = snapshot_inputs(&parent_cache, store.id);
+            let elapsed = started.elapsed();
+
+            assert!(inputs.is_some());
+            assert_ne!(total, 0);
+            assert_ne!(filtered, 0);
+            assert_ne!(picture, 0);
+            assert_ne!(last_prefix, 0);
+            assert_ne!(surface, 0);
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "30 sibling root glass panes (backdrop_root={is_backdrop_root_group}) took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preceding_sibling_content_version_and_region_invalidation_invalidate_later_root_glass() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let group = Node::new(TextureCache::new());
+        let group_effects = VisualEffects {
+            opacity: 0.95,
+            ..VisualEffects::default()
+        };
+        let group_pic = make_picture(bounds, group_effects, true);
+        group.set_picture(Some(&group_pic), 1);
+
+        let first = Node::new(TextureCache::new());
+        first.set_picture(
+            Some(&make_picture(bounds, VisualEffects::default(), false)),
+            1,
+        );
+        let glass = Node::new(TextureCache::new());
+        glass.set_picture(Some(&root_glass_picture(bounds)), 1);
+        let trailing = Node::new(TextureCache::new());
+        trailing.set_picture(
+            Some(&make_picture(bounds, VisualEffects::default(), false)),
+            1,
+        );
+
+        attach_child(&group, &first);
+        attach_child(&group, &glass);
+        attach_child(&group, &trailing);
+
+        // (a) Preceding sibling content version edit invalidates later glass pane
+        // `prefix_stamp`, group `filtered_version`, and `surface_stamp`.
+        let prefix_before = prefix_stamp(&glass);
+        let filtered_before = group.filtered_version();
+        let total_before = group.total_version();
+        let picture_before = group.picture_version();
+        let surface_before = surface_stamp(&group, &group_pic, bounds, bounds, &|_| 0);
+
+        first.changed();
+
+        assert_ne!(prefix_stamp(&glass), prefix_before);
+        assert_ne!(group.filtered_version(), filtered_before);
+        assert_ne!(group.total_version(), total_before);
+        assert_ne!(group.picture_version(), picture_before);
+        assert_ne!(
+            surface_stamp(&group, &group_pic, bounds, bounds, &|_| 0),
+            surface_before
+        );
+
+        // (b) Preceding sibling region invalidation (`own.record_count()` bump
+        // without bumping `damage_state.version`) invalidates later glass pane
+        // `prefix_stamp`, group `filtered_version`, and `surface_stamp`.
+        let version_before = first.damage_state.version.get();
+        let prefix_before = prefix_stamp(&glass);
+        let filtered_before = group.filtered_version();
+        let total_before = group.total_version();
+        let picture_before = group.picture_version();
+        let surface_before = surface_stamp(&group, &group_pic, bounds, bounds, &|_| 0);
+
+        first.own.borrow().note_record();
+        assert_eq!(first.damage_state.version.get(), version_before);
+
+        assert_ne!(prefix_stamp(&glass), prefix_before);
+        assert_ne!(group.filtered_version(), filtered_before);
+        assert_ne!(group.total_version(), total_before);
+        assert_ne!(group.picture_version(), picture_before);
+        assert_ne!(
+            surface_stamp(&group, &group_pic, bounds, bounds, &|_| 0),
+            surface_before
+        );
+
+        // (d) Trailing sibling edit does NOT change earlier glass pane's `prefix_stamp`.
+        let prefix_before = prefix_stamp(&glass);
+        trailing.changed();
+        trailing.own.borrow().note_record();
+        assert_eq!(prefix_stamp(&glass), prefix_before);
+    }
+
+    #[test]
+    fn preceding_named_backdrop_snapshot_change_propagates_to_later_root_glass() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let store = SnapshotStore::new();
+        let named_source = TextureCache::new();
+        let published_tex = TextureCache::new();
+
+        {
+            let mut registry = lock(&store.registry);
+            let mut snap = Snapshot::new(&named_source, 1);
+            snap.published = vec![published_tex.clone()];
+            snap.holds = Some(Held {
+                extent: bounds,
+                layout_origin: Point::ORIGIN,
+                scale: 1.0,
+                window_scale: 1.0,
+                parts: Vec::new(),
+                to_root: Homography::IDENTITY,
+                stamp: 1,
+                content: SnapshotContent::Texture {
+                    id: named_source.id(),
+                    generation: 1,
+                    records: 1,
+                    size: Size::new(100, 100),
+                },
+                placed: true,
+                source_frame: 1,
+                incomplete_tiles: false,
+            });
+            let _ = registry.snapshots.insert(named_source.id(), snap);
+        }
+
+        let group = Node::new(TextureCache::new());
+        let group_effects = VisualEffects {
+            opacity: 0.95,
+            ..VisualEffects::default()
+        };
+        let group_pic = make_picture(bounds, group_effects, true);
+        group.set_picture(Some(&group_pic), 1);
+
+        let named_glass = Node::new(TextureCache::new());
+        named_glass.set_picture(Some(&named_glass_picture(bounds, &named_source)), 1);
+        *named_glass.glass_state.backdrop_history.borrow_mut() = Some(Reader {
+            store: std::sync::Arc::downgrade(&store.registry),
+            source: named_source.id(),
+            feedback: false,
+            last_demand: DemandRegion::Whole,
+        });
+
+        let root_glass = Node::new(TextureCache::new());
+        root_glass.set_picture(Some(&root_glass_picture(bounds)), 1);
+
+        attach_child(&group, &named_glass);
+        attach_child(&group, &root_glass);
+
+        let root_prefix_before = prefix_stamp(&root_glass);
+        let filtered_before = group.filtered_version();
+        let surface_before = surface_stamp(&group, &group_pic, bounds, bounds, &|_| 0);
+
+        // Bump the published snapshot texture record count without touching
+        // `named_glass.damage_state.version`: the change must propagate to the
+        // later `Root` glass pane.
+        published_tex.note_record();
+
+        assert_ne!(prefix_stamp(&root_glass), root_prefix_before);
+        assert_ne!(group.filtered_version(), filtered_before);
+        assert_ne!(
+            surface_stamp(&group, &group_pic, bounds, bounds, &|_| 0),
+            surface_before
+        );
+    }
+
+    #[test]
+    fn named_glass_backdrop_stamp_ignores_unrelated_sibling_changes() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let named_source = TextureCache::new();
+
+        let group = Node::new(TextureCache::new());
+        group.set_picture(
+            Some(&make_picture(bounds, VisualEffects::default(), false)),
+            1,
+        );
+
+        let leading = Node::new(TextureCache::new());
+        leading.set_picture(
+            Some(&make_picture(bounds, VisualEffects::default(), false)),
+            1,
+        );
+        let named_glass = Node::new(TextureCache::new());
+        named_glass.set_picture(Some(&named_glass_picture(bounds, &named_source)), 1);
+        let trailing = Node::new(TextureCache::new());
+        trailing.set_picture(
+            Some(&make_picture(bounds, VisualEffects::default(), false)),
+            1,
+        );
+
+        attach_child(&group, &leading);
+        attach_child(&group, &named_glass);
+        attach_child(&group, &trailing);
+
+        let stamp_before = backdrop_stamp(&named_glass);
+
+        // Editing unrelated leading or trailing siblings must NOT spuriously
+        // invalidate a `Named` glass pane's `backdrop_stamp`.
+        leading.changed();
+        leading.own.borrow().note_record();
+        trailing.changed();
+        trailing.own.borrow().note_record();
+        assert_eq!(backdrop_stamp(&named_glass), stamp_before);
+
+        // Changing the `Named` glass pane's own attachment placement MUST
+        // change `backdrop_stamp` via `ancestor_placement_stamp`.
+        named_glass.attachment.set(Attachment {
+            relative: iced_core::Transformation::translate(12.0, 0.0),
+            clip: None,
+        });
+        assert_ne!(backdrop_stamp(&named_glass), stamp_before);
+    }
+
+    #[test]
+    fn surface_stamp_tracks_non_landing_preceding_sibling_before_landing_root_glass() {
+        let full_bounds = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let left_bounds = Rectangle::new(Point::ORIGIN, Size::new(20.0, 20.0));
+        let right_bounds = Rectangle::new(Point::new(50.0, 0.0), Size::new(40.0, 40.0));
+        let query_region = Rectangle::new(Point::new(45.0, 0.0), Size::new(50.0, 50.0));
+
+        let group = Node::new(TextureCache::new());
+        let group_effects = VisualEffects {
+            opacity: 0.95,
+            ..VisualEffects::default()
+        };
+        let group_pic = make_picture(full_bounds, group_effects, true);
+        group.set_picture(Some(&group_pic), 1);
+
+        let off_region_sibling = Node::new(TextureCache::new());
+        off_region_sibling.set_picture(
+            Some(&make_picture(left_bounds, VisualEffects::default(), false)),
+            1,
+        );
+        let landing_root_glass = Node::new(TextureCache::new());
+        landing_root_glass.set_picture(Some(&root_glass_picture(right_bounds)), 1);
+
+        attach_child(&group, &off_region_sibling);
+        attach_child(&group, &landing_root_glass);
+
+        let stamp_before = surface_stamp(&group, &group_pic, query_region, query_region, &|_| 0);
+        off_region_sibling.changed();
+        let stamp_after_version =
+            surface_stamp(&group, &group_pic, query_region, query_region, &|_| 0);
+        assert_ne!(stamp_after_version, stamp_before);
+
+        off_region_sibling.own.borrow().note_record();
+        let stamp_after_record =
+            surface_stamp(&group, &group_pic, query_region, query_region, &|_| 0);
+        assert_ne!(stamp_after_record, stamp_after_version);
     }
 }

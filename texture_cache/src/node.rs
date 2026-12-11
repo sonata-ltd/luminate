@@ -38,11 +38,12 @@ use picture::{PictureCell, same_content, same_picture};
 #[cfg(test)]
 use render::bounded_group_filter;
 use render::{
-    BoundedGroupFilter, Chunks, FilterDemand, Filtered, aim, backdrop_path, backdrop_stamp,
-    bounded_group_filter_for, contains, corners_in_surface, cut_for, draw_own_plane,
-    draw_surface_layers, empty_group_reader, filter_demand_decision, filtered_chunks, grid_offset,
-    grouped_backdrops, grouped_frost, is_sparse_disconnected, member_frame, overflowing,
-    overflowing_without_ink, own_depth, own_with_ink, pane_from_root, plan_filtered,
+    BoundedGroupFilter, Chunks, FilterDemand, Filtered, aim, ancestor_placement_stamp,
+    backdrop_path, backdrop_source_stamp, backdrop_stamp, bounded_group_filter_for, contains,
+    corners_in_surface, cut_for, draw_own_plane, draw_surface_layers, empty_group_reader,
+    filter_demand_decision, filtered_chunks, grid_offset, grouped_backdrops, grouped_frost,
+    is_backdrop_root, is_sparse_disconnected, member_frame, overflowing, overflowing_without_ink,
+    own_depth, own_with_ink, pane_from_root, plan_filtered, prefix_stamp,
     prepare_grouped_glass_read, record_at, record_list, recorded_grid, refuse, render_prefix,
     run_planned, shadow_expands_surface, surface_minified, surface_runs_text_shadow, surface_tiles,
     then, tile_generations, total_records,
@@ -66,7 +67,7 @@ use tiles::{
 };
 use tree::{
     OutputDemand, as_last_drawn, clipped, covered, footprint, member_damage, output_demand,
-    placement, spacing, touch_active_subtree, visible_local,
+    spacing, touch_active_subtree, visible_local,
 };
 
 // Test-only imports expected via `use super::*;` in `extent_tests` and `snapshot_damage_tests`.

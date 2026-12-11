@@ -53,22 +53,6 @@ impl FrozenSources {
 }
 
 impl RootPrefix {
-    /// Copies the whole target, texel (0,0) at `grid`.
-    pub(crate) fn capture(
-        gpu: &crate::record::GpuContext,
-        target: &wgpu::TextureView,
-        grid: [i32; 2],
-    ) -> Self {
-        let texture = target.texture();
-        Self::capture_window(
-            gpu,
-            target,
-            grid,
-            [0, 0],
-            Size::new(texture.width(), texture.height()),
-        )
-    }
-
     /// Copies the window `origin..origin + size` of the target (texels,
     /// relative to the target), texel (0,0) of the target at `grid`.
     pub(crate) fn capture_window(

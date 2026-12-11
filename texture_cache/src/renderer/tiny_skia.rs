@@ -1223,24 +1223,6 @@ impl TextureRenderer for TinySkiaRenderer {
 }
 
 impl crate::record::InternalRenderer for TinySkiaRenderer {
-    fn prepare_glass_scene(
-        &mut self,
-        run: &crate::glass_graph::Run,
-        to_device: Affine,
-    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ReaderFailure> {
-        self.prepare_glass_scene_soft(run, to_device)
-    }
-
-    fn evaluate_glass_plan(
-        &mut self,
-        run: &crate::glass_graph::Run,
-        scene: &crate::glass_graph::RunScene,
-        plan: &crate::glass_graph::Plan,
-        to_device: Affine,
-    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ReaderFailure> {
-        self.evaluate_glass_plan_soft(run, scene, plan, to_device)
-    }
-
     fn records_precede(&self, epoch: u64) -> bool {
         self.store.records_precede(epoch)
     }

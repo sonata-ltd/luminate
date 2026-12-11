@@ -24,55 +24,8 @@ pub(super) struct Segments {
     unused: std::collections::VecDeque<(iced_wgpu::Renderer, u32)>,
     cache: crate::glass_graph::RunCache<crate::glass_graph::gpu::Picture>,
     frame: u64,
-    clear_prefix: Option<ClearPrefix>,
-    /// Conservative wrapper evidence only. False until a reset; every
-    /// mutable stock drawing access invalidates it, even a structural one.
-    pub(super) stock_clean: bool,
     #[cfg(test)]
     constructed: usize,
-}
-
-/// Exact inputs to a stock clear, proved free of intervening stock/glass work.
-/// This key describes bytes; it does not substitute for the graph's exact
-/// ordinary/P provenance, which remains in the unmodified `RunCache` key.
-#[derive(PartialEq, Eq)]
-struct ClearKey {
-    size: wgpu::Extent3d,
-    format: wgpu::TextureFormat,
-    grid: [i32; 2],
-    colour: [u32; 4],
-}
-
-struct ClearPrefix {
-    key: ClearKey,
-    prefix: crate::context_gpu::RootPrefix,
-}
-
-impl ClearPrefix {
-    fn get(
-        held: &mut Option<Self>,
-        store: &WgpuCacheStore,
-        target: &wgpu::TextureView,
-        grid: [i32; 2],
-        colour: Color,
-    ) -> crate::context_gpu::RootPrefix {
-        let key = ClearKey {
-            size: target.texture().size(),
-            format: target.texture().format(),
-            grid,
-            colour: [colour.r, colour.g, colour.b, colour.a].map(f32::to_bits),
-        };
-        if held.as_ref().is_none_or(|previous| previous.key != key) {
-            *held = Some(Self {
-                key,
-                prefix: crate::context_gpu::RootPrefix::capture(store.gpu(), target, grid),
-            });
-        }
-        held.as_ref()
-            .expect("the exact clear prefix was retained")
-            .prefix
-            .clone()
-    }
 }
 
 #[allow(
@@ -80,7 +33,7 @@ impl ClearPrefix {
     reason = "the frame moves its stock renderers in and out of reusable slots without allocating a box per segment"
 )]
 enum Segment {
-    Iced(iced_wgpu::Renderer, bool),
+    Iced(iced_wgpu::Renderer),
     Glass(super::gpu_glass::DeferredGlass),
 }
 
@@ -149,7 +102,7 @@ impl WgpuRenderer {
             .items
             .drain(..)
             .filter_map(|item| match item {
-                Segment::Iced(renderer, _) => Some((renderer, 0_u32)),
+                Segment::Iced(renderer) => Some((renderer, 0_u32)),
                 Segment::Glass(_) => None,
             })
             .collect();
@@ -167,8 +120,6 @@ impl WgpuRenderer {
         previous.append(&mut self.wgpu_segments.unused);
         self.wgpu_segments.unused = previous;
         self.wgpu_segments.frame += 1;
-        // reset_drawing immediately clears the selected inner renderer.
-        self.wgpu_segments.stock_clean = true;
     }
 
     /// Seal the current command list without introducing an output store:
@@ -262,13 +213,7 @@ impl WgpuRenderer {
         if self.core.grid != Vector::ZERO {
             previous.end_transformation();
         }
-        let stock_clean = self.wgpu_segments.stock_clean;
-        self.wgpu_segments
-            .items
-            .push(Segment::Iced(previous, stock_clean));
-        // The next slot was explicitly reset above when a viewport exists.
-        // A missing viewport stays unknown, even for a freshly made slot.
-        self.wgpu_segments.stock_clean = self.core.viewport.is_some();
+        self.wgpu_segments.items.push(Segment::Iced(previous));
     }
 
     /// Public iced present completes staging and submits each semantic
@@ -282,23 +227,16 @@ impl WgpuRenderer {
     ) {
         let _segments_span = crate::timing::cpu_span("GPU deferred glass segments");
         let mut clear = Some(background);
-        let mut prefix_is_clear = true;
-        let mut used_clear_prefix = false;
         let Segments {
             items,
             cache,
             frame,
-            clear_prefix,
             ..
         } = &mut self.wgpu_segments;
-        for (ordinal, item) in items.iter_mut().enumerate() {
+        for item in items.iter_mut() {
             match item {
-                Segment::Iced(renderer, stock_clean) => {
+                Segment::Iced(renderer) => {
                     crate::context_gpu::present_segment(renderer, clear.take(), view, viewport);
-                    prefix_is_clear &= *stock_clean;
-                    log::trace!(
-                        "GPU prefix stock frame={frame} segment={ordinal} stock_clean={stock_clean} prefix_is_clear={prefix_is_clear}"
-                    );
                 }
                 Segment::Glass(glass) => {
                     // Glass reads the target, so it follows its clear; a
@@ -307,26 +245,14 @@ impl WgpuRenderer {
                     if let Some(colour) = clear.take() {
                         clear_target(self.store.gpu(), view, colour);
                     }
-                    glass.trace_prefix_provenance(ordinal, prefix_is_clear, view, background);
-                    let retained = (prefix_is_clear && glass.needs_root_prefix()).then(|| {
-                        used_clear_prefix = true;
-                        ClearPrefix::get(clear_prefix, &self.store, view, glass.grid(), background)
-                    });
                     let mut budget = self.core.order_budget();
-                    let rendered =
-                        glass.render(&self.store, cache, *frame, view, retained, &mut budget);
+                    let rendered = glass.render(&self.store, cache, *frame, view, &mut budget);
                     self.core.set_order_budget(budget);
                     if let Err(error) = rendered {
                         log::error!("GPU composition run failed: {error}");
                     }
-                    // Only the proved clear prefix is reusable. Any previous
-                    // glass output requires a fresh actual destination capture.
-                    prefix_is_clear = false;
                 }
             }
-        }
-        if !used_clear_prefix {
-            *clear_prefix = None;
         }
         let _finish_span = crate::timing::cpu_span("GPU deferred glass cache finish");
         let _ = cache.finish(*frame);

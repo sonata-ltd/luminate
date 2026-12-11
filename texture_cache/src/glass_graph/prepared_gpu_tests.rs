@@ -108,7 +108,7 @@ fn prepared_native_parts(
     let mut parts = Vec::new();
     for (storage, owned) in windows {
         let view = target(store, storage).expect("native source");
-        let size = size(storage).unwrap();
+        let size = storage.size().unwrap();
         let mut rgba = Vec::new();
         for _ in storage.y0..storage.y1 {
             for x in storage.x0..storage.x1 {

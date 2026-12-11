@@ -63,17 +63,7 @@ pub(crate) fn available(
         let GlassBackdrop::Named(named) = &glass.backdrop else {
             return false;
         };
-        let same_grid = match (first.window, named.window) {
-            (None, None) => true,
-            (Some(a), Some(b)) => a[2..] == b[2..],
-            _ => false,
-        };
-        same_grid
-            && first.source_scale == named.source_scale
-            && first.to_target == named.to_target
-            && first.filter == named.filter
-            && first.filter_scale == named.filter_scale
-            && first.lattice_shift == named.lattice_shift
+        glass_graph::eval::named_parts_compatible(first, named)
             && frozen
                 .views
                 .get(&named.cache.id())
@@ -115,21 +105,7 @@ impl Keys {
 }
 
 fn relative(tile: Tile, origin: (i32, i32)) -> Option<Tile> {
-    Some(Tile::new(
-        tile.x0.checked_sub(origin.0)?,
-        tile.y0.checked_sub(origin.1)?,
-        tile.x1.checked_sub(origin.0)?,
-        tile.y1.checked_sub(origin.1)?,
-    ))
-}
-
-fn shifted(tile: Tile, delta: (i32, i32)) -> Option<Tile> {
-    Some(Tile::new(
-        tile.x0.checked_add(delta.0)?,
-        tile.y0.checked_add(delta.1)?,
-        tile.x1.checked_add(delta.0)?,
-        tile.y1.checked_add(delta.1)?,
-    ))
+    tile.shift(origin.0.checked_neg()?, origin.1.checked_neg()?)
 }
 
 /// Keep the cover construction's inverse-outer-map, integer endpoints and
@@ -363,12 +339,8 @@ impl Cache {
     pub(crate) fn insert(&mut self, key: Key, picture: StoredPicture) {
         self.prune();
         let Some(bytes) = picture.parts.iter().try_fold(0_u64, |bytes, part| {
-            let size = super::size(part.storage).ok()?;
-            bytes.checked_add(
-                u64::from(size.width)
-                    .checked_mul(u64::from(size.height))?
-                    .checked_mul(4)?,
-            )
+            let _ = part.storage.size().ok()?;
+            bytes.checked_add(part.storage.rgba8_bytes()?)
         }) else {
             return;
         };
@@ -418,14 +390,14 @@ fn rebase(picture: &StoredPicture, delta: (i32, i32)) -> Option<StoredPicture> {
             Some(StoredPart {
                 cache: part.cache.clone(),
                 view: part.view.clone(),
-                storage: shifted(part.storage, delta)?,
-                owned: shifted(part.owned, delta)?,
+                storage: part.storage.shift(delta.0, delta.1)?,
+                owned: part.owned.shift(delta.0, delta.1)?,
             })
         })
         .collect::<Option<Vec<_>>>()?;
     Some(StoredPicture {
         parts: parts.into(),
-        region: shifted(picture.region, delta)?,
+        region: picture.region.shift(delta.0, delta.1)?,
         sampling: picture.sampling.clone(),
     })
 }

@@ -1068,12 +1068,118 @@ pub(crate) struct RetainedOptions<'a> {
     pub(crate) clear_target: bool,
     pub(crate) region: crate::glass_graph::Tile,
     pub(crate) grid: [i32; 2],
+    /// Isolation prefix already open on `target`; stripped from each plane's
+    /// `isolation` stack so nested isolation layers are not pushed twice.
+    pub(crate) active_isolation: &'a [u32],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_isolation_over(
+    res: &ContextResources,
+    gpu: &crate::record::GpuContext,
+    encoder: &mut wgpu::CommandEncoder,
+    src_view: &wgpu::TextureView,
+    dst_view: &wgpu::TextureView,
+    dst_needs_clear: &mut bool,
+    format: wgpu::TextureFormat,
+    grid: [i32; 2],
+    vp: [f32; 4],
+    scissor: [u32; 4],
+) {
+    let [rx0, ry0, rx1, ry1] = scissor;
+    let mut u: FragmentUniform = bytemuck::Zeroable::zeroed();
+    u.rect = [
+        (grid[0] + rx0.cast_signed()) as f32,
+        (grid[1] + ry0.cast_signed()) as f32,
+        (grid[0] + rx1.cast_signed()) as f32,
+        (grid[1] + ry1.cast_signed()) as f32,
+    ];
+    u.viewport = vp;
+    u.op_info = [9.0, 0.0, 0.0, 0.0];
+    let ubuf = gpu
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("isolation composite uniform"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+    let fmts = res.formats.get(&format).unwrap();
+    let bg0 = res.create_bg0(&gpu.device, &ubuf, src_view);
+    let mut pass = if *dst_needs_clear {
+        *dst_needs_clear = false;
+        begin_clear_pass(encoder, dst_view, "isolation over")
+    } else {
+        begin_load_pass(encoder, dst_view, "isolation over")
+    };
+    pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+    pass.set_pipeline(&fmts.over);
+    pass.set_bind_group(0, &bg0, &[0]);
+    pass.draw(0..6, 0..1);
+}
+
+/// Composites a same-sized isolation layer `src` source-over onto `dst` within
+/// `region` (device coordinates, with `dst`'s `(0, 0)` at `grid`).
+pub(crate) fn composite_isolation_over(
+    gpu: &crate::record::GpuContext,
+    src: &wgpu::TextureView,
+    dst: &wgpu::TextureView,
+    mut dst_needs_clear: bool,
+    region: crate::glass_graph::Tile,
+    grid: [i32; 2],
+) {
+    let target_w = dst.texture().width();
+    let target_h = dst.texture().height();
+    if target_w == 0 || target_h == 0 {
+        return;
+    }
+    let rx0 = (region.x0 - grid[0]).clamp(0, target_w.cast_signed()) as u32;
+    let ry0 = (region.y0 - grid[1]).clamp(0, target_h.cast_signed()) as u32;
+    let rx1 = (region.x1 - grid[0]).clamp(0, target_w.cast_signed()) as u32;
+    let ry1 = (region.y1 - grid[1]).clamp(0, target_h.cast_signed()) as u32;
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return;
+    }
+    let format = dst.texture().format();
+    let mut res = gpu
+        .context_resources()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = res.pipelines_for(&gpu.device, format);
+    let mut encoder = gpu
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("luminate isolation over"),
+        });
+    let vp = [
+        grid[0] as f32,
+        grid[1] as f32,
+        target_w as f32,
+        target_h as f32,
+    ];
+    encode_isolation_over(
+        &res,
+        gpu,
+        &mut encoder,
+        src,
+        dst,
+        &mut dst_needs_clear,
+        format,
+        grid,
+        vp,
+        [rx0, ry0, rx1, ry1],
+    );
+    gpu.queue.submit(Some(encoder.finish()));
+    segment_stats(|s| s.submissions += 1);
 }
 
 struct IsolationLayer {
     id: u32,
     tex: crate::stored_view::StoredView,
     needs_clear: bool,
+}
+
+fn effective_iso<'a>(plane_iso: &'a [u32], active: &[u32]) -> &'a [u32] {
+    plane_iso.strip_prefix(active).unwrap_or(plane_iso)
 }
 
 /// Renders back-to-front BSP fragments (supporting `Over`, `Glass`, `Blend`,
@@ -1151,6 +1257,7 @@ pub(crate) fn render_retained_planes(
     let mut dst_scratch: Option<crate::stored_view::StoredView> = None;
 
     let mut iso_stack: Vec<IsolationLayer> = Vec::new();
+    let active_iso = opts.active_isolation;
     let pop_isolation = |iso_stack: &mut Vec<IsolationLayer>,
                          encoder: &mut wgpu::CommandEncoder,
                          needs_clear: &mut bool| {
@@ -1160,45 +1267,29 @@ pub(crate) fn render_retained_planes(
         if top.needs_clear {
             return;
         }
-        let mut u: FragmentUniform = bytemuck::Zeroable::zeroed();
-        u.rect = [
-            (opts.grid[0] + rx0.cast_signed()) as f32,
-            (opts.grid[1] + ry0.cast_signed()) as f32,
-            (opts.grid[0] + rx1.cast_signed()) as f32,
-            (opts.grid[1] + ry1.cast_signed()) as f32,
-        ];
-        u.viewport = vp;
-        u.op_info = [9.0, 0.0, 0.0, 0.0];
-        let ubuf = gpu
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("isolation composite uniform"),
-                contents: bytemuck::bytes_of(&u),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-        let fmts = res.formats.get(&format).unwrap();
         let (dst_view, dst_needs_clear): (&wgpu::TextureView, &mut bool) =
             match iso_stack.last_mut() {
                 Some(parent) => (parent.tex.render(), &mut parent.needs_clear),
                 None => (target, needs_clear),
             };
-        let bg0 = res.create_bg0(&gpu.device, &ubuf, top.tex.render());
-        let mut pass = if *dst_needs_clear {
-            *dst_needs_clear = false;
-            begin_clear_pass(encoder, dst_view, "isolation over")
-        } else {
-            begin_load_pass(encoder, dst_view, "isolation over")
-        };
-        pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
-        pass.set_pipeline(&fmts.over);
-        pass.set_bind_group(0, &bg0, &[0]);
-        pass.draw(0..6, 0..1);
+        encode_isolation_over(
+            &res,
+            gpu,
+            encoder,
+            top.tex.render(),
+            dst_view,
+            dst_needs_clear,
+            format,
+            opts.grid,
+            vp,
+            [rx0, ry0, rx1, ry1],
+        );
     };
 
     let mut idx = 0;
     while idx < fragments.len() {
         let first_plane = fragments[idx].plane;
-        let want_iso = opts.planes[first_plane].isolation.as_slice();
+        let want_iso = effective_iso(opts.planes[first_plane].isolation.as_slice(), active_iso);
         let lcp = iso_stack
             .iter()
             .zip(want_iso)
@@ -1428,7 +1519,7 @@ pub(crate) fn render_retained_planes(
                 let start = idx;
                 while idx < fragments.len() {
                     let p = fragments[idx].plane;
-                    if opts.planes[p].isolation.as_slice() != want_iso
+                    if effective_iso(opts.planes[p].isolation.as_slice(), active_iso) != want_iso
                         || opts.groups.get(p).copied().flatten().is_some()
                     {
                         break;
@@ -1578,7 +1669,7 @@ pub(crate) fn render_retained_planes(
                 let first_family = opts.planes[first_plane].sample_family;
                 while idx < fragments.len() {
                     let p = fragments[idx].plane;
-                    if opts.planes[p].isolation.as_slice() != want_iso
+                    if effective_iso(opts.planes[p].isolation.as_slice(), active_iso) != want_iso
                         || opts.groups.get(p).copied().flatten().is_some()
                     {
                         break;
@@ -1688,7 +1779,7 @@ pub(crate) fn render_retained_planes(
 
 /// A scratch target from the device's pool (`ScratchPool`): reused across
 /// frames once nothing holds it, instead of allocated per group.
-fn scratch_texture(
+pub(crate) fn scratch_texture(
     gpu: &crate::record::GpuContext,
     width: u32,
     height: u32,

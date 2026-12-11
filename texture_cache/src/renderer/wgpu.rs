@@ -243,7 +243,6 @@ impl WgpuRenderer {
     fn drawing(&mut self) -> &mut iced_wgpu::Renderer {
         // The run hand-off remains the ordering boundary.
         self.flush_run();
-        self.note_stock_access();
         self.core.drain_openings(&mut self.inner);
         &mut self.inner
     }
@@ -475,7 +474,7 @@ impl WgpuRenderer {
         // Stored under the layers and transformations opened since but not
         // yet handed to the backend (`before_openings`).
         self.before_openings(|renderer| {
-            if let Some(mut run) = renderer.core.run.take(
+            if let Some(run) = renderer.core.run.take(
                 Affine::from(renderer.core.transformations.current()),
                 renderer.core.root.clone(),
             ) {
@@ -495,21 +494,12 @@ impl WgpuRenderer {
                     let _ = renderer.core.primitives.pop();
                     return;
                 }
-                match crate::glass_graph::resolve_run(renderer, &mut run, to_device) {
-                    Ok(_) => {
-                        if let Some(planes) = run.planes() {
-                            renderer.draw_context_gpu(&planes, run.clip);
-                        }
-                    }
-                    Err(failure) => log::error!("composition run not drawn: {}", failure.error),
+                if let Some(planes) = run.planes() {
+                    renderer.draw_context_gpu(&planes, run.clip);
                 }
                 let _ = renderer.core.primitives.pop();
             }
         });
-    }
-
-    fn note_stock_access(&mut self) {
-        self.wgpu_segments.stock_clean = false;
     }
 
     fn trace_stock_quad(&self, quad: &renderer::Quad, background: &Background) {

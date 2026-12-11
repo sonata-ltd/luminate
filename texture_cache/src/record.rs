@@ -19,7 +19,7 @@
 //! except the texture itself.
 
 use iced_animate::compositing::BlendMode;
-use iced_animate::transform::{Affine as TransformAffine, Homography, Transform};
+use iced_animate::transform::{Homography, Transform};
 use iced_core::{Rectangle, Size};
 
 use crate::filter::FilterQuality;
@@ -1026,28 +1026,6 @@ pub(crate) trait InternalRenderer: TextureRenderer {
     /// Whether an in-run CSS `isolation: isolate` scope is currently open.
     fn in_isolation(&self) -> bool {
         false
-    }
-
-    /// Prepares the exact pieces, reader tiles and spatial
-    /// dependencies of every glass plane in one composition run.
-    fn prepare_glass_scene(
-        &mut self,
-        _run: &crate::glass_graph::Run,
-        _to_device: TransformAffine,
-    ) -> Result<crate::glass_graph::RunScene, crate::glass_graph::ReaderFailure> {
-        Err(crate::glass_graph::ResolveError::unsupported(self.backend()).into())
-    }
-
-    /// Evaluates a validated exclusion-keyed plan using the prepared scene
-    /// and the run's preserved destination prefix.
-    fn evaluate_glass_plan(
-        &mut self,
-        _run: &crate::glass_graph::Run,
-        _scene: &crate::glass_graph::RunScene,
-        _plan: &crate::glass_graph::Plan,
-        _to_device: TransformAffine,
-    ) -> Result<Vec<crate::glass_graph::GlassPicture>, crate::glass_graph::ReaderFailure> {
-        Err(crate::glass_graph::ResolveError::unsupported(self.backend()).into())
     }
 
     /// Whether this store still contains only records older than `epoch`.

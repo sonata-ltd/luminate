@@ -231,22 +231,6 @@ pub(crate) struct DeferredRun {
     pub(crate) grid: (i32, i32),
 }
 
-/// The part of the software target a deferred glass run can read, captured
-/// immediately before the run: the run's shown extent and its readers'
-/// boxes, grown by their filter reach, cut to the target.
-#[cfg(feature = "tiny-skia")]
-#[derive(Debug, Clone)]
-pub(crate) struct SoftPrefix {
-    /// Packed RGBA8 of the window, row-major.
-    pub(crate) rgba: std::sync::Arc<[u8]>,
-    /// Size of the window.
-    pub(crate) size: Size<u32>,
-    /// Device-lattice coordinate of window texel `(0, 0)`.
-    pub(crate) grid: (i32, i32),
-    /// The whole target on the device lattice: `(origin, size)`.
-    pub(crate) target: ((i32, i32), Size<u32>),
-}
-
 /// Deferred software glass runs owned by the software renderer while
 /// [`crate::tape`] retains only stable ordering tokens.
 #[cfg(feature = "tiny-skia")]
@@ -255,7 +239,6 @@ pub(crate) struct SoftSegments {
     next: u64,
     frame: u64,
     runs: std::collections::BTreeMap<u64, DeferredRun>,
-    pub(crate) prefix: Option<SoftPrefix>,
     pub(crate) cache: super::RunCache<super::soft::CachedPicture>,
 }
 

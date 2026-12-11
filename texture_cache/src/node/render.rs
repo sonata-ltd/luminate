@@ -24,10 +24,10 @@ use super::{
     hash_filter_list, hash_held, hash_opt_picture, hash_rect, hash_texel_rect,
     matrix_of_homography, member_damage, mip, native_visible_tiles, note_for_glass,
     note_past_exact, note_reader, note_visible, output_demand, owner_placement, placed_stamp,
-    placement, placing, published_snapshot, reader_layer, reader_tile_sampling, recorded,
-    render_context, snapshot_demanded_source_rects, spacing, stretch_at, surface_evidence,
-    surface_tiles_forced, tile_composite, tile_of, tiles, to_window, touch_active_subtree,
-    visible_local, visible_part, visible_tiles, want, with_capturing, with_plan_scale,
+    placing, published_snapshot, reader_layer, reader_tile_sampling, recorded, render_context,
+    snapshot_demanded_source_rects, spacing, stretch_at, surface_evidence, surface_tiles_forced,
+    tile_composite, tile_of, tiles, to_window, touch_active_subtree, visible_local, visible_part,
+    visible_tiles, want, with_capturing, with_plan_scale,
 };
 
 /// The 4×4 form of an iced transformation (a translation and a scale).
@@ -850,6 +850,48 @@ pub(super) fn render_prefix<R: SnapshotRenderer>(
     }
 }
 
+/// Hashes one node's own paint-order prefix contribution without walking its
+/// siblings or calling `total_version` / `prefix_stamp`.
+fn hash_prefix_node(
+    u: &Node,
+    picture: Option<&Picture>,
+    backdrop_source: Option<u64>,
+    hasher: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hash;
+    u.id.hash(hasher);
+    let structural = match (picture, backdrop_source) {
+        (Some(pic), Some(source)) if pic.effects.backdrop.is_some() => {
+            u.damage_state.version.get().wrapping_add(source)
+        }
+        _ => u.own_structural_version(),
+    };
+    structural.hash(hasher);
+    let own = u.own.borrow().clone();
+    (own.id(), own.record_count()).hash(hasher);
+    if u.tile_state.tiles.borrow().is_empty() {
+        0_u8.hash(hasher);
+    } else {
+        1_u8.hash(hasher);
+        tile_generations(u, None).hash(hasher);
+    }
+    hash_opt_picture(picture, hasher);
+    hash_attachment(u.attachment.get(), hasher);
+    (u.lifecycle_state.strategy.get() as u8).hash(hasher);
+}
+
+/// Iteratively hashes every node in `member`'s subtree in paint order into
+/// `hasher` without calling `total_version`, `total_records`, or `placement`.
+fn prefix_member_stamp(member: &Rc<Node>, hasher: &mut std::collections::hash_map::DefaultHasher) {
+    let mut stack = vec![Rc::clone(member)];
+    while let Some(u) = stack.pop() {
+        let picture = u.picture.get();
+        hash_prefix_node(&u, picture.as_ref(), None, hasher);
+        let members = u.members.borrow();
+        stack.extend(members.iter().rev().cloned());
+    }
+}
+
 /// What a pane's backdrop depends on: along its path from the root, each
 /// layer's own drawing and place, and every member painted before the
 /// pane's branch, whole. What is painted after it does not count.
@@ -874,14 +916,29 @@ pub(super) fn prefix_stamp(node: &Node) -> u64 {
             if member.id == child_id {
                 break;
             }
-            member.total_version().hash(&mut hasher);
-            total_records(member).hash(&mut hasher);
-            placement(member).hash(&mut hasher);
+            prefix_member_stamp(member, &mut hasher);
         }
         if parent_picture.as_ref().is_some_and(is_backdrop_root) {
             break;
         }
         child_id = parent.id;
+        current = parent.parent();
+    }
+    hasher.finish()
+}
+
+/// The placement of `node` along its ancestor chain: its own attachment and
+/// each ancestor's picture and attachment, strictly O(depth) without walking
+/// siblings.
+pub(super) fn ancestor_placement_stamp(node: &Node) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_attachment(node.attachment.get(), &mut hasher);
+    let mut current = node.parent();
+    while let Some(parent) = current {
+        let parent_picture = parent.picture.get();
+        hash_opt_picture(parent_picture.as_ref(), &mut hasher);
+        hash_attachment(parent.attachment.get(), &mut hasher);
         current = parent.parent();
     }
     hasher.finish()
@@ -933,52 +990,74 @@ pub(super) fn tile_generations(
     tiles
 }
 
-/// The [`backdrop_stamp`]s of the panes in `node`'s subtree, `node`
-/// included: what a surface drawing it holds of their backdrops.
-pub(super) fn backdrops_within(node: &Node) -> u64 {
+/// The backdrop stamps of the panes in `member`'s subtree, `member` included,
+/// computed in one linear pass relative to `parent`'s running sibling prefix
+/// rather than re-walking preceding siblings. Also advances
+/// `sibling_prefix_hasher` across every node in `member`'s subtree in paint
+/// order.
+fn backdrops_within_relative(
+    member: &Rc<Node>,
+    parent: &Node,
+    parent_picture: &Picture,
+    root_child_escapes: bool,
+    parent_prefix: &mut Option<u64>,
+    sibling_prefix_hasher: &mut std::collections::hash_map::DefaultHasher,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    if node
-        .picture
-        .get()
-        .is_some_and(|picture| picture.effects.backdrop.is_some())
-    {
-        backdrop_stamp(node).hash(&mut hasher);
-    }
-    let mut stack: Vec<Rc<Node>> = node.members.borrow().iter().rev().cloned().collect();
-    while let Some(current) = stack.pop() {
-        if current
-            .picture
-            .get()
-            .is_some_and(|picture| picture.effects.backdrop.is_some())
+    let mut stack = vec![(Rc::clone(member), root_child_escapes)];
+    while let Some((u, escapes)) = stack.pop() {
+        let picture = u.picture.get();
+        let mut computed_source = None;
+        if let Some(pic) = picture.as_ref()
+            && let Some((_, backdrop)) = &pic.effects.backdrop
         {
-            backdrop_stamp(&current).hash(&mut hasher);
+            let source = backdrop_source_stamp(&u);
+            computed_source = Some(source);
+            let mut pane_hasher = std::collections::hash_map::DefaultHasher::new();
+            if backdrop.source().is_some() {
+                ancestor_placement_stamp(&u).hash(&mut pane_hasher);
+            } else {
+                sibling_prefix_hasher.finish().hash(&mut pane_hasher);
+                hash_attachment(u.attachment.get(), &mut pane_hasher);
+                if escapes {
+                    let prefix = *parent_prefix.get_or_insert_with(|| {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        prefix_stamp(parent).hash(&mut h);
+                        parent.damage_state.version.get().hash(&mut h);
+                        hash_opt_picture(Some(parent_picture), &mut h);
+                        h.finish()
+                    });
+                    prefix.hash(&mut pane_hasher);
+                }
+            }
+            source.hash(&mut pane_hasher);
+            pane_hasher.finish().hash(&mut hasher);
         }
-        let members = current.members.borrow();
-        stack.extend(members.iter().rev().cloned());
+        hash_prefix_node(&u, picture.as_ref(), computed_source, sibling_prefix_hasher);
+        let child_escapes = escapes && !picture.as_ref().is_some_and(is_backdrop_root);
+        let members = u.members.borrow();
+        stack.extend(members.iter().rev().map(|m| (Rc::clone(m), child_escapes)));
     }
     hasher.finish()
 }
 
-/// What a pane's backdrop is made from: what
-/// `prefix_stamp` covers, and the tiles it reads of the tiled layers on its
-/// path — those under its backdrop rectangle, mapped into each layer's
-/// layout space and grown by a tile side, as `visible_tiles` grows what it
-/// shows — by their generations. A tile recorded after the backdrop was
-/// made (one not yet recorded then, as under a crop that hid it) or again
-/// changes it, and with it, through `Node::total_version`, the stamp of
-/// every surface holding the pane. A named source's backdrop is read as
-/// glass is, from that source's texture: its prefix alone.
-pub(super) fn backdrop_stamp(node: &Node) -> u64 {
+/// The direct source dependency of a pane's backdrop, strictly O(depth)
+/// without calling `prefix_stamp` or `total_version`:
+/// - `0` when the node has no backdrop;
+/// - for a named source, its desktop binding version, outermost noted layer
+///   placement, and published snapshot;
+/// - for a root backdrop, the tiles it reads of tiled ancestors along its
+///   path up to the nearest backdrop root.
+pub(super) fn backdrop_source_stamp(node: &Node) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    prefix_stamp(node).hash(&mut hasher);
     let Some(pane) = node.picture.get() else {
-        return hasher.finish();
+        return 0;
     };
     let Some((list, backdrop)) = &pane.effects.backdrop else {
-        return hasher.finish();
+        return 0;
     };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
     if backdrop.source().is_some() {
         // A retained group bakes the selected desktop placement into its
         // surface. The local snapshot registry below covers only local sources.
@@ -1051,6 +1130,29 @@ pub(super) fn backdrop_stamp(node: &Node) -> u64 {
         relative = parent.attachment.get().relative;
         current = parent.parent();
     }
+    hasher.finish()
+}
+
+/// What a pane's backdrop is made from: for a root backdrop, what
+/// `prefix_stamp` covers and the tiles it reads of the tiled layers on its
+/// path (`backdrop_source_stamp`); for a named source, its ancestor placement
+/// (`ancestor_placement_stamp`) and its named source stamp
+/// (`backdrop_source_stamp`), without walking unrelated siblings.
+pub(super) fn backdrop_stamp(node: &Node) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let Some(pane) = node.picture.get() else {
+        return 0;
+    };
+    let Some((_, backdrop)) = &pane.effects.backdrop else {
+        return 0;
+    };
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if backdrop.source().is_some() {
+        ancestor_placement_stamp(node).hash(&mut hasher);
+    } else {
+        prefix_stamp(node).hash(&mut hasher);
+    }
+    backdrop_source_stamp(node).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -2086,8 +2188,20 @@ pub(super) fn surface_stamp(
         ClipPolygon::mapped_rect(map.flatten(), rect)
             .is_some_and(|drawn| drawn.bounds().intersection(&region).is_some())
     };
+    let root_child_escapes = !is_backdrop_root(picture);
+    let mut parent_prefix: Option<u64> = None;
+    let mut sibling_prefix_hasher = std::collections::hash_map::DefaultHasher::new();
+    node.damage_state
+        .content_version
+        .get()
+        .hash(&mut sibling_prefix_hasher);
+    {
+        let own = node.own.borrow().clone();
+        (own.id(), own.record_count()).hash(&mut sibling_prefix_hasher);
+    }
     for member in node.members.borrow().iter() {
         let Some(shown) = member.picture.get() else {
+            prefix_member_stamp(member, &mut sibling_prefix_hasher);
             continue;
         };
         let to_node = then(
@@ -2102,13 +2216,22 @@ pub(super) fn surface_stamp(
             .bounds_outset(shown.geometry.texture_scale)
             .expand_rect(shown.geometry.cache_bounds);
         if !lands(to_node, extent) {
+            prefix_member_stamp(member, &mut sibling_prefix_hasher);
             continue;
         }
         member.id.hash(&mut hasher);
         content(member).hash(&mut hasher);
         // The backdrops its panes draw here: made from what lies behind
         // them, which no change of theirs tells.
-        backdrops_within(member).hash(&mut hasher);
+        backdrops_within_relative(
+            member,
+            node,
+            picture,
+            root_child_escapes,
+            &mut parent_prefix,
+            &mut sibling_prefix_hasher,
+        )
+        .hash(&mut hasher);
         if member.lifecycle_state.strategy.get() == Strategy::Tiled {
             member.tile_state.version.get().hash(&mut hasher);
             let shown = addressed(member, &shown);
