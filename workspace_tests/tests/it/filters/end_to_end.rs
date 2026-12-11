@@ -821,6 +821,22 @@ fn assert_filtered_source_contracts(new_renderer: fn() -> Renderer) {
         /// A drop shadow rather than invert.
         shadow: bool,
     }
+    struct SceneCaches {
+        source: TextureCache,
+        member: TextureCache,
+        plane: TextureCache,
+        group: TextureCache,
+    }
+    impl SceneCaches {
+        fn new() -> Self {
+            Self {
+                source: TextureCache::new(),
+                member: TextureCache::new(),
+                plane: TextureCache::new(),
+                group: TextureCache::new(),
+            }
+        }
+    }
     const SIZE: Size = Size::new(160.0, 110.0);
     let at = |content: El<'static>, x: f32, y: f32| -> El<'static> {
         container(content)
@@ -917,7 +933,7 @@ fn assert_filtered_source_contracts(new_renderer: fn() -> Renderer) {
             (false, false) => &[(30, 22), (60, 22)],
         };
         let scene =
-            |source: &TextureCache, glass: bool, group: bool, own_filter: bool| -> El<'static> {
+            |caches: &SceneCaches, glass: bool, group: bool, own_filter: bool| -> El<'static> {
                 // Laid out at `k` times the size, drawn at 1/k when minified.
                 let k = if case.minified { 2.0 } else { 1.0 };
                 // A red plane, 70×30 on screen (much wider in tiles); a blue
@@ -927,9 +943,12 @@ fn assert_filtered_source_contracts(new_renderer: fn() -> Renderer) {
                     vec![block(width * k, 30.0 * k, Color::from_rgb(0.9, 0.1, 0.1))];
                 if case.members {
                     content.push(
-                        layer(block(30.0 * k, 30.0 * k, Color::from_rgb(0.1, 0.2, 0.9)))
-                            .translate(Vector::new(30.0 * k, 32.0 * k))
-                            .into(),
+                        Layer::with_cache(
+                            caches.member.clone(),
+                            block(30.0 * k, 30.0 * k, Color::from_rgb(0.1, 0.2, 0.9)),
+                        )
+                        .translate(Vector::new(30.0 * k, 32.0 * k))
+                        .into(),
                     );
                 }
                 let inner: El<'static> = iced_texture_cache::stack(content).into();
@@ -952,11 +971,12 @@ fn assert_filtered_source_contracts(new_renderer: fn() -> Renderer) {
                 } else {
                     FilterList::new([Filter::Invert(1.0)])
                 };
-                let mut filtered = Layer::with_cache(source.clone(), inner).filter(if own_filter {
-                    filter
-                } else {
-                    FilterList::none()
-                });
+                let mut filtered =
+                    Layer::with_cache(caches.source.clone(), inner).filter(if own_filter {
+                        filter
+                    } else {
+                        FilterList::none()
+                    });
                 if case.minified {
                     filtered = filtered
                         .scale(0.5)
@@ -977,22 +997,32 @@ fn assert_filtered_source_contracts(new_renderer: fn() -> Renderer) {
                     source_layer
                 };
                 let source_layer: El<'static> = if case.plane {
-                    layer(iced_texture_cache::stack([source_layer]))
-                        .transform_style(TransformStyle::Preserve3d)
-                        .into()
+                    Layer::with_cache(
+                        caches.plane.clone(),
+                        iced_texture_cache::stack([source_layer]),
+                    )
+                    .transform_style(TransformStyle::Preserve3d)
+                    .into()
                 } else {
                     source_layer
                 };
                 let source_layer: El<'static> = if group {
-                    layer(iced_texture_cache::stack([source_layer]))
-                        .opacity(0.6)
-                        .into()
+                    Layer::with_cache(
+                        caches.group.clone(),
+                        iced_texture_cache::stack([source_layer]),
+                    )
+                    .opacity(0.6)
+                    .into()
                 } else {
                     source_layer
                 };
                 let mut layers = vec![block(SIZE.width, SIZE.height, Color::WHITE), source_layer];
                 if glass {
-                    layers.push(at(filter_reader(source, Size::new(100.0, 80.0)), 5.0, 5.0));
+                    layers.push(at(
+                        filter_reader(&caches.source, Size::new(100.0, 80.0)),
+                        5.0,
+                        5.0,
+                    ));
                 }
                 iced_texture_cache::stack(layers).into()
             };
@@ -1001,16 +1031,16 @@ fn assert_filtered_source_contracts(new_renderer: fn() -> Renderer) {
         // and the raw source material, without either glass evaluator.
         let destination = shot(
             &mut new_renderer(),
-            scene(&TextureCache::new(), false, case.group, true),
+            scene(&SceneCaches::new(), false, case.group, true),
             SIZE,
         );
         let raw = shot(
             &mut new_renderer(),
-            scene(&TextureCache::new(), false, false, false),
+            scene(&SceneCaches::new(), false, false, false),
             SIZE,
         );
         // Glass over it, frame after frame in one window.
-        let source = TextureCache::new();
+        let caches = SceneCaches::new();
         let mut renderer = new_renderer();
         let mut cache = user_interface::Cache::default();
         let mut frames = Vec::new();
@@ -1020,7 +1050,7 @@ fn assert_filtered_source_contracts(new_renderer: fn() -> Renderer) {
         for _ in 0..4 {
             now += Duration::from_millis(16);
             let mut ui: UserInterface<'_, (), iced::Theme, Renderer> = UserInterface::build(
-                scene(&source, true, case.group, true),
+                scene(&caches, true, case.group, true),
                 SIZE,
                 cache,
                 &mut renderer,
