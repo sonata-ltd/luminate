@@ -321,8 +321,9 @@ where
                         .areas
                         .borrow()
                         .get(&at)
-                        .map(|area| area.levels.iter().map(|(l, t)| (*l, t.clone())).collect())
-                        .unwrap_or_default();
+                        .map_or_default(|area| {
+                            area.levels.iter().map(|(l, t)| (*l, t.clone())).collect()
+                        });
                     let mut from = chunk.get_or_insert_with(TextureCache::new).clone();
                     let mut from_level = 0;
                     for (kept_level, texture) in kept {

@@ -891,6 +891,7 @@ mod far_edges {
     }
 
     #[test]
+    #[ignore = "needs a GPU adapter"]
     fn overflow_past_the_far_edges_is_not_shown_on_a_gpu() {
         assert_overflow_past_the_far_edges_is_not_shown(luminate_testkit::gpu::wgpu_default);
     }

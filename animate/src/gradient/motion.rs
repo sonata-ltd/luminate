@@ -393,9 +393,7 @@ impl crate::Playable for Gradient {
         to: Self,
     ) -> Anim<GradientMix> {
         motion.play_structured(key, curve, |existing: Option<&Animated>| {
-            let options = existing
-                .map(|existing| existing.options.clone())
-                .unwrap_or_default();
+            let options = existing.map_or_default(|existing| existing.options.clone());
             (
                 Animated {
                     gradient: from,
@@ -425,9 +423,7 @@ impl crate::Playable for Gradient {
             },
             |existing: Option<&Animated>| Animated {
                 gradient: to,
-                options: existing
-                    .map(|existing| existing.options.clone())
-                    .unwrap_or_default(),
+                options: existing.map_or_default(|existing| existing.options.clone()),
             },
         )
     }
@@ -435,9 +431,7 @@ impl crate::Playable for Gradient {
     fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: Self) -> Anim<GradientMix> {
         motion.retire_structured(key, curve, |existing: Option<&Animated>| Animated {
             gradient: to,
-            options: existing
-                .map(|existing| existing.options.clone())
-                .unwrap_or_default(),
+            options: existing.map_or_default(|existing| existing.options.clone()),
         })
     }
 

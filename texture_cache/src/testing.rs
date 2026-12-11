@@ -1320,8 +1320,7 @@ pub fn take_composites() -> Vec<LoggedComposite> {
             .composite_log
             .borrow_mut()
             .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default()
+            .map_or_default(std::mem::take)
     })
 }
 

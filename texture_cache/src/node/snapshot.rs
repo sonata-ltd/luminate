@@ -3760,8 +3760,7 @@ pub(crate) fn hold_snapshot<R: SnapshotRenderer>(
         .snapshots
         .get(&source.id())
         .filter(|snapshot| snapshot.holds.is_some())
-        .map(|snapshot| snapshot.published.clone())
-        .unwrap_or_default()
+        .map_or_default(|snapshot| snapshot.published.clone())
 }
 
 /// Retains the exact published native snapshot pixels, including lazily

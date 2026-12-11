@@ -181,8 +181,7 @@ where
                         .mouse_interaction(tree, layout, cursor, viewport, renderer)
                         != mouse::Interaction::None
                 })
-                .map(|i| self.children.len() - i - 1)
-                .unwrap_or_default()
+                .map_or_default(|i| self.children.len() - i - 1)
         } else {
             0
         };

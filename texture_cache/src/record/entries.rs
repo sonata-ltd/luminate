@@ -324,8 +324,7 @@ impl<T: Texture> Recording<'_, T> {
         let children = nesting
             .recording
             .pop()
-            .map(|(_, children)| children)
-            .unwrap_or_default();
+            .map_or_default(|(_, children)| children);
         let _ = nesting.children.insert(self.id, children);
         drop(nesting);
         let reader = self.entries.reader().active.pop().unwrap_or(false);

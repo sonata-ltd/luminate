@@ -341,7 +341,8 @@ impl SubpathArcTable {
         let (first_seg, t0) = self.locate(s0);
         let (last_seg, t1) = self.locate(s1);
 
-        for seg in first_seg..=last_seg {
+        for (offset, segment) in subpath.segments[first_seg..=last_seg].iter().enumerate() {
+            let seg = first_seg + offset;
             let from = if seg == first_seg { t0 } else { 0.0 };
             let to = if seg == last_seg { t1 } else { 1.0 };
             if to <= from {
@@ -351,7 +352,7 @@ impl SubpathArcTable {
                 return Err(());
             }
             *budget -= 1;
-            out.push(subpath.segments[seg].subsegment(from, to));
+            out.push(segment.subsegment(from, to));
         }
 
         Ok(())

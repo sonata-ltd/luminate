@@ -48,6 +48,7 @@
 
           # wgpu
           vulkan-loader
+          libglvnd # provides libEGL.so for wgpu's GL backend
           mesa # Mesa drivers, otherwise the Vulkan backend cannot see the system driver
 
           # System
@@ -61,6 +62,7 @@
 
         LD_LIBRARY_PATH = "${pkgs.lib.makeLibraryPath (with pkgs; [
           vulkan-loader
+          libglvnd
           mesa
           libxkbcommon
           libx11

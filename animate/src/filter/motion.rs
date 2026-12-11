@@ -89,9 +89,7 @@ impl crate::Playable for FilterList {
         to: Self,
     ) -> Anim<FilterList> {
         motion.play_structured(key, curve, |existing: Option<&Animated>| {
-            let options = existing
-                .map(|existing| existing.options.clone())
-                .unwrap_or_default();
+            let options = existing.map_or_default(|existing| existing.options.clone());
             (
                 Animated {
                     list: from,
@@ -118,9 +116,7 @@ impl crate::Playable for FilterList {
             },
             |existing: Option<&Animated>| Animated {
                 list: to,
-                options: existing
-                    .map(|existing| existing.options.clone())
-                    .unwrap_or_default(),
+                options: existing.map_or_default(|existing| existing.options.clone()),
             },
         )
     }
@@ -128,9 +124,7 @@ impl crate::Playable for FilterList {
     fn retire(motion: &Motion, key: MotionKey, curve: &Curve, to: Self) -> Anim<FilterList> {
         motion.retire_structured(key, curve, |existing: Option<&Animated>| Animated {
             list: to,
-            options: existing
-                .map(|existing| existing.options.clone())
-                .unwrap_or_default(),
+            options: existing.map_or_default(|existing| existing.options.clone()),
         })
     }
 

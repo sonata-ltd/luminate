@@ -190,9 +190,7 @@ mod gpu {
             let format = texture_format(&renderer, cache.id());
             // Read back only 8-bit RGBA textures (four bytes a texel).
             let bytes = if format == Some(CACHE_FORMAT) {
-                texture_bytes(&renderer, cache.id())
-                    .map(|(_, bytes)| bytes)
-                    .unwrap_or_default()
+                texture_bytes(&renderer, cache.id()).map_or_default(|(_, bytes)| bytes)
             } else {
                 Vec::new()
             };
