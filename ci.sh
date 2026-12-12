@@ -88,13 +88,11 @@ lane_tests() {
   # The release-only fallbacks (a reused key degrades instead of asserting).
   run cargo nextest run --release -p iced_animate
   run cargo test --doc --release -p iced_animate
-  # Explicit `iced/web-colors` coverage (`GAMMA_CORRECTION == false`): no
-  # workspace crate enables `web-colors` by default, so `--all-features`
-  # keeps gamma-correct linear colour; activate `iced_wgpu/web-colors`
-  # explicitly here (the gpu tier runs the matching GPU storage tests).
-  run cargo nextest run -p iced_texture_cache --lib --features iced_wgpu/web-colors
-  run cargo nextest run -p iced_texture_cache -p workspace_tests --features iced_wgpu/web-colors \
-    -E 'package(workspace_tests) and test(/^gradients::storage::/)'
+  # Explicit linear-colour coverage (`GAMMA_CORRECTION == true`): default
+  # features enable `web-colors` (matching `iced`), so check the linear path
+  # without `web-colors` here as well.
+  run cargo nextest run -p iced_texture_cache --lib --no-default-features \
+    --features wgpu,tiny-skia,crisp,x11,wayland
 }
 
 # --- features: each crate alone, examples, packaging checks ------------------
@@ -120,7 +118,7 @@ lane_features() {
   run cargo clippy -p luminate_consumer_check --all-targets -- -D warnings
   run cargo nextest run -p luminate_consumer_check
   run cargo build -p luminate_consumer_check --no-default-features --features wgpu
-  run cargo clippy -p iced_texture_cache --all-targets --features iced_wgpu/web-colors -- -D warnings
+  run cargo clippy -p iced_texture_cache --lib --no-default-features --features wgpu,tiny-skia,crisp,x11,wayland -- -D warnings
 }
 
 # --- gpu: the GPU tests on each backend ---------------------------------------
@@ -159,10 +157,10 @@ lane_gpu() {
     # Widget, router, and animate simulator tests under `ICED_TEST_BACKEND=wgpu`.
     gpu_cargo "$backend" nextest run --profile gpu --workspace --all-features \
       -E "not $nightly and ($simulators)"
-    # The GPU gradient, shadow, compositing, composition, and decoration pipelines under iced/web-colors.
-    gpu_cargo "$backend" nextest run --profile gpu -p iced_texture_cache -p workspace_tests \
-      --features iced_wgpu/web-colors --run-ignored only \
-      -E "not $nightly and (test(/^gradients::storage::/) or test(/^sampling::cache_format::/) or test(/^gradients::first_frame::/) or test(/^shadows::gpu::/) or test(/^compositing::gpu::/) or test(/^composition::gpu::/) or test(/^decorations::gpu::/))"
+    # GPU unit tests under linear colour (without `web-colors`).
+    gpu_cargo "$backend" nextest run --profile gpu -p iced_texture_cache --lib \
+      --no-default-features --features wgpu,tiny-skia,crisp,x11,wayland,internal-testing \
+      --run-ignored only -E "not $nightly"
   done
 }
 

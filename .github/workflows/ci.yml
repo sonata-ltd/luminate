@@ -67,11 +67,10 @@ jobs:
       - run: cargo check --workspace --all-features
         env:
           RUSTFLAGS: -C panic=abort
-      - name: Check iced/web-colors (non-sRGB wgpu colour path)
+      - name: Check linear colour path (without web-colors)
         run: |
-          cargo clippy -p iced_texture_cache --all-targets --features iced_wgpu/web-colors -- -D warnings
-          cargo nextest run -p iced_texture_cache --lib --features iced_wgpu/web-colors
-          cargo nextest run -p iced_texture_cache -p workspace_tests --features iced_wgpu/web-colors -E 'package(workspace_tests) and test(/^gradients::storage::/)'
+          cargo clippy -p iced_texture_cache --lib --no-default-features --features wgpu,tiny-skia,crisp,x11,wayland -- -D warnings
+          cargo nextest run -p iced_texture_cache --lib --no-default-features --features wgpu,tiny-skia,crisp,x11,wayland
 
   per-crate:
     # Each crate alone, so feature unification cannot hide a missing feature.
@@ -233,11 +232,11 @@ jobs:
         run: >-
           cargo nextest run --profile gpu --workspace --all-features
           -E "not $NIGHTLY and ($SIMULATORS)"
-      - name: Run GPU gradient, shadow, compositing, composition, and decoration tests under iced/web-colors
+      - name: Run GPU unit tests under linear colour (without web-colors)
         run: >-
-          cargo nextest run --profile gpu -p iced_texture_cache -p workspace_tests
-          --features iced_wgpu/web-colors --run-ignored only
-          -E "not $NIGHTLY and (test(/^gradients::storage::/) or test(/^sampling::cache_format::/) or test(/^gradients::first_frame::/) or test(/^shadows::gpu::/) or test(/^compositing::gpu::/) or test(/^composition::gpu::/) or test(/^decorations::gpu::/))"
+          cargo nextest run --profile gpu -p iced_texture_cache --lib
+          --no-default-features --features wgpu,tiny-skia,crisp,x11,wayland,internal-testing
+          --run-ignored only -E "not $NIGHTLY"
 
   nightly:
     # The long sweeps and measurements in release (CPU, then lavapipe), and

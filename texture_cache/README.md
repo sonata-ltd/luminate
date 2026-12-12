@@ -758,8 +758,7 @@ At least one of `wgpu`, `tiny-skia` must be on (`compile_error!` otherwise).
 Disabling a backend really removes it from the build. `thread-pool` and
 `linux-theme-detection` belong to your own `iced` dependency line.
 
-This crate has no `web-colors` feature of its own; it automatically adapts to
-`iced_graphics::color::GAMMA_CORRECTION` (see "Colour and formats").
+`web-colors` is enabled by default (matching `iced` 0.14: `Rgba8Unorm` / sRGB-encoded blending). Disable default features and omit `web-colors` for gamma-correct linear blending (`Rgba8UnormSrgb`).
 
 ## Limitations
 

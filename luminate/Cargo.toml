@@ -62,6 +62,7 @@ default = [
     "wgpu",
     "tiny-skia",
     "crisp",
+    "web-colors",
     "thread-pool",
     "linux-theme-detection",
     "x11",
@@ -78,6 +79,7 @@ bundled-font = []
 wgpu = ["iced/wgpu", "iced_texture_cache/wgpu"]
 tiny-skia = ["iced/tiny-skia", "iced_texture_cache/tiny-skia"]
 crisp = ["iced/crisp", "iced_texture_cache/crisp"]
+web-colors = ["iced/web-colors", "iced_texture_cache/web-colors"]
 thread-pool = ["iced/thread-pool"]
 linux-theme-detection = ["iced/linux-theme-detection"]
 x11 = ["iced/x11", "iced_texture_cache/x11"]

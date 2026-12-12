@@ -87,7 +87,7 @@ luminate_examples_support = { workspace = true, features = ["texture"] }
 # and both Linux platforms. `crisp` and the platform features unify into the
 # whole application, so a crate that wants to leave those choices to the
 # application depends with `default-features = false` and enables a backend.
-default = ["wgpu", "tiny-skia", "crisp", "x11", "wayland"]
+default = ["wgpu", "tiny-skia", "crisp", "web-colors", "x11", "wayland"]
 # Backends. At least one is required; with both, `Renderer`/`Compositor` are
 # iced's fallback pair (wgpu when an adapter exists, tiny_skia otherwise).
 wgpu = ["dep:iced_wgpu", "dep:wgpu", "dep:bytemuck", "iced_renderer/wgpu", "iced_animate/wgpu"]
@@ -97,12 +97,11 @@ wgpu = ["dep:iced_wgpu", "dep:wgpu", "dep:bytemuck", "iced_renderer/wgpu", "iced
 # (`geometry`), and luminate presents it itself (`softbuffer`, `bytemuck`).
 tiny-skia = ["dep:iced_tiny_skia", "dep:tiny-skia", "dep:softbuffer", "dep:bytemuck", "iced_renderer/tiny-skia", "iced_tiny_skia/image", "iced_tiny_skia/geometry", "iced_animate/tiny-skia"]
 # Pass-throughs to iced. `crisp` snaps quads to the pixel grid
-# (`iced_core/crisp`) for the whole application.
+# (`iced_core/crisp`) for the whole application; `web-colors` matches iced's
+# default sRGB-encoded blending (`Rgba8Unorm` caches and swapchain). Disable
+# default features and omit `web-colors` for gamma-correct linear blending.
 crisp = ["iced_core/crisp"]
-# `web-colors` is not enabled by default (gamma-correct linear colour is the
-# default), but if another crate enables `iced/web-colors` via Cargo feature
-# unification, `CACHE_FORMAT` and the wgpu renderer automatically adapt to
-# `Rgba8Unorm` / sRGB encoding to match `iced_wgpu`.
+web-colors = ["iced_graphics/web-colors", "iced_renderer/web-colors", "iced_wgpu?/web-colors"]
 x11 = ["iced_renderer/x11", "softbuffer?/x11", "softbuffer?/x11-dlopen"]
 wayland = ["iced_renderer/wayland", "softbuffer?/wayland", "softbuffer?/wayland-dlopen"]
 # Images, SVG and canvas geometry inside layers (iced's features of the same

@@ -253,10 +253,9 @@ switches to `iced_luminate::Theme::LIGHT` or `DARK`.
 
 SVG support is always enabled because core kit widgets draw icons with `svg`.
 
-Gamma-correct linear colour is the default (`iced`'s `web-colors` is not
-enabled by `iced_luminate`). If a downstream crate enables `iced/web-colors`
-through Cargo feature unification, `iced_texture_cache` automatically adapts
-its wgpu cache format and gradient encoding to match `iced_wgpu`.
+`web-colors` is enabled by default (matching `iced` 0.14: sRGB-encoded blending
+with `Rgba8Unorm` caches). Disable default features and omit `web-colors` if you
+want gamma-correct linear blending (`Rgba8UnormSrgb`).
 
 ## Limitations
 
