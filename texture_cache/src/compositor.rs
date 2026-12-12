@@ -57,6 +57,21 @@ pub type Compositor = WgpuCompositor;
 pub type Compositor = TinySkiaCompositor;
 
 #[cfg(feature = "wgpu")]
+static LLVMPIPE_GL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a software OpenGL (`llvmpipe` / `DeviceType::Cpu` on `Backend::Gl`)
+/// device has been created in this process.
+///
+/// On Mesa llvmpipe OpenGL, reusing a uniform or storage buffer at offset 0 via
+/// `queue.write_buffer` (`glBufferSubData`) across back-to-back submits can
+/// race with llvmpipe's deferred tile rasteriser unless the previous submit has
+/// drained first.
+#[cfg(feature = "wgpu")]
+pub(crate) fn is_llvmpipe_gl() -> bool {
+    LLVMPIPE_GL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(feature = "wgpu")]
 mod gpu {
     use super::{Arc, Color, Information, Shell, SurfaceError, Viewport, compositor};
 
@@ -306,6 +321,9 @@ mod gpu {
                     let is_lavapipe = device_type == wgpu::DeviceType::Cpu
                         && info.backend == wgpu::Backend::Vulkan
                         && info.driver.eq_ignore_ascii_case("llvmpipe");
+                    if device_type == wgpu::DeviceType::Cpu && info.backend == wgpu::Backend::Gl {
+                        super::LLVMPIPE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     let filter_quality = crate::filter::auto(device_type);
 
                     match crate::filter::filter_quality() {

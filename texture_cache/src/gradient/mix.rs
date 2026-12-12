@@ -59,22 +59,18 @@ impl TermsSource {
 
     fn get(&self) -> &Arc<Vec<(f32, Resolved)>> {
         self.resolved.get_or_init(|| {
-            let terms = self
-                .snapshot
-                .as_ref()
-                .map(|snapshot| {
-                    snapshot
-                        .terms()
-                        .iter()
-                        .filter_map(|(weight, gradient)| {
-                            gradient
-                                .resolve(self.size)
-                                .ok()
-                                .map(|resolved| (*weight, resolved))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let terms = self.snapshot.as_ref().map_or_default(|snapshot| {
+                snapshot
+                    .terms()
+                    .iter()
+                    .filter_map(|(weight, gradient)| {
+                        gradient
+                            .resolve(self.size)
+                            .ok()
+                            .map(|resolved| (*weight, resolved))
+                    })
+                    .collect()
+            });
             Arc::new(terms)
         })
     }

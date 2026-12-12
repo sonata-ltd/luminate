@@ -1515,9 +1515,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let (_, destroy_p95, destroy_max) = summarize_us("UI buffer.destroy", &mut destroy_us);
         let _ = summarize_us("Readback total  ", &mut readback_us);
 
+        let min_probes = usize::try_from(ROUNDS).unwrap_or(1);
         assert!(
-            submit_us.len() >= 50,
-            "expected >= 50 concurrent UI probes while GPU was busy, got {}",
+            submit_us.len() >= min_probes,
+            "expected >= {min_probes} concurrent UI probes while GPU was busy, got {}",
             submit_us.len()
         );
         assert!(

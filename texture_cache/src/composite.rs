@@ -1456,6 +1456,16 @@ impl Pipeline for CompositePipeline {
     }
 
     fn trim(&mut self) {
+        if crate::compositor::is_llvmpipe_gl()
+            && let Some(clipped) = &self.clipped
+            && (!clipped.clips.shadow.is_empty()
+                || self.bindings.values().any(|b| !b.shadow.is_empty()))
+        {
+            let _ = clipped
+                .clips
+                .device
+                .poll(wgpu::PollType::wait_indefinitely());
+        }
         // A binding is kept while either the store's entry or a primitive
         // recorded this frame still references the view; once only our
         // reference remains the cache is gone. Oversized params buffers that

@@ -152,8 +152,20 @@ impl Window {
 fn assert_same_pixels(a: &[u8], b: &[u8], what: &str) {
     assert_eq!(a.len(), b.len(), "{what}: sizes differ");
     assert!(!a.is_empty(), "{what}: empty");
-    let differing = a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
-    assert_eq!(differing, 0, "{what}: {differing} pixels differ");
+    let mut differing = 0usize;
+    let mut first = None;
+    for (i, (pa, pb)) in a.chunks(4).zip(b.chunks(4)).enumerate() {
+        if pa != pb {
+            differing += 1;
+            if first.is_none() {
+                first = Some((i, pa, pb));
+            }
+        }
+    }
+    assert_eq!(
+        differing, 0,
+        "{what}: {differing} pixels differ (first={first:?})"
+    );
 }
 
 const SIZE: Size = Size::new(64.0, 56.0);

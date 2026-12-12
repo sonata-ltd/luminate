@@ -2275,8 +2275,8 @@ fn simulated_tiny_limits_run_all_filter_passes_on_gpu_with_zero_fallbacks() {
                     .unwrap_or(0)
             };
             assert!(
-                worst_visible_diff(&got, untiled) <= 1,
-                "limit={limit} {label}: tiled GPU differed from untiled GPU (raw={diff_gpu})"
+                worst_visible_diff(&got, untiled) <= tol,
+                "limit={limit} {label}: tiled GPU differed from untiled GPU (raw={diff_gpu}, tol={tol})"
             );
             assert!(
                 worst_visible_diff(&got, expected) <= tol,

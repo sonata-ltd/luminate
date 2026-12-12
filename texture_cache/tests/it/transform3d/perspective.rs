@@ -617,12 +617,17 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
     use iced::Vector;
     use iced_animate::filter::{Filter, FilterList};
     use iced_texture_cache::effect::Backdrop;
-    use iced_texture_cache::{GenieShape, layer, stack};
+    use iced_texture_cache::{GenieShape, stack};
 
     let picture = TextureCache::new();
-    let tree = |picture: &TextureCache, radius: f32, spill_x: f32| -> El<'static> {
+    let spill_cache = TextureCache::new();
+    let tree = |picture: &TextureCache,
+                spill_cache: &TextureCache,
+                radius: f32,
+                spill_x: f32|
+     -> El<'static> {
         let own: El<'static> = row![bar(1.0, 8.0, Color::TRANSPARENT), bar(1.0, 8.0, RED),].into();
-        let spill: El<'static> = layer(bar(1.0, 8.0, RED))
+        let spill: El<'static> = Layer::with_cache(spill_cache.clone(), bar(1.0, 8.0, RED))
             .translate(Vector::new(spill_x, 0.0))
             .into();
         let shape = GenieShape {
@@ -655,7 +660,7 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
     };
     let mut harness = Harness::new(make());
     let before = stores();
-    let first = harness.frame(tree(&picture, 1.5, 2.0));
+    let first = harness.frame(tree(&picture, &spill_cache, 1.5, 2.0));
     let after = stores();
 
     // At y=1 the vertical warp's inverse reads source y ~= 0.599. That is
@@ -699,7 +704,7 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
         "P/C has exactly one intentional group store",
     );
 
-    let settled = harness.frame(tree(&picture, 1.5, 2.0));
+    let settled = harness.frame(tree(&picture, &spill_cache, 1.5, 2.0));
     assert_eq!(settled, first, "a settled live warp is byte-stable");
     assert_eq!(stores(), after, "a settled P and G remain retained");
 
@@ -709,7 +714,8 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
     // exact four-region row above happened to pass only because it lies in
     // the Reader's interior.
     let square_picture = TextureCache::new();
-    let square = Harness::new(make()).frame(tree(&square_picture, 0.0, 2.0));
+    let square_spill = TextureCache::new();
+    let square = Harness::new(make()).frame(tree(&square_picture, &square_spill, 0.0, 2.0));
     assert!(
         (0..8).any(|y| (0..4).any(|x| pixel(&first, x, y) != pixel(&square, x, y))),
         "rounded and square Reader masks produced identical warped bytes",
@@ -724,7 +730,8 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
     // never the authored pane frame. A Reader-only pixel must therefore
     // keep exactly the same warp mask and replacement byte.
     let wider_picture = TextureCache::new();
-    let wider = Harness::new(make()).frame(tree(&wider_picture, 1.5, 3.0));
+    let wider_spill = TextureCache::new();
+    let wider = Harness::new(make()).frame(tree(&wider_picture, &wider_spill, 1.5, 3.0));
     assert_eq!(
         pixel(&wider, 0, 1),
         pixel(&first, 0, 1),

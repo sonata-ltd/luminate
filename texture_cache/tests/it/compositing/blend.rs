@@ -1340,6 +1340,7 @@ pub(super) fn assert_blended_overflow_cut_no_seam(
                         solid(red, 100.0, 100.0),
                         layer(solid(red, 100.0, 100.0)).translate(Vector::new(50.0, 50.0)),
                     ])
+                    .filter_quality(iced_texture_cache::FilterQuality::Bilinear)
                     .mix_blend_mode(mode)
                     .translate(Vector::new(0.0, 0.5)),
                     30.0,

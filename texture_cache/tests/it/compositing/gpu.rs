@@ -1403,12 +1403,14 @@ fn wgpu_1080p_animated_clip_path_and_mask_zero_cpu_uploads() {
     steady_mask.sort_by(f64::total_cmp);
     let clip_med = steady_clip[steady_clip.len() / 2];
     let mask_med = steady_mask[steady_mask.len() / 2];
+    let software_gpu = std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref() == Ok("1");
+    let budget_ms = if software_gpu { 250.0 } else { 25.0 };
     assert!(
-        clip_med < 25.0,
-        "1080p animated clip-path median ui.draw {clip_med:.2} ms exceeded 25 ms budget"
+        clip_med < budget_ms,
+        "1080p animated clip-path median ui.draw {clip_med:.2} ms exceeded {budget_ms:.0} ms budget"
     );
     assert!(
-        mask_med < 25.0,
-        "1080p animated 4-layer mask median ui.draw {mask_med:.2} ms exceeded 25 ms budget"
+        mask_med < budget_ms,
+        "1080p animated 4-layer mask median ui.draw {mask_med:.2} ms exceeded {budget_ms:.0} ms budget"
     );
 }

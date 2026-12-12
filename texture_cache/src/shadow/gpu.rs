@@ -715,6 +715,9 @@ impl Pipeline for ShadowPipeline {
     }
 
     fn trim(&mut self) {
+        if !self.prepared.is_empty() && crate::compositor::is_llvmpipe_gl() {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
         self.prepared.clear();
         self.uniforms.trim(&self.device, &self.params_layout);
         if let Some(shaded) = &mut self.shaded {

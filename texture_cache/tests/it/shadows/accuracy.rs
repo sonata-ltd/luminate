@@ -53,6 +53,7 @@ impl AccuracyCase {
         };
         at(
             layer(content)
+                .filter_quality(iced_texture_cache::FilterQuality::Bilinear)
                 .pixel_snap(PixelSnap::Never)
                 .border_radius(self.corners)
                 .box_shadow(self.shadows.clone()),

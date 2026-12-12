@@ -2502,16 +2502,13 @@ pub(crate) fn resolve(
     } else {
         let candidates: Vec<_> = {
             let memberships = read(store_memberships());
-            memberships
-                .get(&store)
-                .map(|entry| {
-                    entry
-                        .registered
-                        .iter()
-                        .filter_map(Weak::upgrade)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
+            memberships.get(&store).map_or_default(|entry| {
+                entry
+                    .registered
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>()
+            })
         };
         let mut bound: Vec<_> = candidates
             .into_iter()
