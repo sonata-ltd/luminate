@@ -91,8 +91,8 @@ lane_tests() {
   # Explicit linear-colour coverage (`GAMMA_CORRECTION == true`): default
   # features enable `web-colors` (matching `iced`), so check the linear path
   # without `web-colors` here as well.
-  run cargo nextest run -p iced_texture_cache --lib --no-default-features \
-    --features wgpu,tiny-skia,crisp,x11,wayland
+  run cargo nextest run -p iced_texture_cache -p workspace_tests --no-default-features \
+    --features iced_texture_cache/wgpu,iced_texture_cache/tiny-skia,iced_texture_cache/crisp,iced_texture_cache/x11,iced_texture_cache/wayland,iced_texture_cache/canvas,iced_texture_cache/image,iced_texture_cache/svg,iced_texture_cache/internal-testing
 }
 
 # --- features: each crate alone, examples, packaging checks ------------------
@@ -118,7 +118,8 @@ lane_features() {
   run cargo clippy -p luminate_consumer_check --all-targets -- -D warnings
   run cargo nextest run -p luminate_consumer_check
   run cargo build -p luminate_consumer_check --no-default-features --features wgpu
-  run cargo clippy -p iced_texture_cache --lib --no-default-features --features wgpu,tiny-skia,crisp,x11,wayland -- -D warnings
+  run cargo clippy -p iced_texture_cache --all-targets --no-default-features \
+    --features wgpu,tiny-skia,crisp,x11,wayland,canvas,image,svg,internal-testing -- -D warnings
 }
 
 # --- gpu: the GPU tests on each backend ---------------------------------------
@@ -157,9 +158,10 @@ lane_gpu() {
     # Widget, router, and animate simulator tests under `ICED_TEST_BACKEND=wgpu`.
     gpu_cargo "$backend" nextest run --profile gpu --workspace --all-features \
       -E "not $nightly and ($simulators)"
-    # GPU unit tests under linear colour (without `web-colors`).
-    gpu_cargo "$backend" nextest run --profile gpu -p iced_texture_cache --lib \
-      --no-default-features --features wgpu,tiny-skia,crisp,x11,wayland,internal-testing \
+    # GPU unit and integration tests under linear colour (without `web-colors`).
+    gpu_cargo "$backend" nextest run --profile gpu -p iced_texture_cache -p workspace_tests \
+      --no-default-features \
+      --features iced_texture_cache/wgpu,iced_texture_cache/tiny-skia,iced_texture_cache/crisp,iced_texture_cache/x11,iced_texture_cache/wayland,iced_texture_cache/canvas,iced_texture_cache/image,iced_texture_cache/svg,iced_texture_cache/internal-testing \
       --run-ignored only -E "not $nightly"
   done
 }

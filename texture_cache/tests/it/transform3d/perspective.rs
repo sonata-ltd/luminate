@@ -674,8 +674,16 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
     // stored as linear-premultiplied red/alpha [156,0,0,85]. Derive the
     // native sRGB target stores independently from IEC 61966-2-1 rather
     // than borrowing the software backend's encoded-space bytes.
-    let store_colour = |linear: f64| (blending::encode(linear) * 255.0 + 0.5).floor() as u8;
-    let g_red = blending::decode(156.0 / 255.0);
+    let is_srgb = iced_texture_cache::CACHE_FORMAT.is_srgb();
+    let store_colour = |v: f64| {
+        let encoded = if is_srgb { blending::encode(v) } else { v };
+        (encoded * 255.0).round_ties_even() as u8
+    };
+    let g_red = if is_srgb {
+        blending::decode(156.0 / 255.0)
+    } else {
+        85.0 / 255.0
+    };
     let g_alpha = 85.0 / 255.0;
     // W3C Filter Effects Level 2 §2.1 Step 7: post-filter G (alpha g_alpha,
     // black at x=0 and red at x=1/x=2) composites source-over the opaque blue
@@ -689,14 +697,25 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
         [0, 0, 255, 255],
         [0, 0, 255, 255],
     ];
-    assert_eq!(
-        [
-            pixel(&first, 0, 1),
-            pixel(&first, 1, 1),
-            pixel(&first, 2, 1),
-            pixel(&first, 3, 1),
-        ],
-        expected,
+    let tol = if is_srgb {
+        0
+    } else {
+        // Under `web-colors`, 0.5 * 85/255 = 42.5/255 and 1 - 0.5 * 85/255 =
+        // 212.5/255 land on exact half-integers, so GPU UNORM8 conversion may
+        // tie-break either way depending on driver rounding.
+        luminate_testkit::tolerance::ROUNDING.levels
+    };
+    let approx =
+        |got: [u8; 4], want: [u8; 4]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= tol);
+    let row = [
+        pixel(&first, 0, 1),
+        pixel(&first, 1, 1),
+        pixel(&first, 2, 1),
+        pixel(&first, 3, 1),
+    ];
+    assert!(
+        row.iter().zip(expected).all(|(&g, w)| approx(g, w)),
+        "got {row:?}, expected {expected:?} (tol {tol})",
     );
     assert_eq!(
         after[0] - before[0],
@@ -720,10 +739,10 @@ fn assert_grouped_backdrop_live_warp_keeps_reader_and_spill(make: impl Fn() -> R
         (0..8).any(|y| (0..4).any(|x| pixel(&first, x, y) != pixel(&square, x, y))),
         "rounded and square Reader masks produced identical warped bytes",
     );
-    assert_eq!(
+    assert!(
+        approx(pixel(&square, 2, 1), spill),
+        "the square group keeps its G-only spill outside the Reader: got {:?}, expected {spill:?} (tol {tol})",
         pixel(&square, 2, 1),
-        spill,
-        "the square group keeps its G-only spill outside the Reader",
     );
 
     // Moving only an overflowing member changes P/G allocation and spill,

@@ -134,22 +134,36 @@ fn every_pair() -> (Vec<u8>, Size<u32>) {
     (bytes, size)
 }
 
-/// CPU reference model: analytic load -> `Plan::run` -> analytic store.
-fn model(plan: &Plan, source: &[u8], size: Size<u32>) -> Vec<u8> {
+/// CPU reference model: load -> `Plan::run` -> store for either sRGB-typed
+/// (`Rgba8UnormSrgb`, analytic boundary) or unorm (`Rgba8Unorm`, direct
+/// encoded bytes) cache storage.
+fn model(plan: &Plan, source: &[u8], size: Size<u32>, srgb: bool) -> Vec<u8> {
     let rect = TexelRect::new(0, 0, i64::from(size.width), i64::from(size.height));
     let mut input = Image::new(rect);
     for y in 0..i64::from(size.height) {
         for x in 0..i64::from(size.width) {
             let at = ((y * i64::from(size.width) + x) * 4) as usize;
             let texel = [source[at], source[at + 1], source[at + 2], source[at + 3]];
-            input.set(x, y, filter_load_from_cache(texel));
+            let loaded = if srgb {
+                filter_load_from_cache(texel)
+            } else {
+                texel.map(|b| f32::from(b) / 255.0)
+            };
+            input.set(x, y, loaded);
         }
     }
     let output = plan.run(&input, rect);
     let mut out = Vec::with_capacity(source.len());
     for y in 0..i64::from(size.height) {
         for x in 0..i64::from(size.width) {
-            out.extend(filter_store_into_cache(output.at(x, y)));
+            let stored = if srgb {
+                filter_store_into_cache(output.at(x, y))
+            } else {
+                output
+                    .at(x, y)
+                    .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            };
+            out.extend(stored);
         }
     }
     out
@@ -191,9 +205,27 @@ mod gpu {
     /// plus the half level of the alpha tie.
     const ALPHA_TOE_LINEAR_LEVELS: f64 = 1.5;
 
-    fn filters() -> GpuFilters {
-        GpuFilters::for_caches().expect("a GPU adapter")
+    struct FilterFormat {
+        tag: &'static str,
+        srgb: bool,
+        build: fn() -> Option<GpuFilters>,
     }
+
+    /// Both cache storage formats: `Rgba8UnormSrgb` (analytic sRGB boundary)
+    /// and `Rgba8Unorm` (direct encoded boundary). Built one at a time inside
+    /// each loop so a test never holds two GPU permits simultaneously.
+    const FILTER_FORMATS: [FilterFormat; 2] = [
+        FilterFormat {
+            tag: "srgb",
+            srgb: true,
+            build: GpuFilters::for_srgb_caches,
+        },
+        FilterFormat {
+            tag: "unorm",
+            srgb: false,
+            build: GpuFilters::new,
+        },
+    ];
 
     fn compare(
         name: &str,
@@ -201,6 +233,7 @@ mod gpu {
         want: &[u8],
         width: u32,
         tolerance: Tolerance,
+        srgb: bool,
     ) -> Option<String> {
         let mut worst = 0_i32;
         let mut over = 0_usize;
@@ -213,7 +246,7 @@ mod gpu {
             .enumerate()
         {
             let alpha_diff = (i32::from(g[3]) - i32::from(w[3])).abs();
-            let alpha_edge_zero = alpha_diff == 1 && (g[3] == 0 || w[3] == 0);
+            let alpha_edge_zero = srgb && alpha_diff == 1 && (g[3] == 0 || w[3] == 0);
             for c in 0..4 {
                 let diff = (i32::from(g[c]) - i32::from(w[c])).abs();
                 worst = worst.max(diff);
@@ -244,29 +277,38 @@ mod gpu {
         })
     }
 
-    /// Every colour at every alpha through each plan: GPU analytic sRGB +
-    /// Rgba16Float/R16Float matches the CPU analytic model within 2 LSB.
+    /// Every colour at every alpha through each plan, for both `Rgba8UnormSrgb`
+    /// and `Rgba8Unorm`: GPU matches the CPU model within 2 LSB.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn every_translucent_colour_filters_as_the_model() {
-        let gpu = filters();
         let (source, size) = every_pair();
-        let mut wrong = Vec::new();
-        for (name, list) in plans() {
-            let plan = Plan::new(&FilterList::new(list), 1.0);
-            let got = gpu.run_bytes(&plan, &source, size, (0, 0), size, None);
-            let want = model(&plan, &source, size);
-            wrong.extend(compare(name, &got, &want, size.width, GPU_VS_REFERENCE));
+        for FilterFormat { tag, srgb, build } in FILTER_FORMATS {
+            let gpu = build().expect("a GPU adapter");
+            let mut wrong = Vec::new();
+            for (name, list) in plans() {
+                let plan = Plan::new(&FilterList::new(list), 1.0);
+                let got = gpu.run_bytes(&plan, &source, size, (0, 0), size, None);
+                let want = model(&plan, &source, size, srgb);
+                wrong.extend(compare(
+                    &format!("{tag} {name}"),
+                    &got,
+                    &want,
+                    size.width,
+                    GPU_VS_REFERENCE,
+                    srgb,
+                ));
+            }
+            assert!(wrong.is_empty(), "{} ({tag}): {wrong:?}", gpu.adapter());
         }
-        assert!(wrong.is_empty(), "{}: {wrong:?}", gpu.adapter());
     }
 
     /// Opaque sources: opaque outputs match the software bytes within 2 LSB,
-    /// and translucent outputs match the carried analytic store within 2 LSB.
+    /// and translucent outputs match the format's store (`filter_store_into_cache`
+    /// for `Rgba8UnormSrgb`, direct software bytes for `Rgba8Unorm`) within 2 LSB.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn opaque_sources_store_the_software_bytes() {
-        let gpu = filters();
         let size = Size::new(64, 48);
         let mut source = Vec::new();
         for y in 0..size.height {
@@ -279,55 +321,62 @@ mod gpu {
                 });
             }
         }
-        let mut wrong = Vec::new();
-        for (name, list) in plans() {
-            let plan = Plan::new(&FilterList::new(list), 1.0);
-            let got = gpu.run_bytes(&plan, &source, size, (0, 0), size, None);
-            let rect = TexelRect::new(0, 0, i64::from(size.width), i64::from(size.height));
-            let mut input = Image::new(rect);
-            for (i, texel) in source.chunks(4).enumerate() {
-                let (x, y) = (i as i64 % 64, i as i64 / 64);
-                input.set(x, y, std::array::from_fn(|c| f32::from(texel[c]) / 255.0));
-            }
-            let output = plan.run(&input, rect);
-            for (i, got) in got.chunks(4).enumerate() {
-                let (x, y) = (i as i64 % 64, i as i64 / 64);
-                let software: [u8; 4] = output
-                    .at(x, y)
-                    .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                let carried = filter_store_into_cache(output.at(x, y));
-                let diff_alpha = (i32::from(got[3]) - i32::from(software[3])).abs();
-                let diff_carried = (0..4)
-                    .map(|c| (i32::from(got[c]) - i32::from(carried[c])).abs())
-                    .max()
-                    .unwrap_or(0);
-                // The GPU executor against the CPU plan's stored bytes:
-                // GPU_VS_REFERENCE.
-                let levels = i32::from(GPU_VS_REFERENCE.levels);
-                if diff_alpha > levels || diff_carried > levels {
-                    wrong.push(format!(
-                        "{name} at ({x}, {y}): got={got:?} carried={carried:?} sw={software:?} ({})",
-                        GPU_VS_REFERENCE.reason
-                    ));
+        for FilterFormat { tag, srgb, build } in FILTER_FORMATS {
+            let gpu = build().expect("a GPU adapter");
+            let mut wrong = Vec::new();
+            for (name, list) in plans() {
+                let plan = Plan::new(&FilterList::new(list), 1.0);
+                let got = gpu.run_bytes(&plan, &source, size, (0, 0), size, None);
+                let rect = TexelRect::new(0, 0, i64::from(size.width), i64::from(size.height));
+                let mut input = Image::new(rect);
+                for (i, texel) in source.chunks(4).enumerate() {
+                    let (x, y) = (i as i64 % 64, i as i64 / 64);
+                    input.set(x, y, std::array::from_fn(|c| f32::from(texel[c]) / 255.0));
+                }
+                let output = plan.run(&input, rect);
+                for (i, got) in got.chunks(4).enumerate() {
+                    let (x, y) = (i as i64 % 64, i as i64 / 64);
+                    let software: [u8; 4] = output
+                        .at(x, y)
+                        .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    let carried = if srgb {
+                        filter_store_into_cache(output.at(x, y))
+                    } else {
+                        software
+                    };
+                    let diff_alpha = (i32::from(got[3]) - i32::from(software[3])).abs();
+                    let diff_carried = (0..4)
+                        .map(|c| (i32::from(got[c]) - i32::from(carried[c])).abs())
+                        .max()
+                        .unwrap_or(0);
+                    // The GPU executor against the CPU plan's stored bytes:
+                    // GPU_VS_REFERENCE.
+                    let levels = i32::from(GPU_VS_REFERENCE.levels);
+                    if diff_alpha > levels || diff_carried > levels {
+                        wrong.push(format!(
+                            "{tag} {name} at ({x}, {y}): got={got:?} carried={carried:?} sw={software:?} ({})",
+                            GPU_VS_REFERENCE.reason
+                        ));
+                    }
                 }
             }
+            assert!(
+                wrong.is_empty(),
+                "{} ({tag}): {:?}",
+                gpu.adapter(),
+                &wrong[..wrong.len().min(8)]
+            );
         }
-        assert!(
-            wrong.is_empty(),
-            "{}: {:?}",
-            gpu.adapter(),
-            &wrong[..wrong.len().min(8)]
-        );
     }
 
     /// Repeated load/store cycles: a blurred picture filtered repeatedly
-    /// matches the analytic model within 2 LSB and stays stable inside uniform
-    /// translucent interiors without drift.
+    /// matches the format's model within 2 LSB and stays stable inside uniform
+    /// translucent interiors without drift, for both `Rgba8UnormSrgb` and
+    /// `Rgba8Unorm`.
     #[test]
     #[ignore = "needs a GPU adapter"]
     fn repeated_load_store_cycles_hold_still() {
         const W: usize = 176;
-        let gpu = filters();
         let size = Size::new(W as u32, 64);
         let blocks: [[u8; 4]; 5] = [
             [6, 10, 12, 1],
@@ -344,44 +393,52 @@ mod gpu {
             }
         }
         let plan = Plan::new(&FilterList::new([Filter::Blur(Length::px(1.5))]), 1.0);
-        let mut current = source;
-        let mut wanted = current.clone();
-        let mut wrong = Vec::new();
-        let mut interiors = Vec::new();
-        for cycle in 0..4 {
-            let got = gpu.run_bytes(&plan, &current, size, (0, 0), size, None);
-            wanted = model(&plan, &wanted, size);
-            wrong.extend(compare(
-                &format!("cycle {cycle}"),
-                &got,
-                &wanted,
-                W as u32,
-                GPU_VS_REFERENCE,
-            ));
-            let centres: Vec<[u8; 4]> = (0..5)
-                .map(|k| {
-                    let at = (32 * W + 24 + 32 * k) * 4;
-                    [got[at], got[at + 1], got[at + 2], got[at + 3]]
-                })
-                .collect();
-            interiors.push(centres);
-            current = got;
-        }
-        for (k, block) in blocks.iter().enumerate() {
-            let landed = filter_store_into_cache(filter_load_from_cache(*block));
-            for (cycle, centres) in interiors.iter().enumerate() {
-                let diff = (0..4)
-                    .map(|c| (i32::from(centres[k][c]) - i32::from(landed[c])).abs())
-                    .max()
-                    .unwrap_or(0);
-                if diff > i32::from(GPU_VS_REFERENCE.levels) {
-                    wrong.push(format!(
-                        "block {block:?} cycle {cycle}: {:?} vs {landed:?} (diff {diff}; {})",
-                        centres[k], GPU_VS_REFERENCE.reason
-                    ));
+        for FilterFormat { tag, srgb, build } in FILTER_FORMATS {
+            let gpu = build().expect("a GPU adapter");
+            let mut current = source.clone();
+            let mut wanted = current.clone();
+            let mut wrong = Vec::new();
+            let mut interiors = Vec::new();
+            for cycle in 0..4 {
+                let got = gpu.run_bytes(&plan, &current, size, (0, 0), size, None);
+                wanted = model(&plan, &wanted, size, srgb);
+                wrong.extend(compare(
+                    &format!("{tag} cycle {cycle}"),
+                    &got,
+                    &wanted,
+                    W as u32,
+                    GPU_VS_REFERENCE,
+                    srgb,
+                ));
+                let centres: Vec<[u8; 4]> = (0..5)
+                    .map(|k| {
+                        let at = (32 * W + 24 + 32 * k) * 4;
+                        [got[at], got[at + 1], got[at + 2], got[at + 3]]
+                    })
+                    .collect();
+                interiors.push(centres);
+                current = got;
+            }
+            for (k, block) in blocks.iter().enumerate() {
+                let landed = if srgb {
+                    filter_store_into_cache(filter_load_from_cache(*block))
+                } else {
+                    *block
+                };
+                for (cycle, centres) in interiors.iter().enumerate() {
+                    let diff = (0..4)
+                        .map(|c| (i32::from(centres[k][c]) - i32::from(landed[c])).abs())
+                        .max()
+                        .unwrap_or(0);
+                    if diff > i32::from(GPU_VS_REFERENCE.levels) {
+                        wrong.push(format!(
+                            "{tag} block {block:?} cycle {cycle}: {:?} vs {landed:?} (diff {diff}; {})",
+                            centres[k], GPU_VS_REFERENCE.reason
+                        ));
+                    }
                 }
             }
+            assert!(wrong.is_empty(), "{} ({tag}): {wrong:?}", gpu.adapter());
         }
-        assert!(wrong.is_empty(), "{}: {wrong:?}", gpu.adapter());
     }
 }

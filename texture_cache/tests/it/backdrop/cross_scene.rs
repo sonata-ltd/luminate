@@ -2115,13 +2115,18 @@ fn finite_near_cut_point_kernel_applies_visibility_once() {
 #[cfg(feature = "wgpu")]
 #[ignore = "needs a GPU adapter"]
 fn finite_near_cut_point_kernel_applies_visibility_once_on_gpu() {
-    // The f64 reference is 240.44 (linear-light white under black at the
-    // visible eighth, sRGB-encoded); the GPU takes the cut as an edge, its
-    // coverage the pixel's visible part in f32: within GPU_VS_REFERENCE (2 levels,
-    // GPU against an f64 reference). Measured 241 on Intel.
+    // In linear-light sRGB the f64 reference is 240.44; in encoded sRGB
+    // (`web-colors`) it is 223.125 (matching tiny-skia). The GPU takes the cut
+    // as an edge, its coverage the pixel's visible part in f32: within
+    // GPU_VS_REFERENCE (2 levels, GPU against an f64 reference).
+    let expected = if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        [240; 3]
+    } else {
+        [223; 3]
+    };
     assert_finite_near_cut_visible_area(
         low_alpha_headless_wgpu,
-        [240; 3],
+        expected,
         luminate_testkit::tolerance::GPU_VS_REFERENCE.levels,
         false,
     );
@@ -2134,9 +2139,14 @@ fn finite_near_cut_reads_area_with_centre_outside_visible_domain_on_gpu() {
     fn headless_wgpu() -> Renderer {
         luminate_testkit::gpu::wgpu(192)
     }
+    let expected = if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        [240; 3]
+    } else {
+        [223; 3]
+    };
     assert_finite_near_cut_visible_area(
         headless_wgpu,
-        [240; 3],
+        expected,
         luminate_testkit::tolerance::GPU_VS_REFERENCE.levels,
         true,
     );

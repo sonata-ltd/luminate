@@ -303,6 +303,8 @@ pub(crate) struct FilterPipelines {
     /// alignment.
     slot_stride: u64,
     format: wgpu::TextureFormat,
+    /// Whether this pipeline's device is Mesa llvmpipe OpenGL.
+    llvmpipe_gl: bool,
     /// Bucketed intermediates and buffers kept between runs.
     pools: std::sync::Mutex<Pools>,
     /// The longest side of any intermediate allocated. Diagnostics only.
@@ -686,6 +688,7 @@ impl FilterPipelines {
         device: &wgpu::Device,
         _queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
+        llvmpipe_gl: bool,
     ) -> Self {
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -733,6 +736,7 @@ impl FilterPipelines {
             full: renders_full_floats(device),
             slot_stride: SLOT_BYTES.div_ceil(alignment) * alignment,
             format,
+            llvmpipe_gl,
             pools: std::sync::Mutex::new(Pools::default()),
             largest: std::sync::atomic::AtomicU32::new(0),
         }
@@ -766,6 +770,18 @@ impl FilterPipelines {
     #[cfg(any(test, feature = "internal-testing"))]
     pub(crate) fn pool_bytes(&self) -> u64 {
         self.pools().bytes
+    }
+
+    /// Whether this pipeline runs with the Mesa llvmpipe GL workarounds.
+    #[cfg(test)]
+    pub(crate) fn is_llvmpipe_gl(&self) -> bool {
+        self.llvmpipe_gl
+    }
+
+    /// Number of uniform ring buffers currently cached in the reuse pool.
+    #[cfg(test)]
+    pub(crate) fn pooled_ring_count(&self) -> usize {
+        self.pools().buffers.len()
     }
 
     /// The longest side of any intermediate allocated so far. Diagnostics
@@ -816,7 +832,9 @@ impl FilterPipelines {
         for texture in textures {
             pools.put_texture(Rc::unwrap_or_clone(texture));
         }
-        if let Some(ring) = ring {
+        if let Some(ring) = ring
+            && !self.llvmpipe_gl
+        {
             pools.put_buffer(ring);
         }
         pools.trim();
@@ -2008,6 +2026,9 @@ impl Run<'_> {
             });
         let encoder = std::mem::replace(&mut self.encoder, next);
         let _ = self.queue.submit(Some(encoder.finish()));
+        if self.pipelines.llvmpipe_gl {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
     }
 
     /// Drops the remaining commands unsubmitted (an intermediate past the

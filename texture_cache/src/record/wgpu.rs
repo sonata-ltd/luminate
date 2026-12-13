@@ -46,8 +46,13 @@ pub(crate) struct GpuContext {
     pub frame_format: wgpu::TextureFormat,
     /// `max_texture_dimension_2d` of `device`; bounds cache sizes.
     pub max_texture_dimension: u32,
+    /// Software adapter (`wgpu::DeviceType::Cpu`: lavapipe, llvmpipe, `SwiftShader`, …).
+    #[cfg(any(test, feature = "internal-testing"))]
+    pub is_software_adapter: bool,
     /// Software Vulkan adapter with LLVM rasterization.
     pub is_lavapipe: bool,
+    /// Software OpenGL adapter (`llvmpipe` on `Backend::Gl`).
+    pub is_llvmpipe_gl: bool,
     /// The tier this adapter gets when the app sets no override.
     pub filter_quality: FilterQuality,
     /// Per-device compiled pipelines and layouts for `context_gpu`.
@@ -84,7 +89,11 @@ impl GpuContext {
     /// The shared halving pipeline for [`CACHE_FORMAT`](crate::CACHE_FORMAT).
     pub(crate) fn reduce(&self) -> &crate::reduce_gpu::ReducePipeline {
         self.reduce.get_or_init(|| {
-            crate::reduce_gpu::ReducePipeline::new(&self.device, crate::CACHE_FORMAT)
+            crate::reduce_gpu::ReducePipeline::new(
+                &self.device,
+                crate::CACHE_FORMAT,
+                self.is_llvmpipe_gl,
+            )
         })
     }
 
@@ -455,10 +464,9 @@ impl WgpuCacheStore {
                 })
                 .1,
         );
-        let pipeline = self
-            .gpu
-            .hash
-            .get_or_init(|| crate::hash_gpu::HashPipeline::new(&self.gpu.device));
+        let pipeline = self.gpu.hash.get_or_init(|| {
+            crate::hash_gpu::HashPipeline::new(&self.gpu.device, self.gpu.is_llvmpipe_gl)
+        });
         pipeline.run(
             &self.gpu.device,
             &self.gpu.queue,
@@ -772,6 +780,12 @@ impl WgpuCacheStore {
             let _span = crate::timing::cpu_span("GPU record finish render");
             renderer.finish_record(view.render(), &viewport)
         };
+        if self.gpu.is_llvmpipe_gl {
+            // `iced_wgpu::Renderer::present` reuses its internal uniform and
+            // vertex buffers via `queue.write_buffer`; drain before another
+            // record overwrites them on Mesa llvmpipe OpenGL.
+            let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+        }
         {
             let _span = crate::timing::cpu_span("GPU record pool return");
             self.pool.return_renderer(renderer);
@@ -1448,9 +1462,12 @@ impl WgpuCacheStore {
         }
         let frame = self.frame();
         let stored = self.acquire_mask_target(handle, size, frame);
-        let pipeline_lock = self
-            .mask_pipeline
-            .get_or_init(|| Mutex::new(crate::mask::gpu::MaskPipeline::new(&self.gpu.device)));
+        let pipeline_lock = self.mask_pipeline.get_or_init(|| {
+            Mutex::new(crate::mask::gpu::MaskPipeline::new(
+                &self.gpu.device,
+                self.gpu.is_llvmpipe_gl,
+            ))
+        });
         let outcome = {
             let mut pipeline = pipeline_lock.lock().unwrap_or_else(PoisonError::into_inner);
             let mut gpu_images = self
@@ -1631,6 +1648,7 @@ impl WgpuCacheStore {
                 &self.gpu.device,
                 &self.gpu.queue,
                 crate::CACHE_FORMAT,
+                self.gpu.is_llvmpipe_gl,
             )
         });
         pipelines.run_stored_read_masked(
@@ -1671,6 +1689,7 @@ impl WgpuCacheStore {
                 &self.gpu.device,
                 &self.gpu.queue,
                 crate::CACHE_FORMAT,
+                self.gpu.is_llvmpipe_gl,
             )
         });
         pipelines.run_stored_read_rect_masked(
@@ -1708,6 +1727,7 @@ impl WgpuCacheStore {
                 &self.gpu.device,
                 &self.gpu.queue,
                 crate::CACHE_FORMAT,
+                self.gpu.is_llvmpipe_gl,
             )
         });
         pipelines.run_source_stored_masked(
@@ -1801,6 +1821,7 @@ impl WgpuCacheStore {
                 &self.gpu.device,
                 &self.gpu.queue,
                 crate::CACHE_FORMAT,
+                self.gpu.is_llvmpipe_gl,
             )
         });
         let Some(view) = pipelines.run_stored_read_masked(
@@ -1902,6 +1923,7 @@ impl WgpuCacheStore {
                 &self.gpu.device,
                 &self.gpu.queue,
                 crate::CACHE_FORMAT,
+                self.gpu.is_llvmpipe_gl,
             )
         });
         let mut tile_failed = false;

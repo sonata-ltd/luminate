@@ -15,4 +15,4 @@ workspace = true
 iced = { workspace = true, features = ["wgpu", "tiny-skia", "thread-pool", "x11", "wayland"] }
 iced_core.workspace = true
 iced_test.workspace = true
-iced_texture_cache = { workspace = true, features = ["default", "internal-testing"] }
+iced_texture_cache = { workspace = true, features = ["wgpu", "tiny-skia", "crisp", "x11", "wayland", "internal-testing"] }

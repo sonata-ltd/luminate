@@ -105,6 +105,7 @@ pub(crate) struct DecorationPrimitive {
     local_translation: [f64; 2],
     /// Slot index assigned during `prepare()`.
     slot: AtomicUsize,
+    llvmpipe_gl: bool,
 }
 
 impl DecorationPrimitive {
@@ -122,7 +123,13 @@ impl DecorationPrimitive {
             local_scale: f64::from(transformation.scale_factor()),
             local_translation: [f64::from(t.x), f64::from(t.y)],
             slot: AtomicUsize::new(usize::MAX),
+            llvmpipe_gl: false,
         }
+    }
+
+    pub(crate) fn llvmpipe_gl(mut self, llvmpipe_gl: bool) -> Self {
+        self.llvmpipe_gl = llvmpipe_gl;
+        self
     }
 }
 
@@ -249,6 +256,7 @@ pub(crate) struct DecorationPipeline {
     render_pipeline: wgpu::RenderPipeline,
     uniforms: UniformPool,
     prepared: Vec<Option<PreparedDraw>>,
+    llvmpipe_gl: bool,
 }
 
 fn build_pipeline(
@@ -315,11 +323,12 @@ impl Pipeline for DecorationPipeline {
             render_pipeline,
             uniforms,
             prepared: Vec::new(),
+            llvmpipe_gl: false,
         }
     }
 
     fn trim(&mut self) {
-        if !self.prepared.is_empty() && crate::compositor::is_llvmpipe_gl() {
+        if !self.prepared.is_empty() && self.llvmpipe_gl {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
         self.prepared.clear();
@@ -402,6 +411,7 @@ impl Primitive for DecorationPrimitive {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
+        pipeline.llvmpipe_gl = self.llvmpipe_gl;
         let slot = pipeline.prepared.len();
         pipeline.prepared.push(None);
         self.slot.store(slot, Ordering::Relaxed);

@@ -1392,6 +1392,22 @@ pub(crate) fn gpu_device_id(renderer: &Renderer) -> Option<u64> {
         .map(crate::publication::GpuDeviceId::get)
 }
 
+/// See `testing::is_software_gpu`.
+#[cfg(all(feature = "wgpu", any(test, feature = "internal-testing")))]
+pub(crate) fn is_software_gpu(renderer: &Renderer) -> bool {
+    #[cfg(feature = "tiny-skia")]
+    {
+        match renderer {
+            Renderer::Primary(renderer) => renderer.store.gpu().is_software_adapter,
+            Renderer::Secondary(_) => false,
+        }
+    }
+    #[cfg(not(feature = "tiny-skia"))]
+    {
+        renderer.store.gpu().is_software_adapter
+    }
+}
+
 /// See `testing::write_texture_bytes`.
 #[cfg(all(feature = "wgpu", any(test, feature = "internal-testing")))]
 pub(crate) fn write_texture_bytes(

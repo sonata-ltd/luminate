@@ -579,7 +579,12 @@ mod tests {
         );
         let prefix = draw(false);
         let actual = draw(true);
-        let expected = [188_u8, 188, 0, 255];
+        let mid = if iced_graphics::color::GAMMA_CORRECTION {
+            188_u8
+        } else {
+            128_u8
+        };
+        let expected = [mid, mid, 0, 255];
         for c in 0..4 {
             assert!(
                 prefix[c].abs_diff(expected[c]) <= 1,
@@ -700,10 +705,16 @@ mod tests {
             1.0,
             Color::from_rgb8(0, 255, 0),
         );
-        // Half white over green is 187.52 encoded, near a rounding tie: GPU
-        // output against that f64 value, 2 levels (tolerance policy).
+        // Half white over green is 187.52 in linear light or 127.5 under
+        // `web-colors` (sRGB-encoded), near a rounding tie: GPU output against
+        // that f64 value, 2 levels (tolerance policy).
+        let mid = if iced_graphics::color::GAMMA_CORRECTION {
+            188
+        } else {
+            128
+        };
         let want = [
-            255, 0, 0, 255, 188, 255, 188, 255, 0, 0, 255, 255, 0, 255, 0, 255,
+            255, 0, 0, 255, mid, 255, mid, 255, 0, 0, 255, 255, 0, 255, 0, 255,
         ];
         assert_eq!(bytes.len(), want.len());
         assert!(

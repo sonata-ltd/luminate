@@ -545,6 +545,7 @@ impl State {
     }
 
     #[cfg(any(feature = "wgpu", test, feature = "internal-testing"))]
+    #[cfg_attr(not(feature = "wgpu"), allow(clippy::unused_self))]
     fn wants_gpu_share(&self, key: SourceKey) -> bool {
         #[cfg(feature = "wgpu")]
         {
@@ -578,6 +579,7 @@ impl State {
     }
 
     #[cfg(any(test, feature = "internal-testing"))]
+    #[cfg_attr(not(feature = "wgpu"), allow(clippy::unused_self))]
     fn gpu_payload_complete(&self, key: SourceKey) -> bool {
         #[cfg(feature = "wgpu")]
         {
@@ -596,6 +598,7 @@ impl State {
     }
 
     #[cfg(any(test, feature = "internal-testing"))]
+    #[cfg_attr(not(feature = "wgpu"), allow(clippy::unused_self))]
     fn has_gpu_payload(&self, key: SourceKey) -> bool {
         #[cfg(feature = "wgpu")]
         {

@@ -87,6 +87,7 @@ pub(crate) struct GradientPrimitive {
     slot: AtomicUsize,
     settings: crate::diagnostics::GpuSettings,
     counters: crate::diagnostics::GpuCounters,
+    llvmpipe_gl: bool,
 }
 
 impl GradientPrimitive {
@@ -106,7 +107,13 @@ impl GradientPrimitive {
             slot: AtomicUsize::new(usize::MAX),
             settings: crate::diagnostics::settings().gpu,
             counters: crate::diagnostics::gpu(),
+            llvmpipe_gl: false,
         }
+    }
+
+    pub(crate) fn llvmpipe_gl(mut self, llvmpipe_gl: bool) -> Self {
+        self.llvmpipe_gl = llvmpipe_gl;
+        self
     }
 }
 
@@ -441,6 +448,7 @@ pub(crate) struct GradientPipeline {
     prepared: Vec<Option<PreparedDraw>>,
     snapshots: HashMap<SnapshotKey, SnapshotEntry>,
     snapshots_drawn: HashSet<SnapshotKey>,
+    llvmpipe_gl: bool,
 }
 
 impl GradientPipeline {
@@ -635,11 +643,12 @@ impl Pipeline for GradientPipeline {
             prepared: Vec::new(),
             snapshots: HashMap::new(),
             snapshots_drawn: HashSet::new(),
+            llvmpipe_gl: false,
         }
     }
 
     fn trim(&mut self) {
-        if !self.prepared.is_empty() && crate::compositor::is_llvmpipe_gl() {
+        if !self.prepared.is_empty() && self.llvmpipe_gl {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
         self.prepared.clear();
@@ -828,6 +837,7 @@ impl Primitive for GradientPrimitive {
         _bounds: &Rectangle,
         viewport: &Viewport,
     ) {
+        pipeline.llvmpipe_gl = self.llvmpipe_gl;
         let slot = pipeline.prepared.len();
         pipeline.prepared.push(None);
         self.slot.store(slot, Ordering::Relaxed);

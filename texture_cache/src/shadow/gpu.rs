@@ -177,6 +177,7 @@ pub(crate) struct ShadowPrimitive {
     logical: Rectangle,
     /// Slot index assigned during `prepare()`.
     slot: AtomicUsize,
+    llvmpipe_gl: bool,
 }
 
 impl ShadowPrimitive {
@@ -186,7 +187,13 @@ impl ShadowPrimitive {
             paint: paint.clone(),
             logical,
             slot: AtomicUsize::new(usize::MAX),
+            llvmpipe_gl: false,
         }
+    }
+
+    pub(crate) fn llvmpipe_gl(mut self, llvmpipe_gl: bool) -> Self {
+        self.llvmpipe_gl = llvmpipe_gl;
+        self
     }
 }
 
@@ -588,6 +595,7 @@ pub(crate) struct ShadowPipeline {
     uniforms: UniformPool,
     shaded: Option<Shaded>,
     prepared: Vec<Option<PreparedDraw>>,
+    llvmpipe_gl: bool,
 }
 
 impl ShadowPipeline {
@@ -711,11 +719,12 @@ impl Pipeline for ShadowPipeline {
             uniforms,
             shaded: None,
             prepared: Vec::new(),
+            llvmpipe_gl: false,
         }
     }
 
     fn trim(&mut self) {
-        if !self.prepared.is_empty() && crate::compositor::is_llvmpipe_gl() {
+        if !self.prepared.is_empty() && self.llvmpipe_gl {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
         self.prepared.clear();
@@ -738,6 +747,7 @@ impl Primitive for ShadowPrimitive {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
+        pipeline.llvmpipe_gl = self.llvmpipe_gl;
         let slot = pipeline.prepared.len();
         pipeline.prepared.push(None);
         self.slot.store(slot, Ordering::Relaxed);
@@ -1225,6 +1235,7 @@ mod tests {
             }),
         )
         .expect("request downlevel_webgl2_defaults device");
+        let llvmpipe_gl = crate::compositor::is_llvmpipe_gl_adapter(&adapter);
 
         let mut pipeline = ShadowPipeline::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
         let paint = ShadowPaint::new(
@@ -1233,7 +1244,7 @@ mod tests {
             ShadowMode::Outer,
         );
         let logical = Rectangle::new(Point::ORIGIN, Size::new(64.0, 64.0));
-        let prim = ShadowPrimitive::new(&paint, logical);
+        let prim = ShadowPrimitive::new(&paint, logical).llvmpipe_gl(llvmpipe_gl);
         let viewport = Viewport::with_physical_size(Size::new(64, 64), 1.0);
         prim.prepare(&mut pipeline, &device, &queue, &logical, &viewport);
         assert!(

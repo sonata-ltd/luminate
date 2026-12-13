@@ -521,10 +521,18 @@ mod gpu {
     use super::space::Space;
     use super::*;
 
-    /// The linear-light blend of `colour` at `opacity` over `under`, in
-    /// encoded steps.
+    fn gpu_space() -> Space {
+        if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+            Space::Linear
+        } else {
+            Space::Encoded
+        }
+    }
+
+    /// The blend of `colour` at `opacity` over `under` in the active GPU
+    /// target space, in encoded steps.
     fn over(colour: u8, opacity: f32, under: u8) -> f64 {
-        Space::Linear.over(colour, f64::from(opacity), under)
+        gpu_space().over(colour, f64::from(opacity), under)
     }
 
     /// The nearest byte, ties up (the scene has none; see [`MARGIN`]).
@@ -532,15 +540,13 @@ mod gpu {
         (steps + 0.5).floor().clamp(0.0, 255.0) as u8
     }
 
-    /// The model in linear light, in encoded steps: the second plane covers
-    /// the area `a` (its edge ramp, on these straight edges, is that area);
-    /// each part is the exact fold in linear light, the pixel their
-    /// area-weighted sum, encoded.
+    /// The model in the active GPU target space, in encoded steps.
     fn linear_pixel(c1: u8, c2: u8, background: u8, a: f64) -> f64 {
-        let linear = |byte: u8| Space::Linear.of_encoded(f64::from(byte) / 255.0);
+        let s = gpu_space();
+        let linear = |byte: u8| s.of_encoded(f64::from(byte) / 255.0);
         let first = linear(background) * (1.0 - f64::from(O1)) + linear(c1) * f64::from(O1);
         let second = first * (1.0 - f64::from(O2)) + linear(c2) * f64::from(O2);
-        Space::Linear.to_encoded(a * second + (1.0 - a) * first) * 255.0
+        s.to_encoded(a * second + (1.0 - a) * first) * 255.0
     }
 
     /// The background's channel value nearest after `seed` (cyclically)
@@ -726,15 +732,23 @@ mod gpu {
     /// exact (colour steps, alpha steps).
     fn over_stored(colour: u8, alpha: u8, opacity: f32, under: (u8, u8)) -> (f64, f64) {
         use super::space::{decode, encode};
+        let linear = iced_texture_cache::CACHE_FORMAT.is_srgb();
         let o = f64::from(opacity);
         let a = f64::from(alpha) / 255.0 * o;
-        let s = decode(f64::from(colour) / 255.0) * o;
-        let d = decode(f64::from(under.0) / 255.0);
+        let s = if linear {
+            decode(f64::from(colour) / 255.0)
+        } else {
+            f64::from(colour) / 255.0
+        } * o;
+        let d = if linear {
+            decode(f64::from(under.0) / 255.0)
+        } else {
+            f64::from(under.0) / 255.0
+        };
         let da = f64::from(under.1) / 255.0;
-        (
-            encode(s + d * (1.0 - a)) * 255.0,
-            (a + da * (1.0 - a)) * 255.0,
-        )
+        let out = s + d * (1.0 - a);
+        let stored = if linear { encode(out) } else { out };
+        (stored * 255.0, (a + da * (1.0 - a)) * 255.0)
     }
 
     /// Nested groups: a group recorded from two translucent members over

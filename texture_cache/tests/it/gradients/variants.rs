@@ -33,9 +33,27 @@ fn headless_wgpu() -> Renderer {
     luminate_testkit::gpu::wgpu_for(GPU_MIB, 160)
 }
 
-/// CPU linear-sRGB reference renderer: runs `GradientPaint::rasterize` in
-/// `Encoding::Linear` + `Storage::Srgb` and composites source-over `background`
-/// in linear light, matching wgpu's `Rgba8UnormSrgb` swapchain.
+fn gpu_is_linear() -> bool {
+    iced_texture_cache::CACHE_FORMAT.is_srgb()
+}
+
+fn gpu_encoding() -> Encoding {
+    if gpu_is_linear() {
+        Encoding::Linear
+    } else {
+        Encoding::Srgb
+    }
+}
+
+fn gpu_storage() -> Storage {
+    if gpu_is_linear() {
+        Storage::Srgb
+    } else {
+        Storage::AsComputed
+    }
+}
+
+/// CPU reference renderer matching wgpu's active target format.
 struct CpuLinearSrgb {
     width: usize,
     height: usize,
@@ -48,12 +66,27 @@ impl CpuLinearSrgb {
     fn new(size: Size, scale: f32, background: Color) -> Self {
         let width = (size.width * scale).round() as usize;
         let height = (size.height * scale).round() as usize;
-        let bg = [
-            encode_srgb_byte(background.r * background.a),
-            encode_srgb_byte(background.g * background.a),
-            encode_srgb_byte(background.b * background.a),
-            (background.a * 255.0).round().clamp(0.0, 255.0) as u8,
-        ];
+        let bg = if gpu_is_linear() {
+            [
+                encode_srgb_byte(background.r * background.a),
+                encode_srgb_byte(background.g * background.a),
+                encode_srgb_byte(background.b * background.a),
+                (background.a * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]
+        } else {
+            [
+                (background.r * background.a * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (background.g * background.a * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (background.b * background.a * 255.0)
+                    .round()
+                    .clamp(0.0, 255.0) as u8,
+                (background.a * 255.0).round().clamp(0.0, 255.0) as u8,
+            ]
+        };
         Self {
             width,
             height,
@@ -111,9 +144,16 @@ fn over_linear_srgb(src: [u8; 4], dst: [u8; 4]) -> [u8; 4] {
     let inv = 1.0 - sa;
     let oa = sa + da * inv;
     let mut out = [0_u8; 4];
-    for c in 0..3 {
-        let lin = decode_srgb_byte(src[c]) + decode_srgb_byte(dst[c]) * inv;
-        out[c] = encode_srgb_byte(lin as f32);
+    if gpu_is_linear() {
+        for c in 0..3 {
+            let lin = decode_srgb_byte(src[c]) + decode_srgb_byte(dst[c]) * inv;
+            out[c] = encode_srgb_byte(lin as f32);
+        }
+    } else {
+        for c in 0..3 {
+            let v = f64::from(src[c]) + f64::from(dst[c]) * inv;
+            out[c] = v.round().clamp(0.0, 255.0) as u8;
+        }
     }
     out[3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
     out
@@ -143,7 +183,7 @@ impl renderer::Renderer for CpuLinearSrgb {
 
 impl GradientRenderer for CpuLinearSrgb {
     fn gradient_encoding(&self) -> Encoding {
-        Encoding::Linear
+        gpu_encoding()
     }
 
     fn draw_gradient(&mut self, paint: &GradientPaint, _: &GradientCache) {
@@ -161,8 +201,8 @@ impl GradientRenderer for CpuLinearSrgb {
             scale,
             offset,
             clip,
-            Encoding::Linear,
-            Storage::Srgb,
+            gpu_encoding(),
+            gpu_storage(),
             |rect, tile| {
                 let [l, top, r, b] = rect.map(|v| v as usize);
                 let tw = r - l;

@@ -946,21 +946,26 @@ fn assert_reader_lattice_reference(expected: &[u8], active_warp: bool, nonidenti
         ],
         "the independent point control must expose the authored F stripe phase"
     );
-    // The minified read averages the four F texels in linear light (the
-    // pooled mip reduction, as for an ordinary layer). Black and white (or
-    // 254) stripes average to linear ~0.5, sRGB ~187.5: a tie between two
-    // bytes. Tolerance: ROUNDING (one store of a value at a half-level),
-    // channels alike, opaque. Encoded-byte averaging (128) is far outside.
+    // Without an active warp, the minified read uses the pooled mip
+    // reduction (`reduce.wgsl`), which always averages in linear light
+    // (~187.5) even on a UNORM cache. An active warp samples the cache
+    // directly with bilinear filtering, so under `web-colors` (`Rgba8Unorm`)
+    // it averages encoded bytes (~127.5) instead of linear light.
+    let linear = !active_warp || iced_texture_cache::CACHE_FORMAT.is_srgb();
     let decode = |byte: u8| {
         let v = f64::from(byte) / 255.0;
-        if v <= 0.04045 {
+        if !linear {
+            v
+        } else if v <= 0.04045 {
             v / 12.92
         } else {
             ((v + 0.055) / 1.055).powf(2.4)
         }
     };
     let encode = |v: f64| {
-        let v = if v <= 0.003_130_8 {
+        let v = if !linear {
+            v
+        } else if v <= 0.003_130_8 {
             v * 12.92
         } else {
             1.055 * v.powf(1.0 / 2.4) - 0.055

@@ -2518,14 +2518,20 @@ mod gpu {
         let root = Window::new(headless_wgpu()).frame_over(root_scene, colour);
         let pixel = (40 * SIZE.width as usize + 65) * 4;
         // This pixel lies wholly inside the pane with an opaque filtered
-        // backdrop F=[92,102,158] and destination D=[217,191,51]. The
-        // premultiplied picture is stored as P=[168,35,15,128]. Decoding
-        // RGB to linear light, 0.6*(P + (1-128/255)*F) + 0.4*D encodes
-        // to [195, 139, 97, 255] for Root and Named. Tolerance
-        // (GPU_VS_REFERENCE, GPU against an f64 reference): <= 2 levels per channel; each path
-        // stores F, P and the result in 8 bits on its own route.
+        // backdrop F=[92,102,158] and destination D=[217,191,51]. In linear
+        // light (`Rgba8UnormSrgb`), premultiplied P=[168,35,15,128] gives
+        // 0.6*(P + (1-128/255)*F) + 0.4*D -> [195, 139, 97, 255]. In encoded
+        // sRGB (`web-colors`), premultiplied P=[115,26,12,128] gives
+        // [184, 122, 75, 255]. Tolerance (GPU_VS_REFERENCE, GPU against an f64
+        // reference): <= 2 levels per channel; each path stores F, P and the
+        // result in 8 bits on its own route.
+        let expected = if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+            [195_u8, 139, 97, 255]
+        } else {
+            [184_u8, 122, 75, 255]
+        };
         let near = |got: &[u8]| {
-            got.iter().zip([195_u8, 139, 97, 255]).all(|(got, want)| {
+            got.iter().zip(expected).all(|(got, want)| {
                 got.abs_diff(want) <= luminate_testkit::tolerance::GPU_VS_REFERENCE.levels
             })
         };

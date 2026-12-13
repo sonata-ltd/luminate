@@ -1203,9 +1203,30 @@ mod gpu {
     use iced_texture_cache::iced_animate::gradient::MixTerm;
     use iced_texture_cache::{GradientCache, GradientPaint, GradientRenderer};
 
-    /// CPU linear-sRGB reference renderer: runs `GradientPaint::rasterize` in
-    /// `Encoding::Linear` + `Storage::Srgb` and composites source-over
-    /// `background` in linear light, matching wgpu's `Rgba8UnormSrgb` target.
+    fn gpu_is_linear() -> bool {
+        iced_texture_cache::CACHE_FORMAT.is_srgb()
+    }
+
+    fn gpu_encoding() -> Encoding {
+        if gpu_is_linear() {
+            Encoding::Linear
+        } else {
+            Encoding::Srgb
+        }
+    }
+
+    fn gpu_storage() -> Storage {
+        if gpu_is_linear() {
+            Storage::Srgb
+        } else {
+            Storage::AsComputed
+        }
+    }
+
+    /// CPU reference renderer matching wgpu's active target format: runs
+    /// `GradientPaint::rasterize` in `Encoding::Linear` + `Storage::Srgb`
+    /// under linear blending or `Encoding::Srgb` + `Storage::Unorm` under
+    /// `web-colors`, and composites source-over `background` in the same space.
     struct CpuLinearSrgb {
         width: usize,
         height: usize,
@@ -1219,12 +1240,27 @@ mod gpu {
         fn new(size: Size, scale: f32, background: Color) -> Self {
             let width = (size.width * scale).round() as usize;
             let height = (size.height * scale).round() as usize;
-            let bg = [
-                encode_srgb_byte(background.r * background.a),
-                encode_srgb_byte(background.g * background.a),
-                encode_srgb_byte(background.b * background.a),
-                (background.a * 255.0).round().clamp(0.0, 255.0) as u8,
-            ];
+            let bg = if gpu_is_linear() {
+                [
+                    encode_srgb_byte(background.r * background.a),
+                    encode_srgb_byte(background.g * background.a),
+                    encode_srgb_byte(background.b * background.a),
+                    (background.a * 255.0).round().clamp(0.0, 255.0) as u8,
+                ]
+            } else {
+                [
+                    (background.r * background.a * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    (background.g * background.a * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    (background.b * background.a * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8,
+                    (background.a * 255.0).round().clamp(0.0, 255.0) as u8,
+                ]
+            };
             Self {
                 width,
                 height,
@@ -1276,9 +1312,16 @@ mod gpu {
         let inv = 1.0 - sa;
         let oa = sa + da * inv;
         let mut out = [0_u8; 4];
-        for c in 0..3 {
-            let lin = decode_srgb_byte(src[c]) + decode_srgb_byte(dst[c]) * inv;
-            out[c] = encode_srgb_byte(lin as f32);
+        if gpu_is_linear() {
+            for c in 0..3 {
+                let lin = decode_srgb_byte(src[c]) + decode_srgb_byte(dst[c]) * inv;
+                out[c] = encode_srgb_byte(lin as f32);
+            }
+        } else {
+            for c in 0..3 {
+                let v = f64::from(src[c]) + f64::from(dst[c]) * inv;
+                out[c] = v.round().clamp(0.0, 255.0) as u8;
+            }
         }
         out[3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
         out
@@ -1355,7 +1398,7 @@ mod gpu {
 
     impl GradientRenderer for CpuLinearSrgb {
         fn gradient_encoding(&self) -> Encoding {
-            Encoding::Linear
+            gpu_encoding()
         }
 
         fn draw_gradient(&mut self, paint: &GradientPaint, _: &GradientCache) {
@@ -1381,8 +1424,8 @@ mod gpu {
                 scale,
                 offset,
                 clip,
-                Encoding::Linear,
-                Storage::Srgb,
+                gpu_encoding(),
+                gpu_storage(),
                 |rect, tile| {
                     let [left, top, right, bottom] = rect.map(|v| v as usize);
                     let tw = right - left;
@@ -2031,7 +2074,7 @@ mod gpu {
                     ] {
                         // Each backend in its own storage: the
                         // footprint averages in the space it stores.
-                        let storage = if backend == "cpu" {
+                        let storage = if backend == "cpu" || !gpu_is_linear() {
                             space::Space::Encoded
                         } else {
                             space::Space::Linear
@@ -2251,12 +2294,16 @@ mod gpu {
                         "{name}: {:?}",
                         &encoded[i..i + 4]
                     );
-                    let linear = (space::encode(0.98) * 255.0).round() as u8;
+                    let expected = if gpu_is_linear() {
+                        (space::encode(0.98) * 255.0).round() as u8
+                    } else {
+                        250
+                    };
                     for shot in [&a, &b] {
                         assert!(
-                            shot[i].abs_diff(linear)
+                            shot[i].abs_diff(expected)
                                 <= luminate_testkit::tolerance::ROUNDING.levels,
-                            "{name}: {:?}, expected {linear}",
+                            "{name}: {:?}, expected {expected}",
                             &shot[i..i + 4]
                         );
                     }
@@ -2506,7 +2553,7 @@ mod gpu {
     fn extreme_direct_paints_draw_as_on_the_cpu() {
         let size = Size::new(4.0, 2.0);
         let mut gpu_renderer = headless_wgpu();
-        for (name, paint) in extreme_paints(Encoding::Linear) {
+        for (name, paint) in extreme_paints(gpu_encoding()) {
             let cpu = cpu_direct(&paint, size, 1.0);
             let before = iced_texture_cache::testing::gradient_raster_pixels();
             let gpu = direct(&mut gpu_renderer, &paint, size);
@@ -2534,7 +2581,7 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn a_never_reset_renderer_rasterises_at_its_screenshot_on_both_backends() {
         let size = Size::new(4.0, 2.0);
-        for (name, paint) in &unreset_paints(Encoding::Linear) {
+        for (name, paint) in &unreset_paints(gpu_encoding()) {
             let cpu = cpu_direct(paint, size, 1.0);
             let (expected, _) = unreset(&mut headless_wgpu(), paint, true);
             let (gpu, work) = unreset(&mut headless_wgpu(), paint, false);
@@ -2565,7 +2612,7 @@ mod gpu {
     #[ignore = "needs a GPU adapter"]
     fn deferred_drawing_adopts_the_target_scale_on_both_backends() {
         let size = Size::new(4.0, 2.0);
-        for (name, paint) in &scaled_paints(Encoding::Linear) {
+        for (name, paint) in &scaled_paints(gpu_encoding()) {
             for scale in [1.0, 1.5, 2.0] {
                 let cpu = cpu_direct(paint, size, scale);
                 let expected = at_scale(&mut headless_wgpu(), paint, scale, true);

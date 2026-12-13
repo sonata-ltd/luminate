@@ -266,9 +266,12 @@ fn report(label: &str, shot: &[u8]) -> Vec<u8> {
     lum
 }
 
-/// The sRGB decode (IEC 61966-2-1), encoded `0..=1` to linear; independent
-/// of the renderer's tables.
+/// The sRGB decode (IEC 61966-2-1), encoded `0..=1` to linear when
+/// `CACHE_FORMAT` is sRGB-typed; identity under `web-colors`.
 fn decode(e: f64) -> f64 {
+    if !iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        return e;
+    }
     if e <= 0.040_45 {
         e / 12.92
     } else {
@@ -276,8 +279,12 @@ fn decode(e: f64) -> f64 {
     }
 }
 
-/// The sRGB encode, linear `0..=1` to encoded.
+/// The sRGB encode, linear `0..=1` to encoded when `CACHE_FORMAT` is
+/// sRGB-typed; identity under `web-colors`.
 fn encode(l: f64) -> f64 {
+    if !iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        return l;
+    }
     if l <= 0.003_130_8 {
         l * 12.92
     } else {

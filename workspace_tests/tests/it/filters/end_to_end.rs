@@ -740,34 +740,50 @@ mod gpu {
                 };
                 let a_lo = (f64::from(alpha) - tol).max(0.0) / 255.0;
                 let a_hi = (f64::from(alpha) + tol).min(255.0) / 255.0;
+                let linear = iced_texture_cache::CACHE_FORMAT.is_srgb();
                 for channel in 0..3 {
-                    let p_lo = (f64::from(cb[channel]) - tol).max(0.0) / 255.0;
-                    let p_hi = (f64::from(cb[channel]) + tol).min(255.0) / 255.0;
-                    let lin_lo = if a_lo <= 0.0 || p_lo <= 0.0 {
-                        0.0
-                    } else {
-                        space::decode((p_lo / a_hi).clamp(0.0, 1.0)) * a_lo
-                    };
-                    let lin_hi = if a_hi <= 0.0 {
-                        0.0
-                    } else {
-                        let straight_hi = if a_lo > 0.0 {
-                            (p_hi / a_lo).clamp(0.0, 1.0)
+                    let (b_lo, b_hi, w_lo, w_hi) = if linear {
+                        let p_lo = (f64::from(cb[channel]) - tol).max(0.0) / 255.0;
+                        let p_hi = (f64::from(cb[channel]) + tol).min(255.0) / 255.0;
+                        let lin_lo = if a_lo <= 0.0 || p_lo <= 0.0 {
+                            0.0
                         } else {
-                            1.0
+                            space::decode((p_lo / a_hi).clamp(0.0, 1.0)) * a_lo
                         };
-                        space::decode(straight_hi) * a_hi
+                        let lin_hi = if a_hi <= 0.0 {
+                            0.0
+                        } else {
+                            let straight_hi = if a_lo > 0.0 {
+                                (p_hi / a_lo).clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            space::decode(straight_hi) * a_hi
+                        };
+                        let b_lo = (space::encode(lin_lo) * 255.0).floor().clamp(0.0, 255.0) as u8;
+                        let b_hi = (space::encode(lin_hi) * 255.0).ceil().clamp(0.0, 255.0) as u8;
+                        let linear_got = space::decode(f64::from(gb[channel]) / 255.0);
+                        let w_lo = (space::encode((linear_got + 1.0 - a_hi).clamp(0.0, 1.0))
+                            * 255.0)
+                            .floor()
+                            .clamp(0.0, 255.0) as u8;
+                        let w_hi = (space::encode((linear_got + 1.0 - a_lo).clamp(0.0, 1.0))
+                            * 255.0)
+                            .ceil()
+                            .clamp(0.0, 255.0) as u8;
+                        (b_lo, b_hi, w_lo, w_hi)
+                    } else {
+                        let b_lo = (f64::from(cb[channel]) - tol).floor().clamp(0.0, 255.0) as u8;
+                        let b_hi = (f64::from(cb[channel]) + tol).ceil().clamp(0.0, 255.0) as u8;
+                        let w_lo = (f64::from(gb[channel]) + (1.0 - a_hi) * 255.0)
+                            .floor()
+                            .clamp(0.0, 255.0) as u8;
+                        let w_hi = (f64::from(gb[channel]) + (1.0 - a_lo) * 255.0)
+                            .ceil()
+                            .clamp(0.0, 255.0) as u8;
+                        (b_lo, b_hi, w_lo, w_hi)
                     };
-                    let b_lo = (space::encode(lin_lo) * 255.0).floor().clamp(0.0, 255.0) as u8;
-                    let b_hi = (space::encode(lin_hi) * 255.0).ceil().clamp(0.0, 255.0) as u8;
                     let black_ok = (b_lo..=b_hi).contains(&gb[channel]);
-                    let linear_got = space::decode(f64::from(gb[channel]) / 255.0);
-                    let w_lo = (space::encode((linear_got + 1.0 - a_hi).clamp(0.0, 1.0)) * 255.0)
-                        .floor()
-                        .clamp(0.0, 255.0) as u8;
-                    let w_hi = (space::encode((linear_got + 1.0 - a_lo).clamp(0.0, 1.0)) * 255.0)
-                        .ceil()
-                        .clamp(0.0, 255.0) as u8;
                     let white_ok = (w_lo..=w_hi).contains(&gw[channel]);
                     if !black_ok || !white_ok {
                         bad.push(format!(

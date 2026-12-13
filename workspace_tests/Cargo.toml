@@ -11,8 +11,13 @@ authors.workspace = true
 [lints]
 workspace = true
 
-# No features: both backends are always built (the tests of each backend
-# run whenever its renderer is available; the wgpu ones are `#[ignore]`d).
+# Both backends are always built (the tests of each backend run whenever its
+# renderer is available; the wgpu ones are `#[ignore]`d). `web-colors` is on
+# by default to match `iced`; `--no-default-features` exercises linear colour.
+
+[features]
+default = ["web-colors"]
+web-colors = ["iced/web-colors", "iced_texture_cache/web-colors"]
 
 [dev-dependencies]
 iced = { workspace = true, features = [
@@ -29,7 +34,7 @@ iced_core.workspace = true
 iced_test.workspace = true
 iced_runtime.workspace = true
 iced_animate = { workspace = true, features = ["geometry", "wgpu", "tiny-skia", "x11", "wayland"] }
-iced_texture_cache = { workspace = true, features = ["default", "canvas", "image", "svg", "internal-testing"] }
+iced_texture_cache = { workspace = true, features = ["wgpu", "tiny-skia", "crisp", "x11", "wayland", "canvas", "image", "svg", "internal-testing"] }
 filter_reference.workspace = true
 gradient_reference.workspace = true
 luminate_testkit.workspace = true

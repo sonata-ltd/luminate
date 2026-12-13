@@ -852,12 +852,22 @@ mod gpu {
     fn the_gpu_renderer_matches_the_f64_reference_as_stored() {
         let mut gpu_renderer = headless_wgpu();
         let mut misses = (0, Vec::new());
+        let mut worst = Worst::default();
         let mut partial = 0;
+        let is_srgb = iced_texture_cache::CACHE_FORMAT.is_srgb();
         for case in cases(0x5eed_c0de_0002, count(300)) {
             let gpu = draw(&mut gpu_renderer, &case);
-            partial += check_linear_pixels(&case, &gpu, &mut misses);
+            if is_srgb {
+                partial += check_linear_pixels(&case, &gpu, &mut misses);
+            } else {
+                partial += check_pixels(&case, &gpu, &mut worst, "wgpu");
+            }
         }
-        assert!(misses.0 == 0, "{} pixels, first {:?}", misses.0, misses.1);
+        if is_srgb {
+            assert!(misses.0 == 0, "{} pixels, first {:?}", misses.0, misses.1);
+        } else {
+            assert!(worst.excess <= 0.0, "{worst:?}");
+        }
         assert!(partial > 1000, "{partial} partial pixels");
     }
 }

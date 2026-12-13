@@ -348,7 +348,7 @@ fn ctrl_wheel_cycles_like_pick_list() {
 
     ui.point_at(Point::new(100.0, 55.0));
     let _ = ui.simulate([
-        Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::CTRL)),
+        Event::Keyboard(keyboard::Event::ModifiersChanged(Modifiers::COMMAND)),
         Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 },
         }),

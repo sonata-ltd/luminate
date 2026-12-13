@@ -31,7 +31,12 @@ fn precise_plans_draw_into_full_float_intermediates() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     // A blur, then a contrast gain of 8: the half-float blur's rounding
     // (about 1/2048 at 0.5) would come out eight times larger.
@@ -136,7 +141,12 @@ fn unused_filter_passes_are_not_constructed() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
     assert_eq!(
         pipelines.constructed(),
         0,
@@ -176,7 +186,12 @@ fn mirrored_mean_bounds_the_actual_1080p_draw_work() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
     let plan = FilterList::new([Filter::Blur(Length::px(5000.))]).plan(1.);
     let [Pass::Blur(blur)] = plan.passes() else {
         panic!("expected a blur");
@@ -227,7 +242,12 @@ fn single_channel_r16_shadow_blur_matches_executor() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     let rect = TexelRect::new(0, 0, 48, 40);
     let mut input = Image::new(rect);
@@ -395,7 +415,12 @@ fn bucketed_pool_reuses_textures_across_varying_blur_sizes() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     // Smoothly animate both dimensions and blur radius across 24 frames within
     // one bucket band (130..180 -> bucket 192). The pool must reuse the same
@@ -431,7 +456,12 @@ fn through_executor_refuses_oversized_target_without_oom_or_panic() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
     let source = crate::stored_view::StoredView::create(
         &gpu.device,
         &wgpu::TextureDescriptor {
@@ -571,7 +601,7 @@ fn filter_passes_match_executor_perceptually_across_formats() {
         wgpu::TextureFormat::Rgba8Unorm,
         wgpu::TextureFormat::Bgra8Unorm,
     ] {
-        let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, format);
+        let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, format, gpu.is_llvmpipe_gl);
         let bgra = matches!(
             format,
             wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Bgra8Unorm
@@ -809,6 +839,7 @@ fn interactive_layer_preserves_stored_alpha_and_inflight_versions() {
 
 #[test]
 #[ignore = "needs a GPU adapter"]
+#[allow(clippy::too_many_lines)]
 fn filter_chain_reuses_resident_intermediates() {
     use crate::effect::Image;
     use iced_animate::filter::{DropShadow, Filter, FilterList};
@@ -841,7 +872,12 @@ fn filter_chain_reuses_resident_intermediates() {
         let plan = Plan::new(&FilterList::new(filters), 1.);
         let expected = plan.run_mirrored(&input, rect);
         let needed = domains(&plan, rect, rect, Some(rect));
-        let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+        let pipelines = FilterPipelines::new(
+            &gpu.device,
+            &gpu.queue,
+            crate::CACHE_FORMAT,
+            gpu.is_llvmpipe_gl,
+        );
         // Forty passes are past STORED_PASSES: full floats where the device
         // renders them.
         assert_eq!(
@@ -1013,7 +1049,12 @@ fn oversized_mirrored_blur_tiles_on_gpu_without_cpu_fallback() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     let width = 384_u32;
     let height = 96_u32;
@@ -1117,7 +1158,12 @@ fn gpu_text_shadows_are_independent_respect_order_and_match_cpu() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     // 1. Single text shadow matches Filter::DropShadow(sigma = blur_radius / 2.0) bit-for-bit.
     let single_ts = TextShadow::new(Vector::new(5.0, 3.0), Color::from_rgba(0.9, 0.2, 0.1, 0.8))
@@ -1244,7 +1290,12 @@ fn through_executor_and_streamed_stored_handle_partial_and_disjoint_mirror() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     let (src_w, src_h) = (24_u32, 20_u32);
     let source_rect = TexelRect::new(0, 0, i64::from(src_w), i64::from(src_h));
@@ -1484,7 +1535,12 @@ fn probe_a_8192x1024_sigma_2400_runs_on_gpu_without_fallback() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     let (src_w, src_h) = (8192_u32, 1024_u32);
     let source_size = Size::new(src_w, src_h);
@@ -1622,7 +1678,12 @@ fn multipart_over_8192_gpu_source_matches_cpu_without_seams() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     let (total_w, total_h) = (10_000_u32, 128_u32);
     let split_x = 5_000_i64;
@@ -1867,7 +1928,12 @@ fn tiled_gpu_provider_over_8192_matches_cpu_with_scratch_reuse() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     let (total_w, total_h) = (10_000_u32, 256_u32);
     let source_rect = TexelRect::new(0, 0, i64::from(total_w), i64::from(total_h));
@@ -2056,7 +2122,12 @@ fn simulated_tiny_limits_run_all_filter_passes_on_gpu_with_zero_fallbacks() {
     )
     .expect("GPU adapter");
     let gpu = crate::renderer::gpu_for_tests(&renderer).unwrap();
-    let pipelines = FilterPipelines::new(&gpu.device, &gpu.queue, crate::CACHE_FORMAT);
+    let pipelines = FilterPipelines::new(
+        &gpu.device,
+        &gpu.queue,
+        crate::CACHE_FORMAT,
+        gpu.is_llvmpipe_gl,
+    );
 
     // 1. Standard 64x48 source tested at simulated limits 16, 32, and 128.
     let (src_w, src_h) = (64_u32, 48_u32);
@@ -2274,9 +2345,17 @@ fn simulated_tiny_limits_run_all_filter_passes_on_gpu_with_zero_fallbacks() {
                     .max()
                     .unwrap_or(0)
             };
+            let gpu_tol = if job.plan().precise() && !pipelines.full {
+                // Without Rgba32Float intermediates (e.g. GLES/llvmpipe GL),
+                // high-gain precise chains magnify a 1-ULP f16 rounding
+                // difference between tiled and untiled intermediate reductions.
+                tol
+            } else {
+                1
+            };
             assert!(
-                worst_visible_diff(&got, untiled) <= tol,
-                "limit={limit} {label}: tiled GPU differed from untiled GPU (raw={diff_gpu}, tol={tol})"
+                worst_visible_diff(&got, untiled) <= gpu_tol,
+                "limit={limit} {label}: tiled GPU differed from untiled GPU (raw={diff_gpu}, tol={gpu_tol})"
             );
             assert!(
                 worst_visible_diff(&got, expected) <= tol,

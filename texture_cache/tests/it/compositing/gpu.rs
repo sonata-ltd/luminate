@@ -1209,7 +1209,9 @@ fn wgpu_1080p_animated_clip_path_and_mask_zero_cpu_uploads() {
     use iced_animate::gradient::{CircleSize, Gradient, LineOffset, RadialShape, Side};
     use iced_animate::values::LengthPercentage;
     use iced_test::runtime::user_interface::{self, UserInterface};
-    use iced_texture_cache::testing::{alpha_mask_cpu_uploads, alpha_mask_gpu_renders};
+    use iced_texture_cache::testing::{
+        alpha_mask_cpu_uploads, alpha_mask_gpu_renders, is_software_gpu,
+    };
     use iced_texture_cache::{
         ClipPath, FrameTarget, MaskComposite, MaskLayer, MaskList, MaskMode, MaskRepeat,
         MaskRepeatAxis, MaskSize, Position, Renderer, ShapeRadius, TextureRenderer as _, layer,
@@ -1225,8 +1227,9 @@ fn wgpu_1080p_animated_clip_path_and_mask_zero_cpu_uploads() {
 
     let run_timed = |frames: u32,
                      make_root: &dyn Fn(u32) -> super::El<'static>|
-     -> (Vec<f64>, Vec<u8>, Vec<u8>) {
+     -> (Vec<f64>, Vec<u8>, Vec<u8>, bool) {
         let mut renderer: Renderer = luminate_testkit::gpu::wgpu_default();
+        let software_adapter = is_software_gpu(&renderer);
         let mut cache = Some(user_interface::Cache::default());
         let mut now = iced::time::Instant::now();
         let mut messages = Vec::new();
@@ -1269,7 +1272,7 @@ fn wgpu_1080p_animated_clip_path_and_mask_zero_cpu_uploads() {
                 last_shot = shot;
             }
         }
-        (draw_ms, first_shot, last_shot)
+        (draw_ms, first_shot, last_shot, software_adapter)
     };
 
     let bg = Color::from_rgb(0.1, 0.1, 0.15);
@@ -1278,7 +1281,7 @@ fn wgpu_1080p_animated_clip_path_and_mask_zero_cpu_uploads() {
     // 1. Animated 1920×1080 `clip-path: circle` (radius grows each frame -> 5 GPU renders).
     let cpu_before = alpha_mask_cpu_uploads();
     let gpu_before = alpha_mask_gpu_renders();
-    let (clip_draws, clip_first, clip_last) = run_timed(5, &|i| {
+    let (clip_draws, clip_first, clip_last, clip_software) = run_timed(5, &|i| {
         let radius = 320.0 + i as f32 * 80.0;
         stack![
             solid(bg, 1920.0, 1080.0),
@@ -1315,7 +1318,7 @@ fn wgpu_1080p_animated_clip_path_and_mask_zero_cpu_uploads() {
     //    Repeat/Space/Round/NoRepeat + Alpha/Luminance).
     let cpu_before = alpha_mask_cpu_uploads();
     let gpu_before = alpha_mask_gpu_renders();
-    let (mask_draws, mask_first, mask_last) = run_timed(5, &|i| {
+    let (mask_draws, mask_first, mask_last, mask_software) = run_timed(5, &|i| {
         let phase = i as f32 * 28.0;
         let g1 = Gradient::linear(Side::Right)
             .stop(Color::WHITE)
@@ -1403,8 +1406,12 @@ fn wgpu_1080p_animated_clip_path_and_mask_zero_cpu_uploads() {
     steady_mask.sort_by(f64::total_cmp);
     let clip_med = steady_clip[steady_clip.len() / 2];
     let mask_med = steady_mask[steady_mask.len() / 2];
-    let software_gpu = std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref() == Ok("1");
-    let budget_ms = if software_gpu { 250.0 } else { 25.0 };
+    let software_gpu = clip_software
+        || mask_software
+        || std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref() == Ok("1")
+        || std::env::var("VK_DRIVER_FILES").is_ok_and(|v| v.contains("lvp"))
+        || std::env::var("VK_ICD_FILENAMES").is_ok_and(|v| v.contains("lvp"));
+    let budget_ms = if software_gpu { 500.0 } else { 25.0 };
     assert!(
         clip_med < budget_ms,
         "1080p animated clip-path median ui.draw {clip_med:.2} ms exceeded {budget_ms:.0} ms budget"

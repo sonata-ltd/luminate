@@ -56,19 +56,17 @@ pub type Compositor = WgpuCompositor;
 #[cfg(all(not(feature = "wgpu"), feature = "tiny-skia"))]
 pub type Compositor = TinySkiaCompositor;
 
-#[cfg(feature = "wgpu")]
-static LLVMPIPE_GL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether a software OpenGL (`llvmpipe` / `DeviceType::Cpu` on `Backend::Gl`)
-/// device has been created in this process.
+/// Whether `adapter` is Mesa llvmpipe OpenGL (`DeviceType::Cpu` on
+/// `Backend::Gl`).
 ///
 /// On Mesa llvmpipe OpenGL, reusing a uniform or storage buffer at offset 0 via
 /// `queue.write_buffer` (`glBufferSubData`) across back-to-back submits can
 /// race with llvmpipe's deferred tile rasteriser unless the previous submit has
 /// drained first.
 #[cfg(feature = "wgpu")]
-pub(crate) fn is_llvmpipe_gl() -> bool {
-    LLVMPIPE_GL.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn is_llvmpipe_gl_adapter(adapter: &wgpu::Adapter) -> bool {
+    let info = adapter.get_info();
+    info.device_type == wgpu::DeviceType::Cpu && info.backend == wgpu::Backend::Gl
 }
 
 #[cfg(feature = "wgpu")]
@@ -321,9 +319,7 @@ mod gpu {
                     let is_lavapipe = device_type == wgpu::DeviceType::Cpu
                         && info.backend == wgpu::Backend::Vulkan
                         && info.driver.eq_ignore_ascii_case("llvmpipe");
-                    if device_type == wgpu::DeviceType::Cpu && info.backend == wgpu::Backend::Gl {
-                        super::LLVMPIPE_GL.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+                    let is_llvmpipe_gl = super::is_llvmpipe_gl_adapter(adapter);
                     let filter_quality = crate::filter::auto(device_type);
 
                     match crate::filter::filter_quality() {
@@ -385,7 +381,10 @@ mod gpu {
                         format: presented,
                         frame_format: format,
                         max_texture_dimension,
+                        #[cfg(any(test, feature = "internal-testing"))]
+                        is_software_adapter: device_type == wgpu::DeviceType::Cpu,
                         is_lavapipe,
+                        is_llvmpipe_gl,
                         filter_quality,
                         context_resources: std::sync::Arc::new(std::sync::OnceLock::new()),
                         transfer_pump: std::sync::Arc::new(crate::record::TransferPump::new()),
@@ -1586,5 +1585,120 @@ mod tests {
             },
         ));
         assert_eq!((mask.width(), mask.height()), (8, 6));
+    }
+
+    /// Two devices created from separate `wgpu::Instance`s in the same process
+    /// (for example a software GL adapter alongside a primary Vulkan/hardware
+    /// adapter) must keep independent `llvmpipe_gl` workarounds even though
+    /// per-instance `wgpu::Device` IDs can collide across instances.
+    #[cfg(feature = "wgpu")]
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn mixed_gl_and_primary_instances_keep_independent_llvmpipe_flags() {
+        use iced_animate::filter::{Filter, FilterList};
+        use iced_animate::values::Length;
+        use iced_test::futures::futures::executor::block_on;
+
+        let _permit = crate::gpu_permit::for_headless().expect("GPU permit");
+
+        let gl_instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::GL,
+            ..Default::default()
+        });
+        let gl_pair = block_on(gl_instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+        }))
+        .ok()
+        .and_then(|adapter| {
+            let is_llvmpipe_gl = super::is_llvmpipe_gl_adapter(&adapter);
+            let is_cpu = adapter.get_info().device_type == wgpu::DeviceType::Cpu;
+            assert_eq!(
+                is_llvmpipe_gl, is_cpu,
+                "GL CPU adapter detection must match DeviceType::Cpu"
+            );
+            let (device, queue) =
+                block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+            let pipelines = crate::effect::gpu::FilterPipelines::new(
+                &device,
+                &queue,
+                crate::CACHE_FORMAT,
+                is_llvmpipe_gl,
+            );
+            Some((device, queue, pipelines, is_llvmpipe_gl))
+        });
+
+        let primary_instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let primary_adapter = block_on(primary_instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            },
+        ))
+        .expect("a primary (Vulkan/Metal/DX12) GPU adapter");
+        assert!(
+            !super::is_llvmpipe_gl_adapter(&primary_adapter),
+            "primary adapter must never be classified as llvmpipe GL"
+        );
+        let (primary_device, primary_queue) =
+            block_on(primary_adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("primary GPU device");
+        let primary_pipelines = crate::effect::gpu::FilterPipelines::new(
+            &primary_device,
+            &primary_queue,
+            crate::CACHE_FORMAT,
+            super::is_llvmpipe_gl_adapter(&primary_adapter),
+        );
+        assert!(!primary_pipelines.is_llvmpipe_gl());
+
+        let rect = crate::effect::TexelRect::new(0, 0, 8, 8);
+        let mut input = crate::effect::Image::new(rect);
+        input.set(4, 4, [0.5, 0.25, 0.75, 1.0]);
+        let plan = crate::effect::Plan::new(&FilterList::new([Filter::Blur(Length::px(1.0))]), 1.0);
+
+        if let Some((gl_device, gl_queue, gl_pipelines, gl_is_llvmpipe)) = gl_pair {
+            assert_eq!(gl_pipelines.is_llvmpipe_gl(), gl_is_llvmpipe);
+            let _ = gl_pipelines.run_f32(&gl_device, &gl_queue, &plan, &input, rect, None);
+            if gl_is_llvmpipe {
+                assert_eq!(
+                    gl_pipelines.pooled_ring_count(),
+                    0,
+                    "llvmpipe GL pipelines must not return uniform rings to the pool"
+                );
+            }
+            // While the GL device is still alive, the primary device from a
+            // separate Instance must stay on the fast path and pool its ring.
+            let _ = primary_pipelines.run_f32(
+                &primary_device,
+                &primary_queue,
+                &plan,
+                &input,
+                rect,
+                None,
+            );
+            assert!(
+                primary_pipelines.pooled_ring_count() >= 1,
+                "primary device must keep reusing uniform rings alongside an llvmpipe GL device"
+            );
+            drop((gl_pipelines, gl_queue, gl_device));
+        } else {
+            let _ = primary_pipelines.run_f32(
+                &primary_device,
+                &primary_queue,
+                &plan,
+                &input,
+                rect,
+                None,
+            );
+            assert!(
+                primary_pipelines.pooled_ring_count() >= 1,
+                "primary device must reuse uniform rings"
+            );
+        }
     }
 }

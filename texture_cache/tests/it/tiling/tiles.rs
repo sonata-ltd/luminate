@@ -136,6 +136,9 @@ fn editor(content: &text_editor::Content<Renderer>, height: f32) -> El<'_> {
     text_editor(content)
         .height(Length::Fixed(height))
         .width(100.0)
+        .size(16.0)
+        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(20.0)))
+        .wrapping(iced::widget::text::Wrapping::None)
         .into()
 }
 
@@ -255,13 +258,13 @@ fn assert_a_canvas_draws_each_tile_in_place(renderer: Renderer) {
     }
 }
 
-/// Far into a huge editor: line 500 onwards, 10 400 px down, drawn by the
+/// Far into a huge editor: line 520 onwards, 10 400 px down, drawn by the
 /// tiles there exactly as an editor holding those lines draws them.
 fn assert_an_editor_draws_each_tile_in_place(renderer: fn() -> Renderer) {
     let content = lines();
-    let tail: String = (500..1200).fold(String::new(), |text, i| text + &format!("line {i}\n"));
+    let tail: String = (520..1200).fold(String::new(), |text, i| text + &format!("line {i}\n"));
     let tail = text_editor::Content::with_text(&tail);
-    // Lines are 20.8 px apart: 500 of them, 10 400 px.
+    // Lines are 20.0 px apart (no wrapping): 520 of them, 10 400 px.
     let tiled = Harness::new(renderer()).frame(unbounded(
         layer(editor(&content, HUGE))
             .translate(Vector::new(0.0, -10_400.0))

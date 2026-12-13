@@ -306,12 +306,16 @@ fn exact_reads(texels: &[u8], at: (f64, f64), catmull_rom: bool) -> Vec<[f64; 4]
         #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)] // within the source
         let i = ((y * width + x) * 4) as usize;
         let channel = |k: usize| f64::from(texels[i + k]) / 255.0;
-        [
-            space::decode(channel(0)),
-            space::decode(channel(1)),
-            space::decode(channel(2)),
-            channel(3),
-        ]
+        if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+            [
+                space::decode(channel(0)),
+                space::decode(channel(1)),
+                space::decode(channel(2)),
+                channel(3),
+            ]
+        } else {
+            [channel(0), channel(1), channel(2), channel(3)]
+        }
     };
     let (cx, cy) = (at.0 - 0.5, at.1 - 0.5);
     let mut reads = Vec::new();
@@ -429,8 +433,8 @@ fn every_read_is_the_kernel_within_tolerance() {
                     let i = ((py * TARGET.width + px) * 4) as usize;
                     let got = &drawn[i..i + 4];
                     let steps = |read: &[f64; 4], k: usize| {
-                        if k == 3 {
-                            read[3] * 255.0
+                        if k == 3 || !iced_texture_cache::CACHE_FORMAT.is_srgb() {
+                            read[k] * 255.0
                         } else {
                             space::encode(read[k]) * 255.0
                         }

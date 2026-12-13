@@ -1360,7 +1360,7 @@ fn far_gradient_boxes_meet_the_stored_reference() {
 fn far_gradient_boxes_meet_the_stored_reference_on_the_gpu() {
     let mut renderer = luminate_testkit::gpu::wgpu_for(GPU_MIB, 128);
     let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
-    let most = check_far_boxes(&mut with, false);
+    let most = check_far_boxes(&mut with, !iced_texture_cache::CACHE_FORMAT.is_srgb());
     assert!(
         most <= STORED_REFERENCE.levels,
         "gpu far boxes: {most} levels from the stored reference ({})",
@@ -1472,7 +1472,12 @@ fn distant_rings_and_calc_on_the_gpu() {
     for radial in [true, false] {
         check_distant_rings_and_calc(&mut renderer, radial);
     }
-    check_diagonal_rings(&mut renderer, reference::storage::Target::Srgb);
+    let target = if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        reference::storage::Target::Srgb
+    } else {
+        reference::storage::Target::Encoded
+    };
+    check_diagonal_rings(&mut renderer, target);
 }
 
 /// The far-input contract past the exact range (docs/design/gradient.md
@@ -1578,7 +1583,7 @@ fn snapshots_meet_the_stored_reference() {
 fn snapshots_meet_the_stored_reference_on_the_gpu() {
     let mut renderer = luminate_testkit::gpu::wgpu_for(GPU_MIB, 128);
     let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
-    let most = check_snapshots(&mut with, false);
+    let most = check_snapshots(&mut with, !iced_texture_cache::CACHE_FORMAT.is_srgb());
     assert!(
         most <= STORED_REFERENCE.levels,
         "gpu snapshots: {most} levels from the stored reference ({})",
@@ -1598,7 +1603,11 @@ fn cross_fades_meet_the_stored_reference() {
 fn cross_fades_meet_the_stored_reference_on_the_gpu() {
     let mut renderer = luminate_testkit::gpu::wgpu_for(GPU_MIB, 128);
     let mut with = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut renderer);
-    check_cross_fades(&mut with, false, "gpu");
+    check_cross_fades(
+        &mut with,
+        !iced_texture_cache::CACHE_FORMAT.is_srgb(),
+        "gpu",
+    );
 }
 
 /// The reference is built optimised in every profile (the workspace's
@@ -1674,7 +1683,10 @@ mod nightly {
             }
             let mut shader = headless_wgpu();
             let mut with_shader = |draw: &mut dyn FnMut(&mut Renderer)| draw(&mut shader);
-            let out = measure(&mut [("gpu", &mut with_shader)], false);
+            let out = measure(
+                &mut [("gpu", &mut with_shader)],
+                !iced_texture_cache::CACHE_FORMAT.is_srgb(),
+            );
             for (name, tallies) in &out {
                 assert_targets(tallies, name);
             }

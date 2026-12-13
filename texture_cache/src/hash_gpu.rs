@@ -29,6 +29,7 @@ pub(crate) struct HashPipeline {
     layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     staging_pool: Arc<Mutex<Vec<Arc<wgpu::Buffer>>>>,
+    llvmpipe_gl: bool,
 }
 
 impl std::fmt::Debug for HashPipeline {
@@ -38,7 +39,7 @@ impl std::fmt::Debug for HashPipeline {
 }
 
 impl HashPipeline {
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, llvmpipe_gl: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iced_texture_cache hash shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -105,6 +106,7 @@ impl HashPipeline {
             layout,
             uniform,
             staging_pool: Arc::new(Mutex::new(Vec::new())),
+            llvmpipe_gl,
         }
     }
 
@@ -121,6 +123,33 @@ impl HashPipeline {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    /// Returns a uniform buffer holding `[width, height, srgb, 0]`: a fresh
+    /// buffer on Mesa llvmpipe OpenGL (where reusing `self.uniform` via
+    /// `queue.write_buffer` across back-to-back submits can race with in-flight
+    /// compute passes), otherwise `self.uniform` updated in place.
+    fn write_params(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: Size<u32>,
+        srgb: bool,
+    ) -> Option<wgpu::Buffer> {
+        let params = [size.width, size.height, u32::from(srgb), 0];
+        if self.llvmpipe_gl {
+            Some(wgpu::util::DeviceExt::create_buffer_init(
+                device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("iced_texture_cache hash params (llvmpipe)"),
+                    contents: bytemuck::cast_slice(&params),
+                    usage: wgpu::BufferUsages::UNIFORM,
+                },
+            ))
+        } else {
+            queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&params));
+            None
+        }
     }
 
     /// Hashes `source` into `slot` and compares on the GPU; the reading is
@@ -140,8 +169,8 @@ impl HashPipeline {
     ) {
         // `gamma`: the texture is sRGB-typed, so its loads come decoded;
         // the shader encodes them again, to hash the stored bytes.
-        let params = [size.width, size.height, u32::from(srgb), 0];
-        queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&params));
+        let fresh_uniform = self.write_params(device, queue, size, srgb);
+        let uniform = fresh_uniform.as_ref().unwrap_or(&self.uniform);
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("iced_texture_cache hash bind group"),
             layout: &self.layout,
@@ -156,7 +185,7 @@ impl HashPipeline {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: self.uniform.as_entire_binding(),
+                    resource: uniform.as_entire_binding(),
                 },
             ],
         });
@@ -185,6 +214,13 @@ impl HashPipeline {
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_pipeline(&self.hash);
             pass.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(16), 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("iced_texture_cache hash compare pass"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(0, &bind_group, &[]);
             pass.set_pipeline(&self.compare);
             pass.dispatch_workgroups(1, 1, 1);
         }
@@ -250,7 +286,7 @@ mod tests {
         // stored bytes); caches, sRGB-typed, are `an_srgb_texture_hashes_its_stored_bytes`.
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let (device, queue) = (&gpu.device, &gpu.queue);
-        let pipeline = HashPipeline::new(device);
+        let pipeline = HashPipeline::new(device, gpu.is_llvmpipe_gl);
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         let mut next = move || {
             seed ^= seed << 13;
@@ -339,7 +375,7 @@ mod tests {
             .expect("a GPU adapter");
         let gpu = crate::renderer::gpu_for_tests(&renderer).expect("a wgpu renderer");
         let (device, queue) = (&gpu.device, &gpu.queue);
-        let pipeline = HashPipeline::new(device);
+        let pipeline = HashPipeline::new(device, gpu.is_llvmpipe_gl);
         let size = Size::new(4_u32, 4_u32);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: None,

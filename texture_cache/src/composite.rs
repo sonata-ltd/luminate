@@ -784,6 +784,8 @@ pub(crate) struct CompositePrimitive {
     /// counts in the other.
     settings: crate::diagnostics::GpuSettings,
     counters: crate::diagnostics::GpuCounters,
+    /// Whether the owning renderer's device is Mesa llvmpipe OpenGL.
+    llvmpipe_gl: bool,
 }
 
 impl CompositePrimitive {
@@ -822,7 +824,13 @@ impl CompositePrimitive {
             device: None,
             settings: crate::diagnostics::settings().gpu,
             counters: crate::diagnostics::gpu(),
+            llvmpipe_gl: false,
         }
+    }
+
+    pub(crate) fn llvmpipe_gl(mut self, llvmpipe_gl: bool) -> Self {
+        self.llvmpipe_gl = llvmpipe_gl;
+        self
     }
 }
 
@@ -955,6 +963,8 @@ pub(crate) struct CompositePipeline {
     clipped: Option<Clipped>,
     /// [`FRAMES`] at the last `trim`.
     trimmed_frame: u64,
+    /// Whether this pipeline's device is Mesa llvmpipe OpenGL.
+    llvmpipe_gl: bool,
 }
 
 /// How a composite meets what is under it: the key of [`Clipped`]'s
@@ -1452,11 +1462,12 @@ impl Pipeline for CompositePipeline {
             bindings: HashMap::new(),
             clipped: None,
             trimmed_frame: 0,
+            llvmpipe_gl: false,
         }
     }
 
     fn trim(&mut self) {
-        if crate::compositor::is_llvmpipe_gl()
+        if self.llvmpipe_gl
             && let Some(clipped) = &self.clipped
             && (!clipped.clips.shadow.is_empty()
                 || self.bindings.values().any(|b| !b.shadow.is_empty()))
@@ -1526,6 +1537,7 @@ impl Primitive for CompositePrimitive {
         _bounds: &Rectangle,
         _viewport: &Viewport,
     ) {
+        pipeline.llvmpipe_gl = self.llvmpipe_gl;
         pipeline.adopt(device, &self.settings, &self.counters);
         let key = texture_key(&self.view);
         self.instance.store(NOT_DRAWN, Ordering::Relaxed);
@@ -2120,7 +2132,12 @@ mod tests {
         }
     }
 
-    fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue, crate::gpu_permit::GpuPermit)> {
+    fn test_gpu() -> Option<(
+        wgpu::Device,
+        wgpu::Queue,
+        bool,
+        crate::gpu_permit::GpuPermit,
+    )> {
         let permit = crate::gpu_permit::acquire();
         let instance = crate::testing::probing_wgpu(|| {
             wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -2134,6 +2151,7 @@ mod tests {
             compatible_surface: None,
         }))
         .ok()?;
+        let llvmpipe_gl = crate::compositor::is_llvmpipe_gl_adapter(&adapter);
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("composite unit test"),
             required_features: wgpu::Features::empty(),
@@ -2141,7 +2159,7 @@ mod tests {
             ..Default::default()
         }))
         .ok()?;
-        Some((device, queue, permit))
+        Some((device, queue, llvmpipe_gl, permit))
     }
 
     fn red_source_view(
@@ -2292,7 +2310,7 @@ mod tests {
         use iced_wgpu::graphics::Viewport;
         use iced_wgpu::primitive::{Pipeline as _, Primitive as _};
 
-        let Some((device, queue, _permit)) = test_gpu() else {
+        let Some((device, queue, llvmpipe_gl, _permit)) = test_gpu() else {
             return;
         };
         let source_view = red_source_view(&device, &queue, 4);
@@ -2319,7 +2337,8 @@ mod tests {
                 Projection::new(Affine::IDENTITY.into(), bounds, bounds, 0.0),
                 Vec::new(),
                 [[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
-            );
+            )
+            .llvmpipe_gl(llvmpipe_gl);
             primitive.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
             let (bytes, bpp) = draw_and_readback(&device, &queue, &pipeline, &primitive, 4, format);
             assert!(
@@ -2338,7 +2357,7 @@ mod tests {
         use iced_wgpu::graphics::Viewport;
         use iced_wgpu::primitive::{Pipeline as _, Primitive as _};
 
-        let Some((device, queue, _permit)) = test_gpu() else {
+        let Some((device, queue, llvmpipe_gl, _permit)) = test_gpu() else {
             return;
         };
         let size = 16_u32;
@@ -2370,6 +2389,7 @@ mod tests {
             Vec::new(),
             [[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]],
         )
+        .llvmpipe_gl(llvmpipe_gl)
         .cut(CutUv { rects });
         primitive.prepare(&mut pipeline, &device, &queue, &bounds, &viewport);
         let (bytes, _) = draw_and_readback(&device, &queue, &pipeline, &primitive, size, format);

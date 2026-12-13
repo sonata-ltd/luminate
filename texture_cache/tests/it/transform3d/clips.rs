@@ -493,7 +493,12 @@ mod gpu {
         let cpu = run(headless_tiny_skia);
         for frame in 0..4 {
             let step = 12.0 + 4.5 * frame as f32;
-            let gpu_want = overlapping_expected(Space::Linear, step);
+            let gpu_space = if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+                Space::Linear
+            } else {
+                Space::Encoded
+            };
+            let gpu_want = overlapping_expected(gpu_space, step);
             let cpu_want = overlapping_expected(Space::Encoded, step);
             for (path, shot, want) in [
                 ("planes", &planes[frame], &gpu_want),

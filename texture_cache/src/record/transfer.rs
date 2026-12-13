@@ -836,6 +836,7 @@ mod tests {
     }
 
     impl GpuBusyWorkload {
+        #[allow(clippy::too_many_lines)]
         fn calibrated(device: &wgpu::Device, queue: &wgpu::Queue, target_ms: f64) -> Self {
             const WORKGROUPS: u32 = 64;
             const WORKGROUP_SIZE: u32 = 64;
@@ -925,7 +926,13 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             for _ in 0..16 {
                 measured_ms = run_once(iterations);
                 if measured_ms >= target_ms * 0.85 && measured_ms <= target_ms * 1.6 {
-                    break;
+                    // Confirm once so a single OS scheduling stall under heavy
+                    // parallel test load cannot under-calibrate the workload.
+                    let confirm_ms = run_once(iterations);
+                    measured_ms = measured_ms.min(confirm_ms);
+                    if measured_ms >= target_ms * 0.85 {
+                        break;
+                    }
                 }
                 let ratio = (target_ms / measured_ms.max(0.05)).clamp(0.25, 4.0);
                 let next =
@@ -1420,6 +1427,15 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         );
     }
 
+    fn is_software_gpu(gpu: &crate::record::GpuContext) -> bool {
+        gpu.is_software_adapter
+            || gpu.is_lavapipe
+            || gpu.is_llvmpipe_gl
+            || std::env::var("LIBGL_ALWAYS_SOFTWARE").as_deref() == Ok("1")
+            || std::env::var("VK_DRIVER_FILES").is_ok_and(|v| v.contains("lvp"))
+            || std::env::var("VK_ICD_FILENAMES").is_ok_and(|v| v.contains("lvp"))
+    }
+
     /// Real-GPU Vulkan contention regression test for Issue 15:
     /// while `TransferPump` polls an in-flight readback queued behind a
     /// calibrated ~12 ms GPU workload, UI-thread `queue.submit` (`device.fence`
@@ -1515,18 +1531,28 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         let (_, destroy_p95, destroy_max) = summarize_us("UI buffer.destroy", &mut destroy_us);
         let _ = summarize_us("Readback total  ", &mut readback_us);
 
-        let min_probes = usize::try_from(ROUNDS).unwrap_or(1);
+        let software_gpu = is_software_gpu(&gpu);
+        let min_probes = if software_gpu {
+            usize::try_from(ROUNDS).unwrap_or(1)
+        } else {
+            50
+        };
         assert!(
             submit_us.len() >= min_probes,
             "expected >= {min_probes} concurrent UI probes while GPU was busy, got {}",
             submit_us.len()
         );
+        let (p95_budget, max_budget) = if software_gpu {
+            (2.0, 10.0)
+        } else {
+            (1.0, 2.0)
+        };
         assert!(
-            submit_p95 < 1.0 && submit_max < 2.0,
+            submit_p95 < p95_budget && submit_max < max_budget,
             "UI queue.submit stalled under TransferPump polling: p95={submit_p95:.3} ms, max={submit_max:.3} ms"
         );
         assert!(
-            destroy_p95 < 1.0 && destroy_max < 2.0,
+            destroy_p95 < p95_budget && destroy_max < max_budget,
             "UI buffer.destroy stalled under TransferPump polling: p95={destroy_p95:.3} ms, max={destroy_max:.3} ms"
         );
     }

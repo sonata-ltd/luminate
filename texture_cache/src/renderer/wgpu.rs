@@ -1492,7 +1492,8 @@ impl TextureRenderer for WgpuRenderer {
             Point::new(device.x - self.core.grid.x, device.y - self.core.grid.y),
             device.size(),
         ))
-        .read(read);
+        .read(read)
+        .llvmpipe_gl(self.store.gpu().is_llvmpipe_gl);
         if !primitive.is_finite() {
             return;
         }
@@ -2097,7 +2098,8 @@ impl crate::record::InternalRenderer for WgpuRenderer {
             self.draw_box_shadow_isolated(paint, cache, pixels, transformation, bounds, layer);
             return;
         }
-        let primitive = crate::shadow_paint::gpu::ShadowPrimitive::new(paint, bounds);
+        let primitive = crate::shadow_paint::gpu::ShadowPrimitive::new(paint, bounds)
+            .llvmpipe_gl(self.store.gpu().is_llvmpipe_gl);
         self.with_layer(layer, |renderer| {
             renderer.drawing().draw_primitive(bounds, primitive);
         });
@@ -2254,7 +2256,8 @@ impl crate::GradientRenderer for WgpuRenderer {
             paint,
             transformation,
             grid_of(self.core.grid),
-        );
+        )
+        .llvmpipe_gl(self.store.gpu().is_llvmpipe_gl);
         // In a layer of its own, as every composite is (`draw_cached`):
         // iced draws a layer's own primitives before the layers opened in it,
         // so a gradient drawn into the current layer after a composite would
@@ -2357,7 +2360,8 @@ impl crate::DecorationRenderer for WgpuRenderer {
             return;
         }
         let primitive =
-            crate::decoration_paint::gpu::DecorationPrimitive::new(paint, root, transformation);
+            crate::decoration_paint::gpu::DecorationPrimitive::new(paint, root, transformation)
+                .llvmpipe_gl(self.store.gpu().is_llvmpipe_gl);
         let submit = |renderer: &mut Self| {
             renderer.with_layer(root_layer, |r| {
                 r.drawing().draw_primitive(root, primitive);

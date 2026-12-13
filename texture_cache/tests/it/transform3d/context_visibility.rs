@@ -74,6 +74,9 @@ fn draw(renderer: &mut Renderer, planes: &[ContextPlane]) -> Vec<[u8; 4]> {
 
 fn decode(byte: u8) -> f64 {
     let c = f64::from(byte) / 255.0;
+    if !iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        return c;
+    }
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -83,7 +86,9 @@ fn decode(byte: u8) -> f64 {
 
 fn encode(linear: f64) -> u8 {
     let l = linear.clamp(0.0, 1.0);
-    let c = if l <= 0.003_130_8 {
+    let c = if !iced_texture_cache::CACHE_FORMAT.is_srgb() {
+        l
+    } else if l <= 0.003_130_8 {
         l * 12.92
     } else {
         1.055 * l.powf(1.0 / 2.4) - 0.055

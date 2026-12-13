@@ -1784,9 +1784,11 @@ fn assert_retained_blur(renderer: Renderer, filter_runs: fn() -> u64) {
         rounding.reason
     );
     assert_eq!([b, a], [faded, 255]);
-    // The GPU composites into a linear attachment, tiny-skia into encoded
-    // RGBA8. Blend the original sample with white in that backend's space.
-    let half = if harness.renderer.backend() == iced_texture_cache::Backend::Wgpu {
+    // The GPU composites into a linear attachment when gamma correction is
+    // active, and into encoded RGBA8 under `web-colors` (matching tiny-skia).
+    let half = if harness.renderer.backend() == iced_texture_cache::Backend::Wgpu
+        && iced_texture_cache::CACHE_FORMAT.is_srgb()
+    {
         let linear = Color::from_rgb8(g, g, g).into_linear()[1];
         Color::from_linear_rgba(0.0, linear.midpoint(1.0), 0.0, 1.0).into_rgba8()[1]
     } else {

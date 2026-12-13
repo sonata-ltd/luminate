@@ -70,6 +70,7 @@ pub(crate) struct ReducePipeline {
     ungated: wgpu::Buffer,
     /// Reusable dynamic uniform buffer for batched mip-level halving.
     uniforms: Mutex<UniformPool>,
+    llvmpipe_gl: bool,
 }
 
 impl std::fmt::Debug for ReducePipeline {
@@ -80,7 +81,11 @@ impl std::fmt::Debug for ReducePipeline {
 
 impl ReducePipeline {
     /// Builds the pipeline for textures of `format`.
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        llvmpipe_gl: bool,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("iced_texture_cache reduce shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -148,6 +153,7 @@ impl ReducePipeline {
             format,
             ungated: crate::hash_gpu::HashPipeline::slot(device),
             uniforms: Mutex::new(UniformPool::new(device, 16)),
+            llvmpipe_gl,
         }
     }
 
@@ -341,6 +347,9 @@ impl ReducePipeline {
         }
         if !steps.is_empty() {
             let written = steps.len() * stride as usize;
+            if self.llvmpipe_gl {
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            }
             queue.write_buffer(&pool.buffer, 0, &uniform_bytes[..written]);
             for (view, bind_group, region, clear, dynamic_offset) in &steps {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -495,7 +504,7 @@ mod tests {
         let renderer = headless();
         let gpu = crate::renderer::gpu_for_tests(&renderer).expect("a wgpu renderer");
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let pipeline = ReducePipeline::new(&gpu.device, format);
+        let pipeline = ReducePipeline::new(&gpu.device, format, gpu.is_llvmpipe_gl);
         let mut next = xorshift(0x2545_f491_4f6c_dd1d);
         let mut worst = 0;
         for (width, height, levels) in [(37, 29, 1), (64, 64, 3), (101, 7, 2), (1, 1, 1)] {
@@ -563,9 +572,8 @@ mod tests {
     fn an_srgb_cache_halves_to_the_linear_mean() {
         let renderer = headless();
         let gpu = crate::renderer::gpu_for_tests(&renderer).expect("a wgpu renderer");
-        let format = crate::CACHE_FORMAT;
-        assert!(format.is_srgb(), "the cache format is sRGB-typed");
-        let pipeline = ReducePipeline::new(&gpu.device, format);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let pipeline = ReducePipeline::new(&gpu.device, format, gpu.is_llvmpipe_gl);
         let decode = |e: f64| {
             if e <= 0.040_45 {
                 e / 12.92

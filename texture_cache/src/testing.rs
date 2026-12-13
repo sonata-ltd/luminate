@@ -456,6 +456,14 @@ pub fn gpu_device_id(renderer: &crate::Renderer) -> Option<u64> {
     crate::renderer::gpu_device_id(renderer)
 }
 
+/// Whether `renderer` is backed by a software wgpu adapter
+/// (`wgpu::DeviceType::Cpu`, such as Mesa lavapipe or llvmpipe).
+#[cfg(feature = "wgpu")]
+#[must_use]
+pub fn is_software_gpu(renderer: &crate::Renderer) -> bool {
+    crate::renderer::is_software_gpu(renderer)
+}
+
 /// The stored texels of `id`'s texture, premultiplied, in RGBA order,
 /// and its size: read back from the device on wgpu (blocking). `None`
 /// when the store holds no texture for it. Diagnostics only.
@@ -1671,6 +1679,14 @@ impl GpuFilters {
         Self::with_format(crate::CACHE_FORMAT)
     }
 
+    /// The pipelines on a new device, storing into `Rgba8UnormSrgb`
+    /// (linear-light premultiplied sRGB caches), regardless of
+    /// [`CACHE_FORMAT`](crate::CACHE_FORMAT); `None` without an adapter.
+    #[must_use]
+    pub fn for_srgb_caches() -> Option<Self> {
+        Self::with_format(wgpu::TextureFormat::Rgba8UnormSrgb)
+    }
+
     fn with_format(format: wgpu::TextureFormat) -> Option<Self> {
         let permit = gpu_permit::for_headless()?;
         let instance = probing_wgpu(|| {
@@ -1690,9 +1706,11 @@ impl GpuFilters {
             adapter.get_info().name,
             adapter.get_info().backend
         );
+        let llvmpipe_gl = crate::compositor::is_llvmpipe_gl_adapter(&adapter);
         let (device, queue) =
             block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-        let pipelines = crate::effect::gpu::FilterPipelines::new(&device, &queue, format);
+        let pipelines =
+            crate::effect::gpu::FilterPipelines::new(&device, &queue, format, llvmpipe_gl);
         Some(Self {
             pipelines,
             queue,

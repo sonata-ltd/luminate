@@ -922,18 +922,33 @@ mod gpu {
                             // (the 3x3 neighbourhood's least and most), each
                             // composite within 8 levels ([`gpu_holds`]).
                             let (k_lo, k_hi) = arc_drift;
+                            let linear = iced_texture_cache::CACHE_FORMAT.is_srgb();
                             holds |= channels.iter().enumerate().all(|(channel, allowed)| {
                                 allowed.iter().any(|&stored| {
-                                    let cache = carried[usize::from(alpha)][usize::from(stored)];
-                                    let light = space::decode(f64::from(cache) / 255.0);
+                                    let light = if linear {
+                                        let cache =
+                                            carried[usize::from(alpha)][usize::from(stored)];
+                                        space::decode(f64::from(cache) / 255.0)
+                                    } else {
+                                        f64::from(stored) / 255.0
+                                    };
                                     (0..2).all(|window| {
-                                        let under = space::decode(
-                                            f64::from(byte(&gpu_under[window], channel)) / 255.0,
-                                        );
+                                        let under = if linear {
+                                            space::decode(
+                                                f64::from(byte(&gpu_under[window], channel))
+                                                    / 255.0,
+                                            )
+                                        } else {
+                                            f64::from(byte(&gpu_under[window], channel)) / 255.0
+                                        };
                                         let want = |k: f64| {
                                             let coverage = k * f64::from(alpha) / 255.0;
-                                            space::encode(k * light + (1.0 - coverage) * under)
-                                                * 255.0
+                                            let blended = k * light + (1.0 - coverage) * under;
+                                            (if linear {
+                                                space::encode(blended)
+                                            } else {
+                                                blended
+                                            }) * 255.0
                                         };
                                         let (a, b) = (want(k_lo), want(k_hi));
                                         let got = byte(&gpu[window], channel);
@@ -1008,21 +1023,34 @@ mod gpu {
                 these[pixel] = Some(candidates.clone());
                 checked += 1;
                 ambiguous += usize::from(candidates.len() > 1);
+                let linear = iced_texture_cache::CACHE_FORMAT.is_srgb();
                 let holds = candidates.iter().any(|(alpha, channels)| {
                     let coverage = f64::from(*alpha) / 255.0;
                     channels.iter().enumerate().all(|(channel, allowed)| {
                         allowed.iter().any(|&stored| {
-                            let cache = carried[usize::from(*alpha)][usize::from(stored)];
-                            let light = space::decode(f64::from(cache) / 255.0);
-                            (0..2).all(|window| {
-                                let under = space::decode(
-                                    f64::from(byte(&gpu_under[window], channel)) / 255.0,
-                                );
-                                let want = space::encode(
-                                    opacity * light + (1.0 - opacity * coverage) * under,
-                                ) * 255.0;
-                                gpu_holds(byte(&gpu[window], channel), want)
-                            })
+                            if linear {
+                                let cache = carried[usize::from(*alpha)][usize::from(stored)];
+                                let light = space::decode(f64::from(cache) / 255.0);
+                                (0..2).all(|window| {
+                                    let under = space::decode(
+                                        f64::from(byte(&gpu_under[window], channel)) / 255.0,
+                                    );
+                                    let want = space::encode(
+                                        opacity * light + (1.0 - opacity * coverage) * under,
+                                    ) * 255.0;
+                                    gpu_holds(byte(&gpu[window], channel), want)
+                                })
+                            } else {
+                                let light = f64::from(stored) / 255.0;
+                                (0..2).all(|window| {
+                                    let under =
+                                        f64::from(byte(&gpu_under[window], channel)) / 255.0;
+                                    let want = (opacity * light
+                                        + (1.0 - opacity * coverage) * under)
+                                        * 255.0;
+                                    gpu_holds(byte(&gpu[window], channel), want)
+                                })
+                            }
                         })
                     })
                 });

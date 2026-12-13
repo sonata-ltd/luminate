@@ -56,17 +56,31 @@ mod gpu {
     }
 
     fn linear(k: u8) -> f64 {
-        decode(f64::from(k) / 255.0)
+        let e = f64::from(k) / 255.0;
+        if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+            decode(e)
+        } else {
+            e
+        }
     }
 
-    /// Source-over in linear light of a premultiplied linear `source` over
-    /// the stored bytes `under`, stored sRGB-encoded.
+    fn encode_target(l: f64) -> f64 {
+        if iced_texture_cache::CACHE_FORMAT.is_srgb() {
+            encode(l)
+        } else {
+            l
+        }
+    }
+
+    /// Source-over of a premultiplied `source` over the stored bytes `under`,
+    /// in the active cache format's space (linear light or sRGB-encoded under
+    /// `web-colors`).
     fn over(source: [f64; 4], under: [u8; 4]) -> [u8; 4] {
         let a = source[3];
         let mut out = [0; 4];
         for i in 0..3 {
             let l = (source[i] + linear(under[i]) * (1.0 - a)).clamp(0.0, 1.0);
-            out[i] = (encode(l) * 255.0).round() as u8;
+            out[i] = (encode_target(l) * 255.0).round() as u8;
         }
         out[3] = ((a + f64::from(under[3]) / 255.0 * (1.0 - a)) * 255.0).round() as u8;
         out
@@ -341,8 +355,14 @@ mod gpu {
                     Composite::new(FilterQuality::Bilinear),
                 );
             }
-            let shot = present_to(&mut renderer, size, scale, Color::BLACK, F::Rgba8UnormSrgb)
-                .expect("presented");
+            let shot = present_to(
+                &mut renderer,
+                size,
+                scale,
+                Color::BLACK,
+                iced_texture_cache::CACHE_FORMAT,
+            )
+            .expect("presented");
             for x in [0, limit / 2, limit - 1] {
                 let texel = nth(&shot, (limit + x) as usize);
                 assert_ne!(texel, [0, 0, 0, 255], "context={context}: column {x} drawn");

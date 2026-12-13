@@ -244,12 +244,13 @@ pub(crate) struct MaskPipeline {
     dummy_group1: wgpu::BindGroup,
     /// Scratch buffer reused across calls to assemble aligned uniform slots.
     params_scratch: Vec<u8>,
+    llvmpipe_gl: bool,
 }
 
 impl MaskPipeline {
     /// Compiles the `R8Unorm` mask pipeline and allocates initial small buffers.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, llvmpipe_gl: bool) -> Self {
         let group0_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("iced_texture_cache mask group0 layout"),
             entries: &[
@@ -372,6 +373,7 @@ impl MaskPipeline {
             dummy_prev_view,
             dummy_group1,
             params_scratch: Vec::new(),
+            llvmpipe_gl,
         }
     }
 
@@ -779,6 +781,9 @@ impl MaskPipeline {
         }
 
         let _ = queue.submit([encoder.finish()]);
+        if self.llvmpipe_gl {
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        }
         GpuMaskOutcome::Rendered
     }
 }
